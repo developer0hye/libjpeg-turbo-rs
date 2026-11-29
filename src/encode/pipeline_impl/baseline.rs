@@ -152,7 +152,7 @@ pub fn compress_with_params(params: &CompressParams<'_>) -> Result<Vec<u8>> {
     let mut prev_dc_cb: i16 = 0;
     let mut prev_dc_cr: i16 = 0;
 
-    // Restart state, shared by both encode strategies below. `mcu_count` runs
+    // Restart state shared by all single-pass paths. `mcu_count` runs
     // across MCU rows, so a restart can fall anywhere inside a row.
     let restart_mcu_interval: u32 = restart_interval as u32;
     let mut mcu_count: u32 = 0;
@@ -161,7 +161,7 @@ pub fn compress_with_params(params: &CompressParams<'_>) -> Result<Vec<u8>> {
     /// Emit an RST marker and reset the DC predictors when the MCU index lands
     /// on an interval boundary. Never fires before the first MCU.
     macro_rules! maybe_emit_restart {
-        () => {
+        ($($predictor:ident),+) => {
             if restart_mcu_interval > 0
                 && mcu_count > 0
                 && mcu_count.is_multiple_of(restart_mcu_interval)
@@ -169,9 +169,7 @@ pub fn compress_with_params(params: &CompressParams<'_>) -> Result<Vec<u8>> {
                 bit_writer.flush_restart();
                 bit_writer.write_restart_marker(restart_marker_index);
                 restart_marker_index = restart_marker_index.wrapping_add(1);
-                prev_dc_y = 0;
-                prev_dc_cb = 0;
-                prev_dc_cr = 0;
+                $($predictor = 0;)+
             }
         };
     }
@@ -180,18 +178,50 @@ pub fn compress_with_params(params: &CompressParams<'_>) -> Result<Vec<u8>> {
     // of pre-allocating full-size planes. Keeps data in L1/L2 cache between
     // color conversion and encoding.
     // Select format-specific color conversion function + BPP for the fast path.
-    let fused_color_fn: Option<(ColorConvertRowFn, usize)> = if is_grayscale {
-        None
-    } else {
-        match pixel_format {
-            PixelFormat::Rgb => Some((enc_simd.rgb_to_ycbcr_row, 3)),
-            PixelFormat::Rgba => Some((select_rgba_to_ycbcr_fn(), 4)),
-            PixelFormat::Bgr => Some((select_bgr_to_ycbcr_fn(), 3)),
-            PixelFormat::Bgra => Some((select_bgra_to_ycbcr_fn(), 4)),
-            _ => None,
-        }
+    let fused_color_fn: Option<(ColorConvertRowFn, usize)> = match pixel_format {
+        PixelFormat::Rgb => Some((enc_simd.rgb_to_ycbcr_row, 3)),
+        PixelFormat::Rgba => Some((select_rgba_to_ycbcr_fn(), 4)),
+        PixelFormat::Bgr => Some((select_bgr_to_ycbcr_fn(), 3)),
+        PixelFormat::Bgra => Some((select_bgra_to_ycbcr_fn(), 4)),
+        _ => None,
     };
-    if let Some((color_convert_fn, bpp)) = fused_color_fn {
+    if is_grayscale {
+        // After the first constant block in a run, the DC difference is zero
+        // and the only AC symbol is EOB. Caller-supplied tables retain the
+        // ordinary block path, including its handling of nonstandard entries.
+        let repeat_code = (u32::from(dc_luma_table.ehufco[0]) << ac_luma_table.ehufsi[0])
+            | u32::from(ac_luma_table.ehufco[0]);
+        let repeat_bits = dc_luma_table.ehufsi[0] + ac_luma_table.ehufsi[0];
+        let standard_tables =
+            custom_quant.is_none() && custom_dc_huffman.is_none() && custom_ac_huffman.is_none();
+        super::grayscale::for_each_grayscale_run(
+            pixels,
+            width,
+            height,
+            restart_interval,
+            standard_tables,
+            |block_x, block_y, count| {
+                maybe_emit_restart!(prev_dc_y);
+                encode_single_block(
+                    pixels,
+                    width,
+                    height,
+                    block_x,
+                    block_y,
+                    &luma_divisors,
+                    &dc_luma_table,
+                    &ac_luma_table,
+                    &mut bit_writer,
+                    &mut prev_dc_y,
+                    fdct_quantize_fn,
+                );
+                for _ in 1..count {
+                    bit_writer.put_bits(repeat_code, repeat_bits);
+                }
+                mcu_count += count as u32;
+            },
+        );
+    } else if let Some((color_convert_fn, bpp)) = fused_color_fn {
         // Pad buffer width to MCU-aligned, matching C libjpeg-turbo's behavior.
         // C allocates coefficient buffers padded to MCU boundaries and pads input
         // with expand_right_edge up to width_in_blocks * DCTSIZE per component.
@@ -498,7 +528,7 @@ pub fn compress_with_params(params: &CompressParams<'_>) -> Result<Vec<u8>> {
             // Generic path for non-420, edge MCU rows, restarts, non-x86_64,
             // and the trailing partial column left by the fast path above.
             for mcu_col in generic_start_col..mcus_x {
-                maybe_emit_restart!();
+                maybe_emit_restart!(prev_dc_y, prev_dc_cb, prev_dc_cr);
 
                 let x0: usize = mcu_col * mcu_w;
                 let is_last_mcu_col: bool = mcu_col == mcus_x - 1;
@@ -563,7 +593,7 @@ pub fn compress_with_params(params: &CompressParams<'_>) -> Result<Vec<u8>> {
             }
         }
     } else {
-        // Fallback: full-plane color conversion for non-RGB formats and grayscale
+        // Fallback: full-plane conversion for the remaining color formats.
         let (y_plane, cb_plane, cr_plane) = convert_to_ycbcr(
             pixels,
             width,
@@ -671,48 +701,32 @@ pub fn compress_with_params(params: &CompressParams<'_>) -> Result<Vec<u8>> {
 
         for mcu_row in 0..mcus_y {
             for mcu_col in 0..mcus_x {
-                maybe_emit_restart!();
+                maybe_emit_restart!(prev_dc_y, prev_dc_cb, prev_dc_cr);
 
                 let x0: usize = mcu_col * mcu_w;
                 let y0: usize = mcu_row * mcu_h;
 
-                if is_grayscale {
-                    encode_single_block(
-                        &y_plane_padded,
-                        padded_w,
-                        padded_h,
-                        x0,
-                        y0,
-                        &luma_divisors,
-                        &dc_luma_table,
-                        &ac_luma_table,
-                        &mut bit_writer,
-                        &mut prev_dc_y,
-                        fdct_quantize_fn,
-                    );
-                } else {
-                    encode_color_mcu(
-                        &y_plane_padded,
-                        &cb_plane_padded,
-                        &cr_plane_padded,
-                        padded_w,
-                        padded_h,
-                        x0,
-                        y0,
-                        subsampling,
-                        &luma_divisors,
-                        &chroma_divisors,
-                        &dc_luma_table,
-                        &ac_luma_table,
-                        &dc_chroma_table,
-                        &ac_chroma_table,
-                        &mut bit_writer,
-                        &mut prev_dc_y,
-                        &mut prev_dc_cb,
-                        &mut prev_dc_cr,
-                        fdct_quantize_fn,
-                    );
-                }
+                encode_color_mcu(
+                    &y_plane_padded,
+                    &cb_plane_padded,
+                    &cr_plane_padded,
+                    padded_w,
+                    padded_h,
+                    x0,
+                    y0,
+                    subsampling,
+                    &luma_divisors,
+                    &chroma_divisors,
+                    &dc_luma_table,
+                    &ac_luma_table,
+                    &dc_chroma_table,
+                    &ac_chroma_table,
+                    &mut bit_writer,
+                    &mut prev_dc_y,
+                    &mut prev_dc_cb,
+                    &mut prev_dc_cr,
+                    fdct_quantize_fn,
+                );
 
                 mcu_count += 1;
             }
