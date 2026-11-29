@@ -83,6 +83,6 @@ API for any caller that builds it with a struct literal:
 | `constructible_struct_adds_field` | `JpegCoefficients::saw_jfif_marker`, `JpegMetadata::{adobe_transform_at_first_sos, saw_jfif_marker_at_first_sos}`, `EncoderSimdRoutines::fdct_float_quantize` |
 | `function_parameter_count_changed`, `inherent_method_missing`, `module_missing` | further `simd`-module items |
 
-The changelog's `## [Unreleased]` also records behaviour-level breaks the
+The changelog's 0.9.0 section also records behaviour-level breaks the
 tool cannot see (for example `TjHandle::new()` no longer defaulting quality
 and subsampling, P4-155).
