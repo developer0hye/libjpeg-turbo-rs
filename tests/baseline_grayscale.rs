@@ -55,3 +55,35 @@ fn grayscale_edges_and_restarts_match_cjpeg() {
         }
     }
 }
+
+/// Issue #700: preserve DC differences and restart boundaries across runs of
+/// identical blocks, including a differing sample in the last row of the first eight-row band.
+#[test]
+fn grayscale_constant_runs_match_cjpeg() {
+    let cjpeg = require_c_tool!("cjpeg");
+    let (width, height) = (267, 27);
+    let mut pixels: Vec<u8> = (0..width * height)
+        .map(|i| match (i / width / 8, i % width / 64) {
+            (0, _) => 233,
+            (1, 1 | 3) => 17,
+            (1, _) => 180,
+            _ => 0,
+        })
+        .collect();
+    pixels[7 * width + 102] = 107;
+    let pgm = helpers::build_pgm(&pixels, width, height);
+    for interval in [0u16, 1, 3, 16, 23] {
+        let rust = Encoder::new(&pixels, width, height, PixelFormat::Grayscale)
+            .quality(91)
+            .restart_blocks(interval)
+            .encode()
+            .expect("encode grayscale runs");
+        let reference = helpers::encode_with_c_cjpeg(
+            &cjpeg,
+            &pgm,
+            &["-quality", "91", "-restart", &format!("{interval}B")],
+            &format!("gray_runs_{interval}"),
+        );
+        assert_eq!(rust, reference, "restart interval {interval}");
+    }
+}

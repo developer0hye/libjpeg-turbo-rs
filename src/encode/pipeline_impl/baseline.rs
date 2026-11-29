@@ -186,10 +186,21 @@ pub fn compress_with_params(params: &CompressParams<'_>) -> Result<Vec<u8>> {
         _ => None,
     };
     if is_grayscale {
-        // The input already is the Y plane. The block encoder replicates
-        // the last sample at the right and bottom edges when needed.
-        for block_y in (0..height).step_by(8) {
-            for block_x in (0..width).step_by(8) {
+        // After the first constant block in a run, the DC difference is zero
+        // and the only AC symbol is EOB. Caller-supplied tables retain the
+        // ordinary block path, including its handling of nonstandard entries.
+        let repeat_code = (u32::from(dc_luma_table.ehufco[0]) << ac_luma_table.ehufsi[0])
+            | u32::from(ac_luma_table.ehufco[0]);
+        let repeat_bits = dc_luma_table.ehufsi[0] + ac_luma_table.ehufsi[0];
+        let standard_tables =
+            custom_quant.is_none() && custom_dc_huffman.is_none() && custom_ac_huffman.is_none();
+        super::grayscale::for_each_grayscale_run(
+            pixels,
+            width,
+            height,
+            restart_interval,
+            standard_tables,
+            |block_x, block_y, count| {
                 maybe_emit_restart!(prev_dc_y);
                 encode_single_block(
                     pixels,
@@ -204,9 +215,12 @@ pub fn compress_with_params(params: &CompressParams<'_>) -> Result<Vec<u8>> {
                     &mut prev_dc_y,
                     fdct_quantize_fn,
                 );
-                mcu_count += 1;
-            }
-        }
+                for _ in 1..count {
+                    bit_writer.put_bits(repeat_code, repeat_bits);
+                }
+                mcu_count += count as u32;
+            },
+        );
     } else if let Some((color_convert_fn, bpp)) = fused_color_fn {
         // Pad buffer width to MCU-aligned, matching C libjpeg-turbo's behavior.
         // C allocates coefficient buffers padded to MCU boundaries and pads input

@@ -156,10 +156,26 @@ fn bench_full_encode(c: &mut Criterion) {
     }
 }
 
+fn bench_baseline_grayscale(c: &mut Criterion) {
+    use libjpeg_turbo_rs::{decompress_to, Encoder, PixelFormat};
+
+    for fixture in ["photo_3840x2160_420", "graphic_1920x1080_420"] {
+        let jpeg =
+            std::fs::read(format!("tests/fixtures/{fixture}.jpg")).expect("benchmark fixture");
+        let gray = decompress_to(&jpeg, PixelFormat::Grayscale).expect("decode benchmark fixture");
+        let encoder =
+            Encoder::new(&gray.data, gray.width, gray.height, PixelFormat::Grayscale).quality(85);
+        c.bench_function(&format!("baseline_grayscale/{fixture}"), |b| {
+            b.iter(|| black_box(encoder.encode().expect("encode grayscale")))
+        });
+    }
+}
+
 criterion_group!(
     benches,
     bench_fdct_quantize_8x8,
     bench_rgb_to_ycbcr_row,
     bench_full_encode,
+    bench_baseline_grayscale,
 );
 criterion_main!(benches);

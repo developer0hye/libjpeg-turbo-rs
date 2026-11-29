@@ -29,6 +29,7 @@ mod arithmetic;
 mod baseline;
 mod custom_sampling;
 mod dispatch;
+mod grayscale;
 mod huffman_tables;
 #[cfg(all(test, target_arch = "x86_64", feature = "simd"))]
 mod kernel_bounds_tests;
