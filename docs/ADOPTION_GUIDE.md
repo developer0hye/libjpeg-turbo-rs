@@ -23,33 +23,24 @@ this page and those disagree, they win.
 The tiers are independent: a green TurboJPEG path says nothing about classic
 v8, and a v8 result says nothing about v6b/v7.
 
-## 2. What is published, and what is not
+## 2. Choose a release
 
-- **Nothing merged since 0.8.0 has been published.** The crates.io set is root
-  `0.8.0`, adapter `0.1.0` and C ABI `0.1.2`, all from the `v0.8.0` tree. The
-  next root release is **0.9.0**, a breaking minor:
-  [`RELEASE.md`](RELEASE.md#recorded-comparisons) records the API comparison,
-  and the `[Unreleased]` section of [`../CHANGELOG.md`](../CHANGELOG.md) lists
-  the breaking items. The adapter's next release (0.2.0) is breaking too.
-- **The published packages carry known memory-safety and abort findings that
-  are fixed only on `main`.** Read
-  [`security/AFFECTED_VERSIONS.md`](security/AFFECTED_VERSIONS.md) before
-  pinning: [§2a](security/AFFECTED_VERSIONS.md#2a-safe-rust-api-libjpeg-turbo-rs)
-  covers the root crate (P4-135, P4-136 and P4-192 all affect the current
-  release) and [§2b](security/AFFECTED_VERSIONS.md#2b-c-abi-libjpeg-turbo-rs-capi)
-  the C ABI, where some rows are still open on `main` as well.
-- **No GitHub release has shipped a native bundle yet.** The pipeline that
-  builds, checksums and attests them (Sigstore provenance, CycloneDX SBOM) is
-  described in [`RELEASE_ARTIFACTS.md`](RELEASE_ARTIFACTS.md); the latest
-  release, `v0.8.0`, predates it and has no assets.
+For the 0.10 release line, use core 0.10 and image adapter 0.3 together.
+The C API crate also uses version 0.3. Commit the resolved `Cargo.lock` for
+an application and build it with `--locked`. The
+[versioned changelog](../CHANGELOG.md#0100---2026-11-30) lists the API changes.
 
-So, today, choose one of:
+Check each distribution channel for the version you plan to deploy.
+[crates.io](https://crates.io/crates/libjpeg-turbo-rs) lists the Rust crates,
+[npm](https://www.npmjs.com/package/libjpeg-turbo-rs-wasm) lists the WASM
+package, and [GitHub Releases](https://github.com/developer0hye/libjpeg-turbo-rs/releases)
+lists downloadable native bundles. Verify a bundle with the instructions in
+[RELEASE_ARTIFACTS.md](RELEASE_ARTIFACTS.md).
 
-1. **wait for 0.9.0** (the recommendation for production on untrusted input);
-2. **pin a reviewed `main` commit** as a git dependency, with `Cargo.lock`
-   committed and every build run with `--locked`;
-3. **pin 0.8.0** only after reading AFFECTED_VERSIONS and confirming none of
-   its rows is reachable in your use.
+For older deployments, the [security review](security/AFFECTED_VERSIONS.md)
+covers published core versions through 0.8.0 and C API versions through
+0.1.2. The [0.9.0 changelog](../CHANGELOG.md#090---2026-11-01) records
+subsequent fixes. For an unreleased change, pin the reviewed commit.
 
 ## 3. Readiness in one paragraph
 

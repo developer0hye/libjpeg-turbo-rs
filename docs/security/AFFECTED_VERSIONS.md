@@ -3,6 +3,8 @@
 Prepared 2026-10-07 for #635, Milestone A: "Review affected published versions and disclosure needs".
 Repository state: `origin/main` @ `7f9e5e5`; the P4-192 and P4-209 rows were updated for #639 and #644 at `origin/main` @ `c6e792f`. This is a read-only analysis. No finding was reproduced or executed for this table. Each boundary comes from git history, `git tag --contains`, and a grep of the **published crate tarballs** downloaded from crates.io (see section 1).
 
+This review covers published core versions through 0.8.0 and C API versions through 0.1.2. References to current releases and unreleased fixes below describe that snapshot. The [0.9.0 changelog](../../CHANGELOG.md#090---2026-11-01) records fixes shipped since the review.
+
 ## 1. What was actually published
 
 Every `.crate` file was downloaded and its `src/` was diffed against the repository tree. The `.cargo_vcs_info.json` SHAs in the tarballs (for example `ee3f3de` for 0.8.0) are not in the current local history. GitHub still serves them as unreachable commits. *Inference, not verified:* the history was rewritten after publishing, because the SHAs differ while the trees are identical. Commit SHAs alone therefore cannot locate a published version. Tree contents can, and the source trees match as follows:

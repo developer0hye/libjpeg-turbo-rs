@@ -8,6 +8,8 @@ and `git log` between tags.
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-11-30
+
 ### Added
 
 - **`Decoder::into_raw_strips`** (P4-268): a `RawStripReader` that lends the raw
@@ -31,6 +33,19 @@ and `git log` between tags.
 
 ### Changed
 
+- Baseline grayscale JPEG encoding reads the input pixels directly and reuses
+  the encoded zero difference for repeated solid blocks within a restart
+  interval (#700, #711). At quality 85 on Apple M2, 115 predecoded grayscale
+  inputs from repository and reference fixtures took 69.60 ms versus 90.12 ms
+  in 0.9.0 (1.29×). The 1080p graphic
+  was 4.16× faster and the detailed 4K photo was 1.05× faster. All 115 JPEGs
+  matched the bytes from 0.9.0 and C libjpeg-turbo 3.2.0.
+- The image adapter 0.3.0 takes `PixelFormat` and `Subsampling` from core
+  0.10. **Breaking for the adapter:** callers passing those types directly
+  should update their `libjpeg-turbo-rs` dependency to 0.10 as well.
+- The C API crate 0.3.0 re-exports core 0.10 as `inner`. Rust callers using
+  removed low-level functions through that module can use the safe kernels
+  listed below. The C ABI is unchanged by this version bump.
 - The decoder's IDCT writes are bounds-checked: the scan drivers (baseline,
   arithmetic, progressive, incremental, raw strips) and
   `ProgressiveDecoder::output` pass a plane slice instead of a raw pointer, and
@@ -73,7 +88,7 @@ and `git log` between tags.
 
 ### Removed
 
-- The `pub unsafe fn` strided IDCT wrappers in the low-level
+- **Breaking for low-level callers:** the `pub unsafe fn` strided IDCT wrappers in the low-level
   `decode::idct_extended` (`idct_{3,5..7,9..16}x*_strided`) and
   `decode::idct_scaled` (`idct_{4x4,2x2,1x1}_strided`) modules. Those module
   paths are outside the supported API (`docs/STABILITY.md`); the safe
@@ -1046,7 +1061,8 @@ First release with the full T1 (Rust crate) + T2 (TurboJPEG 3 cdylib)
 djpeg/cjpeg/jpegtran parity, Pillow/libtiff integration, panic guards
 on all C entry points.
 
-[Unreleased]: https://github.com/developer0hye/libjpeg-turbo-rs/compare/v0.8.0...HEAD
+[Unreleased]: https://github.com/developer0hye/libjpeg-turbo-rs/compare/v0.10.0...HEAD
+[0.10.0]: https://github.com/developer0hye/libjpeg-turbo-rs/compare/v0.9.0...v0.10.0
 [0.9.0]: https://github.com/developer0hye/libjpeg-turbo-rs/compare/v0.8.0...v0.9.0
 [0.8.0]: https://github.com/developer0hye/libjpeg-turbo-rs/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/developer0hye/libjpeg-turbo-rs/compare/v0.6.3...v0.7.0
