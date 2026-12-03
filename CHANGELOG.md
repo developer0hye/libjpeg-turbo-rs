@@ -8,6 +8,16 @@ and `git log` between tags.
 
 ## [Unreleased]
 
+### Fixed
+
+- `ProgressiveDecoder::output()` panicked (index out of bounds) on a
+  four-component frame with a component sampled below the frame maximum,
+  including stock-shaped CMYK with 2x2 luma. It now returns `Unsupported`.
+  `ProgressiveDecoder::new` now refuses any precision other than 8 instead of
+  decoding it through the 8-bit pipeline: libjpeg refuses DCT precisions other
+  than 8 and 12, and 12-bit frames came back `Ok` with wrong samples (#716,
+  P4-291). Decoding the frames libjpeg accepts is tracked as #724.
+
 ## [0.10.0] - 2026-11-30
 
 ### Added
