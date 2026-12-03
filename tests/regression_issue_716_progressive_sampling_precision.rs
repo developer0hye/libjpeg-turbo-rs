@@ -90,10 +90,10 @@ fn djpeg_stderr_and_status(data: &[u8], label: &str) -> Option<(String, i32)> {
         );
         return None;
     };
-    let input = helpers::TempFile::new(&format!("issue716_{label}.jpg"));
+    let input: helpers::TempFile = helpers::TempFile::new(&format!("issue716_{label}.jpg"));
     input.write_bytes(data);
-    let output = helpers::TempFile::new(&format!("issue716_{label}.ppm"));
-    let result = Command::new(&djpeg)
+    let output: helpers::TempFile = helpers::TempFile::new(&format!("issue716_{label}.ppm"));
+    let result: std::process::Output = Command::new(&djpeg)
         .arg("-outfile")
         .arg(output.path())
         .arg(input.path())
@@ -151,16 +151,16 @@ fn issue_716_progressive_decoder_refuses_precisions_djpeg_refuses() {
 /// 12-bit samples start at 2). Until P4-293 (#724) adds one, it must refuse.
 #[test]
 fn issue_716_twelve_bit_progressive_is_refused_not_misdecoded() {
-    let cjpeg = require_c_tool!("cjpeg");
+    let cjpeg: std::path::PathBuf = require_c_tool!("cjpeg");
     let (width, height): (usize, usize) = (48, 32);
-    let ppm = helpers::TempFile::new("issue716_p12.ppm");
+    let ppm: helpers::TempFile = helpers::TempFile::new("issue716_p12.ppm");
     helpers::write_ppm_file(
         ppm.path(),
         width,
         height,
         &helpers::generate_gradient(width, height),
     );
-    let jpeg = helpers::TempFile::new("issue716_p12.jpg");
+    let jpeg: helpers::TempFile = helpers::TempFile::new("issue716_p12.jpg");
     helpers::run_c_cjpeg(
         &cjpeg,
         &["-precision", "12", "-progressive"],
@@ -209,10 +209,33 @@ fn issue_716_component_sampled_above_luma_is_an_error_not_a_panic() {
 // Sampling sweep: every assemble_* path, every layout, never a panic.
 // ---------------------------------------------------------------------------
 
+/// DC coefficient of component `index` in [`minimal_progressive`], and the
+/// first two entropy bytes that code it: `10` (category 10) and the ten
+/// magnitude bits, then `0` (category 0) for the next block. With a quant
+/// step of 1 the IDCT turns DC `d` into the flat sample `128 + d / 8`, so
+/// the components decode to 192, 224, 64 and 32.
+const DC_LEVELS: [(i32, [u8; 2]); 4] = [
+    (512, [0xA0, 0x00]),
+    (768, [0xB0, 0x00]),
+    (-512, [0x9F, 0xF0]),
+    (-768, [0x8F, 0xF0]),
+];
+
+/// The flat sample component `index` of [`minimal_progressive`] decodes to.
+fn expected_level(index: usize) -> u8 {
+    (128 + DC_LEVELS[index].0 / 8) as u8
+}
+
 /// A minimal 8-bit progressive stream: SOI, one DQT, SOF2 with the given
-/// sampling factors, one DC Huffman table, one non-interleaved DC-first scan
-/// per component (non-interleaved, so no layout exceeds the 10-block MCU
-/// limit), EOI. Every coefficient decodes to zero.
+/// sampling factors, a DC and an AC Huffman table, then per component a
+/// non-interleaved DC-first scan and an AC-first scan (non-interleaved, so
+/// no layout exceeds the 10-block MCU limit), EOI. Every block of component
+/// `i` has DC `DC_LEVELS[i]` and an EOB, so each component is flat at a
+/// level of its own.
+///
+/// The AC scans matter for the `djpeg` cross-check: with the AC bits still
+/// unknown, libjpeg applies interblock smoothing, which reads iMCU-padding
+/// blocks as neighbours (P4-296); once every AC bit is known it does not.
 fn minimal_progressive(width: u16, height: u16, sampling: &[(u8, u8)]) -> Vec<u8> {
     let mut jpeg: Vec<u8> = vec![0xFF, 0xD8];
     // DQT: table 0, 8-bit entries, all ones.
@@ -230,13 +253,27 @@ fn minimal_progressive(width: u16, height: u16, sampling: &[(u8, u8)]) -> Vec<u8
     for (index, &(h, v)) in sampling.iter().enumerate() {
         jpeg.extend_from_slice(&[index as u8 + 1, (h << 4) | v, 0]);
     }
-    // DHT: DC table 0 with a single 1-bit code for category 0.
-    jpeg.extend_from_slice(&[0xFF, 0xC4, 0x00, 0x14, 0x00, 0x01]);
+    // DHT: DC table 0. Code `0` is category 0, code `10` is category 10.
+    jpeg.extend_from_slice(&[0xFF, 0xC4, 0x00, 0x15, 0x00, 0x01, 0x01]);
+    jpeg.extend(std::iter::repeat_n(0u8, 14));
+    jpeg.extend_from_slice(&[0x00, 0x0A]);
+    // DHT: AC table 0 with a single 1-bit code `0` for EOB (run 0, size 0).
+    jpeg.extend_from_slice(&[0xFF, 0xC4, 0x00, 0x14, 0x10, 0x01]);
     jpeg.extend(std::iter::repeat_n(0u8, 15));
     jpeg.push(0x00);
     for index in 0..nc {
+        // Ss = Se = 0, Ah = Al = 0: a DC-first scan.
         jpeg.extend_from_slice(&[0xFF, 0xDA, 0x00, 0x08, 0x01, index + 1, 0x00]);
         jpeg.extend_from_slice(&[0x00, 0x00, 0x00]);
+        // The first block's DC, then zero bits (category 0) for the rest:
+        // 14 bytes code 112 more blocks, more than any layout here needs.
+        jpeg.extend_from_slice(&DC_LEVELS[index as usize].1);
+        jpeg.extend_from_slice(&[0x00; 14]);
+    }
+    for index in 0..nc {
+        // Ss = 1, Se = 63, Ah = Al = 0: an AC-first scan, one EOB per block.
+        jpeg.extend_from_slice(&[0xFF, 0xDA, 0x00, 0x08, 0x01, index + 1, 0x00]);
+        jpeg.extend_from_slice(&[0x01, 0x3F, 0x00]);
         jpeg.extend_from_slice(&[0x00; 16]);
     }
     jpeg.extend_from_slice(&[0xFF, 0xD9]);
@@ -258,23 +295,24 @@ fn all_factors() -> Vec<(u8, u8)> {
 /// layout that caused them.
 fn sweep_case(width: u16, height: u16, sampling: &[(u8, u8)]) -> Result<(), JpegError> {
     let data: Vec<u8> = minimal_progressive(width, height, sampling);
-    let outcome = catch_unwind(AssertUnwindSafe(|| -> Result<(), JpegError> {
-        let mut progressive: ProgressiveDecoder = ProgressiveDecoder::new(&data)?;
-        let before: Result<(), JpegError> = progressive.output().map(|_| ());
-        while progressive.consume_input()? {}
-        let after = progressive.output();
-        assert_eq!(
-            before.is_ok(),
-            after.is_ok(),
-            "output() before and after the scans disagree"
-        );
-        let image = after?;
-        let bpp: usize = image.pixel_format.bytes_per_pixel();
-        assert_eq!(image.width, width as usize);
-        assert_eq!(image.height, height as usize);
-        assert_eq!(image.data.len(), image.width * image.height * bpp);
-        Ok(())
-    }));
+    let outcome: std::thread::Result<Result<(), JpegError>> =
+        catch_unwind(AssertUnwindSafe(|| -> Result<(), JpegError> {
+            let mut progressive: ProgressiveDecoder = ProgressiveDecoder::new(&data)?;
+            let before: Result<(), JpegError> = progressive.output().map(|_| ());
+            while progressive.consume_input()? {}
+            let after: Result<libjpeg_turbo_rs::Image, JpegError> = progressive.output();
+            assert_eq!(
+                before.is_ok(),
+                after.is_ok(),
+                "output() before and after the scans disagree"
+            );
+            let image: libjpeg_turbo_rs::Image = after?;
+            let bpp: usize = image.pixel_format.bytes_per_pixel();
+            assert_eq!(image.width, width as usize);
+            assert_eq!(image.height, height as usize);
+            assert_eq!(image.data.len(), image.width * image.height * bpp);
+            Ok(())
+        }));
     outcome.unwrap_or_else(|_| panic!("{width}x{height} sampling {sampling:?} panicked"))
 }
 
@@ -282,23 +320,22 @@ fn sweep_case(width: u16, height: u16, sampling: &[(u8, u8)]) -> Result<(), Jpeg
 /// four-component one, for a component sampled above another.
 #[test]
 fn issue_716_no_sampling_layout_panics_in_any_assembly_path() {
-    // Sizes that are not MCU multiples at any factor, plus one that is.
+    // 37x21 is not an MCU multiple at any factor; 64x32 is at 1, 2 and 4.
+    // Before the fix some layouts indexed past a plane at one size and not
+    // the other, so both run.
     let sizes: [(u16, u16); 2] = [(37, 21), (64, 32)];
     let factors: Vec<(u8, u8)> = all_factors();
-    let mut ok_layouts: usize = 0;
-    let mut err_layouts: usize = 0;
     for &(width, height) in &sizes {
         for &y in &factors {
-            match sweep_case(width, height, &[y]) {
-                Ok(()) => ok_layouts += 1,
-                Err(e) => panic!("grayscale {y:?} must decode, got {e:?}"),
+            if let Err(e) = sweep_case(width, height, &[y]) {
+                panic!("grayscale {y:?} must decode, got {e:?}");
             }
+            // Three components: no panic is the contract here. Which layouts
+            // are refused is assemble_ycbcr's existing policy, and the
+            // fractional ones it accepts are P4-294 (#725).
             for &cb in &factors {
                 for &cr in &factors {
-                    match sweep_case(width, height, &[y, cb, cr]) {
-                        Ok(()) => ok_layouts += 1,
-                        Err(_) => err_layouts += 1,
-                    }
+                    let _ = sweep_case(width, height, &[y, cb, cr]);
                 }
             }
         }
@@ -315,38 +352,82 @@ fn issue_716_no_sampling_layout_panics_in_any_assembly_path() {
                             outcome.is_ok(),
                             "uniform 4-component {common:?} must decode, got {outcome:?}"
                         );
-                        ok_layouts += 1;
                     } else {
                         assert!(
-                            matches!(outcome, Err(JpegError::Unsupported(_))),
-                            "4-component {sampling:?}: expected Unsupported, got {outcome:?}"
+                            matches!(
+                                outcome,
+                                Err(JpegError::Unsupported(ref msg)) if msg.contains("4-component")
+                            ),
+                            "4-component {sampling:?}: expected the sampling refusal, got {outcome:?}"
                         );
-                        err_layouts += 1;
                     }
                 }
             }
         }
     }
-    // Both outcomes occur, so the sweep exercises the assembly code and the
-    // refusals rather than failing early on every layout.
-    assert!(
-        ok_layouts > 0 && err_layouts > 0,
-        "{ok_layouts} ok, {err_layouts} err"
-    );
 }
 
 /// Issue #716: a uniformly sampled 4-component frame still assembles, and
-/// its pixels come from the right plane. With every coefficient zero each
-/// IDCT block is mid-grey (128), so the output is all 128s.
+/// each output channel comes from its own plane: the four components are
+/// flat at four different levels. Cross-checked against `djpeg`, whose PPM
+/// writer turns CMYK into RGB with `cmyk_to_rgb` (`cmyk.h`).
 #[test]
 fn issue_716_uniform_four_component_frame_still_decodes() {
+    let (width, height): (usize, usize) = (37, 21);
+    let expected: [u8; 4] = [
+        expected_level(0),
+        expected_level(1),
+        expected_level(2),
+        expected_level(3),
+    ];
+    assert_eq!(expected, [192, 224, 64, 32]);
     for sampling in [(1u8, 1u8), (2, 2), (4, 1)] {
-        let data: Vec<u8> = minimal_progressive(37, 21, &[sampling; 4]);
-        let image = ProgressiveDecoder::new(&data)
-            .and_then(|d| d.finish())
-            .unwrap_or_else(|e| panic!("{sampling:?}: {e:?}"));
+        let data: Vec<u8> = minimal_progressive(width as u16, height as u16, &[sampling; 4]);
+        let image: libjpeg_turbo_rs::Image = ProgressiveDecoder::new(&data)
+            .and_then(|d: ProgressiveDecoder| d.finish())
+            .unwrap_or_else(|e: JpegError| panic!("{sampling:?}: {e:?}"));
         assert_eq!(image.pixel_format, PixelFormat::Cmyk);
-        assert_eq!(image.data.len(), 37 * 21 * 4);
-        assert!(image.data.iter().all(|&s| s == 128), "{sampling:?}");
+        assert_eq!((image.width, image.height), (width, height));
+        assert_eq!(image.data.len(), width * height * 4);
+        for (pixel_index, pixel) in image.data.chunks_exact(4).enumerate() {
+            assert_eq!(pixel, expected, "{sampling:?}: pixel {pixel_index}");
+        }
+
+        let Some(djpeg) = helpers::djpeg_path() else {
+            assert!(!helpers::is_ci(), "CI requires djpeg");
+            eprintln!("SKIP: djpeg not found; Rust half of {sampling:?} still checked");
+            continue;
+        };
+        let input: helpers::TempFile =
+            helpers::TempFile::new(&format!("issue716_cmyk_{}x{}.jpg", sampling.0, sampling.1));
+        input.write_bytes(&data);
+        let output: helpers::TempFile =
+            helpers::TempFile::new(&format!("issue716_cmyk_{}x{}.ppm", sampling.0, sampling.1));
+        let result: std::process::Output = Command::new(&djpeg)
+            .arg("-outfile")
+            .arg(output.path())
+            .arg(input.path())
+            .output()
+            .expect("run djpeg");
+        // Exit 2 is "decoded with warnings": each scan carries more entropy
+        // bytes than it needs, which djpeg reports as extraneous.
+        let status: i32 = result.status.code().expect("djpeg exited normally");
+        assert!(
+            status == 0 || status == 2,
+            "{sampling:?}: djpeg failed: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let (c_width, c_height, c_rgb): (usize, usize, Vec<u8>) =
+            helpers::parse_ppm_file(output.path());
+        assert_eq!((c_width, c_height), (width, height), "{sampling:?}");
+        // cmyk.h: channel * k / 255 + 0.5, truncated.
+        let to_rgb =
+            |channel: u8, k: u8| -> u8 { (f64::from(channel) * f64::from(k) / 255.0 + 0.5) as u8 };
+        let ours_as_rgb: Vec<u8> = image
+            .data
+            .chunks_exact(4)
+            .flat_map(|p: &[u8]| [to_rgb(p[0], p[3]), to_rgb(p[1], p[3]), to_rgb(p[2], p[3])])
+            .collect();
+        assert_eq!(ours_as_rgb, c_rgb, "{sampling:?}: differs from djpeg");
     }
 }

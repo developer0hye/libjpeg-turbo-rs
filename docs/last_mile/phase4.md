@@ -16720,7 +16720,7 @@ separate gaps let it get there.
    frame at P=8, which stock `djpeg` decodes (exit 2, warnings only),
    panicked the same way. So did a stock-shaped CMYK frame with 2x2 luma and
    1x1 elsewhere. Layouts whose short planes happen to cover the indices
-   read the wrong samples instead: 3x1 / 2x1 / 2x1 / 2x1 returned `Ok`. The
+   read the wrong samples instead: 3x1 / 2x1 / 2x1 / 2x1 at 37x21 returned `Ok`. The
    indexing dates from `f23470b` (`v0.1.0`).
 2. **Precision.** `ProgressiveDecoder` checked nothing about the precision
    and ran every frame through its 8-bit pipeline. Upstream `jdinput.c`
@@ -16732,7 +16732,7 @@ separate gaps let it get there.
    `djpeg`'s 12-bit samples start at 2.
 
 **Fix.** `ProgressiveDecoder::with_limits` refuses any precision other than
-8 with `JpegError::Unsupported` before allocating: libjpeg's
+8 with `JpegError::Unsupported` before allocating its coefficient buffers: libjpeg's
 `Unsupported JPEG data precision N` for a precision libjpeg also refuses,
 and a separate message for 12, which libjpeg decodes and this decoder cannot
 (P4-293, #724). `assemble_4_component` refuses a component that is not at the
@@ -16762,13 +16762,16 @@ frame's maximum sampling with `Unsupported` instead of indexing past it
 through `decompress()`, which never builds a `ProgressiveDecoder`, so this
 seed would have replayed green. The replay now mirrors
 `fuzz/fuzz_targets/fuzz_progressive_decoder.rs` (it still runs
-`decompress()` too). It failed on the new seed before the fix.
+`decompress()` too). It failed on the new seed before the fix. Two other
+replays still differ from their targets; that is P4-295 (#726).
 
 **Status (2026-12-03): closed.**
 `cargo test --locked --test regression_issue_716_progressive_sampling_precision --test fuzz_crashes`:
-the seed through the fuzz sequence, the eleven refused precisions and stock
-12-bit progressive (each cross-checked against `djpeg`), the 8-bit frame
-(`djpeg` decodes it), the sampling sweep and a uniform 4-component control.
+the seed through the fuzz sequence; the eleven refused precisions and stock
+12-bit progressive, each cross-checked against `djpeg`; the 8-bit frame
+(`djpeg` decodes it); the sampling sweep; and a uniformly sampled
+4-component frame with a distinct level per component, checked channel by
+channel and against `djpeg`'s output through the same `cmyk_to_rgb`.
 The seed is committed under `fuzz/corpus/fuzz_progressive_decoder/`.
 
 ## P4-292. The SOF and SOS Parsers Accept Segment Lengths libjpeg Refuses With `JERR_BAD_LENGTH` — **OPEN**
@@ -16792,7 +16795,7 @@ against `djpeg`, and the remaining `jdmarker.c` length checks are audited
 with each one recorded as matching or filed. The new refusal is a new first
 error for these streams, so the error-precedence tests must still pass.
 
-## P4-293. `ProgressiveDecoder` Refuses 12-Bit Frames and Subsampled 4-Component Frames That djpeg Decodes — **OPEN**
+## P4-293. `ProgressiveDecoder` Refuses 12-Bit Frames and Sampling Layouts That djpeg Decodes — **OPEN**
 
 Filed 2026-12-03 by P4-291 (#716); GitHub #724. P4-291 turned two silent failures into
 `JpegError::Unsupported` refusals. Stock `djpeg` decodes both shapes.
@@ -16805,6 +16808,13 @@ Filed 2026-12-03 by P4-291 (#716); GitHub #724. P4-291 turned two silent failure
   `output()`. That includes stock-shaped CMYK with 2x2 luma and every other
   integral ratio libjpeg's `jdsample.c` upsamples (fancy h2v1, h2v2 and
   h1v2, and `int_upsample` for the rest).
+- **3-component frames outside the standard layouts.** Older than P4-291,
+  found by its docs audit: `assemble_ycbcr` refuses luma below the maximum
+  sampling and Cb sampled differently from Cr. Its comment claimed libjpeg
+  accepts only the standard layouts. Measured against stock 3.2.0 `djpeg` on
+  minimal 37x21 progressive streams, `djpeg` decodes 1x1 / 2x2 / 2x2,
+  2x2 / 1x1 / 2x1 and 4x1 / 2x1 / 1x1 (exit 2, warnings only), and
+  `ProgressiveDecoder` refuses all three. `Decoder`'s side of this is P4-21.
 
 By reading only, not run: `ProgressiveDecoder` never looks at the Adobe
 APP14 transform flag. A YCCK frame is returned as raw components rather than
@@ -16813,7 +16823,8 @@ CMYK, and an RGB-coded 3-component frame goes through YCbCr→RGB.
 Acceptance:
 
 1. Subsampled 4-component frames at integral ratios decode byte-identical
-   to libjpeg's `JCS_CMYK` output. `djpeg`'s PPM writer converts CMYK to RGB,
+   to libjpeg's `JCS_CMYK` output, and the 3-component layouts above match
+   `djpeg`. `djpeg`'s PPM writer converts CMYK to RGB,
    so the oracle is a C harness or a TurboJPEG `TJPF_CMYK` decode. Each
    intermediate `output()` is checked the same way.
 2. 12-bit progressive is either decoded through a 12-bit buffered-output API
@@ -16844,3 +16855,59 @@ Acceptance: every decode entry point refuses a fractional sampling ratio
 with `Unsupported`, as libjpeg does. Regression tests cover both layouts
 above, cross-checked against `djpeg`, and each entry point listed above is
 recorded as checked.
+
+## P4-295. `fuzz_crashes.rs` Replays `fuzz_transform` and `fuzz_decompress_lenient` Seeds Through a Different Call Sequence Than Their Targets — **OPEN**
+
+Found 2026-12-03 by the P4-291 docs audit (#716); GitHub #726.
+`tests/fuzz_crashes.rs` says every `crash-*` seed is re-fed "into the same
+API the matching fuzz target exercises". P4-291 found the
+`fuzz_progressive_decoder` replay calling only `decompress()` and fixed it.
+The audit compared every replay with its target, and two others still
+differ:
+
+- `fuzz_transform`: the replay calls only `read_coefficients`, but the
+  target also passes the result to `write_coefficients`, so a seed that
+  panics in `write_coefficients` replays green (4 committed seeds).
+- `fuzz_decompress_lenient`: the replay calls `decompress_lenient`, but the
+  target builds a `Decoder`, applies the pixel cap, and calls
+  `set_lenient(true)`, `set_scan_limit(100)` and `decode_image()` (6
+  committed seeds).
+
+Acceptance: each replay mirrors its target's call sequence, as
+`drive_decompress` and `drive_progressive_decoder` do. The old call may stay
+where it still covers something.
+
+## P4-296. Block Smoothing Differs From libjpeg When the 5x5 Neighbourhood Reaches an iMCU-Padding Row, and `ProgressiveDecoder` Never Smooths — **OPEN**
+
+Found 2026-12-03 while building the P4-291 regression test (#716); GitHub
+#727. The stream is 37x21 with four components, all sampled 2x2, and quant
+step 1. Each component has one non-interleaved DC-first scan, every block
+has the same DC, and no AC bits are coded. Stock 3.2.0 `djpeg` darkens pixel
+rows 8-15 (block row 1) toward the bottom, from RGB (24, 28, 8) down to
+(14, 17, 4), and leaves rows 0-7 and 16-20 flat. `Decoder::decode_image` and
+`ProgressiveDecoder::finish` both return a flat image. With one AC-first scan
+per component added, so that every AC bit is known, `djpeg` is flat too.
+
+By reading, consistent with the measurement: `jdcoefct.c`
+`decompress_smooth_data` computes `image_block_rows = block_rows *
+cinfo->total_iMCU_rows`, and for a non-last iMCU row `block_rows` is
+`v_samp_factor`. That count includes the iMCU padding, so for real block
+row 1 the next-next (5x5) DC neighbour is block row 3. Row 3 is padding the
+non-interleaved scan never coded, so its DC is 0. Our smoothing clamps at the
+real block grid
+([P4-29](#p4-29-block-smoothing-read-dummy-imcu-padding-blocks-as-dc-neighbors--closed-2026-07-08)).
+On P4-29's single-iMCU-row fixture C clamps there too, because the last iMCU
+row's `block_rows` is `height_in_blocks % v_samp_factor`.
+
+Separately, `ProgressiveDecoder::output()` applies no block smoothing at
+all. libjpeg's buffered-image output smooths while some AC bits are unknown,
+and `tests/progressive_output.rs` compares only final outputs with `djpeg`.
+
+Acceptance:
+
+1. The stream above decodes byte-identical to `djpeg` through `Decoder`.
+2. The neighbour-row rule matches `decompress_smooth_data` for last and
+   non-last iMCU rows, and P4-29's fixtures stay at diff 0.
+3. `ProgressiveDecoder` either smooths as libjpeg does, checked on
+   intermediate outputs against a libjpeg buffered-image harness, or
+   documents that it does not.
