@@ -106,8 +106,10 @@ An application that decodes untrusted uploads should set its own budget —
 `DecodeLimits` — before decoding; for 12- and 16-bit frames use
 `precision::decompress_12bit_with_limits` / `decompress_16bit_with_limits`
 (the plain `decompress_12bit` / `decompress_16bit` apply the defaults, as do
-`decompress_12bit_lenient`, `decompress_raw_12_lenient` and
-`decompress_lossless_arbitrary_lenient`, which take no limits).
+`decompress_12bit_lenient` and `decompress_lossless_arbitrary_lenient`, which
+take no limits; `raw_data_12::decompress_raw_12` and
+`decompress_raw_12_lenient` currently apply no `DecodeLimits` at all — tracked
+under P4-262).
 
 On the `decompress` / `Decoder` paths under `src/decode/`, geometry-sized
 allocations report `JpegError::AllocationFailed` instead of aborting the

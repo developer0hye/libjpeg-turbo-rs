@@ -32,7 +32,7 @@ python infra/helper.py build_fuzzers --sanitizer address libjpeg-turbo-rs
 python infra/helper.py run_fuzzer libjpeg-turbo-rs fuzz_decompress -- -max_total_time=30
 ```
 
-## Status — not enrolled (re-checked 2026-10-07, P4-217)
+## Status — not enrolled (re-checked 2026-12-03, P4-217)
 
 Files in this directory are **not** evidence of enrollment: no
 `projects/libjpeg-turbo-rs` exists in `google/oss-fuzz` until a maintainer
@@ -45,8 +45,12 @@ submits it. Re-checked against the current
       listed until 2026-10-07.)
 - [x] No build-time tool install: `cargo-fuzz` is preinstalled in the base
       image. (`build.sh` used to `cargo install` a pinned copy with `|| true`.)
-- [x] Fuzz target set covers decode, encode round-trip, transform,
-      progressive, and coefficient surfaces.
+- [x] Fuzz target set covers decode, 12/16-bit precision decode, lenient
+      decode, encode round-trip, transforms and transform options, progressive,
+      coefficient, and API-sequence state-leakage surfaces (10 pure-Rust
+      targets; 3 `*_diff_c` targets run in `fuzz-smoke.yml`, and 3 —
+      `fuzz_{ycbcr,raw,lossless}_diff_c` — are local-only via
+      `fuzz/build_c_oracles.sh`).
 - [ ] **Maintainer decision:** `primary_contact` / `auto_ccs` in
       `project.yaml` name a work address; OSS-Fuzz sends crash reports there,
       so it must be the address the maintainer wants for security reports.
@@ -68,10 +72,17 @@ clone):
 
 The on-tree workflows below cover the FFI surface that OSS-Fuzz cannot:
 
-- `.github/workflows/sanitizers.yml` — Rust crate exercised under ASan +
-  UB-checks on every PR (Linux + macOS subset).
-- `.github/workflows/fuzz-smoke.yml` — nightly 5-minute fuzz smoke over each
-  target with an upstream-pinned libjpeg-turbo C oracle for the
-  `fuzz_*_diff_c` differential targets (those are intentionally *not*
+- `.github/workflows/sanitizers.yml` — Linux (`ubuntu-latest`) on every PR:
+  `asan` and `ubsan` run Rust `--lib` tests under `-Z sanitizer=address` and
+  `-Z ub-checks=yes` respectively, while `c_boundary_asan` links the C
+  harnesses against an ASan-instrumented Rust cdylib and compiles the C
+  drivers with Clang `-fsanitize=address,undefined`.
+- `.github/workflows/fuzz-smoke.yml` — scheduled every 6 hours (10-minute
+  default per target across 13 targets) with an upstream-pinned libjpeg-turbo
+  C oracle for `fuzz_decode_diff_c`, `fuzz_encode_diff_c`, and
+  `fuzz_transform_diff_c` (differential targets are intentionally *not*
   enrolled in OSS-Fuzz because they need C libjpeg-turbo binaries at run
-  time, which is awkward inside the OSS-Fuzz container).
+  time, which is awkward inside the OSS-Fuzz container; `fuzz_ycbcr_diff_c`,
+  `fuzz_raw_diff_c`, and `fuzz_lossless_diff_c` can be run locally by building
+  the oracles and exporting their paths via `fuzz/build_c_oracles.sh` and
+  invoking `cargo +nightly fuzz run <target>` — see [`fuzz/README.md`](../fuzz/README.md)).

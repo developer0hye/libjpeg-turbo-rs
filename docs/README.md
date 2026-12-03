@@ -41,9 +41,6 @@ One line per document. Status and readiness are stated in exactly one place,
 | Document | Answers |
 | --- | --- |
 | [`../CONTRIBUTING.md`](../CONTRIBUTING.md) | Workflow and pull-request rules |
+| [`PUBLIC_API_REVIEW.md`](PUBLIC_API_REVIEW.md) | Pre-1.0 classification of low-level `pub` modules (P4-222) |
 | [`RELEASE.md`](RELEASE.md) | How a release is cut and verified |
 | [`last_mile/`](last_mile/) | Per-phase detail behind each LAST_MILE item |
-
-The pre-1.0 public-surface review (`PUBLIC_API_REVIEW.md`, P4-222) is in PR
-[#649](https://github.com/developer0hye/libjpeg-turbo-rs/pull/649) and will be
-added here when it merges.
