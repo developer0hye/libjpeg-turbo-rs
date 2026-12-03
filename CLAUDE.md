@@ -226,8 +226,9 @@ scripts/issue_loop.sh --queue-file target/issue-loop-logs/QUEUE --once \
 ```
 
 `--cargo-target-dir` with `{issue}` gives each issue its own build dir: one dir shared by
-several worktrees can link or `dlopen` another tree's build and pass against it. It is used
-only while the part before `{issue}` exists, so an unmounted volume gets no phantom dir.
+several worktrees can link or `dlopen` another tree's build and pass against it. It must be
+absolute, and is used only while the part before `{issue}` exists (a volumes root such as
+`/Volumes` does not count), so an unmounted volume gets no phantom dir.
 
 `scripts/issue_loop_prompt.md` carries the repository-specific half of each agent's
 prompt — the LAST_MILE reading order, the C cross-validation rule, the `.githooks`

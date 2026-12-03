@@ -54,18 +54,30 @@ CLAUDE_STUB = textwrap.dedent(
 )
 
 
-# Reports 0 GiB free, or fails, for paths under STUB_DF_ROOT; real df elsewhere.
+# Like df, fails on a path that does not exist. Reports 0 GiB free for exactly
+# STUB_DF_LOW, fails for exactly STUB_DF_FAIL, and defers to the real df for
+# every other path, so a test can tell which directory the driver measured.
 DF_STUB = textwrap.dedent(
     """\
     #!/usr/bin/env bash
     path="${!#}"
-    if [[ -n "${STUB_DF_ROOT:-}" && "$path" == "$STUB_DF_ROOT"* ]]; then
-      case "${STUB_DF_MODE:-}" in
-        fail) exit 1 ;;
-        low) printf 'Filesystem 1024-blocks Used Available Capacity Mounted\\nstub 100 100 0 100%% /\\n'; exit 0 ;;
-      esac
+    [[ -e "$path" ]] || { echo "df: $path: No such file or directory" >&2; exit 1; }
+    if [[ "$path" == "${STUB_DF_FAIL:-//none}" ]]; then exit 1; fi
+    if [[ "$path" == "${STUB_DF_LOW:-//none}" ]]; then
+      printf 'Filesystem 1024-blocks Used Available Capacity Mounted\\nstub 100 100 0 100%% /\\n'
+      exit 0
     fi
     exec /bin/df "$@"
+    """
+)
+
+# cat that fails when it reads stdin (the heredoc parts of the prompt) and
+# behaves normally when given files, when STUB_CAT_FAIL_STDIN is set.
+CAT_STUB = textwrap.dedent(
+    """\
+    #!/usr/bin/env bash
+    if [[ -n "${STUB_CAT_FAIL_STDIN:-}" && $# -eq 0 ]]; then exit 1; fi
+    exec /bin/cat "$@"
     """
 )
 
@@ -76,7 +88,7 @@ class DriverTest(unittest.TestCase):
         self.root = Path(self.tmp.name)
         self.bin = self.root / "bin"
         self.bin.mkdir()
-        for name, body in (("gh", GH_STUB), ("claude", CLAUDE_STUB), ("df", DF_STUB)):
+        for name, body in (("gh", GH_STUB), ("claude", CLAUDE_STUB), ("df", DF_STUB), ("cat", CAT_STUB)):
             path = self.bin / name
             path.write_text(body)
             path.chmod(path.stat().st_mode | stat.S_IXUSR)
@@ -162,12 +174,15 @@ class DriverTest(unittest.TestCase):
 
     def test_a_full_build_volume_launches_no_agent(self):
         # The build dir is inherited, not passed: the floor must still apply,
-        # measured at the nearest existing directory of the effective target.
+        # measured at the nearest existing directory of the effective target
+        # (the full "volume"), not at a roomier ancestor or the missing path.
+        volume = self.root / "volume"
+        volume.mkdir()
         result = self.run_driver(
             # --max-issues bounds a regression to one stub run instead of retries.
             "--once", "--max-issues", "1", "--min-free-gb", "1",
-            CARGO_TARGET_DIR=str(self.root / "inherited" / "target"),
-            STUB_DF_ROOT=str(self.root), STUB_DF_MODE="low",
+            CARGO_TARGET_DIR=str(volume / "inherited" / "target"),
+            STUB_DF_LOW=str(volume),
         )
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertIn("less than 1GB free", result.stderr)
@@ -177,11 +192,39 @@ class DriverTest(unittest.TestCase):
         (self.root / "targets").mkdir()
         result = self.run_driver(
             "--once", "--max-issues", "1", "--cargo-target-dir", str(self.root / "targets" / "loop-{issue}"),
-            STUB_DF_ROOT=str(self.root), STUB_DF_MODE="fail",
+            STUB_DF_FAIL=str(self.root / "targets"),
         )
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertIn("cannot measure free space", result.stderr)
         self.assertEqual(self.invocations(), [])
+
+    def test_a_failure_writing_the_first_part_of_the_prompt_launches_no_agent(self):
+        result = self.run_driver("--max-issues", "1", STUB_CAT_FAIL_STDIN="1")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.invocations(), [])
+
+    def test_a_relative_target_dir_is_refused(self):
+        # Cargo resolves it from the agent's worktree, which the driver cannot
+        # see, so neither the volume guard nor the disk floor could apply.
+        result = self.run_driver("--once", "--max-issues", "1", "--cargo-target-dir", "target-{issue}")
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertEqual(self.invocations(), [])
+        inherited = self.run_driver("--once", "--max-issues", "1", CARGO_TARGET_DIR="target")
+        self.assertEqual(inherited.returncode, 2, inherited.stdout + inherited.stderr)
+        self.assertEqual(self.invocations(), [])
+
+    def test_a_literal_target_naming_an_absent_volume_root_is_not_exported(self):
+        # "/Volumes/T7/" with T7 unplugged: its parent "/Volumes" exists, but
+        # creating the target there is the phantom-directory case.
+        volumes = self.root / "Volumes"
+        volumes.mkdir()
+        result = self.run_driver(
+            "--max-issues", "1", "--cargo-target-dir", str(volumes / "Absent") + "/",
+            ISSUE_LOOP_VOLUME_ROOTS=str(volumes),
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.invocations(), ["CARGO_TARGET_DIR=unset"])
+        self.assertFalse((volumes / "Absent").exists())
 
     def test_a_target_dir_on_an_absent_volume_is_not_exported(self):
         # An unmounted volume must not get a phantom directory on the system disk.

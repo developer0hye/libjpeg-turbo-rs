@@ -46,6 +46,9 @@ LOOKUP_RETRY_SECONDS=300         # after a GitHub/queue-file error picking the n
 MIN_FREE_GB=15
 EXPECT_USER=""                    # optional: require this gh login before touching the repo
 CARGO_TARGET_DIR_OVERRIDE=""      # optional: agents' build dir; "{issue}" in it becomes the issue number
+# Directories whose children are mount points: a build dir created directly in
+# one of them while its volume is unplugged lands on the system disk.
+VOLUME_ROOTS="${ISSUE_LOOP_VOLUME_ROOTS:-/Volumes:/media:/mnt:/run/media}"
 QUEUE_FILE=""                     # optional: ranked issue list; empty = oldest open issue first
 QUEUE_THEN_OLDEST=0               # with QUEUE_FILE: once it is exhausted, continue oldest-first
 SHOW_QUEUE=0
@@ -95,6 +98,18 @@ if [[ -n "$QUEUE_FILE" ]]; then
   [[ -f "$QUEUE_FILE" ]] || { echo "queue file not found: $QUEUE_FILE" >&2; exit 1; }
   QUEUE_FILE="$(cd "$(dirname "$QUEUE_FILE")" && pwd)/$(basename "$QUEUE_FILE")"
   command -v python3 >/dev/null || { echo "--queue-file needs python3" >&2; exit 1; }
+fi
+
+# Cargo resolves a relative target dir from each agent's worktree, which the
+# driver never sees, so neither the volume guard nor the disk floor could
+# measure it.
+if [[ -n "$CARGO_TARGET_DIR_OVERRIDE" && "$CARGO_TARGET_DIR_OVERRIDE" != /* ]]; then
+  echo "--cargo-target-dir must be an absolute path: $CARGO_TARGET_DIR_OVERRIDE" >&2
+  exit 2
+fi
+if [[ -z "$CARGO_TARGET_DIR_OVERRIDE" && -n "${CARGO_TARGET_DIR:-}" && "$CARGO_TARGET_DIR" != /* ]]; then
+  echo "inherited CARGO_TARGET_DIR is relative ($CARGO_TARGET_DIR); unset it or pass an absolute --cargo-target-dir" >&2
+  exit 2
 fi
 
 mkdir -p "$LOG_DIR" || exit 1
@@ -177,6 +192,16 @@ free_gb() {
   local report
   report="$(df -Pk "$1" 2>/dev/null)" || return 1
   awk 'NR==2 && $4 ~ /^[0-9]+$/ {print int($4/1048576); found=1} END {exit !found}' <<<"$report"
+}
+
+# True when $1 is a directory whose children are mount points (VOLUME_ROOTS).
+is_volume_root() {
+  local root
+  local IFS=:
+  for root in $VOLUME_ROOTS; do
+    [[ "${1%/}" == "${root%/}" ]] && return 0
+  done
+  return 1
 }
 
 # Nearest existing directory at or above $1: what df can measure for a build
@@ -344,7 +369,9 @@ while true; do
     else
       required_parent="$(dirname "$target_dir")"
     fi
-    if [[ -d "$required_parent" ]]; then
+    # A parent that is a volumes root means the target names the volume itself
+    # ("/Volumes/T7/"): exporting it while that volume is absent is the phantom case.
+    if [[ -d "$required_parent" ]] && ! is_volume_root "$required_parent"; then
       export CARGO_TARGET_DIR="$target_dir"
     else
       unset CARGO_TARGET_DIR
