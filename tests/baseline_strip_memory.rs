@@ -518,7 +518,7 @@ fn baseline_decompress_into_working_set_is_one_imcu_strip() {
         .encode()
         .expect("encode gray 2x2");
     let gsz: usize = output_buffer_size(&gray_2x2_jpeg, PixelFormat::Grayscale).expect("size");
-    let mut gout: Vec<u8> = vec![0u8; gsz];
+    let mut gout: Vec<u8> = vec![0xA5u8; gsz];
     let gpeak: usize = peak_during(|| {
         let info = decompress_into(&gray_2x2_jpeg, PixelFormat::Grayscale, &mut gout)
             .expect("gray 2x2 into");
@@ -530,6 +530,13 @@ fn baseline_decompress_into_working_set_is_one_imcu_strip() {
         gpeak <= gbudget,
         "gray 2x2 end-to-end peak {gpeak} B exceeded strip budget {gbudget} B"
     );
+    // Verify aligned 2x2 pixels outside the memory meter against decompress_to and C djpeg.
+    let g22_owned = decompress_to(&gray_2x2_jpeg, PixelFormat::Grayscale).expect("gray 2x2 owned");
+    assert_eq!(gout, g22_owned.data, "gray 2x2 end-to-end: into != owned");
+    if let Some(djpeg_path) = djpeg.as_deref() {
+        let c_g22: Vec<u8> = decode_with_djpeg(djpeg_path, &gray_2x2_jpeg, &[], false);
+        assert_eq!(gout, c_g22, "gray 2x2 end-to-end: mismatch vs C djpeg");
+    }
 
     // Pin the aligned grayscale zero-strip-scratch fast path on both 1x1 and
     // 2x2 sampling: meter `decode_image_into` on an already-parsed Decoder so
@@ -548,6 +555,7 @@ fn baseline_decompress_into_working_set_is_one_imcu_strip() {
         ("aligned gray 1x1 direct", &gray_1x1_jpeg, WIDTH * 8),
         ("aligned gray 2x2 direct", &gray_2x2_jpeg, WIDTH * 16),
     ] {
+        gout.fill(0x5Au8);
         let mut dec = Decoder::new(jpeg_bytes).expect("header");
         dec.set_output_format(PixelFormat::Grayscale);
         let decode_peak: usize = peak_during(|| {
@@ -564,5 +572,9 @@ fn baseline_decompress_into_working_set_is_one_imcu_strip() {
             "[{label}] decode_image_into allocated {decode_peak} B on aligned grayscale \
              (expected <= 4096 B, zero pixel strip scratch vs {strip_bytes} B strip)"
         );
+        if let Some(djpeg_path) = djpeg.as_deref() {
+            let c_gray: Vec<u8> = decode_with_djpeg(djpeg_path, jpeg_bytes, &[], false);
+            assert_eq!(gout, c_gray, "[{label}] pixel mismatch vs C djpeg");
+        }
     }
 }

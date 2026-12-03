@@ -74,7 +74,7 @@ fn direct_rgb_expected(rgb: &[u8], format: PixelFormat) -> Vec<u8> {
             PixelFormat::Rgb565 => {
                 let packed: u16 =
                     ((r as u16 >> 3) << 11) | ((g as u16 >> 2) << 5) | (b as u16 >> 3);
-                output.extend_from_slice(&packed.to_ne_bytes());
+                output.extend_from_slice(&packed.to_le_bytes());
             }
             PixelFormat::Grayscale | PixelFormat::Cmyk => unreachable!(),
         }

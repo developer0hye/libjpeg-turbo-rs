@@ -460,9 +460,9 @@ fn c_xval_rgb565_pixel_values() {
         let b5: u16 = (b as u16) >> 3;
         let expected_565: u16 = (r5 << 11) | (g6 << 5) | b5;
 
-        // Read actual RGB565 from decoder output (native endian)
+        // Read actual RGB565 from decoder output (little-endian)
         let actual_565: u16 =
-            u16::from_ne_bytes([rgb565_img.data[i * 2], rgb565_img.data[i * 2 + 1]]);
+            u16::from_le_bytes([rgb565_img.data[i * 2], rgb565_img.data[i * 2 + 1]]);
 
         if expected_565 != actual_565 {
             rgb565_mismatches += 1;

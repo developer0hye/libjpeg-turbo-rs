@@ -92,7 +92,10 @@ fn decode_with_djpeg_allow_warnings(
 /// only the RGB565 BMP oracle locally so ordinary RGB parity assertions still run.
 fn djpeg_with_rgb565(djpeg: Option<&std::path::Path>) -> Option<&std::path::Path> {
     let path = djpeg?;
-    let out = Command::new(path).arg("-h").output().ok()?;
+    let out = Command::new(path)
+        .arg("-h")
+        .output()
+        .expect("run djpeg -h to probe -rgb565 capability");
     let help = format!(
         "{}{}",
         String::from_utf8_lossy(&out.stdout),

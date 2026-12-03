@@ -13651,15 +13651,16 @@ one strip scratch; vertical 2× fancy upsampling saves only three border rows in
 a single row arena).
 
 - **Criterion 1 & 2 (peak-memory regression):** `tests/baseline_strip_memory.rs`
-  runs 19 counting-allocator checks: 16 table cases (2048×2048 4:2:0/RGBA/fast/
+  runs 20 counting-allocator checks: 16 table cases (2048×2048 4:2:0/RGBA/fast/
   merged/merged-RGB565, 4:2:2, 4:2:2-merged, 4:4:4, 4:4:0, 4:1:1, Gray L8,
   Gray→RGB, horizontal crops, lenient truncation) asserting
   `O(width * strip_height)` working-set ceilings for `decompress_into` and
   `decode_image`, pixel equality against `decompress_to` on the 8
   default-option cases, and C `djpeg` equality on the 14 RGB/Gray cases; plus
-  standalone checks for non-uniform chroma `(4x1,4x1,1x1)` and direct
-  zero-strip-scratch `decode_image_into` on already-parsed aligned 1×1 and
-  2×2 grayscale `Decoder`s. `tests/alloc_budget_small_decode.rs` stays green
+  standalone checks for non-uniform chroma `(4x1,4x1,1x1)`, end-to-end 2×2
+  grayscale (with `decompress_to` and `djpeg` parity), and direct
+  zero-strip-scratch `decode_image_into` (0 B measured, with `djpeg` parity) on
+  already-parsed aligned 1×1 and 2×2 grayscale `Decoder`s. `tests/alloc_budget_small_decode.rs` stays green
   (`gray_8x8`: 7 allocs / 9,578 B; `blue_16x16_420`: 14 allocs / 19,870 B).
 - **Criterion 3 (C parity):** `tests/baseline_strip_parity.rs` (5 suites)
   cross-validates diff=0 against `decompress_to` and C `djpeg 3.2.0` across
