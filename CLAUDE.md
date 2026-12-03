@@ -210,22 +210,29 @@ scripts/issue_loop.sh --model claude-opus-5   # then run it unattended
 ```
 
 Without `--queue-file` it picks the oldest eligible issue. Age is not impact, so to work
-by priority pass a ranked queue: one issue per line, `#615 why it ranks here`, other lines
-are comments (format and parser: `scripts/issue_loop_queue.py`). The loop re-reads the file
-before every pick and takes the first entry still open and not `autofix-blocked`/
-`autofix-skip`, so re-ranking needs no restart; the reason travels into that agent's
-prompt. An exhausted queue idles like an empty one unless `--queue-then-oldest` is given.
-Every ranked item must therefore be an issue. Check the queue with `--show-queue`.
+by priority pass a ranked queue: one issue per line, `#615 why it ranks here` (or
+`#615: …`), other lines are comments (format and parser: `scripts/issue_loop_queue.py`).
+Before every pick the loop re-reads the file and looks the entries up in order, taking the
+first that is an open issue (not a pull request) without `autofix-blocked`/`autofix-skip`;
+re-ranking needs no restart, and the reason travels into that agent's prompt. A line that
+looks like an entry but does not parse is warned about; a GitHub error is an error, not an
+empty queue. An exhausted queue idles like an empty one unless `--queue-then-oldest` is
+given, so every ranked item must be an issue. Check the queue with `--show-queue`.
 
 ```sh
 scripts/issue_loop.sh --queue-file target/issue-loop-logs/QUEUE --show-queue
-scripts/issue_loop.sh --queue-file target/issue-loop-logs/QUEUE --once
+scripts/issue_loop.sh --queue-file target/issue-loop-logs/QUEUE --once \
+  --cargo-target-dir '/Volumes/T7/targets/libjpeg-turbo-rs-loop-{issue}'
 ```
+
+`--cargo-target-dir` with `{issue}` gives each issue its own build dir: one dir shared by
+several worktrees can link or `dlopen` another tree's build and pass against it.
 
 `scripts/issue_loop_prompt.md` carries the repository-specific half of each agent's
 prompt — the LAST_MILE reading order, the C cross-validation rule, the `.githooks`
-install, and the instruction to land one honest milestone rather than fake a whole
-program. Edit that file, not the driver, when these rules change.
+install, the no-dependency-changes rule, and the instruction to land one honest milestone
+rather than fake a whole program. Edit that file, not the driver, when these rules change.
+The driver gives each agent the absolute command that halts the loop (`touch …/STOP`).
 
 A run counts as progress when the issue closes **or** a pull request citing it merges,
 because the gaps tracked here are programs that advance one milestone at a time and stay

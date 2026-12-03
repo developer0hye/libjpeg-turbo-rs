@@ -12,9 +12,10 @@
 #   scripts/issue_loop.sh --once          # exit as soon as the queue is empty
 #   scripts/issue_loop.sh --max-issues 1  # trial: stop after one agent run
 #
-# By default the queue is every open issue, oldest first. With --queue-file it is a
-# ranked list of issue numbers instead (format: scripts/issue_loop_queue.py), re-read
-# before every pick so it can be re-ranked while the loop runs:
+# By default the queue is every open issue not labelled autofix-blocked/autofix-skip,
+# oldest first. With --queue-file it is a ranked list of issue numbers instead
+# (format: scripts/issue_loop_queue.py), re-read before every pick so it can be
+# re-ranked while the loop runs:
 #
 #   scripts/issue_loop.sh --queue-file Q --show-queue   # print each entry's state, exit
 #   scripts/issue_loop.sh --queue-file Q                # work Q's entries in order
@@ -41,9 +42,10 @@ MAX_ATTEMPTS_PER_ISSUE=2          # attempts that produce no merged PR
 MAX_CONSECUTIVE_FAILURES=3        # across issues; trips the circuit breaker
 USAGE_LIMIT_SLEEP=3600
 EMPTY_QUEUE_POLL_SECONDS=1800
+LOOKUP_RETRY_SECONDS=300         # after a GitHub/queue-file error picking the next issue
 MIN_FREE_GB=15
 EXPECT_USER=""                    # optional: require this gh login before touching the repo
-CARGO_TARGET_DIR_OVERRIDE=""      # optional: share one build dir across the agents' worktrees
+CARGO_TARGET_DIR_OVERRIDE=""      # optional: agents' build dir; "{issue}" in it becomes the issue number
 QUEUE_FILE=""                     # optional: ranked issue list; empty = oldest open issue first
 QUEUE_THEN_OLDEST=0               # with QUEUE_FILE: once it is exhausted, continue oldest-first
 SHOW_QUEUE=0
@@ -68,7 +70,12 @@ while (( $# )); do
     --expect-user) shift; EXPECT_USER="${1:-}" ;;
     --cargo-target-dir) shift; CARGO_TARGET_DIR_OVERRIDE="${1:-}" ;;
     --min-free-gb) shift; MIN_FREE_GB="${1:-0}" ;;
-    --queue-file) shift; QUEUE_FILE="${1:-}" ;;
+    --queue-file)
+      shift
+      # An empty value (a trailing flag, or an unset variable) must not fall
+      # back to oldest-first: that would widen the run to unrelated issues.
+      [[ -n "${1:-}" ]] || { echo "--queue-file needs a path" >&2; exit 2; }
+      QUEUE_FILE="$1" ;;
     --queue-then-oldest) QUEUE_THEN_OLDEST=1 ;;
     --show-queue) SHOW_QUEUE=1 ;;
     -h|--help) usage ;;
@@ -90,20 +97,15 @@ if [[ -n "$QUEUE_FILE" ]]; then
   command -v python3 >/dev/null || { echo "--queue-file needs python3" >&2; exit 1; }
 fi
 
+mkdir -p "$LOG_DIR" || exit 1
+# Absolute, because agents run the STOP command from their own worktrees.
+LOG_DIR="$(cd "$LOG_DIR" && pwd)"
 STOP_FILE="$LOG_DIR/STOP"
-mkdir -p "$LOG_DIR"
 cd "$REPO_ROOT" || exit 1
 
-for tool in claude gh git; do
+for tool in gh git; do
   command -v "$tool" >/dev/null || { echo "missing required tool: $tool" >&2; exit 1; }
 done
-
-# The repository-specific half of the prompt carries rules the agents cannot
-# infer — running without it silently produces work that ignores them.
-if [[ ! -f "$PROMPT_FILE" ]]; then
-  echo "prompt file not found: $PROMPT_FILE" >&2
-  exit 1
-fi
 
 gh_login="$(gh api user --jq .login 2>/dev/null || true)"
 [[ -z "$gh_login" ]] && { echo "gh is not authenticated" >&2; exit 1; }
@@ -121,30 +123,28 @@ eligibility_filter() {
   printf '%s' "$search"
 }
 
+# Fails when gh does, so a network error is not read as an empty queue.
 oldest_issue() {
   gh issue list --state open --search "sort:created-asc$(eligibility_filter)" \
-    --json number --jq '.[0].number' 2>/dev/null
+    --json number --jq '.[0].number // empty'
 }
 
-# Every eligible issue number, one per line. Fails (rather than printing an
-# empty set) when gh does, so a network error is not read as an empty queue.
-eligible_issues() {
-  gh issue list --state open --search "$(eligibility_filter)" --limit 1000 \
-    --json number --jq '.[].number'
+# The queue helper applies the same eligibility rule per entry, by direct lookup.
+queue_helper() {
+  python3 "$SCRIPT_DIR/issue_loop_queue.py" "$1" "$QUEUE_FILE" \
+    --blocked-label "$BLOCKED_LABEL" --skip-label "$SKIP_LABEL" --require-label "$QUEUE_LABEL"
 }
 
-# Prints "<number>\t<reason>" for the issue to work next, or nothing. The reason
-# is the queue file's text for that entry and is empty in oldest-first mode.
+# Prints "<number>\t<reason>" for the issue to work next, or nothing when the
+# queue is exhausted; returns non-zero when GitHub or the queue file could not
+# be read. The reason is the queue entry's text, empty in oldest-first mode.
 pick_issue() {
   if [[ -z "$QUEUE_FILE" ]]; then
     oldest_issue
     return
   fi
-  local eligible
-  eligible="$(eligible_issues 2>/dev/null)" || { echo "pick: gh issue list failed" >&2; return 1; }
-  # shellcheck disable=SC2086  # one argument per issue number is the point
   local picked
-  picked="$(python3 "$SCRIPT_DIR/issue_loop_queue.py" next "$QUEUE_FILE" --eligible $eligible)" || return 1
+  picked="$(queue_helper next)" || return 1
   if [[ -n "$picked" ]]; then
     printf '%s\n' "$picked"
   elif (( QUEUE_THEN_OLDEST )); then
@@ -153,12 +153,18 @@ pick_issue() {
 }
 
 if (( SHOW_QUEUE )); then
-  eligible="$(eligible_issues)" || { echo "gh issue list failed" >&2; exit 1; }
-  all_open="$(gh issue list --state open --limit 1000 --json number --jq '.[].number')" \
-    || { echo "gh issue list failed" >&2; exit 1; }
-  # shellcheck disable=SC2086
-  python3 "$SCRIPT_DIR/issue_loop_queue.py" show "$QUEUE_FILE" --eligible $eligible --open $all_open
+  queue_helper show
   exit $?
+fi
+
+# Agent-only prerequisites, checked after --show-queue so the queue can be
+# inspected on a machine that cannot run agents.
+command -v claude >/dev/null || { echo "missing required tool: claude" >&2; exit 1; }
+# The repository-specific half of the prompt carries rules the agents cannot
+# infer — running without it silently produces work that ignores them.
+if [[ ! -f "$PROMPT_FILE" ]]; then
+  echo "prompt file not found: $PROMPT_FILE" >&2
+  exit 1
 fi
 
 gh label create "$BLOCKED_LABEL" --force --color B60205 \
@@ -195,13 +201,17 @@ open_ref_pr() {
 }
 
 build_prompt() {
-  local n="$1" reason="${2:-}"
-  local ranked=""
-  # The queue reason is the owner's one-line note on why this issue ranks where
-  # it does. It can be older than main, so it points at the impact; it is not a
-  # diagnosis to trust without reproducing.
-  [[ -n "$reason" ]] && ranked="
-This issue was picked from the owner's ranked priority queue. Ranking note: \"${reason}\". Treat the note as a pointer to where the impact is, not as a verified diagnosis: the tracking text may predate current main, so reproduce the problem on current main before fixing it, and if it no longer reproduces, show that with a test and close the issue saying so.
+  local n="$1" reason="${2:-}" from_queue="${3:-0}"
+  local ranked="" stop_command_path
+  # Shell-quoted, so a checkout path with spaces still names the sentinel.
+  stop_command_path="$(printf '%q' "$STOP_FILE")"
+  # A ranked entry's tracking text can be older than main, so every queue pick
+  # is told to reproduce first. The reason, when the entry has one, is the
+  # owner's note on why it ranks there: a pointer to the impact, not a diagnosis.
+  local note=""
+  [[ -n "$reason" ]] && note=" Ranking note: \"${reason}\". Treat the note as a pointer to where the impact is, not as a verified diagnosis."
+  (( from_queue )) && ranked="
+This issue was picked from the owner's ranked priority queue.${note} The issue and tracking text may predate current main, so reproduce the problem on current main before fixing it, and if it no longer reproduces, show that with a test and close the issue saying so.
 "
   cat <<EOF
 You are running unattended in this repository. Your task is GitHub issue #${n} and ONLY that issue.
@@ -217,7 +227,8 @@ ${ranked}
 
 Hard rules: never commit or push to the default branch directly, and never force-push.
 
-Never change dependencies: no 'cargo update', no 'cargo add', no edit to a dependency version in any Cargo.toml or Cargo.lock. Every dependency resolution runs third-party build code, so the owner makes those changes by hand. If a dependency or supply-chain gate fails (cargo-deny, a yanked crate, a RustSec advisory, a build script that reaches the network or a temp path), do not work around it and do not retry: comment the exact failure on issue #${n}, run 'touch ${STOP_FILE}' so the loop halts for the owner after this run, and end your turn.
+To halt the whole loop for the owner (after this run, before any further issue), run exactly: touch ${stop_command_path}
+Do that, comment the exact reason on issue #${n}, and end your turn whenever the repository-specific instructions below say to halt the loop.
 EOF
   printf '\nRepository-specific instructions:\n\n'
   cat "$PROMPT_FILE"
@@ -235,6 +246,7 @@ last_issue=""
 last_issue_attempts=0
 consecutive_failures=0
 processed=0
+exit_status=0
 
 while true; do
   if [[ -f "$STOP_FILE" ]]; then
@@ -248,25 +260,33 @@ while true; do
     break
   fi
 
-  if [[ -n "$CARGO_TARGET_DIR_OVERRIDE" ]]; then
-    # Only export it when the directory's parent exists, so an unmounted external
-    # volume does not get a phantom directory created on the internal disk.
-    if [[ -d "$(dirname "$CARGO_TARGET_DIR_OVERRIDE")" ]]; then
-      export CARGO_TARGET_DIR="$CARGO_TARGET_DIR_OVERRIDE"
-    else
-      unset CARGO_TARGET_DIR
-    fi
-  fi
-
   if [[ -n "$QUEUE_FILE" && ! -f "$QUEUE_FILE" ]]; then
     echo "queue file $QUEUE_FILE is gone — exiting." >&2
+    exit_status=1
     break
   fi
 
-  picked="$(pick_issue)"
+  # A failed lookup is not an exhausted queue: report it, and under --once
+  # exit non-zero instead of "queue empty — done".
+  if ! picked="$(pick_issue)"; then
+    if (( ONCE )); then
+      echo "could not pick an issue (GitHub or queue-file error) — exiting." >&2
+      exit_status=1
+      break
+    fi
+    echo "could not pick an issue (GitHub or queue-file error) — retrying in $((LOOKUP_RETRY_SECONDS / 60))m." >&2
+    sleep "$LOOKUP_RETRY_SECONDS"
+    continue
+  fi
   issue="${picked%%$'\t'*}"
   reason=""
-  [[ "$picked" == *$'\t'* ]] && reason="${picked#*$'\t'}"
+  from_queue=0
+  # The queue helper always prints "<number>\t<reason>", even with no reason;
+  # the oldest-first path prints a bare number.
+  if [[ "$picked" == *$'\t'* ]]; then
+    reason="${picked#*$'\t'}"
+    from_queue=1
+  fi
   if [[ -z "$issue" || "$issue" == "null" ]]; then
     # With a queue file this also covers "every ranked entry is closed or
     # blocked"; the file is re-read on the next poll, so appending to it resumes
@@ -275,6 +295,20 @@ while true; do
     echo "queue empty — sleeping $((EMPTY_QUEUE_POLL_SECONDS / 60))m."
     sleep "$EMPTY_QUEUE_POLL_SECONDS"
     continue
+  fi
+
+  if [[ -n "$CARGO_TARGET_DIR_OVERRIDE" ]]; then
+    # "{issue}" gives every issue its own build dir. One dir shared across the
+    # agents' worktrees can link or dlopen another tree's build of the same
+    # crate and pass against it — a false green seen here on 2026-10-26.
+    target_dir="${CARGO_TARGET_DIR_OVERRIDE//\{issue\}/$issue}"
+    # Only export it when the directory's parent exists, so an unmounted external
+    # volume does not get a phantom directory created on the internal disk.
+    if [[ -d "$(dirname "$target_dir")" ]]; then
+      export CARGO_TARGET_DIR="$target_dir"
+    else
+      unset CARGO_TARGET_DIR
+    fi
   fi
 
   if [[ "$issue" != "$last_issue" ]]; then
@@ -286,7 +320,7 @@ while true; do
   log="$LOG_DIR/issue-${issue}-$(date +%Y%m%d-%H%M%S).json"
   echo "[$(date +%H:%M:%S)] issue #$issue attempt $((last_issue_attempts + 1)) -> $log${reason:+ ($reason)}"
 
-  claude_args=(-p "$(build_prompt "$issue" "$reason")" --dangerously-skip-permissions
+  claude_args=(-p "$(build_prompt "$issue" "$reason" "$from_queue")" --dangerously-skip-permissions
                --max-turns "$MAX_TURNS" --output-format json)
   [[ -n "$MODEL" ]] && claude_args+=(--model "$MODEL")
   claude "${claude_args[@]}" > "$log" 2>&1
@@ -367,3 +401,5 @@ while true; do
 
   sleep 30
 done
+
+exit "$exit_status"

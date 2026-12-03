@@ -30,6 +30,15 @@ wrong most often; they do not replace those documents.
 - Anything you discover mid-work that is not already tracked gets filed as its
   own gap, and its own issue, before the pull request that surfaced it merges.
 - Never weaken, skip, or `#[ignore]` a test to make CI green.
+- **Never change dependencies.** No `cargo update`, no `cargo add`, no edit to
+  a dependency version in any `Cargo.toml` or `Cargo.lock`, and pass
+  `--locked` to every cargo command. Resolving a dependency runs third-party
+  build code, so the owner makes those changes by hand after an age and
+  provenance check. If a dependency or supply-chain gate fails — `cargo-deny`,
+  a yanked crate, a RustSec advisory, a build script that reaches the network
+  or a temp path — do not work around it and do not retry: **halt the loop**
+  with the command the harness gave above, comment the exact failure on the
+  issue, and end your turn.
 - You are one headless turn. Run the reviewer and docs-drift-auditor agents
   the repository asks for as *blocking* calls and act on their reports before
   you commit; never end your turn while any agent or background task is still

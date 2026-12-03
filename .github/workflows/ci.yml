@@ -141,7 +141,7 @@ jobs:
 
   # The unattended issue loop drives development itself, so a syntax error or a
   # broken transcript reader in it stalls work silently rather than failing a
-  # build. Both checks are seconds long.
+  # build. Each check is seconds long.
   scripts:
     name: Scripts
     runs-on: ubuntu-latest
