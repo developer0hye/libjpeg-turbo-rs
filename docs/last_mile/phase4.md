@@ -16735,9 +16735,11 @@ separate gaps let it get there.
 8 with `JpegError::Unsupported` before allocating its coefficient buffers: libjpeg's
 `Unsupported JPEG data precision N` for a precision libjpeg also refuses,
 and a separate message for 12, which libjpeg decodes and this decoder cannot
-(P4-293, #724). `assemble_4_component` refuses a component that is not at the
-frame's maximum sampling with `Unsupported` instead of indexing past it
-(P4-293, #724, tracks upsampling it, as `djpeg` does).
+(P4-293, #724). `output()` refuses a 4-component frame with a component
+that is not at the frame's maximum sampling with `Unsupported`, before it
+allocates and transforms the planes. `assemble_4_component` checks again
+rather than index past a plane. P4-293 (#724) tracks upsampling such frames,
+as `djpeg` does.
 
 **Decisions.**
 
@@ -16851,10 +16853,14 @@ the chroma is placed without scaling. The 4-component `Decoder` path was not
 traced. Not checked: `decode_raw`, the YUV and scanline decoders, transforms,
 and the C ABI.
 
-Acceptance: every decode entry point refuses a fractional sampling ratio
-with `Unsupported`, as libjpeg does. Regression tests cover both layouts
-above, cross-checked against `djpeg`, and each entry point listed above is
-recorded as checked.
+Acceptance: every decode entry point that upsamples a component refuses a
+fractional ratio for that component with `Unsupported`, as libjpeg does.
+Entry points that do not upsample keep decoding: libjpeg's `jdmaster.c`
+skips `jinit_upsampler` under `raw_data_out`, and `jdsample.c` skips
+components the output does not need, so `decode_raw` and
+`jpeg_read_raw_data` must not start refusing these frames. Regression tests
+cover both layouts above, cross-checked against `djpeg`, and each entry point
+listed above is recorded as checked or exempt.
 
 ## P4-295. `fuzz_crashes.rs` Replays `fuzz_transform` and `fuzz_decompress_lenient` Seeds Through a Different Call Sequence Than Their Targets — **OPEN**
 

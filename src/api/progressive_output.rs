@@ -273,6 +273,12 @@ impl ProgressiveDecoder {
         let full_width: usize = self.mcus_x * self.max_h * block_size;
         let full_height: usize = self.mcus_y * self.max_v * block_size;
 
+        // A layout the 4-component assembly cannot produce is refused before
+        // every plane is allocated and transformed for it (P4-291).
+        if num_components == 4 {
+            self.check_four_component_sampling(frame)?;
+        }
+
         // Resolve quant tables
         let quant_tables: Vec<&QuantTable> = frame
             .components
@@ -905,6 +911,28 @@ impl ProgressiveDecoder {
         }
     }
 
+    /// Issue #716 / P4-291: `assemble_4_component` copies every plane at
+    /// output resolution, which only a component at the frame's maximum
+    /// sampling has. A smaller plane was indexed past its end (a 1x2 / 1x1 /
+    /// 1x1 / 4x4 fuzz frame, and stock CMYK with 2x2 luma alike). There is no
+    /// upsampling for four components, so the layout is refused; djpeg
+    /// decodes the integral ratios, which P4-293 (#724) tracks.
+    fn check_four_component_sampling(&self, frame: &FrameHeader) -> Result<()> {
+        let below_max: Option<(usize, &ComponentInfo)> =
+            frame.components.iter().enumerate().find(|(_, comp)| {
+                comp.horizontal_sampling as usize != self.max_h
+                    || comp.vertical_sampling as usize != self.max_v
+            });
+        match below_max {
+            Some((index, comp)) => Err(JpegError::Unsupported(format!(
+                "4-component progressive output needs every component at the \
+                 frame's maximum sampling {}x{}; component {} is {}x{}",
+                self.max_h, self.max_v, index, comp.horizontal_sampling, comp.vertical_sampling
+            ))),
+            None => Ok(()),
+        }
+    }
+
     /// Assemble a 4-component (CMYK/YCCK) image.
     #[allow(clippy::too_many_arguments)]
     fn assemble_4_component(
@@ -918,22 +946,9 @@ impl ProgressiveDecoder {
         icc_profile: Option<Vec<u8>>,
         exif_data: Option<Vec<u8>>,
     ) -> Result<Image> {
-        // Issue #716 / P4-291: the copy loop below reads every plane at
-        // output resolution, which only a component at the frame's maximum
-        // sampling has. A smaller plane was indexed past its end (a 1x2 /
-        // 1x1 / 1x1 / 4x4 fuzz frame, and stock CMYK with 2x2 luma alike).
-        // There is no upsampling here, so refuse the layout; djpeg decodes
-        // the integral ratios, which P4-293 (#724) tracks.
-        if let Some((index, comp)) = frame.components.iter().enumerate().find(|(_, comp)| {
-            comp.horizontal_sampling as usize != self.max_h
-                || comp.vertical_sampling as usize != self.max_v
-        }) {
-            return Err(JpegError::Unsupported(format!(
-                "4-component progressive output needs every component at the \
-                 frame's maximum sampling {}x{}; component {} is {}x{}",
-                self.max_h, self.max_v, index, comp.horizontal_sampling, comp.vertical_sampling
-            )));
-        }
+        // `output()` already refused this; repeated so the copy loop below
+        // never depends on its caller for in-bounds indexing.
+        self.check_four_component_sampling(frame)?;
 
         // For 4-component, output as CMYK (no color conversion)
         let bpp: usize = 4;

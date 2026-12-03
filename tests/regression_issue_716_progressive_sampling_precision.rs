@@ -106,12 +106,16 @@ fn djpeg_stderr_and_status(data: &[u8], label: &str) -> Option<(String, i32)> {
 }
 
 /// Issue #716: the seed, byte for byte, through the fuzz target's sequence.
+/// Which error comes first is not pinned here: today it is the precision,
+/// but djpeg stops earlier, on the SOF length (P4-292, #723), and fixing that
+/// must not fail this test. The precision refusal is pinned below on the
+/// conforming-length form.
 #[test]
 fn issue_716_crash_seed_returns_err_through_the_fuzz_sequence() {
     let outcome: Result<(), JpegError> = run_fuzz_sequence(CRASH_SEED);
     assert!(
-        matches!(outcome, Err(JpegError::Unsupported(ref msg)) if msg.contains("precision 16")),
-        "expected the 16-bit DCT frame to be refused, got {outcome:?}"
+        outcome.is_err(),
+        "the corrupt 16-bit frame decoded: {outcome:?}"
     );
 }
 
@@ -144,6 +148,18 @@ fn issue_716_progressive_decoder_refuses_precisions_djpeg_refuses() {
     }
 }
 
+/// libjpeg-turbo 2.x `cjpeg` has no `-precision`; CI provisions 3.x.
+fn cjpeg_supports_precision(cjpeg: &std::path::Path) -> bool {
+    match Command::new(cjpeg).arg("-help").output() {
+        Ok(help) => {
+            let text: String = String::from_utf8_lossy(&help.stderr).into_owned()
+                + &String::from_utf8_lossy(&help.stdout);
+            text.contains("-precision")
+        }
+        Err(_) => false,
+    }
+}
+
 /// Issue #716: a 12-bit progressive stream written by stock `cjpeg` is
 /// valid, and `djpeg` decodes it. `ProgressiveDecoder` has no 12-bit
 /// pipeline: before this fix it returned `Ok` with `precision: 8` and
@@ -152,6 +168,10 @@ fn issue_716_progressive_decoder_refuses_precisions_djpeg_refuses() {
 #[test]
 fn issue_716_twelve_bit_progressive_is_refused_not_misdecoded() {
     let cjpeg: std::path::PathBuf = require_c_tool!("cjpeg");
+    if !cjpeg_supports_precision(&cjpeg) {
+        helpers::skip_missing_c_capability("cjpeg", "-precision");
+        return;
+    }
     let (width, height): (usize, usize) = (48, 32);
     let ppm: helpers::TempFile = helpers::TempFile::new("issue716_p12.ppm");
     helpers::write_ppm_file(
@@ -291,15 +311,22 @@ fn all_factors() -> Vec<(u8, u8)> {
 }
 
 /// Decode `sampling` through `ProgressiveDecoder`, both before any scan and
-/// after all of them; return the final outcome. Panics are reported with the
-/// layout that caused them.
+/// after all of them; return what `output()` returned. The stream is valid,
+/// so construction and every scan must succeed: only the assembly may refuse
+/// a layout, and an error anywhere else fails the test rather than counting
+/// as a refusal. Panics are reported with the layout that caused them.
 fn sweep_case(width: u16, height: u16, sampling: &[(u8, u8)]) -> Result<(), JpegError> {
     let data: Vec<u8> = minimal_progressive(width, height, sampling);
     let outcome: std::thread::Result<Result<(), JpegError>> =
         catch_unwind(AssertUnwindSafe(|| -> Result<(), JpegError> {
-            let mut progressive: ProgressiveDecoder = ProgressiveDecoder::new(&data)?;
+            let mut progressive: ProgressiveDecoder = ProgressiveDecoder::new(&data)
+                .unwrap_or_else(|e: JpegError| panic!("{sampling:?}: new() failed: {e:?}"));
             let before: Result<(), JpegError> = progressive.output().map(|_| ());
-            while progressive.consume_input()? {}
+            while progressive
+                .consume_input()
+                .unwrap_or_else(|e: JpegError| panic!("{sampling:?}: a scan failed: {e:?}"))
+            {
+            }
             let after: Result<libjpeg_turbo_rs::Image, JpegError> = progressive.output();
             assert_eq!(
                 before.is_ok(),
@@ -330,12 +357,18 @@ fn issue_716_no_sampling_layout_panics_in_any_assembly_path() {
             if let Err(e) = sweep_case(width, height, &[y]) {
                 panic!("grayscale {y:?} must decode, got {e:?}");
             }
-            // Three components: no panic is the contract here. Which layouts
-            // are refused is assemble_ycbcr's existing policy, and the
-            // fractional ones it accepts are P4-294 (#725).
+            // Three components: which layouts are refused is assemble_ycbcr's
+            // existing policy (P4-293, #724), and the fractional ones it
+            // accepts are P4-294 (#725). The contract here is no panic, and
+            // any refusal is an `Unsupported` from the assembly.
             for &cb in &factors {
                 for &cr in &factors {
-                    let _ = sweep_case(width, height, &[y, cb, cr]);
+                    let outcome: Result<(), JpegError> = sweep_case(width, height, &[y, cb, cr]);
+                    assert!(
+                        matches!(outcome, Ok(()) | Err(JpegError::Unsupported(_))),
+                        "3-component {:?}: unexpected {outcome:?}",
+                        [y, cb, cr]
+                    );
                 }
             }
         }
