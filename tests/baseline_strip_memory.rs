@@ -519,6 +519,17 @@ fn baseline_decompress_into_working_set_is_one_imcu_strip() {
         .expect("encode gray 2x2");
     let gsz: usize = output_buffer_size(&gray_2x2_jpeg, PixelFormat::Grayscale).expect("size");
     let mut gout: Vec<u8> = vec![0u8; gsz];
+    let gpeak: usize = peak_during(|| {
+        let info = decompress_into(&gray_2x2_jpeg, PixelFormat::Grayscale, &mut gout)
+            .expect("gray 2x2 into");
+        assert_eq!(info.bytes_written, gsz);
+    });
+    let gbudget: usize = WIDTH * 16 + 32 * 1024;
+    eprintln!("[gray 2x2 end-to-end] into_peak={gpeak} B (budget={gbudget} B)");
+    assert!(
+        gpeak <= gbudget,
+        "gray 2x2 end-to-end peak {gpeak} B exceeded strip budget {gbudget} B"
+    );
 
     // Pin the aligned grayscale zero-strip-scratch fast path on both 1x1 and
     // 2x2 sampling: meter `decode_image_into` on an already-parsed Decoder so

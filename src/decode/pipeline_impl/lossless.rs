@@ -435,7 +435,7 @@ impl<'a> Decoder<'a> {
                         let packed: u16 = ((val as u16 >> 3) << 11)
                             | ((val as u16 >> 2) << 5)
                             | (val as u16 >> 3);
-                        let bytes: [u8; 2] = packed.to_ne_bytes();
+                        let bytes: [u8; 2] = packed.to_le_bytes();
                         data.push(bytes[0]);
                         data.push(bytes[1]);
                     }
@@ -532,7 +532,7 @@ impl<'a> Decoder<'a> {
                 PixelFormat::Rgb565 => {
                     let packed: u16 =
                         ((r as u16 >> 3) << 11) | ((g as u16 >> 2) << 5) | (b as u16 >> 3);
-                    let bytes: [u8; 2] = packed.to_ne_bytes();
+                    let bytes: [u8; 2] = packed.to_le_bytes();
                     data.push(bytes[0]);
                     data.push(bytes[1]);
                 }

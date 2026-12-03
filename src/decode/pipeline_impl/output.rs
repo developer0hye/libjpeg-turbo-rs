@@ -97,11 +97,11 @@ pub(super) fn expand_gray_row(
             }
         }
         PixelFormat::Rgb565 => {
-            // Grayscale v → pack as R=G=B=v (no dither)
+            // Grayscale v → pack as R=G=B=v (no dither, little-endian)
             for (px, &v) in out_row.chunks_exact_mut(2).zip(row) {
                 let packed: u16 =
                     ((v as u16 >> 3) << 11) | ((v as u16 >> 2) << 5) | (v as u16 >> 3);
-                px.copy_from_slice(&packed.to_ne_bytes());
+                px.copy_from_slice(&packed.to_le_bytes());
             }
         }
         PixelFormat::Grayscale | PixelFormat::Cmyk => unreachable!(),
@@ -686,7 +686,7 @@ impl<'a> Decoder<'a> {
                             let packed: u16 = (((v as u16) >> 3) << 11)
                                 | (((v as u16) >> 2) << 5)
                                 | ((v as u16) >> 3);
-                            out.extend_from_slice(&packed.to_ne_bytes());
+                            out.extend_from_slice(&packed.to_le_bytes());
                         }
                         out
                     }
@@ -1318,7 +1318,7 @@ impl<'a> Decoder<'a> {
                                 let packed: u16 = ((r as u16 >> 3) << 11)
                                     | ((g as u16 >> 2) << 5)
                                     | (b as u16 >> 3);
-                                let bytes: [u8; 2] = packed.to_ne_bytes();
+                                let bytes: [u8; 2] = packed.to_le_bytes();
                                 out_row[x * 2] = bytes[0];
                                 out_row[x * 2 + 1] = bytes[1];
                             }

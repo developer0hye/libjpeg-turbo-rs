@@ -13666,8 +13666,10 @@ a single row arena).
   15 dimensions × 8 subsamplings + grayscale, all 11 RGB-family and RGB565
   `PixelFormat` variants (of the 13-variant enum) × fancy/fast/merged
   (comparing non-dithered RGB565 directly against `djpeg -rgb565 -dither none
-  -bmp`, pinning little-endian byte order on merged RGB565, and comparing
-  ordered-dithered RGB565 against the whole-frame `output.rs` path while
+  -bmp`, pinning little-endian RGB565 byte order across every upsampling mode,
+  comparing ordered-dithered RGB565 directly against `djpeg -rgb565 -dither
+  ordered -bmp` on mid-range YCbCr fixtures, and verifying strip-vs-whole-frame
+  parity on full-range/grayscale ordered-dithered fixtures while
   [P4-290](#p4-290-ordered-dithered-rgb565-diverges-from-c-djpeg-on-grayscale-and-clamped-ycbcr-pixels--open)
   remains open), horizontal crops, 3 DCT methods, non-uniform chroma
   `(4x1,4x1,1x1)`, 1-component `2x2` grayscale, and lenient truncation.
@@ -16833,8 +16835,6 @@ Found 2026-12-03 during the Codex review of P4-218 and verified against stock
 2. `ycc_rgb565D_convert_internal` (`references/libjpeg-turbo/src/jdcol565.c:150-154`)
    adds the dither offset to the unclamped YCbCr→RGB channel sum *before*
    `range_limit` clamping (`range_limit[DITHER_565_R(y + Crrtab[cr], d0)]`).
-3. `jdcolor.c:461-465` packs RGB565 in little-endian byte order on both
-   little- and big-endian hosts.
 
 **What we do.**
 1. `gray_to_rgb565_dithered_row` (`src/decode/color.rs:233-248`) adds `d >> 1`
@@ -16844,21 +16844,20 @@ Found 2026-12-03 during the Codex review of P4-218 and verified against stock
    `ycbcr_to_rgb_pixel` to `[0, 255]` *before* adding `d`, differing from
    `djpeg 3.2.0 -rgb565 -dither ordered -bmp` on 17 of 3,087 pixels of a 63×49
    synthetic 4:2:0 JPEG wherever an unclamped channel is negative.
-3. Non-merged `PixelFormat::Rgb565` writers (`src/decode/color.rs:187,222,243`,
-   `src/decode/pipeline_impl/output.rs:104`) write `to_ne_bytes()` while the
-   merged writers (`output.rs:1547`, `strip_output.rs:56`) write `to_le_bytes()`.
-4. `tests/rgb565_dither.rs:242` guards its C comparison with
-   `if c_pixels.len() == rust_image.data.len()`, which is always false because
-   `djpeg -rgb565 -bmp` writes a 24-bpp BMP (`w * h * 3`) while `rust_image`
-   is 16-bpp (`w * h * 2`), so the C cross-check never executed.
+3. `tests/rgb565_dither.rs:228-269` reads `64 * 2` bytes per row at a 16-bpp
+   stride (`row_stride = 128`) out of `djpeg -rgb565 -bmp`'s 24-bpp BMP, so
+   `c_pixels.len() == rust_image.data.len()` passes, the loop compares raw
+   24-bpp BGR bytes against 16-bpp RGB565 words (reporting 4,074 differing
+   pixels of 4,096 against `djpeg 3.2.0`), logs `mismatch_count` to stderr,
+   and never asserts.
 
 **Acceptance:** match `jdcol565.c` in `gray_to_rgb565_dithered_row` (single
 `DITHER_565_R` dither for R/G/B) and `ycbcr_to_rgb565_dithered_row` (add dither
-before clamping), align RGB565 endianness across all writers, fix
-`tests/rgb565_dither.rs:242` so it unpacks and asserts diff=0 against
-`djpeg -rgb565 -dither ordered -bmp` for both color and grayscale, and widen
-`tests/baseline_strip_parity.rs` to assert ordered-dithered RGB565 directly
-against `djpeg -rgb565 -dither ordered -bmp`.
+before clamping), fix `tests/rgb565_dither.rs:228-269` to parse the 24-bpp BMP
+stride properly and assert diff=0 against `djpeg -rgb565 -dither ordered -bmp`
+for both color and grayscale, and widen `tests/baseline_strip_parity.rs` to
+assert full-range and grayscale ordered-dithered RGB565 directly against
+`djpeg -rgb565 -dither ordered -bmp`.
 
 **Why deferred:** pre-existing `src/decode/color.rs` and `tests/rgb565_dither.rs`
 defects predating P4-218; `strip_output.rs` calls the shared `color_convert_row`
