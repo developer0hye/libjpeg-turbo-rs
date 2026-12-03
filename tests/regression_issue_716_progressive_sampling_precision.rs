@@ -1,0 +1,352 @@
+//! Issue #716 / P4-291: `ProgressiveDecoder::output()` panicked in
+//! `assemble_4_component` on a corrupt SOF2.
+//!
+//! The fuzz seed (`crash-686a283e…`, Fuzz Smoke run 46794515992 on the
+//! v0.10.0 commit) declares a 272x768, 16-bit, four-component progressive
+//! frame whose fourth component is sampled 4x4 while the others are 1x2 /
+//! 1x1. Two independent gaps let it reach the panic:
+//!
+//! 1. **Precision.** `ProgressiveDecoder` accepted any SOF precision, although
+//!    it decodes only 8-bit samples (its output says `precision: 8`).
+//!    Upstream `jdinput.c` `initial_setup` raises `JERR_BAD_PRECISION` for a
+//!    DCT frame whose precision is not 8 or 12; `djpeg` prints
+//!    `Unsupported JPEG data precision 16` for this frame.
+//! 2. **Sampling.** `assemble_4_component` indexed every component plane as
+//!    if it were at full resolution. Any component sampled below the frame
+//!    maximum has a smaller plane, so the index ran off its end. The same
+//!    stream at 8-bit precision, which `djpeg` decodes, panicked the same way.
+//!
+//! The seed itself carries 41 bytes of SOF padding that `djpeg` refuses with
+//! `Bogus marker length` (`JERR_BAD_LENGTH`) before it reaches either check;
+//! that parser leniency is tracked separately (P4-292, #723). The tests below
+//! therefore also run the seed with a conforming SOF length, which is the
+//! form in which `djpeg` reaches the precision and sampling decisions.
+
+#![cfg(not(target_family = "wasm"))]
+
+mod helpers;
+
+use libjpeg_turbo_rs::{Decoder, JpegError, PixelFormat, ProgressiveDecoder};
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::process::Command;
+
+/// The 522-byte seed exactly as Fuzz Smoke saved it.
+const CRASH_SEED: &[u8] = include_bytes!(
+    "../fuzz/corpus/fuzz_progressive_decoder/crash-686a283e7d1e077824baae7cabc451f3dc0aa6e5"
+);
+
+/// Offset of the SOF2 marker (`FF C2`) in `data`.
+fn sof2_offset(data: &[u8]) -> usize {
+    data.windows(2)
+        .position(|w| w == [0xFF, 0xC2])
+        .expect("seed has an SOF2 marker")
+}
+
+/// The seed with its SOF2 length cut to `8 + 3 * Nc` and the padding bytes
+/// removed, so stock `djpeg` gets past `get_sof`'s `JERR_BAD_LENGTH` check.
+fn with_conforming_sof_length(data: &[u8]) -> Vec<u8> {
+    let sof: usize = sof2_offset(data);
+    let declared: usize = u16::from_be_bytes([data[sof + 2], data[sof + 3]]) as usize;
+    let num_components: usize = data[sof + 9] as usize;
+    let conforming: usize = 8 + 3 * num_components;
+    assert!(declared > conforming, "seed's SOF2 carries padding");
+    let mut out: Vec<u8> = Vec::with_capacity(data.len());
+    out.extend_from_slice(&data[..sof + 2]);
+    out.extend_from_slice(&(conforming as u16).to_be_bytes());
+    out.extend_from_slice(&data[sof + 4..sof + 2 + conforming]);
+    out.extend_from_slice(&data[sof + 2 + declared..]);
+    out
+}
+
+/// `data` with the SOF2 precision byte replaced.
+fn with_precision(data: &[u8], precision: u8) -> Vec<u8> {
+    let mut out: Vec<u8> = data.to_vec();
+    let sof: usize = sof2_offset(&out);
+    out[sof + 4] = precision;
+    out
+}
+
+/// The call sequence of `fuzz/fuzz_targets/fuzz_progressive_decoder.rs`,
+/// returning where it stopped. A panic anywhere fails the calling test.
+fn run_fuzz_sequence(data: &[u8]) -> Result<(), JpegError> {
+    let decoder: Decoder<'_> = Decoder::new(data)?;
+    let (width, height): (u64, u64) = (
+        u64::from(decoder.header().width),
+        u64::from(decoder.header().height),
+    );
+    assert!(width > 0 && height > 0 && width * height <= 1_048_576);
+    drop(decoder);
+    let mut progressive: ProgressiveDecoder = ProgressiveDecoder::new(data)?;
+    while progressive.consume_input().unwrap_or(false) {}
+    progressive.output().map(|_| ())
+}
+
+/// Run stock `djpeg` on `data`; `None` when it is not installed.
+fn djpeg_stderr_and_status(data: &[u8], label: &str) -> Option<(String, i32)> {
+    let Some(djpeg) = helpers::djpeg_path() else {
+        assert!(
+            !helpers::is_ci(),
+            "CI requires djpeg for the C half of this test"
+        );
+        return None;
+    };
+    let input = helpers::TempFile::new(&format!("issue716_{label}.jpg"));
+    input.write_bytes(data);
+    let output = helpers::TempFile::new(&format!("issue716_{label}.ppm"));
+    let result = Command::new(&djpeg)
+        .arg("-outfile")
+        .arg(output.path())
+        .arg(input.path())
+        .output()
+        .expect("run djpeg");
+    Some((
+        String::from_utf8_lossy(&result.stderr).into_owned(),
+        result.status.code().expect("djpeg exited normally"),
+    ))
+}
+
+/// Issue #716: the seed, byte for byte, through the fuzz target's sequence.
+#[test]
+fn issue_716_crash_seed_returns_err_through_the_fuzz_sequence() {
+    let outcome: Result<(), JpegError> = run_fuzz_sequence(CRASH_SEED);
+    assert!(
+        matches!(outcome, Err(JpegError::Unsupported(ref msg)) if msg.contains("precision 16")),
+        "expected the 16-bit DCT frame to be refused, got {outcome:?}"
+    );
+}
+
+/// Issue #716: a DCT frame is 8- or 12-bit (`jdinput.c` `initial_setup`).
+/// `ProgressiveDecoder` must refuse every other precision at construction,
+/// the way `jpeg_read_header` does, instead of decoding the coefficients
+/// through its 8-bit pipeline.
+#[test]
+fn issue_716_progressive_decoder_refuses_precisions_djpeg_refuses() {
+    let conforming: Vec<u8> = with_conforming_sof_length(CRASH_SEED);
+    for precision in [0u8, 1, 2, 7, 9, 11, 13, 15, 16, 17, 255] {
+        let data: Vec<u8> = with_precision(&conforming, precision);
+        match ProgressiveDecoder::new(&data) {
+            Err(JpegError::Unsupported(msg)) => assert!(
+                msg.contains(&format!("precision {precision}")),
+                "P={precision}: message must name the precision, got {msg:?}"
+            ),
+            Err(other) => panic!("P={precision}: expected Unsupported, got {other:?}"),
+            Ok(_) => panic!("P={precision}: ProgressiveDecoder::new accepted it"),
+        }
+        if let Some((stderr, status)) = djpeg_stderr_and_status(&data, &format!("p{precision}")) {
+            assert!(
+                stderr.contains(&format!("Unsupported JPEG data precision {precision}")),
+                "P={precision}: djpeg was expected to refuse the precision, stderr {stderr:?}"
+            );
+            assert_eq!(status, 1, "P={precision}: djpeg exit status");
+        } else {
+            eprintln!("SKIP: djpeg not found; Rust half of P={precision} still checked");
+        }
+    }
+}
+
+/// Issue #716: a 12-bit progressive stream written by stock `cjpeg` is
+/// valid, and `djpeg` decodes it. `ProgressiveDecoder` has no 12-bit
+/// pipeline: before this fix it returned `Ok` with `precision: 8` and
+/// samples from the 8-bit IDCT's range limit (130, 207, 255, … where djpeg's
+/// 12-bit samples start at 2). Until P4-293 (#724) adds one, it must refuse.
+#[test]
+fn issue_716_twelve_bit_progressive_is_refused_not_misdecoded() {
+    let cjpeg = require_c_tool!("cjpeg");
+    let (width, height): (usize, usize) = (48, 32);
+    let ppm = helpers::TempFile::new("issue716_p12.ppm");
+    helpers::write_ppm_file(
+        ppm.path(),
+        width,
+        height,
+        &helpers::generate_gradient(width, height),
+    );
+    let jpeg = helpers::TempFile::new("issue716_p12.jpg");
+    helpers::run_c_cjpeg(
+        &cjpeg,
+        &["-precision", "12", "-progressive"],
+        ppm.path(),
+        jpeg.path(),
+    );
+    let data: Vec<u8> = std::fs::read(jpeg.path()).expect("read cjpeg output");
+    match ProgressiveDecoder::new(&data) {
+        Err(JpegError::Unsupported(msg)) => assert!(msg.contains("precision 12"), "{msg:?}"),
+        Err(other) => panic!("expected Unsupported, got {other:?}"),
+        Ok(_) => panic!("ProgressiveDecoder::new accepted a 12-bit frame"),
+    }
+    let (stderr, status) =
+        djpeg_stderr_and_status(&data, "p12_stock").expect("djpeg ships with cjpeg");
+    assert_eq!(
+        status, 0,
+        "djpeg decodes 12-bit progressive (P4-293 divergence); stderr {stderr:?}"
+    );
+}
+
+/// Issue #716: the same frame at 8-bit precision. `djpeg` decodes it; the
+/// panic in `assemble_4_component` did not depend on the precision at all.
+/// Until P4-293 (#724) teaches the 4-component path to upsample, `output()` must
+/// report the layout as unsupported rather than index past a plane.
+#[test]
+fn issue_716_component_sampled_above_luma_is_an_error_not_a_panic() {
+    let data: Vec<u8> = with_precision(&with_conforming_sof_length(CRASH_SEED), 8);
+    let outcome: Result<(), JpegError> = run_fuzz_sequence(&data);
+    assert!(
+        matches!(outcome, Err(JpegError::Unsupported(ref msg)) if msg.contains("4-component")),
+        "expected the 1x2/1x1/1x1/4x4 layout to be refused, got {outcome:?}"
+    );
+    if let Some((stderr, status)) = djpeg_stderr_and_status(&data, "p8") {
+        // Exit 2 is djpeg's "decoded with warnings" status: the seed has 18
+        // stray bytes before its DQT and a corrupt entropy segment.
+        assert_eq!(
+            status, 2,
+            "djpeg decodes this layout (P4-293 divergence); stderr {stderr:?}"
+        );
+    } else {
+        eprintln!("SKIP: djpeg not found; Rust half still checked");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Sampling sweep: every assemble_* path, every layout, never a panic.
+// ---------------------------------------------------------------------------
+
+/// A minimal 8-bit progressive stream: SOI, one DQT, SOF2 with the given
+/// sampling factors, one DC Huffman table, one non-interleaved DC-first scan
+/// per component (non-interleaved, so no layout exceeds the 10-block MCU
+/// limit), EOI. Every coefficient decodes to zero.
+fn minimal_progressive(width: u16, height: u16, sampling: &[(u8, u8)]) -> Vec<u8> {
+    let mut jpeg: Vec<u8> = vec![0xFF, 0xD8];
+    // DQT: table 0, 8-bit entries, all ones.
+    jpeg.extend_from_slice(&[0xFF, 0xDB, 0x00, 0x43, 0x00]);
+    jpeg.extend(std::iter::repeat_n(1u8, 64));
+    // SOF2.
+    let nc: u8 = sampling.len() as u8;
+    let sof_len: u16 = 8 + 3 * nc as u16;
+    jpeg.extend_from_slice(&[0xFF, 0xC2]);
+    jpeg.extend_from_slice(&sof_len.to_be_bytes());
+    jpeg.push(8);
+    jpeg.extend_from_slice(&height.to_be_bytes());
+    jpeg.extend_from_slice(&width.to_be_bytes());
+    jpeg.push(nc);
+    for (index, &(h, v)) in sampling.iter().enumerate() {
+        jpeg.extend_from_slice(&[index as u8 + 1, (h << 4) | v, 0]);
+    }
+    // DHT: DC table 0 with a single 1-bit code for category 0.
+    jpeg.extend_from_slice(&[0xFF, 0xC4, 0x00, 0x14, 0x00, 0x01]);
+    jpeg.extend(std::iter::repeat_n(0u8, 15));
+    jpeg.push(0x00);
+    for index in 0..nc {
+        jpeg.extend_from_slice(&[0xFF, 0xDA, 0x00, 0x08, 0x01, index + 1, 0x00]);
+        jpeg.extend_from_slice(&[0x00, 0x00, 0x00]);
+        jpeg.extend_from_slice(&[0x00; 16]);
+    }
+    jpeg.extend_from_slice(&[0xFF, 0xD9]);
+    jpeg
+}
+
+fn all_factors() -> Vec<(u8, u8)> {
+    let mut factors: Vec<(u8, u8)> = Vec::new();
+    for h in 1..=4u8 {
+        for v in 1..=4u8 {
+            factors.push((h, v));
+        }
+    }
+    factors
+}
+
+/// Decode `sampling` through `ProgressiveDecoder`, both before any scan and
+/// after all of them; return the final outcome. Panics are reported with the
+/// layout that caused them.
+fn sweep_case(width: u16, height: u16, sampling: &[(u8, u8)]) -> Result<(), JpegError> {
+    let data: Vec<u8> = minimal_progressive(width, height, sampling);
+    let outcome = catch_unwind(AssertUnwindSafe(|| -> Result<(), JpegError> {
+        let mut progressive: ProgressiveDecoder = ProgressiveDecoder::new(&data)?;
+        let before: Result<(), JpegError> = progressive.output().map(|_| ());
+        while progressive.consume_input()? {}
+        let after = progressive.output();
+        assert_eq!(
+            before.is_ok(),
+            after.is_ok(),
+            "output() before and after the scans disagree"
+        );
+        let image = after?;
+        let bpp: usize = image.pixel_format.bytes_per_pixel();
+        assert_eq!(image.width, width as usize);
+        assert_eq!(image.height, height as usize);
+        assert_eq!(image.data.len(), image.width * image.height * bpp);
+        Ok(())
+    }));
+    outcome.unwrap_or_else(|_| panic!("{width}x{height} sampling {sampling:?} panicked"))
+}
+
+/// Issue #716 acceptance: check every `assemble_*` path, not only the
+/// four-component one, for a component sampled above another.
+#[test]
+fn issue_716_no_sampling_layout_panics_in_any_assembly_path() {
+    // Sizes that are not MCU multiples at any factor, plus one that is.
+    let sizes: [(u16, u16); 2] = [(37, 21), (64, 32)];
+    let factors: Vec<(u8, u8)> = all_factors();
+    let mut ok_layouts: usize = 0;
+    let mut err_layouts: usize = 0;
+    for &(width, height) in &sizes {
+        for &y in &factors {
+            match sweep_case(width, height, &[y]) {
+                Ok(()) => ok_layouts += 1,
+                Err(e) => panic!("grayscale {y:?} must decode, got {e:?}"),
+            }
+            for &cb in &factors {
+                for &cr in &factors {
+                    match sweep_case(width, height, &[y, cb, cr]) {
+                        Ok(()) => ok_layouts += 1,
+                        Err(_) => err_layouts += 1,
+                    }
+                }
+            }
+        }
+        // Four components: the layout under test is one component out of
+        // step with three that share a factor, in each of the four slots.
+        for &common in &factors {
+            for &odd in &factors {
+                for slot in 0..4 {
+                    let mut sampling: [(u8, u8); 4] = [common; 4];
+                    sampling[slot] = odd;
+                    let outcome: Result<(), JpegError> = sweep_case(width, height, &sampling);
+                    if odd == common {
+                        assert!(
+                            outcome.is_ok(),
+                            "uniform 4-component {common:?} must decode, got {outcome:?}"
+                        );
+                        ok_layouts += 1;
+                    } else {
+                        assert!(
+                            matches!(outcome, Err(JpegError::Unsupported(_))),
+                            "4-component {sampling:?}: expected Unsupported, got {outcome:?}"
+                        );
+                        err_layouts += 1;
+                    }
+                }
+            }
+        }
+    }
+    // Both outcomes occur, so the sweep exercises the assembly code and the
+    // refusals rather than failing early on every layout.
+    assert!(
+        ok_layouts > 0 && err_layouts > 0,
+        "{ok_layouts} ok, {err_layouts} err"
+    );
+}
+
+/// Issue #716: a uniformly sampled 4-component frame still assembles, and
+/// its pixels come from the right plane. With every coefficient zero each
+/// IDCT block is mid-grey (128), so the output is all 128s.
+#[test]
+fn issue_716_uniform_four_component_frame_still_decodes() {
+    for sampling in [(1u8, 1u8), (2, 2), (4, 1)] {
+        let data: Vec<u8> = minimal_progressive(37, 21, &[sampling; 4]);
+        let image = ProgressiveDecoder::new(&data)
+            .and_then(|d| d.finish())
+            .unwrap_or_else(|e| panic!("{sampling:?}: {e:?}"));
+        assert_eq!(image.pixel_format, PixelFormat::Cmyk);
+        assert_eq!(image.data.len(), 37 * 21 * 4);
+        assert!(image.data.iter().all(|&s| s == 128), "{sampling:?}");
+    }
+}

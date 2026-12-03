@@ -16701,3 +16701,146 @@ arm calling `wasm_fancy_h2v2_row`;
 passes under `cargo test --target wasm32-wasip1` (where it now compares the
 scalar filter with itself); and the Playwright WASM benchmark result for a
 4:2:0 decode, before and after, is recorded in `experiments/`.
+
+## P4-291. `ProgressiveDecoder` Panicked on 4-Component Frames Sampled Below the Maximum and Decoded Every Precision as 8-Bit — **CLOSED 2026-12-03**
+
+Found by Fuzz Smoke: `fuzz_progressive_decoder` failed on `main` at the
+v0.10.0 commit `abc090b6` (run 46794515992, 2026-12-02) with
+`crash-686a283e…` (522 bytes), GitHub #716. The same target also failed in
+run 46380285349 (2026-11-30); that artifact was not inspected. The seed is
+a 272x768 SOF2 with P=16 and four components sampled 1x2 / 1x1 / 1x1 / 4x4.
+`output()` panicked at `assemble_4_component`
+(`index out of bounds: the len is 13824 but the index is 13824`). Two
+separate gaps let it get there.
+
+1. **Sampling.** `assemble_4_component` copied every component plane at
+   output resolution, which only a component at the frame's maximum sampling
+   has. Any component sampled below the maximum has a smaller plane, so the
+   index ran off its end. This does not depend on the precision: the same
+   frame at P=8, which stock `djpeg` decodes (exit 2, warnings only),
+   panicked the same way. So did a stock-shaped CMYK frame with 2x2 luma and
+   1x1 elsewhere. Layouts whose short planes happen to cover the indices
+   read the wrong samples instead: 3x1 / 2x1 / 2x1 / 2x1 returned `Ok`. The
+   indexing dates from `f23470b` (`v0.1.0`).
+2. **Precision.** `ProgressiveDecoder` checked nothing about the precision
+   and ran every frame through its 8-bit pipeline. Upstream `jdinput.c`
+   `initial_setup` raises `JERR_BAD_PRECISION` for a DCT frame that is not 8-
+   or 12-bit; `djpeg` on the seed with a conforming SOF length prints
+   `Unsupported JPEG data precision 16`. A stock
+   `cjpeg -precision 12 -progressive` file came back `Ok` with
+   `precision: 8` and range-limited samples (130, 207, 255, …) where
+   `djpeg`'s 12-bit samples start at 2.
+
+**Fix.** `ProgressiveDecoder::with_limits` refuses any precision other than
+8 with `JpegError::Unsupported` before allocating: libjpeg's
+`Unsupported JPEG data precision N` for a precision libjpeg also refuses,
+and a separate message for 12, which libjpeg decodes and this decoder cannot
+(P4-293, #724). `assemble_4_component` refuses a component that is not at the
+frame's maximum sampling with `Unsupported` instead of indexing past it
+(P4-293, #724, tracks upsampling it, as `djpeg` does).
+
+**Decisions.**
+
+- `Decoder::new` is unchanged. `Decoder::decode_image` already refuses a
+  16-bit DCT frame (`Unsupported("sample precision 16 (only 8-bit
+  supported)")`), so the main decoder fails safely. `Decoder::new` is the
+  metadata probe, and a refusal there would be a new first error ahead of
+  the ones callers see today. The gate also stays out of `read_sof`, which
+  serves the 12-/16-bit, lossless, coefficient, transform and C-ABI entry
+  points.
+- The other assembly paths were checked with a sweep of every sampling
+  factor 1..=4 per component, for 1 and 3 components, at 37x21 and 64x32.
+  Nothing panics. `assemble_grayscale` has one component, always at the
+  maximum. `assemble_ycbcr` already refuses luma below the maximum or
+  Cb ≠ Cr. The sweep did find fractional ratios that it decodes with `Ok`
+  where libjpeg refuses them; that is P4-294 (#725).
+- The seed as committed has 41 bytes of SOF padding, which `djpeg` refuses
+  before either check (`Bogus marker length`). Our parser accepts them; that
+  is P4-292 (#723).
+
+**Test integrity.** `tests/fuzz_crashes.rs` replayed this target's seeds
+through `decompress()`, which never builds a `ProgressiveDecoder`, so this
+seed would have replayed green. The replay now mirrors
+`fuzz/fuzz_targets/fuzz_progressive_decoder.rs` (it still runs
+`decompress()` too). It failed on the new seed before the fix.
+
+**Status (2026-12-03): closed.**
+`cargo test --locked --test regression_issue_716_progressive_sampling_precision --test fuzz_crashes`:
+the seed through the fuzz sequence, the eleven refused precisions and stock
+12-bit progressive (each cross-checked against `djpeg`), the 8-bit frame
+(`djpeg` decodes it), the sampling sweep and a uniform 4-component control.
+The seed is committed under `fuzz/corpus/fuzz_progressive_decoder/`.
+
+## P4-292. The SOF and SOS Parsers Accept Segment Lengths libjpeg Refuses With `JERR_BAD_LENGTH` — **OPEN**
+
+Found 2026-12-03 while working P4-291 (#716); GitHub #723. `read_sof`
+(`src/decode/marker.rs`) reads the component specs and, when the declared
+length is longer, skips the remainder (`self.pos = start + length - 2`).
+Upstream `get_sof` (`jdmarker.c`) raises `JERR_BAD_LENGTH` unless
+`length - 8 == num_components * 3`. The P4-291 seed declares an SOF2 length
+of 61 for four components (20 needed). Stock `djpeg` stops on it with
+`Bogus marker length`, while every Rust entry point parses on. By reading
+only, not run: `read_sos` ignores its length field entirely (`_length`),
+where `get_sos` refuses `length != n * 2 + 6`. The other length checks in
+`jdmarker.c` (DAC, DHT, DQT, DRI) were not audited.
+
+Acceptance: an SOF or SOS segment whose declared length disagrees with its
+component count is refused with `CorruptData`, as libjpeg refuses it, through
+`Decoder`, `ProgressiveDecoder`, the 12-/16-bit entry points and the C ABI
+(`jpeg_read_header` raising `JERR_BAD_LENGTH`). The tests are cross-checked
+against `djpeg`, and the remaining `jdmarker.c` length checks are audited
+with each one recorded as matching or filed. The new refusal is a new first
+error for these streams, so the error-precedence tests must still pass.
+
+## P4-293. `ProgressiveDecoder` Refuses 12-Bit Frames and Subsampled 4-Component Frames That djpeg Decodes — **OPEN**
+
+Filed 2026-12-03 by P4-291 (#716); GitHub #724. P4-291 turned two silent failures into
+`JpegError::Unsupported` refusals. Stock `djpeg` decodes both shapes.
+
+- **12-bit progressive.** `ProgressiveDecoder` has only an 8-bit pipeline,
+  and `Image` carries 8-bit samples. A stock `cjpeg -precision 12
+  -progressive` file is refused at construction.
+- **4-component frames with a component below the maximum sampling.**
+  `assemble_4_component` does no upsampling, so the frame is refused at
+  `output()`. That includes stock-shaped CMYK with 2x2 luma and every other
+  integral ratio libjpeg's `jdsample.c` upsamples (fancy h2v1, h2v2 and
+  h1v2, and `int_upsample` for the rest).
+
+By reading only, not run: `ProgressiveDecoder` never looks at the Adobe
+APP14 transform flag. A YCCK frame is returned as raw components rather than
+CMYK, and an RGB-coded 3-component frame goes through YCbCr→RGB.
+
+Acceptance:
+
+1. Subsampled 4-component frames at integral ratios decode byte-identical
+   to libjpeg's `JCS_CMYK` output. `djpeg`'s PPM writer converts CMYK to RGB,
+   so the oracle is a C harness or a TurboJPEG `TJPF_CMYK` decode. Each
+   intermediate `output()` is checked the same way.
+2. 12-bit progressive is either decoded through a 12-bit buffered-output API
+   and matches `djpeg` (diff = 0), or the refusal is documented on
+   `ProgressiveDecoder` as a deliberate limitation.
+3. The Adobe-transform reading above is checked against `djpeg` and fixed
+   or filed.
+
+## P4-294. Fractional Sampling Ratios Decode With `Ok` Where libjpeg Raises `JERR_FRACT_SAMPLE_NOTIMPL` — **OPEN**
+
+Found 2026-12-03 by the P4-291 sampling sweep (#716); GitHub #725. libjpeg's
+`jinit_upsampler` (`jdsample.c`) refuses a component whose sampling does not
+divide the maximum (`Fractional sampling not implemented yet`). Measured on
+minimal 37x21 progressive streams against stock 3.2.0 `djpeg`:
+
+| layout | `djpeg` | ours |
+|---|---|---|
+| Y 4x2, Cb/Cr 3x1 | refused | `ProgressiveDecoder`: `Ok` (RGB). `Decoder`: `Unsupported("fractional chroma sampling ratio …")`, correct |
+| 3x1, 2x1, 2x1, 2x1 (4 components) | refused | `Decoder`: `Ok` (CMYK). `ProgressiveDecoder`: `Unsupported` since P4-291 |
+
+`assemble_ycbcr` derives its factors as `max_h / h` and `max_v / v` in
+integer arithmetic (`src/api/progressive_output.rs`), so 4/3 becomes 1 and
+the chroma is placed without scaling. The 4-component `Decoder` path was not
+traced. Not checked: `decode_raw`, the YUV and scanline decoders, transforms,
+and the C ABI.
+
+Acceptance: every decode entry point refuses a fractional sampling ratio
+with `Unsupported`, as libjpeg does. Regression tests cover both layouts
+above, cross-checked against `djpeg`, and each entry point listed above is
+recorded as checked.

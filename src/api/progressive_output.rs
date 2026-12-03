@@ -92,6 +92,22 @@ impl ProgressiveDecoder {
             ));
         }
 
+        // Issue #716 / P4-291: everything below is an 8-bit pipeline (the
+        // IDCT range-limits to 0..=255 and `output()` reports precision 8),
+        // so any other precision used to decode to wrong pixels or, with a
+        // corrupt frame, reach a panic. Upstream `jdinput.c` `initial_setup`
+        // raises JERR_BAD_PRECISION for a DCT frame that is not 8- or 12-bit,
+        // and C does decode 12-bit progressive, which this decoder does not
+        // (P4-293, #724); both are refused before any allocation.
+        let precision: u8 = metadata.frame.precision;
+        if precision != 8 {
+            return Err(JpegError::Unsupported(if precision == 12 {
+                "JPEG data precision 12: ProgressiveDecoder decodes 8-bit frames only".into()
+            } else {
+                format!("Unsupported JPEG data precision {precision}")
+            }));
+        }
+
         let frame = &metadata.frame;
         let max_h: usize = frame
             .components
@@ -890,7 +906,7 @@ impl ProgressiveDecoder {
     fn assemble_4_component(
         &self,
         component_planes: &[Vec<u8>],
-        _frame: &FrameHeader,
+        frame: &FrameHeader,
         out_width: usize,
         out_height: usize,
         _full_width: usize,
@@ -898,6 +914,23 @@ impl ProgressiveDecoder {
         icc_profile: Option<Vec<u8>>,
         exif_data: Option<Vec<u8>>,
     ) -> Result<Image> {
+        // Issue #716 / P4-291: the copy loop below reads every plane at
+        // output resolution, which only a component at the frame's maximum
+        // sampling has. A smaller plane was indexed past its end (a 1x2 /
+        // 1x1 / 1x1 / 4x4 fuzz frame, and stock CMYK with 2x2 luma alike).
+        // There is no upsampling here, so refuse the layout; djpeg decodes
+        // the integral ratios, which P4-293 (#724) tracks.
+        if let Some((index, comp)) = frame.components.iter().enumerate().find(|(_, comp)| {
+            comp.horizontal_sampling as usize != self.max_h
+                || comp.vertical_sampling as usize != self.max_v
+        }) {
+            return Err(JpegError::Unsupported(format!(
+                "4-component progressive output needs every component at the \
+                 frame's maximum sampling {}x{}; component {} is {}x{}",
+                self.max_h, self.max_v, index, comp.horizontal_sampling, comp.vertical_sampling
+            )));
+        }
+
         // For 4-component, output as CMYK (no color conversion)
         let bpp: usize = 4;
         let data_size: usize = checked_span(

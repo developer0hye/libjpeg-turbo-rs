@@ -24,7 +24,7 @@ use libjpeg_turbo_rs::precision::{
 };
 use libjpeg_turbo_rs::{
     decompress, decompress_lenient, read_coefficients, transform_jpeg_with_options, Decoder,
-    MarkerCopyMode, PixelFormat, TransformOp, TransformOptions,
+    MarkerCopyMode, PixelFormat, ProgressiveDecoder, TransformOp, TransformOptions,
 };
 use std::path::PathBuf;
 
@@ -144,10 +144,33 @@ fn fuzz_decompress_precision_crashes_are_panic_safe() {
     });
 }
 
+/// Replay of `fuzz/fuzz_targets/fuzz_progressive_decoder.rs`, kept in
+/// lock-step with it. This used to call only `decompress()`, which never
+/// builds a `ProgressiveDecoder`, so a seed that panicked in
+/// `ProgressiveDecoder::output()` (issue #716) replayed green here.
+fn drive_progressive_decoder(data: &[u8]) {
+    let Ok(decoder) = Decoder::new(data) else {
+        return;
+    };
+    let header = decoder.header();
+    let pixels = (header.width as u64).saturating_mul(header.height as u64);
+    if header.width == 0 || header.height == 0 || pixels > MAX_FUZZ_PIXELS {
+        return;
+    }
+    drop(decoder);
+    if let Ok(mut progressive) = ProgressiveDecoder::new(data) {
+        while progressive.consume_input().unwrap_or(false) {}
+        let _ = progressive.output();
+    }
+}
+
 #[test]
 fn fuzz_progressive_decoder_crashes_are_panic_safe() {
     run("fuzz_progressive_decoder", |d| {
+        // Both: the seeds committed before the replay drove the target's
+        // own API were checked against `decompress()` only, and still are.
         let _ = decompress(d);
+        drive_progressive_decoder(d);
     });
 }
 
