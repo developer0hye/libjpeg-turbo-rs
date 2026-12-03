@@ -155,8 +155,9 @@ jobs:
       # The ranked queue decides which issue an unattended agent works next; a
       # parser that read a heading as an entry would misroute it with no error.
       - run: python3 -m unittest discover -s scripts/tests -p 'test_issue_loop_queue.py'
-      # The driver itself, with stub gh/claude: a GitHub error must not read as
-      # an empty queue, and no agent may start on a partial prompt.
+      # The driver itself, with stub gh/claude/df/cat: a GitHub error must not
+      # read as an empty queue, and no agent may start on a partial prompt or a
+      # full or unmeasurable disk.
       - run: python3 -m unittest discover -s scripts/tests -p 'test_issue_loop_driver.py'
       # P4-133's A/B summariser is what turns a perf run into the numbers
       # README and experiments/encode.tsv quote; a parser that dropped a case

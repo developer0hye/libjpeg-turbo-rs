@@ -221,6 +221,14 @@ class MainTest(unittest.TestCase):
             code, _, _ = self.run_main(["next", str(Path(tmp) / "absent.txt")], RecordingLookup({}))
         self.assertEqual(code, 2)
 
+    def test_an_undecodable_queue_file_exits_2_like_an_unreadable_one(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "queue.txt"
+            path.write_bytes(b"#716 \xff\xfe not utf-8\n")
+            code, out, err = self.run_main(["next", str(path)], RecordingLookup({}))
+        self.assertEqual((code, out), (2, ""))
+        self.assertIn("cannot read", err)
+
     def test_near_misses_are_warned_on_stderr(self):
         lookup = RecordingLookup({716: open_issue()})
         with tempfile.TemporaryDirectory() as tmp:

@@ -9,7 +9,7 @@ wrong most often; they do not replace those documents.
   current `main`. Never `git checkout` in the main working tree — other
   sessions use it.
 - Run `git config core.hooksPath .githooks` inside the worktree so the
-  pre-commit hook runs `cargo fmt --check` and `cargo clippy --lib -- -D warnings`
+  pre-commit hook runs `cargo fmt --check` and `cargo clippy --locked --lib -- -D warnings`
   before every commit. Local clippy (aarch64) and CI clippy (x86_64) differ
   through `#[cfg(target_arch)]` blocks — fix warnings for both.
 - Test-driven: the failing test comes first. Where a C contract exists,
@@ -32,7 +32,8 @@ wrong most often; they do not replace those documents.
 - Never weaken, skip, or `#[ignore]` a test to make CI green.
 - **Never change dependencies.** No `cargo update`, no `cargo add`, no edit to
   a dependency version in any `Cargo.toml` or `Cargo.lock`, and pass
-  `--locked` to every cargo command. Resolving a dependency runs third-party
+  `--locked` to every cargo command that resolves dependencies (`build`,
+  `check`, `test`, `clippy`, `run`, `doc`, `bench`, `install`). Resolving a dependency runs third-party
   build code, so the owner makes those changes by hand after an age and
   provenance check. If a dependency or supply-chain gate fails — `cargo-deny`,
   a yanked crate, a RustSec advisory, a build script that reaches the network

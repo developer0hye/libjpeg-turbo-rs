@@ -21,8 +21,9 @@
 #   scripts/issue_loop.sh --queue-file Q                # work Q's entries in order
 #   scripts/issue_loop.sh --queue-file Q --queue-then-oldest  # then fall back to oldest
 #
-# Stop it gracefully with `touch target/issue-loop-logs/STOP` (finishes the current
-# issue first) or Ctrl+C. Per-run reports land in target/issue-loop-logs/.
+# Stop it gracefully with `touch target/issue-loop-logs/STOP` (or the absolute STOP
+# path the loop prints at startup; finishes the current issue first) or Ctrl+C.
+# Per-run reports land in target/issue-loop-logs/.
 #
 # Requirements: `git`, `claude` (logged in), `gh` (authenticated with push access),
 # and `python3` for --queue-file.
@@ -138,9 +139,10 @@ queue_helper() {
     --blocked-label "$BLOCKED_LABEL" --skip-label "$SKIP_LABEL" --require-label "$QUEUE_LABEL"
 }
 
-# Prints "<number>\t<reason>" for the issue to work next, or nothing when the
-# queue is exhausted; returns non-zero when GitHub or the queue file could not
-# be read. The reason is the queue entry's text, empty in oldest-first mode.
+# Prints the issue to work next — "<number>\t<reason>" for a queue entry (the
+# reason may be empty), a bare "<number>" from the oldest-first path; the tab
+# is how the caller tells them apart — or nothing when the queue is exhausted;
+# returns non-zero when GitHub or the queue file could not be read.
 pick_issue() {
   if [[ -z "$QUEUE_FILE" ]]; then
     oldest_issue
@@ -346,7 +348,8 @@ while true; do
   if [[ -n "$CARGO_TARGET_DIR_OVERRIDE" ]]; then
     # "{issue}" gives every issue its own build dir. One dir shared across the
     # agents' worktrees can link or dlopen another tree's build of the same
-    # crate and pass against it — a false green seen here on 2026-10-26.
+    # crate and pass against it (a #691 test run once linked another
+    # worktree's libjpeg_turbo_rs this way).
     target_dir="${CARGO_TARGET_DIR_OVERRIDE//\{issue\}/$issue}"
     # Only export it when the part the loop does not create exists, so an
     # unmounted volume never gets a phantom directory on the system disk. A
@@ -356,8 +359,8 @@ while true; do
     # ".../targets"), and cargo creates the per-issue rest.
     # Known limits: existence is the mount test (as on macOS, where an
     # unplugged volume's directory disappears), so a mount-point directory a
-    # Linux host leaves behind passes it; and a cargo config `build.target-dir`
-    # that applies once the override is dropped is not measured.
+    # Linux host leaves behind passes it; and only CARGO_TARGET_DIR is
+    # measured, never a cargo config `build.target-dir`.
     if [[ "$CARGO_TARGET_DIR_OVERRIDE" == *"{issue}"* ]]; then
       fixed_prefix="${CARGO_TARGET_DIR_OVERRIDE%%\{issue\}*}"
       required_dir="$(dirname "${fixed_prefix}x")"
@@ -392,7 +395,7 @@ while true; do
   # and the halt conditions live in the prompt file, and an agent started on a
   # partial prompt would run without them.
   if ! prompt="$(build_prompt "$issue" "$reason" "$from_queue")"; then
-    echo "could not read the prompt file $PROMPT_FILE — exiting before launching an agent." >&2
+    echo "could not build the agent prompt (prompt file $PROMPT_FILE) — exiting before launching an agent." >&2
     exit_status=1
     break
   fi

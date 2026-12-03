@@ -10,13 +10,13 @@ so it can be re-ranked while the loop runs without restarting it.
     615: jpeg_read_raw_data writes past DCT-sized caller rows
     # Tier 2 -- "#" then a space, or any other text, is a comment
 
-The pick is the first entry, in file order, that is open and eligible: not
-labelled blocked or skip, and carrying the required label if one is set. Each
-entry is looked up on its own (`gh issue view`), in order, stopping at the
-pick, so the answer does not depend on how many issues the repository has. A
-failed lookup is an error (exit 3), never an exhausted queue, and a line that
-starts like an entry but does not parse is reported on stderr, never dropped
-quietly.
+The pick is the first entry, in file order, that is an open issue (not a pull
+request) and eligible: not labelled blocked or skip, and carrying the required
+label if one is set. Each entry is looked up on its own (`gh issue view`), in
+order, stopping at the pick, so the answer does not depend on how many issues
+the repository has. A failed lookup is an error (exit 3), never an exhausted
+queue, and a line that starts like an entry but does not parse is reported on
+stderr, never dropped quietly.
 
     scripts/issue_loop_queue.py next QUEUE [--blocked-label L] [--skip-label L] [--require-label L]
     scripts/issue_loop_queue.py show QUEUE [same options]
@@ -36,9 +36,9 @@ import sys
 from pathlib import Path
 from typing import Callable, NamedTuple, Optional
 
-# "#615 reason", "615 reason" or "#615: reason". The digits must end at a colon,
-# whitespace or the end of the line, so "# Tier 1" (hash, then a space) is a
-# heading and "2026-12-03 ..." is not issue 2026.
+# "#615 reason", "615 reason" or "#615: reason". The digits, or a colon right
+# after them, must end at whitespace or the end of the line, so "# Tier 1"
+# (hash, then a space) is a heading and "2026-12-03 ..." is not issue 2026.
 ENTRY_PATTERN = re.compile(r"^\s*#?(\d+):?(?:\s+(.*?))?\s*$")
 # Anything that starts like an entry. A line matching this but not
 # ENTRY_PATTERN is a likely typo and is reported.
@@ -51,7 +51,7 @@ class QueueEntry(NamedTuple):
 
 
 class IssueState(NamedTuple):
-    state: str  # "OPEN" or "CLOSED", as gh reports it
+    state: str  # "OPEN" or "CLOSED", or "MERGED" for a merged pull request, as gh reports it
     labels: frozenset
     # `gh issue view` also answers for pull request numbers.
     is_pull_request: bool = False
@@ -67,7 +67,8 @@ class LookupFailed(Exception):
     """GitHub could not be asked; distinct from an issue that does not exist."""
 
 
-# Returns None for a number that is not an issue in this repository.
+# Returns None for a number that is neither an issue nor a pull request in this
+# repository.
 IssueLookup = Callable[[int], Optional[IssueState]]
 
 
@@ -173,7 +174,7 @@ def main(argv: list[str], lookup: IssueLookup = gh_lookup) -> int:
 
     try:
         text = Path(args.queue_file).read_text(encoding="utf-8")
-    except OSError as error:
+    except (OSError, UnicodeDecodeError) as error:
         print(f"issue_loop_queue: cannot read {args.queue_file}: {error}", file=sys.stderr)
         return 2
 

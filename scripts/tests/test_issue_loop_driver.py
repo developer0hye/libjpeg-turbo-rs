@@ -1,4 +1,4 @@
-"""Offline tests for `scripts/issue_loop.sh` itself, with stub `gh` and `claude`.
+"""Offline tests for `scripts/issue_loop.sh` itself, with stub `gh`, `claude`, `df` and `cat`.
 
 The queue helper's own tests cannot see what the driver does with its answer:
 the first version of the ranked queue had a helper that failed correctly and a
@@ -6,8 +6,11 @@ driver that discarded the failure and reported "queue empty — done", exit 0.
 These run the real driver with a `gh` that answers from a mode variable and a
 `claude` that records its invocation instead of starting an agent, and pin
 the contracts an unattended run depends on: an error is not an empty queue,
-an agent is never launched with a partial prompt, and what the agent is told
-(the ranking note, the absolute halt command, the repository rules) arrives.
+an agent is never launched with a partial prompt or onto a build dir below
+the disk floor or that cannot be measured, a build dir is exported only when
+it is absolute and the directory it requires exists, and what the agent is
+told (the ranking note, the absolute halt command, the repository rules)
+arrives.
 """
 
 import os
@@ -144,6 +147,37 @@ class DriverTest(unittest.TestCase):
         subprocess.run(["bash", "-c", command], cwd=self.root, check=True)
         self.assertTrue((self.log_dir / "STOP").exists())
         self.assertIn("Never change dependencies", prompt)  # from issue_loop_prompt.md
+
+    def test_a_relative_log_dir_still_gives_an_absolute_halt_command(self):
+        # The agent runs the command from its own worktree, so a relative
+        # --log-dir must be resolved before it goes into the prompt.
+        work = self.root / "caller"
+        work.mkdir()
+        env = dict(os.environ, PATH=f"{self.bin}:{os.environ['PATH']}", STUB_GH_MODE="open")
+        env.pop("CARGO_TARGET_DIR", None)
+        result = subprocess.run(
+            ["bash", str(DRIVER), "--queue-file", str(self.queue), "--log-dir", "rel logs",
+             "--min-free-gb", "0", "--max-issues", "1"],
+            capture_output=True, text=True, env=env, timeout=120, cwd=work,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        prompt = (self.bin / "prompt.txt").read_text()
+        marker = "run exactly: "
+        command = next(line for line in prompt.splitlines() if marker in line).split(marker, 1)[1]
+        subprocess.run(["bash", "-c", command], cwd=self.root, check=True)
+        self.assertTrue((work / "rel logs" / "STOP").exists())
+
+    def test_a_full_repository_disk_launches_no_agent(self):
+        repo_root = subprocess.run(
+            ["git", "-C", str(DRIVER.parent), "rev-parse", "--show-toplevel"],
+            capture_output=True, text=True, check=True,
+        ).stdout.strip()
+        result = self.run_driver(
+            "--once", "--max-issues", "1", "--min-free-gb", "1", STUB_DF_LOW=repo_root
+        )
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("(the repository)", result.stderr)
+        self.assertEqual(self.invocations(), [])
 
     def test_an_unreadable_prompt_file_launches_no_agent(self):
         if os.geteuid() == 0:

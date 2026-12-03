@@ -211,7 +211,7 @@ scripts/issue_loop.sh --model claude-opus-5   # then run it unattended
 
 Without `--queue-file` it picks the oldest eligible issue. Age is not impact, so to work
 by priority pass a ranked queue: one issue per line, `#615 why it ranks here` (or
-`#615: …`), other lines are comments (format and parser: `scripts/issue_loop_queue.py`).
+`615 …`, `#615: …`), other lines are comments (format and parser: `scripts/issue_loop_queue.py`).
 Before every pick the loop re-reads the file and looks the entries up in order, taking the
 first that is an open issue (not a pull request) without `autofix-blocked`/`autofix-skip`;
 re-ranking needs no restart, and the reason travels into that agent's prompt. A line that
@@ -228,7 +228,8 @@ scripts/issue_loop.sh --queue-file target/issue-loop-logs/QUEUE --once \
 `--cargo-target-dir` with `{issue}` gives each issue its own build dir: one dir shared by
 several worktrees can link or `dlopen` another tree's build and pass against it. It must be
 absolute and is applied only while it exists (with `{issue}`, the directory holding the
-placeholder), so an unmounted volume gets no phantom dir; the loop logs when it is not.
+placeholder: `/Volumes/T7/targets` above), so an unmounted volume gets no phantom dir; the
+loop logs when it is not.
 
 `scripts/issue_loop_prompt.md` carries the repository-specific half of each agent's
 prompt — the LAST_MILE reading order, the C cross-validation rule, the `.githooks`
