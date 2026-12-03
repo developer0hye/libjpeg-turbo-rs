@@ -354,6 +354,10 @@ while true; do
     # volume), so a literal dir must exist itself; with "{issue}" the directory
     # holding the placeholder's part must (".../targets/{issue}/target" needs
     # ".../targets"), and cargo creates the per-issue rest.
+    # Known limits: existence is the mount test (as on macOS, where an
+    # unplugged volume's directory disappears), so a mount-point directory a
+    # Linux host leaves behind passes it; and a cargo config `build.target-dir`
+    # that applies once the override is dropped is not measured.
     if [[ "$CARGO_TARGET_DIR_OVERRIDE" == *"{issue}"* ]]; then
       fixed_prefix="${CARGO_TARGET_DIR_OVERRIDE%%\{issue\}*}"
       required_dir="$(dirname "${fixed_prefix}x")"
