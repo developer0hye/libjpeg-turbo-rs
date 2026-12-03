@@ -8428,8 +8428,9 @@ the harness first would only pin current behaviour.
   scalar `idct_{N}x{N}_strided` wrappers are deleted, and the only raw-pointer
   IDCT store left is the safe `pub(crate) fn simd::idct_islow_8x8_strided`
   (`src/simd/mod.rs`, one site, inventoried there). The gate now holds
-  thirty-two parser files (the five scan drivers and `color.rs` in
-  `pipeline_impl/` joined) and seven unsafe-free kernels (`idct_extended.rs`,
+  thirty-three parser files (the five scan drivers and `color.rs` in
+  `pipeline_impl/` joined 2026-11-11, and `pipeline_impl/strip_output.rs`
+  joined 2026-12-03 with P4-218) and seven unsafe-free kernels (`idct_extended.rs`,
   `idct_scaled.rs`); `INVENTORY_OWNED` is empty. The inventory lost 31 sites
   and gained 1. Cost: within noise on every decode path and scale (aarch64,
   `experiments/pipeline.tsv`, `idct.tsv`, `progressive.tsv`).
@@ -13491,7 +13492,7 @@ from a smoke run.
 - `decompress_into` still allocates whole-image component planes: a 17.5 MiB
   peak on 12 MP 4:2:0 RGB (zune `decode_into`: 0.65 MiB) and 2.0 MiB on
   grayscale 1080p. Filed as
-  [P4-218](#p4-218-the-buffer-reuse-decode-still-allocates-whole-image-component-planes--open).
+  [P4-218](#p4-218-the-buffer-reuse-decode-still-allocates-whole-image-component-planes--closed-2026-12-03).
 - `image`'s built-in encoder writes 4:4:4 at q85, so its encode bytes and
   PSNR do not compare like for like with the 4:2:0 rows. The report reads
   each output's subsampling back from its SOF marker, and the
@@ -13554,7 +13555,7 @@ of one consumer build on one CPU model, AMD EPYC 7763: runs 37548314633,
   - [P4-230](#p4-230-the-candidate-adds-1015--more-code-to-a-stock-profile-binary-than-080--closed-2026-10-08):
     binary size +10–15 % vs 0.8.0, unattributed.
 
-  [P4-218](#p4-218-the-buffer-reuse-decode-still-allocates-whole-image-component-planes--open)
+  [P4-218](#p4-218-the-buffer-reuse-decode-still-allocates-whole-image-component-planes--closed-2026-12-03)
   also covers memory under concurrency: four 12 MP decodes hold 209 MiB,
   against zune-jpeg's 142 MiB.
 - The hosted runs carry no C oracle. The C contract rests on the local runs
@@ -13564,7 +13565,7 @@ of one consumer build on one CPU model, AMD EPYC 7763: runs 37548314633,
   the same harness and dispatch input. #635 calls them optional tables.
   None is committed, so none carries a budget.
 
-## P4-218. The Buffer-Reuse Decode Still Allocates Whole-Image Component Planes — **OPEN**
+## P4-218. The Buffer-Reuse Decode Still Allocates Whole-Image Component Planes — **CLOSED 2026-12-03**
 
 **Found by:** [P4-214](#p4-214-no-benchmark-measures-a-default-profile-downstream-consumer--closed-2026-10-07)'s
 downstream-consumer harness, in its counting-allocator pass on 2026-10-07.
@@ -13633,6 +13634,63 @@ times over.
 **Why deferred.** It was found by the benchmark harness, which only
 measures; changing the decode pipeline's buffering is a pipeline change with
 its own review.
+
+**Status (2026-12-03): closed.** Implemented single-pass iMCU-strip baseline
+pixel decoding in `src/decode/pipeline_impl/strip_output.rs` (zero `unsafe`,
+added to `tests/parser_unsafe_gate.rs`; all allocations fallible via
+`try_alloc`, gated by `tests/decode_alloc_gate.rs`), paired with stack-resident
+`StripLayout` and per-scan cached `ResolvedStripTables` in
+`src/decode/pipeline_impl/raw_strips.rs`. Sequential 8-bit single-scan Huffman
+grayscale and YCbCr streams (with integral sampling factors and uniform chroma
+upsampling) now decode one iMCU strip into `O(width * strip_height)` scratch
+and immediately upsample/color-convert into `OutBuf` (uncropped grayscale
+frames whose width and height are multiples of the strip geometry, e.g. 8×8 for
+1×1 sampling, decoded to `PixelFormat::Grayscale` decode directly into the
+destination with no pixel strip scratch, while a non-multiple tail allocates
+one strip scratch; vertical 2× fancy upsampling saves only three border rows in
+a single row arena).
+
+- **Criterion 1 & 2 (peak-memory regression):** `tests/baseline_strip_memory.rs`
+  runs 18 counting-allocator cases: 16 table cases (2048×2048 4:2:0/RGBA/fast/
+  merged/merged-RGB565, 4:2:2, 4:2:2-merged, 4:4:4, 4:4:0, 4:1:1, Gray L8,
+  Gray→RGB, horizontal crops, lenient truncation) asserting
+  `O(width * strip_height)` working-set ceilings for `decompress_into` and
+  `decode_image`, pixel equality against `decompress_to` on the 8
+  default-option cases, and C `djpeg` equality on the 14 RGB/Gray cases; plus
+  2 standalone memory-bound cases for non-uniform chroma `(4x1,4x1,1x1)` and
+  1-component `2x2` gray. `tests/alloc_budget_small_decode.rs` stays green
+  (`gray_8x8`: 7 allocs / 9,578 B; `blue_16x16_420`: 14 allocs / 19,870 B).
+- **Criterion 3 (C parity):** `tests/baseline_strip_parity.rs` (5 suites)
+  cross-validates diff=0 against `decompress_to` and C `djpeg 3.2.0` across
+  15 dimensions × 8 subsamplings + grayscale, all 11 RGB-family and RGB565
+  `PixelFormat` variants (of the 13-variant enum) × fancy/fast/merged × RGB565
+  dither (with independent byte expectations derived from `djpeg` RGB/Gray),
+  horizontal crops, 3 DCT methods, non-uniform chroma `(4x1,4x1,1x1)`,
+  1-component `2x2` grayscale, and lenient truncation.
+- **Criterion 4 (downstream consumer measurement):** local run of
+  `experiments/downstream/run.sh --iterations 10 --warmup 3` (stock Cargo
+  `release`, no LTO, Apple M2, Rust 1.98.0, C `djpeg 3.2.0` diff=0 asserted;
+  full details in `experiments/pipeline.tsv`). The harness compares against
+  published **`v0.8.0`**, whose baseline peak live heap matched pre-change
+  `v0.10.0` while the latency deltas reflect cumulative changes since `v0.8.0`
+  (isolated LTO ABBA timings vs `v0.10.0` are recorded in
+  `experiments/pipeline.tsv`):
+
+| Case | v0.8.0 `decompress_into` | candidate `decompress_into` | zune `decode_into` | candidate vs v0.8.0 median |
+|---|---:|---:|---:|---:|
+| 4032×3024 4:2:0 RGB8 | 17.5 MiB | **128.4 KiB** (140× smaller) | 663.0 KiB | 36.45 → 34.48 ms (−5.4%) |
+| 7680×4320 4:2:0 RGB8 | 47.5 MiB | **228.2 KiB** (213× smaller) | 1.2 MiB | 98.68 → 89.94 ms (−8.9%) |
+| 1920×1080 grayscale L8 | 2.0 MiB | **9.3 KiB** (220× smaller) | 30.5 KiB | 3.99 → 3.82 ms (−4.3%) |
+| 4× concurrent 12 MP reuse (excl. 139.5 MiB caller bufs) | 69.9 MiB | **514.1 KiB** (139× smaller) | 2.6 MiB | 160.1 → 142.6 ms (−10.9%) |
+| 4× concurrent 12 MP fresh | 209.4 MiB | **140.0 MiB** | 142.1 MiB | 164.1 → 148.2 ms (−9.7%) |
+
+- **Criterion 5 (docs):** updated `decompress_into` (`src/api/high_level.rs`),
+  `Decoder::decode_image_into` (`src/decode/pipeline_impl/output.rs`),
+  `crates/libjpeg-turbo-rs-image/src/lib.rs`,
+  `crates/libjpeg-turbo-rs-image/README.md`, `docs/STABILITY.md`,
+  `docs/ADOPTION_GUIDE.md`, and `experiments/downstream/BUDGETS.md` to
+  distinguish the `O(width * strip_height)` strip path from the remaining
+  whole-frame and staged paths (P4-213).
 
 ## P4-220. TJ3 Entry Points Never Check the Handle's Instance Type — **OPEN**
 
@@ -14703,11 +14761,11 @@ paths disagree with `djpeg -crop` on a 61×45 image (`-quality 92`):
    `1x1` crops, for the same reason.
 3. **YCbCr sources to RGB** (`-sample 2x1` / `2x2`): crop `1x45+2+0` leaves
    the chroma two samples wide, and 237 / 351 bytes differ. The path's gates
-   test the cropped chroma width (`actual_cb_w > 2` before the row-streaming
-   H2V1/H2V2 paths, `nearest_eligible`, and the plane path's
-   `use_box_filter`) and send a two-sample crop to box replication, where
-   libjpeg keeps the fancy filter. Relaxing the gates is not enough: the row
-   kernels' two-sample branches (`decode::upsample::fancy_h2v1`,
+   test the cropped chroma width (shared `Decoder::allows_fancy_horizontal` and
+   `Decoder::is_nearest_chroma_eligible` across `output.rs` and `strip_output.rs`,
+   plus the plane path's `use_box_filter`) and send a two-sample crop to box
+   replication, where libjpeg keeps the fancy filter. Relaxing the gates is not
+   enough: the row kernels' two-sample branches (`decode::upsample::fancy_h2v1`,
    `fancy_h2v2_row`) are not libjpeg's fancy filter either — the first
    replicates, the second is box horizontally and triangular vertically.
    Wider crops of these sources match.
@@ -16649,7 +16707,7 @@ the SSE2/AVX2 arms already: gray -7.0%, color within 0.8%.
 passed, 0 failed, 7 ignored), including the C cross-validation of the
 upsampled and grayscale outputs. The remaining color gap to C is P4-286.
 
-## P4-286. Color RGB Decodes Are 14-16% Slower Than C libjpeg-turbo on a Cortex-A53 — **OPEN**
+## P4-286. Color RGB Decodes Are 14-16% Slower Than C libjpeg-turbo on a Cortex-A53 — **PARTIAL: iMCU-strip baseline pipeline landed; Cortex-A53 timing verification pending**
 
 Found 2026-11-18 with P4-285, same method (A53 pinned, Rust 1.99.1, reused
 output buffer, C 3.2.0 with NEON from `references/libjpeg-turbo`). After
@@ -16669,9 +16727,28 @@ the pages freed after), and the planes make a write and a read pass over
 memory that C, which decodes an iMCU row into a small buffer and
 upsamples and converts it while it is in cache, does not make. These are
 the planes
-[P4-218](#p4-218-the-buffer-reuse-decode-still-allocates-whole-image-component-planes--open)
+[P4-218](#p4-218-the-buffer-reuse-decode-still-allocates-whole-image-component-planes--closed-2026-12-03)
 filed for their memory (17.5 MiB peak on a 12 MP 4:2:0 `decompress_into`);
 its row-strip acceptance and this one ask for the same pipeline change.
+
+**Progress (2026-12-03).** The single-pass iMCU-strip baseline pipeline landed
+with [P4-218](#p4-218-the-buffer-reuse-decode-still-allocates-whole-image-component-planes--closed-2026-12-03)
+(`src/decode/pipeline_impl/strip_output.rs`), eliminating frame-sized
+intermediate planes for sequential 8-bit single-scan Huffman grayscale and
+YCbCr decodes (`decompress`, `decompress_to`, `decompress_into`). On Apple M2
+in the stock-release downstream consumer (`experiments/downstream/run.sh
+--iterations 10 --warmup 3`, no LTO, Rust 1.98.0, `diff == 0` vs C 3.2.0;
+comparing against published **`v0.8.0`**, so latency includes all changes since
+`0.8.0`), 12 MP 4:2:0 RGB `decompress_into` measured 34.48 vs `v0.8.0`'s
+36.45 ms (−5.4%) and 8K 4:2:0 RGB 89.94 vs 98.68 ms (−8.9%). In an isolated
+6-round LTO ABBA directly against `v0.10.0` on Apple M2
+(`experiments/pipeline.tsv`), deltas (`into` / `fresh`) were: 1080p 4:2:0
+−0.01% / −0.39%, 1080p 4:2:2 −3.06% / −0.64%, 1080p 4:4:4 +1.70% / +1.31%,
+4K 4:2:0 +0.52% / +0.71%, 12 MP 4:2:0 −0.11% / +0.09%, 1080p gray L8
+−1.16% / −3.16%.
+**Remaining:** pinned Cortex-A53 timing verification against C 3.2.0 for 4:2:0
+and 4:4:4 (including checking whether 4:4:4 improves on A53 despite +1.3..+1.7%
+on L2-resident M2 1080p) and native x86_64 non-regression confirmation.
 
 Acceptance: the 8-bit baseline RGB decodes (`decompress`, `decompress_to`,
 `decompress_into`) run from an iMCU-row working set, as the strip reader
@@ -16701,3 +16778,39 @@ arm calling `wasm_fancy_h2v2_row`;
 passes under `cargo test --target wasm32-wasip1` (where it now compares the
 scalar filter with itself); and the Playwright WASM benchmark result for a
 4:2:0 decode, before and after, is recorded in `experiments/`.
+
+## P4-289. Single-Component Horizontal Crop Aligns to `max_h * block_size` Instead of `block_size` When `h > 1` — **OPEN**
+
+Found 2026-12-03 during the code review of P4-218 (ID `P4-289` skips `P4-288`,
+which is reserved for the `publish-wasm` npm E404 release blocker).
+
+**What upstream does.** `jpeg_crop_scanline` (`references/libjpeg-turbo/src/jdapistd.c:240-243`)
+aligns `xoffset` to `_min_DCT_scaled_size` (8 at 1/1 scale) when
+`comps_in_scan == 1 && num_components == 1`, regardless of the component's
+horizontal sampling factor `h`, and only multiplies by `max_h_samp_factor` for
+multi-component frames.
+
+**What we do.** `decompress_cropped` (`src/api/high_level.rs:97-101`) computes
+`align = 8` for single-component frames, but then passes that `x` into
+`decoder.set_crop_region` (`src/api/high_level.rs:139`), and
+`Decoder::output_buffer_size` (`src/decode/pipeline_impl/output.rs:368-370`),
+`Decoder::decode_image_inner` (`src/decode/pipeline_impl/output.rs:1032-1036`),
+and `Decoder::try_decode_baseline_striped`
+(`src/decode/pipeline_impl/strip_output.rs:339-342`) all compute
+`scaled_imcu_w = max_h * block_size` unconditionally — so both `Decoder` and
+`decompress_cropped` re-align `x` down to `max_h * block_size`. On a 32×32
+1-component baseline frame whose SOF specifies `h = 2, v = 2`, calling
+`set_crop_region(8, 0, 16, 32)` emits a 24×32 image (`aligned_x = 0`), whereas
+stock `djpeg 3.2.0 -crop 16x32+8+0` aligns `x = 8` to `8` and emits a 16×32
+image (reproduced against stock `djpeg 3.2.0` on 2026-12-03).
+
+**Acceptance:** `Decoder::output_buffer_size`, `decode_image_inner`,
+`try_decode_baseline_striped`, and any C-ABI crop wrapper share one helper
+matching `jdapistd.c:240-243` (`block_size` when `num_components == 1 &&
+comps_in_scan == 1`, `max_h * block_size` otherwise), with a `djpeg -crop`
+diff=0 regression test covering a 1-component `2x2` frame cropped at
+`x = 8, w = 16` at 1/1 and reduced scales.
+
+**Why deferred:** pre-existing `Decoder` crop-alignment rule predating P4-218;
+`strip_output.rs` deliberately matched `output.rs` and `output_buffer_size` so
+strip vs whole-frame parity remained exact while P4-218 closed.

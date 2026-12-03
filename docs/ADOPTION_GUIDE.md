@@ -167,9 +167,6 @@ Open on `main` (the [OPEN Items table](LAST_MILE.md#open-items) is the full list
 
 Also open on `main`, filed by the pull requests linked:
 
-- **P4-218** ([#646](https://github.com/developer0hye/libjpeg-turbo-rs/pull/646)):
-  `decompress_into` still allocates whole-image component planes, so the
-  buffer-reuse path is not a low-memory path.
 - **P4-222** ([#649](https://github.com/developer0hye/libjpeg-turbo-rs/pull/649)):
   the low-level modules are de facto API until they are narrowed.
 - **P4-220** ([#645](https://github.com/developer0hye/libjpeg-turbo-rs/pull/645)):
@@ -208,7 +205,12 @@ It ran on x86_64 hosted runners; no aarch64 figures are budget-grade yet
 (P4-229). Still measure inside your application with the release profile you
 ship, portable and `target-cpu=native` separately, and record CPU,
 toolchain, flags and corpus with every number. Measure peak memory as well as
-latency (P4-218).
+latency (sequential 8-bit single-scan Huffman grayscale and YCbCr streams with
+integral sampling and uniform chroma upsampling decode in
+`O(width * strip_height)` iMCU strips, while progressive, arithmetic,
+multi-scan, scaled, direct-RGB, colour-to-`Grayscale`, inverted/non-integral
+sampling, mixed fancy/nearest chroma, and staged CMYK/12-bit/lossless paths
+still hold full frames or staging buffers; see P4-213).
 
 ## 10. Roll out and roll back
 

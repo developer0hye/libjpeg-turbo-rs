@@ -8,6 +8,31 @@ and `git log` between tags.
 
 ## [Unreleased]
 
+### Performance
+
+- **Single-pass iMCU-strip baseline decoding** (P4-218; pipeline half of P4-286):
+  sequential 8-bit single-scan Huffman grayscale and YCbCr decodes
+  (`decompress`, `decompress_to`, `decompress_into`, `Decoder::decode_image*`,
+  and `libjpeg-turbo-rs-image`) now decode one iMCU strip at a time directly
+  into the destination buffer instead of allocating whole-image component
+  planes. Working memory drops from `O(width * height)` to
+  `O(width * strip_height)` (and zero pixel strip scratch when uncropped
+  grayscale width and height are multiples of the strip geometry, e.g. 8×8 for
+  1×1 sampling, decoded to `PixelFormat::Grayscale`). Measured in the
+  default-profile downstream consumer on Apple M2 (`experiments/downstream/run.sh`,
+  Rust 1.98, `diff == 0` vs C libjpeg-turbo 3.2.0; compared against published
+  `0.8.0`, whose peak heap matched `0.10.0`, while latency deltas include
+  cumulative changes since `0.8.0`): `decompress_into` peak live heap drops
+  from 17.5 MiB to **128.4 KiB** on 12 MP 4:2:0 RGB (140× smaller; median vs
+  `0.8.0` 36.45 → 34.48 ms, −5.4%), from 47.5 MiB to **228.2 KiB** on 8K 4:2:0
+  RGB (213× smaller; 98.68 → 89.94 ms, −8.9%), from 2.0 MiB to **9.3 KiB** on
+  1080p grayscale L8 (220× smaller; 3.99 → 3.82 ms, −4.3%), and on 4-thread
+  concurrent 12 MP buffer reuse from 69.9 MiB to **514.1 KiB** working heap
+  (139× smaller; wall vs `0.8.0` 160.1 → 142.6 ms, −10.9%). Isolated LTO ABBA
+  directly against `0.10.0` on Apple M2 was −0.01% / −0.39% on 1080p 4:2:0,
+  −3.06% / −0.64% on 1080p 4:2:2, +1.70% / +1.31% on 1080p 4:4:4, and
+  −0.11%..+0.71% on 4K/12 MP 4:2:0.
+
 ## [0.10.0] - 2026-11-30
 
 ### Added

@@ -140,12 +140,18 @@ fn extended_color_type_to_pixel_format(color_type: ExtendedColorType) -> Option<
 /// takes a borrowed slice, and `read_image(self, ..)` must own what it decodes
 /// from); [`JpegDecoder::from_vec`] takes an owned buffer and copies nothing.
 ///
-/// Decoding still allocates working memory — component planes for upsampling
-/// and colour conversion, and a coefficient buffer for progressive streams —
-/// so it is not allocation-free. [`ImageDecoder::set_limits`] bounds the
-/// core's *estimate* of that memory together with the output size; the
-/// estimate does not count the staging buffer of the paths above, so
-/// `max_alloc` is non-strict there.
+/// Working memory depends on the stream: sequential 8-bit single-scan Huffman
+/// grayscale and YCbCr streams (with integral sampling factors, uniform chroma
+/// upsampling, and no colour-to-`L8` override) decode one iMCU strip at a time
+/// (`O(width * strip_height)` scratch, plus the compressed input copy above
+/// unless [`JpegDecoder::from_vec`] was used); progressive, arithmetic,
+/// multi-scan, direct-RGB, colour-to-`L8`, inverted/non-integral sampling, and
+/// mixed fancy/nearest chroma streams still allocate whole-image component
+/// planes (and a coefficient buffer for progressive streams).
+/// [`ImageDecoder::set_limits`] bounds the core's conservative *estimate* of
+/// whole-image planes together with the output size; the estimate does not
+/// count the staging buffer of the paths above, so `max_alloc` is non-strict
+/// there.
 ///
 /// # Color types
 ///
