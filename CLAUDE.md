@@ -198,8 +198,8 @@ When optimizing performance, follow the experiment-driven workflow in `experimen
 
 ## Unattended Issue Loop
 
-`scripts/issue_loop.sh` works through the open issues without supervision: it picks the
-oldest open issue, starts a **fresh** `claude -p` for it, and repeats. One agent per
+`scripts/issue_loop.sh` works through the open issues without supervision: it picks an
+issue, starts a **fresh** `claude -p` for it, and repeats. One agent per
 issue is the point — a single long session fills its context, auto-compaction drops the
 early instructions, and quality decays; a new process starts empty every time, with
 GitHub holding the state between runs.
@@ -207,6 +207,19 @@ GitHub holding the state between runs.
 ```sh
 scripts/issue_loop.sh --once --max-issues 1   # trial one issue
 scripts/issue_loop.sh --model claude-opus-5   # then run it unattended
+```
+
+Without `--queue-file` it picks the oldest eligible issue. Age is not impact, so to work
+by priority pass a ranked queue: one issue per line, `#615 why it ranks here`, other lines
+are comments (format and parser: `scripts/issue_loop_queue.py`). The loop re-reads the file
+before every pick and takes the first entry still open and not `autofix-blocked`/
+`autofix-skip`, so re-ranking needs no restart; the reason travels into that agent's
+prompt. An exhausted queue idles like an empty one unless `--queue-then-oldest` is given.
+Every ranked item must therefore be an issue. Check the queue with `--show-queue`.
+
+```sh
+scripts/issue_loop.sh --queue-file target/issue-loop-logs/QUEUE --show-queue
+scripts/issue_loop.sh --queue-file target/issue-loop-logs/QUEUE --once
 ```
 
 `scripts/issue_loop_prompt.md` carries the repository-specific half of each agent's

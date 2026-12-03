@@ -152,6 +152,9 @@ jobs:
       # syntax error would surface as a red scheduled job nobody is watching.
       - run: bash -n scripts/check_oracle_currency.sh
       - run: python3 -m unittest discover -s scripts/tests -p 'test_issue_loop_watch.py'
+      # The ranked queue decides which issue an unattended agent works next; a
+      # parser that read a heading as an entry would misroute it with no error.
+      - run: python3 -m unittest discover -s scripts/tests -p 'test_issue_loop_queue.py'
       # P4-133's A/B summariser is what turns a perf run into the numbers
       # README and experiments/encode.tsv quote; a parser that dropped a case
       # would put an unmeasured claim back.

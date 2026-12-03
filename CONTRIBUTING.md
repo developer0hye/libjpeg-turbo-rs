@@ -41,7 +41,8 @@ consumer was available. `--no-fail-fast` collects failures across test binaries.
 ## Issues worked on unattended
 
 `scripts/issue_loop.sh` can work through the open issues without supervision,
-one fresh agent per issue; `CLAUDE.md` documents how to run it. Two label
+one fresh agent per issue — oldest first, or in the order of a ranked queue
+file (`--queue-file`); `CLAUDE.md` documents how to run it. Two label
 conventions come out of that, and both are meant for humans to use:
 
 - **`autofix-skip`** — put it on an umbrella or tracker issue that closes only
