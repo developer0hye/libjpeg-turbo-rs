@@ -237,7 +237,7 @@
 
 ### Multi-Scan / Progressive Output
 - [ ] Classic `jpeg_has_multiple_scans()` state semantics — the reported bit matches upstream since 2026-08-13 (progressive ∨ non-interleaved sequential first scan, `jdinput.c:153-156`, pinned by the P4-14 `hms_*` oracle rows); the P4-114 state handling remains
-- [x] `buffered_image` mode — Enable scan-by-scan output (`ProgressiveDecoder`). 8-bit only: 12-bit frames, 4-component frames with a component below the maximum sampling, and 3-component frames with luma below the maximum or Cb and Cr sampled differently are refused with `Unsupported`, where libjpeg decodes 12-bit frames and integral sampling ratios (P4-293, #724)
+- [x] `buffered_image` mode — Enable scan-by-scan output (`ProgressiveDecoder`). 8-bit only: 12-bit frames, 4-component frames with a component below the maximum sampling, and 3-component frames with luma below the maximum, Cb and Cr sampled differently, or a chroma ratio other than 1x1, 2x1, 1x2, 2x2, 4x1 or 1x4 are refused with `Unsupported`, where libjpeg decodes 12-bit frames and integral sampling ratios (P4-293, #724); it never applies block smoothing, which libjpeg's output does while AC bits are unknown (P4-296, #727)
 - [ ] Full classic `jpeg_start_output()` / `jpeg_finish_output()` input-pull/state contract — state guards match stock (P4-104 closed 2026-08-14); input-pull is P4-26, `DSTATE_BUFIMAGE` pass-walking is P4-13
 - [ ] Full classic `jpeg_consume_input()` contract — suspension core and state dispatch match stock (P4-104 closed 2026-08-14); deeper streaming fidelity is P4-13/P4-26
 - [ ] Full classic `jpeg_input_complete()` state/streaming contract — answers upstream's `eoi_reached` (P4-104 closed 2026-08-14); deeper streaming fidelity is P4-26

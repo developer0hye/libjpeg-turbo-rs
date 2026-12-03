@@ -273,12 +273,6 @@ impl ProgressiveDecoder {
         let full_width: usize = self.mcus_x * self.max_h * block_size;
         let full_height: usize = self.mcus_y * self.max_v * block_size;
 
-        // A layout the 4-component assembly cannot produce is refused before
-        // every plane is allocated and transformed for it (P4-291).
-        if num_components == 4 {
-            self.check_four_component_sampling(frame)?;
-        }
-
         // Resolve quant tables
         let quant_tables: Vec<&QuantTable> = frame
             .components
@@ -294,6 +288,14 @@ impl ProgressiveDecoder {
                     })
             })
             .collect::<Result<Vec<_>>>()?;
+
+        // A layout the 4-component assembly cannot produce is refused before
+        // every plane is allocated and transformed for it (P4-291), but after
+        // the quant tables: an undefined table is corrupt data, which djpeg
+        // reports for these layouts, and the refusal is only our limitation.
+        if num_components == 4 {
+            self.check_four_component_sampling(frame)?;
+        }
 
         // IDCT all blocks into component planes
         let mut component_planes: Vec<Vec<u8>> = self

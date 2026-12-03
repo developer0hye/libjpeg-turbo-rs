@@ -26,6 +26,9 @@
 
 mod helpers;
 
+#[path = "helpers/allocation_bytes.rs"]
+mod allocation_bytes;
+
 use libjpeg_turbo_rs::{Decoder, JpegError, PixelFormat, ProgressiveDecoder};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::process::Command;
@@ -229,33 +232,123 @@ fn issue_716_component_sampled_above_luma_is_an_error_not_a_panic() {
 // Sampling sweep: every assemble_* path, every layout, never a panic.
 // ---------------------------------------------------------------------------
 
-/// DC coefficient of component `index` in [`minimal_progressive`], and the
-/// first two entropy bytes that code it: `10` (category 10) and the ten
-/// magnitude bits, then `0` (category 0) for the next block. With a quant
-/// step of 1 the IDCT turns DC `d` into the flat sample `128 + d / 8`, so
-/// the components decode to 192, 224, 64 and 32.
-const DC_LEVELS: [(i32, [u8; 2]); 4] = [
-    (512, [0xA0, 0x00]),
-    (768, [0xB0, 0x00]),
-    (-512, [0x9F, 0xF0]),
-    (-768, [0x8F, 0xF0]),
-];
-
-/// The flat sample component `index` of [`minimal_progressive`] decodes to.
-fn expected_level(index: usize) -> u8 {
-    (128 + DC_LEVELS[index].0 / 8) as u8
+/// Sample level of component `component` in block (`block_x`, `block_y`) of
+/// [`minimal_progressive`]. Each component has a base of its own and every
+/// block differs from its row and column neighbours, so an output that swaps
+/// planes, or reads the wrong block row or column of one, changes value.
+fn block_level(component: usize, block_x: usize, block_y: usize) -> u8 {
+    const BASE_LEVELS: [i32; 4] = [192, 224, 64, 32];
+    let offset: i32 = 4 * ((block_x + 3 * block_y) % 7) as i32 - 12;
+    (BASE_LEVELS[component] + offset) as u8
 }
 
-/// A minimal 8-bit progressive stream: SOI, one DQT, SOF2 with the given
-/// sampling factors, a DC and an AC Huffman table, then per component a
-/// non-interleaved DC-first scan and an AC-first scan (non-interleaved, so
-/// no layout exceeds the 10-block MCU limit), EOI. Every block of component
-/// `i` has DC `DC_LEVELS[i]` and an EOB, so each component is flat at a
-/// level of its own.
+/// Entropy-coded bits, most significant first. A zero byte is stuffed after
+/// every 0xFF and the final byte is padded with 1-bits (T.81 F.1.2.3), so a
+/// scan carries exactly the bits its blocks need.
+struct BitWriter {
+    bytes: Vec<u8>,
+    accumulator: u8,
+    bit_count: u32,
+}
+
+impl BitWriter {
+    fn new() -> Self {
+        Self {
+            bytes: Vec::new(),
+            accumulator: 0,
+            bit_count: 0,
+        }
+    }
+
+    fn put(&mut self, code: u32, length: u32) {
+        for shift in (0..length).rev() {
+            self.accumulator = (self.accumulator << 1) | ((code >> shift) & 1) as u8;
+            self.bit_count += 1;
+            if self.bit_count == 8 {
+                self.bytes.push(self.accumulator);
+                if self.accumulator == 0xFF {
+                    self.bytes.push(0x00);
+                }
+                self.accumulator = 0;
+                self.bit_count = 0;
+            }
+        }
+    }
+
+    fn finish(mut self) -> Vec<u8> {
+        if self.bit_count > 0 {
+            let padding: u32 = 8 - self.bit_count;
+            self.put((1 << padding) - 1, padding);
+        }
+        self.bytes
+    }
+}
+
+/// Code lengths of T.81 Table K.3, the luminance DC table: categories 0..=11.
+const DC_BITS: [u8; 16] = [0, 1, 5, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0];
+
+/// Canonical Huffman codes `(code, length)` in symbol order (T.81 C.2).
+fn canonical_codes(bits: &[u8; 16]) -> Vec<(u32, u32)> {
+    let mut codes: Vec<(u32, u32)> = Vec::new();
+    let mut code: u32 = 0;
+    for (index, &count) in bits.iter().enumerate() {
+        for _ in 0..count {
+            codes.push((code, index as u32 + 1));
+            code += 1;
+        }
+        code <<= 1;
+    }
+    codes
+}
+
+/// One DC difference: its category's code, then the magnitude bits, with a
+/// negative difference stored as `diff - 1` in `category` bits (T.81 F.1.2.1).
+fn put_dc_difference(writer: &mut BitWriter, dc_codes: &[(u32, u32)], difference: i32) {
+    let category: u32 = 32 - difference.unsigned_abs().leading_zeros();
+    assert!(
+        category < dc_codes.len() as u32,
+        "DC difference {difference} needs category {category}, beyond Table K.3"
+    );
+    let (code, length): (u32, u32) = dc_codes[category as usize];
+    writer.put(code, length);
+    if category > 0 {
+        let magnitude: u32 = (difference - i32::from(difference < 0)) as u32;
+        writer.put(magnitude & ((1 << category) - 1), category);
+    }
+}
+
+/// Blocks a non-interleaved scan of a component codes, as `jdinput.c`
+/// `initial_setup` counts them: `ceil(size * factor / (max_factor * 8))`.
+fn blocks_in_scan(
+    width: u16,
+    height: u16,
+    sampling: &[(u8, u8)],
+    component: usize,
+) -> (usize, usize) {
+    let max_h: usize = sampling.iter().map(|&(h, _)| h as usize).max().unwrap_or(1);
+    let max_v: usize = sampling.iter().map(|&(_, v)| v as usize).max().unwrap_or(1);
+    let (h, v): (usize, usize) = (
+        sampling[component].0 as usize,
+        sampling[component].1 as usize,
+    );
+    (
+        (width as usize * h).div_ceil(max_h * 8),
+        (height as usize * v).div_ceil(max_v * 8),
+    )
+}
+
+/// A minimal conforming 8-bit progressive stream: SOI, one DQT of ones, SOF2
+/// with the given sampling factors, the Table K.3 DC table, an AC table whose
+/// only code is a 1-bit EOB, then per component a non-interleaved DC-first
+/// scan and an AC-first scan (non-interleaved, so no layout exceeds the
+/// 10-block MCU limit), EOI. Each scan codes exactly its component's blocks:
+/// block (x, y) of component `c` gets the DC that the IDCT turns into the
+/// flat sample `block_level(c, x, y)` (with quant step 1, DC `8 * (level -
+/// 128)`) and an EOB.
 ///
 /// The AC scans matter for the `djpeg` cross-check: with the AC bits still
-/// unknown, libjpeg applies interblock smoothing, which reads iMCU-padding
-/// blocks as neighbours (P4-296); once every AC bit is known it does not.
+/// unknown, libjpeg applies interblock smoothing; once every AC bit is known
+/// it does not.
 fn minimal_progressive(width: u16, height: u16, sampling: &[(u8, u8)]) -> Vec<u8> {
     let mut jpeg: Vec<u8> = vec![0xFF, 0xD8];
     // DQT: table 0, 8-bit entries, all ones.
@@ -273,28 +366,43 @@ fn minimal_progressive(width: u16, height: u16, sampling: &[(u8, u8)]) -> Vec<u8
     for (index, &(h, v)) in sampling.iter().enumerate() {
         jpeg.extend_from_slice(&[index as u8 + 1, (h << 4) | v, 0]);
     }
-    // DHT: DC table 0. Code `0` is category 0, code `10` is category 10.
-    jpeg.extend_from_slice(&[0xFF, 0xC4, 0x00, 0x15, 0x00, 0x01, 0x01]);
-    jpeg.extend(std::iter::repeat_n(0u8, 14));
-    jpeg.extend_from_slice(&[0x00, 0x0A]);
+    // DHT: DC table 0 (Table K.3).
+    jpeg.extend_from_slice(&[0xFF, 0xC4, 0x00, 0x1F, 0x00]);
+    jpeg.extend_from_slice(&DC_BITS);
+    jpeg.extend(0u8..=11);
     // DHT: AC table 0 with a single 1-bit code `0` for EOB (run 0, size 0).
     jpeg.extend_from_slice(&[0xFF, 0xC4, 0x00, 0x14, 0x10, 0x01]);
     jpeg.extend(std::iter::repeat_n(0u8, 15));
     jpeg.push(0x00);
-    for index in 0..nc {
+    let dc_codes: Vec<(u32, u32)> = canonical_codes(&DC_BITS);
+    for component in 0..sampling.len() {
         // Ss = Se = 0, Ah = Al = 0: a DC-first scan.
-        jpeg.extend_from_slice(&[0xFF, 0xDA, 0x00, 0x08, 0x01, index + 1, 0x00]);
-        jpeg.extend_from_slice(&[0x00, 0x00, 0x00]);
-        // The first block's DC, then zero bits (category 0) for the rest:
-        // 14 bytes code 112 more blocks, more than any layout here needs.
-        jpeg.extend_from_slice(&DC_LEVELS[index as usize].1);
-        jpeg.extend_from_slice(&[0x00; 14]);
+        jpeg.extend_from_slice(&[0xFF, 0xDA, 0x00, 0x08, 0x01, component as u8 + 1]);
+        jpeg.extend_from_slice(&[0x00, 0x00, 0x00, 0x00]);
+        let (blocks_x, blocks_y): (usize, usize) =
+            blocks_in_scan(width, height, sampling, component);
+        let mut writer: BitWriter = BitWriter::new();
+        let mut predictor: i32 = 0;
+        for block_y in 0..blocks_y {
+            for block_x in 0..blocks_x {
+                let dc: i32 = 8 * (i32::from(block_level(component, block_x, block_y)) - 128);
+                put_dc_difference(&mut writer, &dc_codes, dc - predictor);
+                predictor = dc;
+            }
+        }
+        jpeg.extend_from_slice(&writer.finish());
     }
-    for index in 0..nc {
+    for component in 0..sampling.len() {
         // Ss = 1, Se = 63, Ah = Al = 0: an AC-first scan, one EOB per block.
-        jpeg.extend_from_slice(&[0xFF, 0xDA, 0x00, 0x08, 0x01, index + 1, 0x00]);
-        jpeg.extend_from_slice(&[0x01, 0x3F, 0x00]);
-        jpeg.extend_from_slice(&[0x00; 16]);
+        jpeg.extend_from_slice(&[0xFF, 0xDA, 0x00, 0x08, 0x01, component as u8 + 1]);
+        jpeg.extend_from_slice(&[0x00, 0x01, 0x3F, 0x00]);
+        let (blocks_x, blocks_y): (usize, usize) =
+            blocks_in_scan(width, height, sampling, component);
+        let mut writer: BitWriter = BitWriter::new();
+        for _ in 0..blocks_x * blocks_y {
+            writer.put(0, 1);
+        }
+        jpeg.extend_from_slice(&writer.finish());
     }
     jpeg.extend_from_slice(&[0xFF, 0xD9]);
     jpeg
@@ -401,19 +509,15 @@ fn issue_716_no_sampling_layout_panics_in_any_assembly_path() {
 }
 
 /// Issue #716: a uniformly sampled 4-component frame still assembles, and
-/// each output channel comes from its own plane: the four components are
-/// flat at four different levels. Cross-checked against `djpeg`, whose PPM
-/// writer turns CMYK into RGB with `cmyk_to_rgb` (`cmyk.h`).
+/// each output channel comes from its own plane at its own block: each
+/// component has levels of its own, and every block differs from its row
+/// and column neighbours ([`block_level`]).
+/// Cross-checked against `djpeg`, which must decode the stream without a
+/// warning, and whose PPM writer turns CMYK into RGB with `cmyk_to_rgb`
+/// (`cmyk.h`).
 #[test]
 fn issue_716_uniform_four_component_frame_still_decodes() {
     let (width, height): (usize, usize) = (37, 21);
-    let expected: [u8; 4] = [
-        expected_level(0),
-        expected_level(1),
-        expected_level(2),
-        expected_level(3),
-    ];
-    assert_eq!(expected, [192, 224, 64, 32]);
     for sampling in [(1u8, 1u8), (2, 2), (4, 1)] {
         let data: Vec<u8> = minimal_progressive(width as u16, height as u16, &[sampling; 4]);
         let image: libjpeg_turbo_rs::Image = ProgressiveDecoder::new(&data)
@@ -423,7 +527,10 @@ fn issue_716_uniform_four_component_frame_still_decodes() {
         assert_eq!((image.width, image.height), (width, height));
         assert_eq!(image.data.len(), width * height * 4);
         for (pixel_index, pixel) in image.data.chunks_exact(4).enumerate() {
-            assert_eq!(pixel, expected, "{sampling:?}: pixel {pixel_index}");
+            let (x, y): (usize, usize) = (pixel_index % width, pixel_index / width);
+            let expected: [u8; 4] =
+                core::array::from_fn(|component: usize| block_level(component, x / 8, y / 8));
+            assert_eq!(pixel, expected, "{sampling:?}: pixel ({x}, {y})");
         }
 
         let Some(djpeg) = helpers::djpeg_path() else {
@@ -442,12 +549,10 @@ fn issue_716_uniform_four_component_frame_still_decodes() {
             .arg(input.path())
             .output()
             .expect("run djpeg");
-        // Exit 2 is "decoded with warnings": each scan carries more entropy
-        // bytes than it needs, which djpeg reports as extraneous.
-        let status: i32 = result.status.code().expect("djpeg exited normally");
-        assert!(
-            status == 0 || status == 2,
-            "{sampling:?}: djpeg failed: {}",
+        assert_eq!(
+            result.status.code(),
+            Some(0),
+            "{sampling:?}: djpeg must decode the conforming stream without warnings: {}",
             String::from_utf8_lossy(&result.stderr)
         );
         let (c_width, c_height, c_rgb): (usize, usize, Vec<u8>) =
@@ -463,4 +568,70 @@ fn issue_716_uniform_four_component_frame_still_decodes() {
             .collect();
         assert_eq!(ours_as_rgb, c_rgb, "{sampling:?}: differs from djpeg");
     }
+}
+
+/// Issue #716 review: a component that names an undefined quantization table
+/// is corrupt data. For this 2x2/1x1/1x1/1x1 CMYK frame, a layout libjpeg
+/// decodes, `djpeg` reports exactly that; the sampling refusal, which is a
+/// limitation of this decoder (P4-293, #724), must not replace it.
+#[test]
+fn issue_716_missing_quant_table_outranks_the_sampling_refusal() {
+    let mut data: Vec<u8> = minimal_progressive(37, 21, &[(2, 2), (1, 1), (1, 1), (1, 1)]);
+    // Control: intact, the stream decodes cleanly in djpeg and meets only
+    // the sampling refusal here.
+    let intact: Result<(), JpegError> = run_fuzz_sequence(&data);
+    assert!(
+        matches!(intact, Err(JpegError::Unsupported(ref msg)) if msg.contains("4-component")),
+        "control: expected the sampling refusal, got {intact:?}"
+    );
+    if let Some((stderr, status)) = djpeg_stderr_and_status(&data, "missing_dqt_control") {
+        assert_eq!(
+            status, 0,
+            "control: djpeg must decode it cleanly: {stderr:?}"
+        );
+    }
+    // SOF: FF C2, Lf, P, Y, X, Nf, then (C, HV, Tq) per component.
+    let first_tq: usize = sof2_offset(&data) + 12;
+    assert_eq!(data[first_tq], 0, "component 0 uses table 0");
+    data[first_tq] = 1;
+    let outcome: Result<(), JpegError> = run_fuzz_sequence(&data);
+    assert!(
+        matches!(outcome, Err(JpegError::CorruptData(ref msg)) if msg.contains("quant table 1")),
+        "expected the undefined table to be reported, got {outcome:?}"
+    );
+    if let Some((stderr, status)) = djpeg_stderr_and_status(&data, "missing_dqt") {
+        assert!(
+            stderr.contains("Quantization table 0x01 was not defined"),
+            "djpeg stderr {stderr:?}"
+        );
+        assert_eq!(status, 1, "djpeg exit status");
+    } else {
+        eprintln!("SKIP: djpeg not found; Rust half still checked");
+    }
+}
+
+/// Issue #716 review: `output()` refuses a 4-component layout it cannot
+/// assemble before it allocates and transforms the component planes. The
+/// refusal is the same error either way, so only the allocation tells the
+/// early check from the one in `assemble_4_component`.
+#[test]
+fn issue_716_refused_four_component_layout_allocates_no_plane() {
+    let (width, height): (u16, u16) = (512, 512);
+    let data: Vec<u8> = minimal_progressive(width, height, &[(2, 2), (1, 1), (1, 1), (1, 1)]);
+    let mut progressive: ProgressiveDecoder =
+        ProgressiveDecoder::new(&data).expect("the stream is valid");
+    while progressive.consume_input().expect("every scan is valid") {}
+    // The three chroma-sized planes are the smallest output() would build.
+    let smallest_plane: usize = (width as usize / 2) * (height as usize / 2);
+    let allocated: usize = allocation_bytes::measure_bytes(move || {
+        let outcome: Result<libjpeg_turbo_rs::Image, JpegError> = progressive.output();
+        assert!(
+            matches!(outcome, Err(JpegError::Unsupported(ref msg)) if msg.contains("4-component")),
+            "expected the sampling refusal, got {outcome:?}"
+        );
+    });
+    assert!(
+        allocated < smallest_plane,
+        "the refusal allocated {allocated} bytes, at least one {smallest_plane}-byte plane"
+    );
 }
