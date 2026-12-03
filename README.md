@@ -8,7 +8,7 @@
 
 Pure-Rust reimplementation of [libjpeg-turbo](https://github.com/libjpeg-turbo/libjpeg-turbo) with NEON/AVX2/SSE2/WASM-SIMD128 acceleration. No C dependencies, no FFI to a C codec, `no_std`-capable — and byte-for-byte cross-validated against C libjpeg-turbo in CI.
 
-> **Safety status.** "No C dependencies" is not "no unsafe code" — the SIMD kernels are `unsafe`, and the boundary between them and the safe API has been audited (P4-135..P4-138 closed; P4-139 and the P4-141 verification program are still partial — see [`docs/LAST_MILE.md`](docs/LAST_MILE.md)). No *known* memory-safety defect in the safe API is open as of 2026-10-07, but the fixes are unreleased ([`docs/security/AFFECTED_VERSIONS.md`](docs/security/AFFECTED_VERSIONS.md)) and this project makes **no memory-safety guarantee** and no unqualified drop-in-replacement claim. Every `unsafe` under a workspace crate's `src/` is listed, with its invariant and test coverage, in [`docs/UNSAFE_INVENTORY.md`](docs/UNSAFE_INVENTORY.md) (root crate) and [`docs/UNSAFE_INVENTORY_CAPI.md`](docs/UNSAFE_INVENTORY_CAPI.md) (C ABI); CI fails when the code and those inventories disagree.
+> **Safety status.** "No C dependencies" is not "no unsafe code" — the SIMD kernels are `unsafe`, and the boundary between them and the safe API has been audited (P4-135..P4-138 and P4-192 closed; P4-139 and the P4-141 verification program are still partial — see [`docs/LAST_MILE.md`](docs/LAST_MILE.md)). All known safe-API memory-safety fixes shipped on crates.io in `0.9.0` (with P4-41 in `0.7.0`), and `0.10.0` moved decode IDCT writes to bounds-checked slices so the entire `src/decode/` tree — as well as `libjpeg-turbo-rs-image` and `libjpeg-turbo-rs-wasm` — holds zero `unsafe` (decode `unsafe` is isolated in `src/simd/` plus two `src/common/` helpers: `OnceBox` in `huffman_table.rs` and `try_zeroed_bytes` in `try_alloc.rs`). No *known* memory-safety defect in the safe API is open in `0.10.0` ([`docs/security/AFFECTED_VERSIONS.md`](docs/security/AFFECTED_VERSIONS.md)), though this project makes **no memory-safety guarantee** and no unqualified drop-in-replacement claim. Every `unsafe` under a workspace crate's `src/` is listed, with its invariant and test coverage, in [`docs/UNSAFE_INVENTORY.md`](docs/UNSAFE_INVENTORY.md) (root crate) and [`docs/UNSAFE_INVENTORY_CAPI.md`](docs/UNSAFE_INVENTORY_CAPI.md) (C ABI); CI fails when the code and those inventories disagree.
 >
 > **C compatibility tiers.** **TurboJPEG 3 is the primary target.** The classic libjpeg leg targets the **v8 identity only** (`libjpeg.so.8`) and is experimental; **v6b (`libjpeg.so.62`) and v7 are explicit non-goals** — their struct layouts differ, so substituting this library for them corrupts memory rather than merely failing.
 
@@ -502,11 +502,14 @@ drop-in non-goal live in
 replacement-tier framing and its readiness status live in
 [`docs/LAST_MILE.md`](docs/LAST_MILE.md).
 
-Tagged releases attach prebuilt bundles of those shims — libraries, headers,
+Tagged releases build and attest prebuilt bundles of those shims — libraries, headers,
 `.pc` files and CMake config for x86_64/aarch64 Linux and macOS and for
 x86_64 Windows (MSVC: `jpeg8.dll` + `jpeg.lib`), with a `SHA256SUMS`
-manifest, and each bundle carries Sigstore build provenance and a CycloneDX
-SBOM that `gh attestation verify` checks.
+manifest, Sigstore build provenance and a CycloneDX SBOM that
+`gh attestation verify` checks. (For `v0.9.0` and `v0.10.0`, the
+`github-release` attach job was skipped because `publish-wasm` (`Publish to npm`)
+failed with npm E404 — tracked as P4-288 — so GitHub Releases still stops at
+`v0.8.0` until that is resolved.)
 [`docs/RELEASE_ARTIFACTS.md`](docs/RELEASE_ARTIFACTS.md) covers what ships,
 how to verify and install it, and what is still missing. Downloading a bundle
 does not change the tiers above.

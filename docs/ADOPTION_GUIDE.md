@@ -1,6 +1,6 @@
 # Adoption Guide
 
-**Last reviewed:** 2026-10-07, against `main@edf3566`.
+**Last reviewed:** 2026-12-03, against `main@abc090b6` (`v0.10.0`).
 
 This page helps you choose an integration path, decide what to pin, evaluate
 the codec on your own images, and roll it out with a way back. It defines no
@@ -38,19 +38,27 @@ lists downloadable native bundles. Verify a bundle with the instructions in
 [RELEASE_ARTIFACTS.md](RELEASE_ARTIFACTS.md).
 
 For older deployments, the [security review](security/AFFECTED_VERSIONS.md)
-covers published core versions through 0.8.0 and C API versions through
-0.1.2. The [0.9.0 changelog](../CHANGELOG.md#090---2026-11-01) records
-subsequent fixes. For an unreleased change, pin the reviewed commit.
+maps every known memory-safety and abort finding across published crates.io
+versions through core `0.10.0`, C API `0.3.0`, and image adapter `0.3.0`
+(the safe-API soundness and limit fixes shipped in `0.9.0` / `capi 0.2.0` /
+`image 0.2.0`). Note that `v0.9.0` and `v0.10.0` published cleanly to
+crates.io, while their GitHub Releases and npm uploads are blocked on the
+`publish-wasm` (`Publish to npm`) failure (P4-288). For an unreleased change,
+pin the reviewed commit.
 
 ## 3. Readiness in one paragraph
 
-As of 2026-10-07 no *known* safe-API memory-safety defect is open: the last
-one, P4-192 (#610, a custom scan script writing past stack arrays on x86_64),
-closed that day. That is an absence of reports, not a guarantee: P4-139
-(layout arithmetic still partly decentralised) and P4-141 (the soundness
-verification program) are both PARTIAL, and the findings so far came from
-reading code rather than from a gate. The full release-mode workspace run is
-red on
+No *known* safe-API memory-safety defect is open in `0.10.0`: all known
+safe-API soundness findings (P4-41, P4-135..P4-138, P4-192) are fixed in
+published crates (`>= 0.9.0`, with P4-41 in `>= 0.7.0`), and `0.10.0` moved
+decode IDCT writes to bounds-checked slices so the entire `src/decode/` tree
+holds zero `unsafe` (decode `unsafe` is isolated in `src/simd/` plus two
+`src/common/` helpers: `OnceBox` in `huffman_table.rs` and `try_zeroed_bytes`
+in `try_alloc.rs`). That is
+an absence of reports, not a guarantee: P4-139 (layout arithmetic still partly
+decentralised) and P4-141 (the soundness verification program) are both
+PARTIAL, and the findings so far came from reading code rather than from a
+gate. The full release-mode workspace run is red on
 [P4-170](last_mile/phase4.md#p4-170-classic-source-manager-parity-fails-in---release-and-passes-in-debug-so-ci-never-sees-it--open)
 (classic C ABI). The evidence is the T1 bullet and live-gate table in
 [`LAST_MILE.md`](LAST_MILE.md); every `unsafe` item is listed in
@@ -92,7 +100,12 @@ decoder.set_output_format(PixelFormat::Rgb);
 let image = decoder.decode_image()?;
 ```
 
-The 12-/16-bit `precision::decompress_*` functions take no limits. Which
+For 12- and 16-bit frames, use `precision::decompress_12bit_with_limits` and
+`precision::decompress_16bit_with_limits` (shipped in `0.9.0`, P4-199); the
+default `decompress_12bit`/`decompress_16bit` convenience functions and
+`precision::decompress_12bit_lenient`/`decompress_lossless_arbitrary_lenient`
+(P4-262) apply `DecodeLimits::default()`, while
+`raw_data_12::decompress_raw_12*` does not apply `DecodeLimits`. Which
 allocations report `JpegError::AllocationFailed` and which still abort is in
 the same STABILITY section; the open gaps are in §8.
 
@@ -106,11 +119,11 @@ contract (construction, `read_image`, `set_limits`, metadata, error mapping,
 corrupt data), and `examples/thumbnail_pipeline.rs` there is a complete
 migration.
 
-That README describes `main`, which will ship as adapter 0.2.0. **Published
-0.1.0 decodes the whole image inside `JpegDecoder::new` and ignores
-`image::Limits`** (P4-212 in
+Use **`0.2.0` or `0.3.0`** (for core `0.9` or `0.10`, respectively).
+**Published `0.1.0` decodes the whole image inside `JpegDecoder::new` and
+ignores `image::Limits`** (P4-212 in
 [AFFECTED_VERSIONS §2a](security/AFFECTED_VERSIONS.md#2a-safe-rust-api-libjpeg-turbo-rs)),
-so do not rely on limits with 0.1.0.
+so do not rely on limits with `0.1.0`.
 
 ## 6. WebAssembly
 
@@ -126,8 +139,9 @@ call versus steady state, and linear-memory growth on the runtimes you ship.
 Check every symbol you use in [`C_API_REFERENCE.md`](C_API_REFERENCE.md).
 Legacy 1.x/2.x aliases are partial; [`ABI_COMPATIBILITY.md`](ABI_COMPATIBILITY.md)
 has the migration matrix and a one-file shim recipe for the missing ones.
-Note P4-199 (#620): the 12-/16-bit decompress paths ignore the handle's
-`MAXPIXELS`, `MAXMEMORY` and `SCANLIMIT`.
+In `capi >= 0.2.0` (core `>= 0.9.0`), `tj3Decompress12`/`16` enforce
+`TJPARAM_MAXPIXELS`, `TJPARAM_MAXMEMORY` and `TJPARAM_SCANLIMIT` (P4-199
+closed); older `capi 0.1.x` releases ignored them.
 
 **Classic v8 (T3).** Pilot only, and only for consumers compiled against
 `JPEG_LIB_VERSION = 80`. Before a pilot:
@@ -148,7 +162,10 @@ Stop on a v6b/v7 consumer, a required symbol that is partial or missing, or a
 malformed input whose termination, memory or error behaviour is worse than
 upstream's.
 
-Until a release ships native bundles, build from a pinned commit as the
+Although `release.yml` builds and attests native bundles for `v0.9.0` and
+`v0.10.0`, the `github-release` attach job was skipped because `publish-wasm`
+(`Publish to npm`) failed ([P4-288](last_mile/phase4.md#p4-288-releaseymls-publish-wasm-job-fails-with-npm-e404-blocking-github-releases-and-native-bundle-attachment--open));
+until that is resolved, build from the `v0.10.0` tag as the
 [C-ABI crate README](../crates/libjpeg-turbo-rs-capi/README.md) describes.
 
 ## 8. Known gaps that affect adopters
@@ -162,7 +179,8 @@ Open on `main` (the [OPEN Items table](LAST_MILE.md#open-items) is the full list
 | [P4-216](last_mile/phase4.md#p4-216-the-12-16-bit-decode-entry-points-in-srcapi-still-allocate-geometry-sized-buffers-infallibly--open) | 12-/16-bit decode entry points abort on allocator refusal. |
 | [P4-219](last_mile/phase4.md#p4-219-12-bit-decodes-ignore-the-horizontal-crop-and-tjhandles-1216-bit-decompress-ignores-the-cropping-region-entirely--open) | 12-bit decodes ignore the horizontal crop. |
 | [P4-221](last_mile/phase4.md#p4-221-encode-path-allocations-are-all-infallible-and-no-gate-tracks-them--open) | Encode-path allocations abort on allocator refusal. |
-| [P4-217](last_mile/phase4.md#p4-217-no-written-release-semver-msrv-or-security-policy-no-private-reporting-route-and-no-api-check-before-publish--partial-policy-api-gate-and-affected-version-record-landed-private-reporting-route-not-enabled-oss-fuzz-not-submitted) | GitHub private vulnerability reporting is not enabled yet; [`SECURITY.md`](../SECURITY.md) gives the fallback. |
+| [P4-217](last_mile/phase4.md#p4-217-no-written-release-semver-msrv-or-security-policy-no-private-reporting-route-and-no-api-check-before-publish--partial-policy-api-gate-affected-version-record-and-github-private-reporting-landed-7-day-sla-confirmation-and-oss-fuzz-submission-remain) | GitHub private vulnerability reporting is enabled (2026-12-03); 7-day acknowledgement SLA confirmation and upstream OSS-Fuzz enrollment remain pending. |
+| [P4-288](last_mile/phase4.md#p4-288-releaseymls-publish-wasm-job-fails-with-npm-e404-blocking-github-releases-and-native-bundle-attachment--open) | `v0.9.0` and `v0.10.0` are published on crates.io, but `publish-wasm` (`Publish to npm`) failed with npm E404 and skipped creating GitHub Releases / attaching native bundles. |
 | [P4-170](last_mile/phase4.md#p4-170-classic-source-manager-parity-fails-in---release-and-passes-in-debug-so-ci-never-sees-it--open) | Classic source-manager parity fails in `--release` builds. |
 
 Also open on `main`, filed by the pull requests linked:

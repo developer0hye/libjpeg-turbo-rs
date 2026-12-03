@@ -267,7 +267,7 @@ The companion C-boundary sanitizer harness is implemented as part of this closur
 
 The single remaining follow-up is the actual upstream PR to `google/oss-fuzz`, which is a maintainer action requiring a `google/oss-fuzz` fork + write access (not an in-repo engineering change). Tracked under **P2-H** in `/Users/yhkwon/.claude/plans/dreamy-moseying-swing.md`.
 
-**Re-checked 2026-10-07 ([P4-217](#p4-217-no-written-release-semver-msrv-or-security-policy-no-private-reporting-route-and-no-api-check-before-publish--partial-policy-api-gate-and-affected-version-record-landed-private-reporting-route-not-enabled-oss-fuzz-not-submitted)):** "ready" did not hold. OSS-Fuzz supports only `address` for Rust, so `undefined`/`memory` were removed, and the `cargo install … || true` step was dropped; the files have never been built with `helper.py`. Submission is tracked under P4-217.
+**Re-checked 2026-10-07 ([P4-217](#p4-217-no-written-release-semver-msrv-or-security-policy-no-private-reporting-route-and-no-api-check-before-publish--partial-policy-api-gate-affected-version-record-and-github-private-reporting-landed-7-day-sla-confirmation-and-oss-fuzz-submission-remain)):** "ready" did not hold. OSS-Fuzz supports only `address` for Rust, so `undefined`/`memory` were removed, and the `cargo install … || true` step was dropped; the files have never been built with `helper.py`. Submission is tracked under P4-217.
 
 ## P4-12. Encoder / Decoder Hard-Case Parity Corpus — **CLOSED 2026-05-17**
 
@@ -13345,7 +13345,7 @@ missing feature on a different decode path, overlapping
 [P4-199](#p4-199-setdecompparameters-publishes-thirteen-handle-parameters-our-8-bit-decode-publishes-eight-and-the-1216-bit-ones-publish-three-and-ignore-the-handles-limits--closed-2026-10-07)'s
 work on what the 12/16-bit entry points read from the handle.
 
-## P4-217. No Written Release, SemVer, MSRV or Security Policy, No Private Reporting Route, and No API Check Before Publish — **PARTIAL: policy, API gate and affected-version record landed; private reporting route not enabled, OSS-Fuzz not submitted**
+## P4-217. No Written Release, SemVer, MSRV or Security Policy, No Private Reporting Route, and No API Check Before Publish — **PARTIAL: policy, API gate, affected-version record and GitHub private reporting landed; 7-day SLA confirmation and OSS-Fuzz submission remain**
 
 **GitHub:** [#638](https://github.com/developer0hye/libjpeg-turbo-rs/issues/638) — #635 Milestone E (first execution ticket 8, policy half) and Milestone A's disclosure review.
 
@@ -13355,14 +13355,16 @@ disabled (`gh api repos/developer0hye/libjpeg-turbo-rs/private-vulnerability-rep
 thread policies were unwritten; nothing compared a release's API with the
 previous one, while `main` already carries breaking changes since 0.8.0.
 
-**Status (2026-10-07): partial.**
+**Status (2026-12-03): partial.**
 
 1. `SECURITY.md` (supported versions, backport rule, private route, scope) and
-   `docs/security/AFFECTED_VERSIONS.md` (every known memory-safety/abort finding
-   mapped to the published versions it affects, from the crates.io tarballs).
-   **Remaining:** the route it names — GitHub private vulnerability reporting —
-   must be enabled on the repository by the maintainer, and the 7-day
-   acknowledgement it promises confirmed.
+   `docs/security/AFFECTED_VERSIONS.md` (updated 2026-12-03 through published
+   core `0.10.0`, C API `0.3.0`, and image adapter `0.3.0`, tarball-verified
+   against `v0.9.0`/`v0.10.0`). GitHub private vulnerability reporting was
+   enabled on 2026-12-03 and verified via
+   `gh api repos/developer0hye/libjpeg-turbo-rs/private-vulnerability-reporting`
+   → `{"enabled":true}`. **Remaining:** maintainer confirmation of the 7-day
+   acknowledgement target promised in `SECURITY.md`.
 2. `docs/STABILITY.md` (SemVer per crate, what is public API — the low-level
    `pub mod`s are explicitly not covered yet — MSRV, features, deprecation,
    `#[non_exhaustive]` errors, threads, resource limits per #516) and
@@ -13375,7 +13377,7 @@ previous one, while `main` already carries breaking changes since 0.8.0.
    `v0.7.0 → HEAD` (a 0.x minor) passes; a throwaway `0.8.1` commit over `main`
    fails with seven breaking checks and exit 1.
 4. `main@7f9e5e5` vs `v0.8.0` is recorded in `docs/RELEASE.md`: seven breaking
-   checks, so the next root release is 0.9.0.
+   checks, so the next root release was cut as 0.9.0.
 5. Licensing in what is distributed (`cargo package --list`): the capi and
    image crates shipped no licence file — each now carries `LICENSE-MIT` and
    `LICENSE-APACHE` and the IJG attribution in its README — and the root crate
@@ -15311,18 +15313,24 @@ progressive), with libjpeg's warning count.
 
 ## P4-262. The Lenient 12-Bit, Raw 12-Bit and Lossless Decoders Take No `DecodeLimits` — **OPEN**
 
-Found reviewing #689 (P4-254). `precision::decompress_12bit_lenient`,
-`raw_data_12::decompress_raw_12_lenient` and
+Found reviewing #689 (P4-254) and refined 2026-12-03 during the `0.10.0` docs
+audit. `precision::decompress_12bit_lenient` and
 `precision::decompress_lossless_arbitrary_lenient` apply
 `DecodeLimits::default()` with no way to pass a caller's budget, while their
-strict forms have `*_with_limits` (P4-199). A caller decoding untrusted input
-cannot have both lenient recovery and a memory or dimension budget.
-`precision` and `raw_data_12` are covered by the semver policy
-(`docs/STABILITY.md`), so these signatures freeze at the next release.
+strict forms (`decompress_12bit_with_limits`, `decompress_16bit_with_limits`)
+accept `&DecodeLimits` (P4-199). `raw_data_12::decompress_raw_12` and
+`raw_data_12::decompress_raw_12_lenient` (`decompress_raw_12_impl`) do not
+call `DecodeLimits::check_frame` at all. A caller decoding untrusted input
+cannot have both lenient recovery (or raw 12-bit output) and a memory or
+dimension budget. `precision` and `raw_data_12` are covered by the semver
+policy (`docs/STABILITY.md`), and these signatures shipped in `0.9.0`, so
+limit-taking forms should be added as `*_with_limits` variants alongside
+applying `DecodeLimits::default()` in `decompress_raw_12*`.
 
-Acceptance: each lenient entry point has a form that takes `&DecodeLimits`
-(or one options value carrying both), with a test that a limit refuses a
-stream the default admits, before the release that first ships them.
+Acceptance: `decompress_raw_12` / `decompress_raw_12_lenient` enforce at least
+`DecodeLimits::default()`, and each lenient / raw-12 entry point has a form
+that takes `&DecodeLimits` (or one options value carrying both), with a test
+that a limit refuses a stream the default admits.
 
 ## P4-263. 12-Bit Decode Upsampled the Last Chroma Column and Row From MCU Padding — **CLOSED 2026-10-26**
 
@@ -16701,3 +16709,26 @@ arm calling `wasm_fancy_h2v2_row`;
 passes under `cargo test --target wasm32-wasip1` (where it now compares the
 scalar filter with itself); and the Playwright WASM benchmark result for a
 4:2:0 decode, before and after, is recorded in `experiments/`.
+
+## P4-288. `release.yml`'s `publish-wasm` Job Fails With npm E404, Blocking GitHub Releases and Native Bundle Attachment — **OPEN**
+
+Found 2026-12-03 while auditing published release channels for `v0.9.0` and
+`v0.10.0`. Both tag runs (`41303820398` for `v0.9.0`, `46435021511` for
+`v0.10.0`) succeeded in publishing `libjpeg-turbo-rs`, `libjpeg-turbo-rs-capi`,
+and `libjpeg-turbo-rs-image` to crates.io and building/attesting all five
+`native-artifacts` bundles, but `publish-wasm` (`Publish to npm`) failed with:
+`npm error code E404: 404 Not Found - PUT https://registry.npmjs.org/libjpeg-turbo-rs-wasm`
+(npm's standard response when `NPM_TOKEN` is missing, expired, or lacks
+publish permission for the package). Because `github-release` requires
+`needs.publish-wasm.result == 'success'`, neither `v0.9.0` nor `v0.10.0`
+created a GitHub Release or attached its native bundles, leaving GitHub
+Releases showing `v0.8.0` as `Latest`.
+
+**Acceptance criteria.**
+
+1. Rotate/restore `NPM_TOKEN` (or configure npm trusted publishing / OIDC)
+   so `publish-wasm` succeeds on a release tag.
+2. Create or backfill the `v0.9.0` / `v0.10.0` GitHub Releases (or cut the
+   next release cleanly) so GitHub Releases, npm, and crates.io agree on the
+   latest version and native bundles are attached.
+3. Update `README.md` and `docs/ADOPTION_GUIDE.md` to remove the P4-288 caveat.
