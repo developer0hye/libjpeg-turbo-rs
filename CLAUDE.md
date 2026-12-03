@@ -226,7 +226,8 @@ scripts/issue_loop.sh --queue-file target/issue-loop-logs/QUEUE --once \
 ```
 
 `--cargo-target-dir` with `{issue}` gives each issue its own build dir: one dir shared by
-several worktrees can link or `dlopen` another tree's build and pass against it.
+several worktrees can link or `dlopen` another tree's build and pass against it. It is used
+only while the part before `{issue}` exists, so an unmounted volume gets no phantom dir.
 
 `scripts/issue_loop_prompt.md` carries the repository-specific half of each agent's
 prompt — the LAST_MILE reading order, the C cross-validation rule, the `.githooks`
@@ -239,7 +240,8 @@ because the gaps tracked here are programs that advance one milestone at a time 
 open meanwhile. Two attempts with neither outcome label the issue `autofix-blocked` and
 take it out of the queue; three consecutive no-progress runs trip a circuit breaker; a
 usage limit pauses for an hour instead of counting as failure; and a disk-space floor
-stops the loop before the filesystem fills. Label an umbrella issue `autofix-skip` so no
+(`--min-free-gb`, on the repository's filesystem and on the agents' build dir) stops the
+loop before either fills. Label an umbrella issue `autofix-skip` so no
 agent tries to "fix" a tracker that closes with its children.
 
 The agent inside a run is headless, so it must never background the CI wait — the

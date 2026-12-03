@@ -120,6 +120,15 @@ class PickNextTest(unittest.TestCase):
         pick_next(self.entries, lookup, POLICY)
         self.assertEqual(lookup.asked, [716, 615])
 
+    def test_labels_match_case_insensitively_like_github_search(self):
+        # The oldest-first path filters with GitHub search, which ignores case;
+        # the ranked path must not dispatch an issue that path would skip.
+        lookup = RecordingLookup({716: open_issue("Autofix-Skip"), 615: open_issue("Loop-OK")})
+        self.assertEqual(pick_next(self.entries, lookup, POLICY).number, 615)
+        policy = POLICY._replace(required_label="loop-ok")
+        lookup = RecordingLookup({716: open_issue(), 615: open_issue("LOOP-ok")})
+        self.assertEqual(pick_next(self.entries, lookup, policy).number, 615)
+
     def test_a_required_label_narrows_the_queue(self):
         policy = POLICY._replace(required_label="loop-ok")
         lookup = RecordingLookup({716: open_issue(), 615: open_issue("loop-ok")})

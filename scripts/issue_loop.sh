@@ -170,8 +170,9 @@ fi
 gh label create "$BLOCKED_LABEL" --force --color B60205 \
   --description "issue-loop: unattended attempts failed, needs human review" >/dev/null 2>&1 || true
 
-# Available space in GiB, portably: -P forces one line per filesystem, -k fixes the block size.
-free_gb() { df -Pk "$REPO_ROOT" | awk 'NR==2 {print int($4/1048576)}'; }
+# Available space in GiB on the filesystem holding $1 (default: the repository),
+# portably: -P forces one line per filesystem, -k fixes the block size.
+free_gb() { df -Pk "${1:-$REPO_ROOT}" | awk 'NR==2 {print int($4/1048576)}'; }
 
 # Merged PRs citing the issue in their body or title. This — not only a closed
 # issue — is the progress signal, because a large issue is often advanced one
@@ -302,9 +303,18 @@ while true; do
     # agents' worktrees can link or dlopen another tree's build of the same
     # crate and pass against it — a false green seen here on 2026-10-26.
     target_dir="${CARGO_TARGET_DIR_OVERRIDE//\{issue\}/$issue}"
-    # Only export it when the directory's parent exists, so an unmounted external
-    # volume does not get a phantom directory created on the internal disk.
-    if [[ -d "$(dirname "$target_dir")" ]]; then
+    # Only export it when the template's fixed part exists, so an unmounted
+    # external volume does not get a phantom directory created on the internal
+    # disk. The fixed part is the parent of whatever precedes "{issue}", so a
+    # per-issue parent ("…/targets/{issue}/target") that cargo will create is fine.
+    fixed_prefix="${CARGO_TARGET_DIR_OVERRIDE%%\{issue\}*}"
+    target_anchor="$(dirname "${fixed_prefix}x")"
+    if [[ -d "$target_anchor" ]]; then
+      if (( $(free_gb "$target_anchor") < MIN_FREE_GB )); then
+        echo "less than ${MIN_FREE_GB}GB free under $target_anchor (agents' build dir) — exiting." >&2
+        exit_status=1
+        break
+      fi
       export CARGO_TARGET_DIR="$target_dir"
     else
       unset CARGO_TARGET_DIR
@@ -320,7 +330,15 @@ while true; do
   log="$LOG_DIR/issue-${issue}-$(date +%Y%m%d-%H%M%S).json"
   echo "[$(date +%H:%M:%S)] issue #$issue attempt $((last_issue_attempts + 1)) -> $log${reason:+ ($reason)}"
 
-  claude_args=(-p "$(build_prompt "$issue" "$reason" "$from_queue")" --dangerously-skip-permissions
+  # Built apart from the launch so a failure stops it: the no-dependency rule
+  # and the halt conditions live in the prompt file, and an agent started on a
+  # partial prompt would run without them.
+  if ! prompt="$(build_prompt "$issue" "$reason" "$from_queue")"; then
+    echo "could not read the prompt file $PROMPT_FILE — exiting before launching an agent." >&2
+    exit_status=1
+    break
+  fi
+  claude_args=(-p "$prompt" --dangerously-skip-permissions
                --max-turns "$MAX_TURNS" --output-format json)
   [[ -n "$MODEL" ]] && claude_args+=(--model "$MODEL")
   claude "${claude_args[@]}" > "$log" 2>&1

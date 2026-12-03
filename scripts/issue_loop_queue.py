@@ -104,11 +104,14 @@ def ineligibility(issue: Optional[IssueState], policy: EligibilityPolicy) -> str
         return "is a pull request"
     if issue.state != "OPEN":
         return "closed"
-    if policy.blocked_label and policy.blocked_label in issue.labels:
+    # GitHub search, which the oldest-first path filters with, ignores label
+    # case; matching exactly here could dispatch an issue that path skips.
+    labels = {label.casefold() for label in issue.labels}
+    if policy.blocked_label and policy.blocked_label.casefold() in labels:
         return f"labelled {policy.blocked_label}"
-    if policy.skip_label and policy.skip_label in issue.labels:
+    if policy.skip_label and policy.skip_label.casefold() in labels:
         return f"labelled {policy.skip_label}"
-    if policy.required_label and policy.required_label not in issue.labels:
+    if policy.required_label and policy.required_label.casefold() not in labels:
         return f"missing label {policy.required_label}"
     return ""
 
