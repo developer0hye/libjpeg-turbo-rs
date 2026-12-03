@@ -198,8 +198,8 @@ When optimizing performance, follow the experiment-driven workflow in `experimen
 
 ## Unattended Issue Loop
 
-`scripts/issue_loop.sh` works through the open issues without supervision: it picks the
-oldest open issue, starts a **fresh** `claude -p` for it, and repeats. One agent per
+`scripts/issue_loop.sh` works through the open issues without supervision: it picks an
+issue, starts a **fresh** `claude -p` for it, and repeats. One agent per
 issue is the point — a single long session fills its context, auto-compaction drops the
 early instructions, and quality decays; a new process starts empty every time, with
 GitHub holding the state between runs.
@@ -209,17 +209,41 @@ scripts/issue_loop.sh --once --max-issues 1   # trial one issue
 scripts/issue_loop.sh --model claude-opus-5   # then run it unattended
 ```
 
+Without `--queue-file` it picks the oldest eligible issue. Age is not impact, so to work
+by priority pass a ranked queue: one issue per line, `#615 why it ranks here` (or
+`615 …`, `#615: …`), other lines are comments (format and parser: `scripts/issue_loop_queue.py`).
+Before every pick the loop re-reads the file and looks the entries up in order, taking the
+first that is an open issue (not a pull request) without `autofix-blocked`/`autofix-skip`;
+re-ranking needs no restart, and the reason travels into that agent's prompt. A line that
+looks like an entry but does not parse is warned about; a GitHub error is an error, not an
+empty queue. An exhausted queue idles like an empty one unless `--queue-then-oldest` is
+given, so every ranked item must be an issue. Check the queue with `--show-queue`.
+
+```sh
+scripts/issue_loop.sh --queue-file target/issue-loop-logs/QUEUE --show-queue
+scripts/issue_loop.sh --queue-file target/issue-loop-logs/QUEUE --once \
+  --cargo-target-dir '/Volumes/T7/targets/libjpeg-turbo-rs-loop-{issue}'
+```
+
+`--cargo-target-dir` with `{issue}` gives each issue its own build dir: one dir shared by
+several worktrees can link or `dlopen` another tree's build and pass against it. It must be
+absolute and is applied only while it exists (with `{issue}`, the directory holding the
+placeholder: `/Volumes/T7/targets` above), so an unmounted volume gets no phantom dir; the
+loop logs when it is not.
+
 `scripts/issue_loop_prompt.md` carries the repository-specific half of each agent's
 prompt — the LAST_MILE reading order, the C cross-validation rule, the `.githooks`
-install, and the instruction to land one honest milestone rather than fake a whole
-program. Edit that file, not the driver, when these rules change.
+install, the no-dependency-changes rule, and the instruction to land one honest milestone
+rather than fake a whole program. Edit that file, not the driver, when these rules change.
+The driver gives each agent the absolute command that halts the loop (`touch …/STOP`).
 
 A run counts as progress when the issue closes **or** a pull request citing it merges,
 because the gaps tracked here are programs that advance one milestone at a time and stay
 open meanwhile. Two attempts with neither outcome label the issue `autofix-blocked` and
 take it out of the queue; three consecutive no-progress runs trip a circuit breaker; a
 usage limit pauses for an hour instead of counting as failure; and a disk-space floor
-stops the loop before the filesystem fills. Label an umbrella issue `autofix-skip` so no
+(`--min-free-gb`, on the repository's filesystem and on the agents' build dir) stops the
+loop before either fills. Label an umbrella issue `autofix-skip` so no
 agent tries to "fix" a tracker that closes with its children.
 
 The agent inside a run is headless, so it must never background the CI wait — the

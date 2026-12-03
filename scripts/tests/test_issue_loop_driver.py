@@ -1,0 +1,298 @@
+"""Offline tests for `scripts/issue_loop.sh` itself, with stub `gh`, `claude`, `df` and `cat`.
+
+The queue helper's own tests cannot see what the driver does with its answer:
+the first version of the ranked queue had a helper that failed correctly and a
+driver that discarded the failure and reported "queue empty — done", exit 0.
+These run the real driver with a `gh` that answers from a mode variable and a
+`claude` that records its invocation instead of starting an agent, and pin
+the contracts an unattended run depends on: an error is not an empty queue,
+an agent is never launched with a partial prompt or onto a build dir below
+the disk floor or that cannot be measured, a build dir is exported only when
+it is absolute and the directory it requires exists, and what the agent is
+told (the ranking note, the absolute halt command, the repository rules)
+arrives.
+"""
+
+import os
+import stat
+import subprocess
+import tempfile
+import textwrap
+import unittest
+from pathlib import Path
+
+DRIVER = Path(__file__).resolve().parents[1] / "issue_loop.sh"
+
+GH_STUB = textwrap.dedent(
+    """\
+    #!/usr/bin/env bash
+    args="$*"
+    case "$1 $2" in
+      "api user") echo stub-user ;;
+      "label create"|"issue edit"|"issue comment") exit 0 ;;
+      "issue view")
+        case "$STUB_GH_MODE" in
+          fail) echo "HTTP 502: Bad Gateway" >&2; exit 1 ;;
+          closed) state=CLOSED ;;
+          *) state=OPEN ;;
+        esac
+        if [[ "$args" == *"--jq .state"* ]]; then echo "$state"
+        elif [[ "$args" == *"--jq"* ]]; then echo false
+        else echo "{\\"state\\":\\"$state\\",\\"labels\\":[],\\"url\\":\\"https://github.com/o/r/issues/$3\\"}"
+        fi ;;
+      "pr list") [[ "$args" == *"--state merged"* ]] && echo 0 ;;
+      *) echo "stub gh: unexpected: $args" >&2; exit 1 ;;
+    esac
+    """
+)
+
+CLAUDE_STUB = textwrap.dedent(
+    """\
+    #!/usr/bin/env bash
+    dir="$(dirname "$0")"
+    echo "CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-unset}" >> "$dir/invocations"
+    printf '%s' "$2" > "$dir/prompt.txt"
+    echo '{"is_error":false,"result":"stub"}'
+    """
+)
+
+
+# Like df, fails on a path that does not exist. Reports 0 GiB free for exactly
+# STUB_DF_LOW, fails for exactly STUB_DF_FAIL, and defers to the real df for
+# every other path, so a test can tell which directory the driver measured.
+DF_STUB = textwrap.dedent(
+    """\
+    #!/usr/bin/env bash
+    path="${!#}"
+    [[ -e "$path" ]] || { echo "df: $path: No such file or directory" >&2; exit 1; }
+    if [[ "$path" == "${STUB_DF_FAIL:-//none}" ]]; then exit 1; fi
+    if [[ "$path" == "${STUB_DF_LOW:-//none}" ]]; then
+      printf 'Filesystem 1024-blocks Used Available Capacity Mounted\\nstub 100 100 0 100%% /\\n'
+      exit 0
+    fi
+    exec /bin/df "$@"
+    """
+)
+
+# cat that fails when it reads stdin (the heredoc parts of the prompt) and
+# behaves normally when given files, when STUB_CAT_FAIL_STDIN is set.
+CAT_STUB = textwrap.dedent(
+    """\
+    #!/usr/bin/env bash
+    if [[ -n "${STUB_CAT_FAIL_STDIN:-}" && $# -eq 0 ]]; then exit 1; fi
+    exec /bin/cat "$@"
+    """
+)
+
+
+class DriverTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.bin = self.root / "bin"
+        self.bin.mkdir()
+        for name, body in (("gh", GH_STUB), ("claude", CLAUDE_STUB), ("df", DF_STUB), ("cat", CAT_STUB)):
+            path = self.bin / name
+            path.write_text(body)
+            path.chmod(path.stat().st_mode | stat.S_IXUSR)
+        # A space in the log dir checks that the halt command is quoted.
+        self.log_dir = self.root / "loop logs"
+        self.queue = self.root / "QUEUE"
+        self.queue.write_text("# ranked\n#716 progressive output() panics on a corrupt frame\n")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def run_driver(self, *args: str, mode: str = "open", **extra_env: str) -> subprocess.CompletedProcess:
+        env = dict(os.environ, PATH=f"{self.bin}:{os.environ['PATH']}", STUB_GH_MODE=mode)
+        env.pop("CARGO_TARGET_DIR", None)
+        env.update(extra_env)
+        return subprocess.run(
+            ["bash", str(DRIVER), "--queue-file", str(self.queue), "--log-dir", str(self.log_dir),
+             "--min-free-gb", "0", *args],
+            capture_output=True, text=True, env=env, timeout=120,
+        )
+
+    def invocations(self) -> list:
+        path = self.bin / "invocations"
+        return path.read_text().splitlines() if path.exists() else []
+
+    def test_a_failed_lookup_exits_non_zero_and_launches_no_agent(self):
+        result = self.run_driver("--once", mode="fail")
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("could not pick an issue", result.stderr)
+        self.assertNotIn("queue empty", result.stdout)
+        self.assertEqual(self.invocations(), [])
+
+    def test_an_exhausted_queue_is_a_clean_exit(self):
+        # The control for the case above: every entry closed is not an error.
+        result = self.run_driver("--once", mode="closed")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("queue empty — done", result.stdout)
+        self.assertEqual(self.invocations(), [])
+
+    def test_the_agent_gets_the_ranking_note_the_halt_command_and_the_repo_rules(self):
+        result = self.run_driver("--max-issues", "1")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(len(self.invocations()), 1)
+        prompt = (self.bin / "prompt.txt").read_text()
+        self.assertIn("Your task is GitHub issue #716", prompt)
+        self.assertIn('Ranking note: "progressive output() panics on a corrupt frame"', prompt)
+        self.assertIn("reproduce the problem on current main", prompt)
+        # Run the halt command as the agent would, from another directory, and
+        # check that it creates the sentinel the driver polls: the quoting is
+        # whatever `printf %q` chose, so compare the effect, not the spelling.
+        marker = "run exactly: "
+        command = next(line for line in prompt.splitlines() if marker in line).split(marker, 1)[1]
+        subprocess.run(["bash", "-c", command], cwd=self.root, check=True)
+        self.assertTrue((self.log_dir / "STOP").exists())
+        self.assertIn("Never change dependencies", prompt)  # from issue_loop_prompt.md
+
+    def test_a_relative_log_dir_still_gives_an_absolute_halt_command(self):
+        # The agent runs the command from its own worktree, so a relative
+        # --log-dir must be resolved before it goes into the prompt.
+        work = self.root / "caller"
+        work.mkdir()
+        env = dict(os.environ, PATH=f"{self.bin}:{os.environ['PATH']}", STUB_GH_MODE="open")
+        env.pop("CARGO_TARGET_DIR", None)
+        result = subprocess.run(
+            ["bash", str(DRIVER), "--queue-file", str(self.queue), "--log-dir", "rel logs",
+             "--min-free-gb", "0", "--max-issues", "1"],
+            capture_output=True, text=True, env=env, timeout=120, cwd=work,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        prompt = (self.bin / "prompt.txt").read_text()
+        marker = "run exactly: "
+        command = next(line for line in prompt.splitlines() if marker in line).split(marker, 1)[1]
+        subprocess.run(["bash", "-c", command], cwd=self.root, check=True)
+        self.assertTrue((work / "rel logs" / "STOP").exists())
+
+    def test_a_full_repository_disk_launches_no_agent(self):
+        repo_root = subprocess.run(
+            ["git", "-C", str(DRIVER.parent), "rev-parse", "--show-toplevel"],
+            capture_output=True, text=True, check=True,
+        ).stdout.strip()
+        result = self.run_driver(
+            "--once", "--max-issues", "1", "--min-free-gb", "1", STUB_DF_LOW=repo_root
+        )
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("(the repository)", result.stderr)
+        self.assertEqual(self.invocations(), [])
+
+    def test_an_unreadable_prompt_file_launches_no_agent(self):
+        if os.geteuid() == 0:
+            self.skipTest("root reads a mode-000 file")
+        prompt_file = self.root / "prompt.md"
+        prompt_file.write_text("rules\n")
+        prompt_file.chmod(0)
+        result = self.run_driver("--max-issues", "1", "--prompt-file", str(prompt_file))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.invocations(), [])
+
+    def test_an_issue_placeholder_in_the_target_dir_may_name_a_new_directory(self):
+        # "<root>/targets/{issue}/target": the per-issue parent does not exist
+        # yet, but its fixed part does, so the override must still apply.
+        (self.root / "targets").mkdir()
+        template = str(self.root / "targets" / "{issue}" / "target")
+        result = self.run_driver("--max-issues", "1", "--cargo-target-dir", template)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(
+            self.invocations(), [f"CARGO_TARGET_DIR={self.root / 'targets' / '716' / 'target'}"]
+        )
+
+    def test_an_existing_literal_target_dir_is_exported_however_it_is_spelled(self):
+        # A mounted volume named directly, with a trailing slash or a "/./".
+        (self.root / "Volumes" / "Mounted").mkdir(parents=True)
+        for target in (
+            str(self.root / "Volumes" / "Mounted") + "/",
+            str(self.root / "Volumes") + "/./Mounted",
+        ):
+            with self.subTest(target=target):
+                (self.bin / "invocations").unlink(missing_ok=True)
+                result = self.run_driver("--max-issues", "1", "--cargo-target-dir", target)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(self.invocations(), [f"CARGO_TARGET_DIR={target}"])
+
+    def test_a_full_build_volume_launches_no_agent(self):
+        # The build dir is inherited, not passed: the floor must still apply,
+        # measured at the nearest existing directory of the effective target
+        # (the full "volume"), not at a roomier ancestor or the missing path.
+        volume = self.root / "volume"
+        volume.mkdir()
+        result = self.run_driver(
+            # --max-issues bounds a regression to one stub run instead of retries.
+            "--once", "--max-issues", "1", "--min-free-gb", "1",
+            CARGO_TARGET_DIR=str(volume / "inherited" / "target"),
+            STUB_DF_LOW=str(volume),
+        )
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("less than 1GB free", result.stderr)
+        self.assertEqual(self.invocations(), [])
+
+    def test_a_failed_free_space_probe_launches_no_agent(self):
+        (self.root / "targets").mkdir()
+        result = self.run_driver(
+            "--once", "--max-issues", "1", "--cargo-target-dir", str(self.root / "targets" / "loop-{issue}"),
+            STUB_DF_FAIL=str(self.root / "targets"),
+        )
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("cannot measure free space", result.stderr)
+        self.assertEqual(self.invocations(), [])
+
+    def test_a_failure_writing_the_first_part_of_the_prompt_launches_no_agent(self):
+        result = self.run_driver("--max-issues", "1", STUB_CAT_FAIL_STDIN="1")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.invocations(), [])
+
+    def test_a_relative_target_dir_is_refused(self):
+        # Cargo resolves it from the agent's worktree, which the driver cannot
+        # see, so neither the volume guard nor the disk floor could apply.
+        result = self.run_driver("--once", "--max-issues", "1", "--cargo-target-dir", "target-{issue}")
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertEqual(self.invocations(), [])
+        inherited = self.run_driver("--once", "--max-issues", "1", CARGO_TARGET_DIR="target")
+        self.assertEqual(inherited.returncode, 2, inherited.stdout + inherited.stderr)
+        self.assertEqual(self.invocations(), [])
+
+    def test_a_missing_literal_target_dir_is_not_exported(self):
+        # "/Volumes/T7/" with T7 unplugged, however spelled (and the Linux
+        # per-user "/media/$USER/T7" layout): its parent exists whether or not
+        # the volume does, so only the target's own existence can tell. The
+        # override is dropped visibly, never created.
+        (self.root / "Volumes").mkdir()
+        (self.root / "media" / "user").mkdir(parents=True)
+        for target in (
+            str(self.root / "Volumes" / "Absent") + "/",
+            str(self.root / "Volumes") + "/./Absent",
+            str(self.root / "media" / "user" / "T7"),
+        ):
+            with self.subTest(target=target):
+                (self.bin / "invocations").unlink(missing_ok=True)
+                result = self.run_driver("--max-issues", "1", "--cargo-target-dir", target)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(self.invocations(), ["CARGO_TARGET_DIR=unset"])
+                self.assertIn("not applied", result.stdout + result.stderr)
+                self.assertFalse(Path(target).exists())
+
+    def test_an_empty_target_dir_argument_is_refused(self):
+        result = self.run_driver("--once", "--max-issues", "1", "--cargo-target-dir", "")
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertEqual(self.invocations(), [])
+
+    def test_show_queue_ignores_the_build_dir(self):
+        # Inspecting the queue runs no cargo, so a relative CARGO_TARGET_DIR
+        # inherited from the shell must not stop it.
+        result = self.run_driver("--show-queue", CARGO_TARGET_DIR="target")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("#716", result.stdout)
+
+    def test_a_target_dir_on_an_absent_volume_is_not_exported(self):
+        # An unmounted volume must not get a phantom directory on the system disk.
+        template = str(self.root / "not-mounted" / "targets" / "loop-{issue}")
+        result = self.run_driver("--max-issues", "1", "--cargo-target-dir", template)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.invocations(), ["CARGO_TARGET_DIR=unset"])
+
+
+if __name__ == "__main__":
+    unittest.main()
