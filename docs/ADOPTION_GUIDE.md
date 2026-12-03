@@ -208,9 +208,9 @@ toolchain, flags and corpus with every number. Measure peak memory as well as
 latency (sequential 8-bit single-scan Huffman grayscale and YCbCr streams with
 integral sampling and uniform chroma upsampling decode in
 `O(width * strip_height)` iMCU strips, while progressive, arithmetic,
-multi-scan, scaled, direct-RGB, colour-to-`Grayscale`, inverted/non-integral
-sampling, mixed fancy/nearest chroma, and staged CMYK/12-bit/lossless paths
-still hold full frames or staging buffers; see P4-213).
+multi-scan, scaled, direct-RGB, inverted/non-integral sampling, and mixed
+fancy/nearest chroma paths still hold full frames, and CMYK/12-bit/lossless/
+colour-to-`Grayscale` paths stage a full copy; see P4-213).
 
 ## 10. Roll out and roll back
 

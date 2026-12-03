@@ -519,15 +519,39 @@ fn baseline_decompress_into_working_set_is_one_imcu_strip() {
         .expect("encode gray 2x2");
     let gsz: usize = output_buffer_size(&gray_2x2_jpeg, PixelFormat::Grayscale).expect("size");
     let mut gout: Vec<u8> = vec![0u8; gsz];
-    let gpeak: usize = peak_during(|| {
-        let info = decompress_into(&gray_2x2_jpeg, PixelFormat::Grayscale, &mut gout)
-            .expect("gray 2x2 into");
-        assert_eq!(info.bytes_written, gsz);
-    });
-    let gbudget: usize = WIDTH * 16 + 32 * 1024;
-    eprintln!("[gray 2x2] into_peak={gpeak} B (budget={gbudget} B)");
-    assert!(
-        gpeak <= gbudget,
-        "gray 2x2 peak {gpeak} B exceeded strip budget {gbudget} B"
-    );
+
+    // Pin the aligned grayscale zero-strip-scratch fast path on both 1x1 and
+    // 2x2 sampling: meter `decode_image_into` on an already-parsed Decoder so
+    // any regression that allocates a pixel strip buffer (WIDTH * 8 = 16,384 B
+    // for 1x1 or WIDTH * 16 = 32,768 B for 2x2) fails immediately.
+    let gray_1x1_jpeg: Vec<u8> = compress(
+        &gray_source,
+        WIDTH,
+        HEIGHT,
+        PixelFormat::Grayscale,
+        85,
+        Subsampling::S420,
+    )
+    .expect("encode gray 1x1");
+    for (label, jpeg_bytes, strip_bytes) in [
+        ("aligned gray 1x1 direct", &gray_1x1_jpeg, WIDTH * 8),
+        ("aligned gray 2x2 direct", &gray_2x2_jpeg, WIDTH * 16),
+    ] {
+        let mut dec = Decoder::new(jpeg_bytes).expect("header");
+        dec.set_output_format(PixelFormat::Grayscale);
+        let decode_peak: usize = peak_during(|| {
+            let info = dec.decode_image_into(&mut gout).expect("aligned gray into");
+            assert_eq!(info.bytes_written, gsz);
+        });
+        eprintln!("[{label}] decode_peak={decode_peak} B (one strip would be {strip_bytes} B)");
+        // Measured peak on an already-parsed Decoder is 0 B (everything lives
+        // on the stack and writes straight into `gout`); cap well below a
+        // single strip buffer (WIDTH * 8 = 16,384 B) to detect any regression
+        // to strip-scratch + copy.
+        assert!(
+            decode_peak < strip_bytes / 2 && decode_peak <= 4096,
+            "[{label}] decode_image_into allocated {decode_peak} B on aligned grayscale \
+             (expected <= 4096 B, zero pixel strip scratch vs {strip_bytes} B strip)"
+        );
+    }
 }

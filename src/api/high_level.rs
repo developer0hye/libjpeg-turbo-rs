@@ -45,12 +45,12 @@ pub fn output_buffer_size(data: &[u8], format: PixelFormat) -> Result<usize> {
 /// 8×8 for 1×1 sampling, decoded to [`PixelFormat::Grayscale`] allocate no
 /// pixel strip scratch at all; a non-multiple tail allocates one strip
 /// scratch). Other direct-output paths (progressive, arithmetic, multi-scan
-/// sequential, direct-RGB, color-to-`Grayscale` conversion, inverted or
-/// non-integral sampling, and mixed fancy/nearest chroma) still avoid an
-/// output-sized allocation while holding whole-image component planes (and
-/// coefficient buffers for progressive streams); CMYK/YCCK, 12-bit, and
-/// lossless streams stage through an owned buffer and copy (P4-213). Errors
-/// with [`crate::JpegError::BufferTooSmall`] if `out` is shorter than
+/// sequential, direct-RGB, inverted or non-integral sampling, and mixed
+/// fancy/nearest chroma) still avoid an output-sized allocation while holding
+/// whole-image component planes (and coefficient buffers for progressive
+/// streams). CMYK/YCCK, 12-bit, lossless, and colour-to-[`PixelFormat::Grayscale`]
+/// conversions stage through an owned buffer and copy into `out` (P4-213).
+/// Errors with [`crate::JpegError::BufferTooSmall`] if `out` is shorter than
 /// [`output_buffer_size`].
 pub fn decompress_into(
     data: &[u8],

@@ -132,11 +132,11 @@ fn extended_color_type_to_pixel_format(color_type: ExtendedColorType) -> Option<
 /// Construction parses the headers only: dimensions, color type and metadata
 /// are known, and no pixel has been decoded or allocated. The pixel decode
 /// runs in [`ImageDecoder::read_image`]. For 8-bit grayscale and
-/// three-component (YCbCr/RGB) streams, baseline or progressive, it decodes
-/// straight into the caller's buffer, so no second decoded copy of the image
-/// exists. Four-component (CMYK/YCCK), 12-bit and lossless streams are still
-/// staged by the core decoder in a full-size buffer and copied — tracked as
-/// P4-213. What the decoder holds between calls is the compressed stream: [`JpegDecoder::new`] copies it once (it
+/// three-component (YCbCr/RGB) streams decoded to RGB/RGBA, baseline or
+/// progressive, it decodes straight into the caller's buffer, so no second
+/// decoded copy of the image exists. Four-component (CMYK/YCCK), 12-bit,
+/// lossless, and colour-to-`L8` streams are still staged by the core decoder
+/// in a full-size buffer and copied — tracked as P4-213. What the decoder holds between calls is the compressed stream: [`JpegDecoder::new`] copies it once (it
 /// takes a borrowed slice, and `read_image(self, ..)` must own what it decodes
 /// from); [`JpegDecoder::from_vec`] takes an owned buffer and copies nothing.
 ///
@@ -145,9 +145,9 @@ fn extended_color_type_to_pixel_format(color_type: ExtendedColorType) -> Option<
 /// upsampling, and no colour-to-`L8` override) decode one iMCU strip at a time
 /// (`O(width * strip_height)` scratch, plus the compressed input copy above
 /// unless [`JpegDecoder::from_vec`] was used); progressive, arithmetic,
-/// multi-scan, direct-RGB, colour-to-`L8`, inverted/non-integral sampling, and
-/// mixed fancy/nearest chroma streams still allocate whole-image component
-/// planes (and a coefficient buffer for progressive streams).
+/// multi-scan, direct-RGB, inverted/non-integral sampling, and mixed
+/// fancy/nearest chroma streams still allocate whole-image component planes
+/// (and a coefficient buffer for progressive streams).
 /// [`ImageDecoder::set_limits`] bounds the core's conservative *estimate* of
 /// whole-image planes together with the output size; the estimate does not
 /// count the staging buffer of the paths above, so `max_alloc` is non-strict

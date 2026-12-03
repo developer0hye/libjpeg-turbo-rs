@@ -45,15 +45,16 @@ enum StripColorMode {
     },
 }
 
-/// Pack one RGB8 row into native-endian RGB565 (5-6-5 truncation, matching
-/// `output.rs`'s non-dithered RGB565 writers and C's `jdmrg565`).
+/// Pack one RGB8 row into little-endian RGB565 (5-6-5 truncation, matching
+/// `output.rs`'s merged RGB565 writer and C libjpeg-turbo's `PACK_SHORT_565`
+/// byte layout in `jdcolor.c:461-465` / `jdmerge.c`).
 fn pack_rgb_row_to_rgb565(rgb: &[u8], dst: &mut [u8], width: usize) {
     for (px, out_px) in rgb.chunks_exact(3).take(width).zip(dst.chunks_exact_mut(2)) {
         let r: u16 = u16::from(px[0]);
         let g: u16 = u16::from(px[1]);
         let b: u16 = u16::from(px[2]);
         let word: u16 = ((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3);
-        out_px.copy_from_slice(&word.to_ne_bytes());
+        out_px.copy_from_slice(&word.to_le_bytes());
     }
 }
 

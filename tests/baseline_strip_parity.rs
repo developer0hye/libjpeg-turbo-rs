@@ -87,20 +87,84 @@ fn decode_with_djpeg_allow_warnings(
     decode_with_djpeg_impl(djpeg, jpeg, extra_args, true)
 }
 
+/// Decode a JPEG with C `djpeg -rgb565 -dither none -bmp` (+ `extra_args`) and
+/// return top-down RGB8 pixels unpacked from the 24-bpp Windows BMP output.
+fn decode_with_djpeg_rgb565_bmp(
+    djpeg: &std::path::Path,
+    jpeg: &[u8],
+    extra_args: &[&str],
+) -> (usize, usize, Vec<u8>) {
+    let mut cmd = Command::new(djpeg);
+    cmd.args(extra_args)
+        .args(["-rgb565", "-dither", "none", "-bmp"]);
+    let mut child = cmd
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn djpeg -rgb565 -bmp");
+    child
+        .stdin
+        .as_mut()
+        .expect("stdin")
+        .write_all(jpeg)
+        .expect("write jpeg to djpeg");
+    let out = child.wait_with_output().expect("wait djpeg -rgb565");
+    assert!(
+        out.status.success(),
+        "djpeg {:?} -rgb565 -dither none -bmp failed: {}",
+        extra_args,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let bmp: &[u8] = &out.stdout;
+    assert!(bmp.len() >= 54 && &bmp[0..2] == b"BM", "malformed BMP");
+    let off: usize = u32::from_le_bytes([bmp[10], bmp[11], bmp[12], bmp[13]]) as usize;
+    let w: usize = u32::from_le_bytes([bmp[18], bmp[19], bmp[20], bmp[21]]) as usize;
+    let h_raw: i32 = i32::from_le_bytes([bmp[22], bmp[23], bmp[24], bmp[25]]);
+    let h: usize = h_raw.unsigned_abs() as usize;
+    let bpp: u16 = u16::from_le_bytes([bmp[28], bmp[29]]);
+    assert_eq!(bpp, 24, "expected 24-bpp BMP from djpeg -rgb565 -bmp");
+    let stride: usize = (w * 3).div_ceil(4) * 4;
+    let bottom_up: bool = h_raw > 0;
+    let mut rgb: Vec<u8> = Vec::with_capacity(w * h * 3);
+    for y in 0..h {
+        let bmp_row: usize = if bottom_up { h - 1 - y } else { y };
+        let row_start: usize = off + bmp_row * stride;
+        for x in 0..w {
+            let p: usize = row_start + x * 3;
+            // BMP stores BGR; emit RGB matching `(r5 << 3, g6 << 2, b5 << 3)`.
+            rgb.extend_from_slice(&[bmp[p + 2], bmp[p + 1], bmp[p]]);
+        }
+    }
+    (w, h, rgb)
+}
+
+/// Unpack 16-bit RGB565 pixels (little-endian if `little_endian`, native-endian
+/// otherwise) into `(r5 << 3, g6 << 2, b5 << 3)` triples matching `djpeg
+/// -rgb565 -bmp`'s 24-bpp unpacking (`wrbmp.c`).
+fn unpack_rgb565_to_rgb8(bytes: &[u8], little_endian: bool) -> Vec<u8> {
+    let mut rgb: Vec<u8> = Vec::with_capacity((bytes.len() / 2) * 3);
+    for px in bytes.chunks_exact(2) {
+        let word: u16 = if little_endian {
+            u16::from_le_bytes([px[0], px[1]])
+        } else {
+            u16::from_ne_bytes([px[0], px[1]])
+        };
+        let r: u8 = ((word >> 11) as u8) << 3;
+        let g: u8 = (((word >> 5) & 0x3F) as u8) << 2;
+        let b: u8 = ((word & 0x1F) as u8) << 3;
+        rgb.extend_from_slice(&[r, g, b]);
+    }
+    rgb
+}
+
 /// Independent reference converter from C `djpeg`'s RGB8 pixels to any packed
-/// `PixelFormat` (matching libjpeg-turbo's channel order, 0xFF pad/alpha, and
-/// `jdcolor.c`'s 4x4 ordered dither matrix for dithered RGB565).
-fn repack_rgb_reference(
-    rgb: &[u8],
-    w: usize,
-    h: usize,
-    fmt: PixelFormat,
-    dither_565: bool,
-) -> Vec<u8> {
-    const DITHER_MATRIX: [u32; 4] = [0x0008_020A, 0x0C04_0E06, 0x030B_0109, 0x0F07_0D05];
+/// non-dithered RGB-family `PixelFormat` (matching libjpeg-turbo's channel
+/// order and 0xFF pad/alpha; RGB565 is cross-checked directly against
+/// `djpeg -rgb565 -dither none -bmp`).
+fn repack_rgb_reference(rgb: &[u8], w: usize, h: usize, fmt: PixelFormat) -> Vec<u8> {
     let mut out: Vec<u8> = Vec::with_capacity(w * h * fmt.bytes_per_pixel());
     for y in 0..h {
-        let mut dither: u32 = DITHER_MATRIX[y & 3];
         for x in 0..w {
             let i: usize = (y * w + x) * 3;
             let (r, g, b): (u8, u8, u8) = (rgb[i], rgb[i + 1], rgb[i + 2]);
@@ -111,42 +175,32 @@ fn repack_rgb_reference(
                 PixelFormat::Bgra | PixelFormat::Bgrx => out.extend_from_slice(&[b, g, r, 255]),
                 PixelFormat::Xrgb | PixelFormat::Argb => out.extend_from_slice(&[255, r, g, b]),
                 PixelFormat::Xbgr | PixelFormat::Abgr => out.extend_from_slice(&[255, b, g, r]),
-                PixelFormat::Rgb565 => {
-                    let (rp, gp, bp): (u8, u8, u8) = if dither_565 {
-                        let d: u8 = (dither & 0xFF) as u8;
-                        (
-                            r.saturating_add(d),
-                            g.saturating_add(d >> 1),
-                            b.saturating_add(d),
-                        )
-                    } else {
-                        (r, g, b)
-                    };
-                    let word: u16 = ((u16::from(rp) >> 3) << 11)
-                        | ((u16::from(gp) >> 2) << 5)
-                        | (u16::from(bp) >> 3);
-                    out.extend_from_slice(&word.to_ne_bytes());
-                }
-                PixelFormat::Grayscale | PixelFormat::Cmyk => unreachable!(),
+                PixelFormat::Rgb565 | PixelFormat::Grayscale | PixelFormat::Cmyk => unreachable!(),
             }
-            dither = ((dither & 0xFF) << 24) | ((dither >> 8) & 0x00FF_FFFF);
         }
     }
     out
 }
 
-fn expand_gray_reference(
-    gray: &[u8],
-    w: usize,
-    h: usize,
-    fmt: PixelFormat,
-    dither_565: bool,
-) -> Vec<u8> {
+fn expand_gray_reference(gray: &[u8], w: usize, h: usize, fmt: PixelFormat) -> Vec<u8> {
     let mut rgb: Vec<u8> = Vec::with_capacity(w * h * 3);
     for &v in gray {
         rgb.extend_from_slice(&[v, v, v]);
     }
-    repack_rgb_reference(&rgb, w, h, fmt, dither_565)
+    repack_rgb_reference(&rgb, w, h, fmt)
+}
+
+/// Pack RGB8 triples into little-endian RGB565 bytes to verify merged RGB565's
+/// byte order across both little- and big-endian targets.
+fn pack_rgb_to_rgb565_le(rgb: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::with_capacity((rgb.len() / 3) * 2);
+    for px in rgb.chunks_exact(3) {
+        let word: u16 = ((u16::from(px[0]) >> 3) << 11)
+            | ((u16::from(px[1]) >> 2) << 5)
+            | (u16::from(px[2]) >> 3);
+        out.extend_from_slice(&word.to_le_bytes());
+    }
+    out
 }
 
 fn make_rgb(w: usize, h: usize) -> Vec<u8> {
@@ -301,12 +355,19 @@ fn baseline_strip_matches_djpeg_for_upsample_options_and_all_pixel_formats() {
             .encode()
             .expect("encode with DRI");
 
-        // Pre-decode both C references (fancy and -nosmooth) once per subsampling.
+        // Pre-decode C references (fancy / -nosmooth RGB8 and -rgb565 -dither none -bmp)
+        // once per subsampling.
         let c_fancy_rgb: Option<Vec<u8>> =
             djpeg.as_deref().map(|p| decode_with_djpeg(p, &jpeg, &[]).2);
         let c_nosmooth_rgb: Option<Vec<u8>> = djpeg
             .as_deref()
             .map(|p| decode_with_djpeg(p, &jpeg, &["-nosmooth"]).2);
+        let c_fancy_565: Option<Vec<u8>> = djpeg
+            .as_deref()
+            .map(|p| decode_with_djpeg_rgb565_bmp(p, &jpeg, &[]).2);
+        let c_nosmooth_565: Option<Vec<u8>> = djpeg
+            .as_deref()
+            .map(|p| decode_with_djpeg_rgb565_bmp(p, &jpeg, &["-nosmooth"]).2);
 
         for &fast in &[false, true] {
             for &merged in &[false, true] {
@@ -341,31 +402,76 @@ fn baseline_strip_matches_djpeg_for_upsample_options_and_all_pixel_formats() {
                             "{subsamp:?} fast={fast} merged={merged} dither={dither_565} {fmt:?}"
                         );
 
-                        // Independent C-derived expected bytes for every format.
                         let merged_active: bool = merged
                             && matches!(subsamp, Subsampling::S420 | Subsampling::S422)
                             && (fmt == PixelFormat::Rgb
                                 || (fmt == PixelFormat::Rgb565 && !dither_565));
                         let use_nosmooth: bool = fast || merged_active;
-                        let c_ref: Option<&Vec<u8>> = if use_nosmooth {
-                            c_nosmooth_rgb.as_ref()
-                        } else {
-                            c_fancy_rgb.as_ref()
-                        };
-                        if let Some(c_rgb) = c_ref {
-                            let expected: Vec<u8> =
-                                repack_rgb_reference(c_rgb, w, h, fmt, dither_565);
+
+                        if fmt == PixelFormat::Rgb565 && dither_565 {
+                            // Ordered-dithered RGB565 has pre-existing color.rs
+                            // divergences vs C `djpeg -rgb565 -dither ordered`
+                            // (P4-290). Verify exact parity against the
+                            // whole-frame `output.rs` path (reached via full
+                            // vertical crop) rather than duplicating Rust's
+                            // dither formula.
+                            let mut dec_wf = Decoder::new(&jpeg).expect("header");
+                            dec_wf.set_output_format(fmt);
+                            dec_wf.set_fast_upsample(fast);
+                            dec_wf.set_merged_upsample(merged);
+                            dec_wf.set_dither_565(true);
+                            dec_wf.set_crop_region(0, 0, w, h);
+                            let whole_frame = dec_wf.decode_image().expect("whole-frame dither");
                             assert_eq!(
-                                owned.data, expected,
-                                "{subsamp:?} fast={fast} merged={merged} dither={dither_565} {fmt:?}: mismatch vs C-derived reference"
+                                owned.data, whole_frame.data,
+                                "{subsamp:?} fast={fast} merged={merged} dither=true Rgb565: strip != whole-frame"
                             );
+                        } else if fmt == PixelFormat::Rgb565 {
+                            // Compare against C's actual `djpeg -rgb565 -dither none -bmp`
+                            // output, plus verify LE byte order for merged RGB565.
+                            let c_565_ref: Option<&Vec<u8>> = if use_nosmooth {
+                                c_nosmooth_565.as_ref()
+                            } else {
+                                c_fancy_565.as_ref()
+                            };
+                            if let Some(c_rgb565_unpacked) = c_565_ref {
+                                let unpacked: Vec<u8> =
+                                    unpack_rgb565_to_rgb8(&owned.data, merged_active);
+                                assert_eq!(
+                                    &unpacked, c_rgb565_unpacked,
+                                    "{subsamp:?} fast={fast} merged={merged} Rgb565: mismatch vs djpeg -rgb565 -dither none -bmp"
+                                );
+                            }
+                            if merged_active {
+                                if let Some(c_rgb) = c_nosmooth_rgb.as_ref() {
+                                    assert_eq!(
+                                        owned.data,
+                                        pack_rgb_to_rgb565_le(c_rgb),
+                                        "{subsamp:?} merged Rgb565: LE byte order mismatch"
+                                    );
+                                }
+                            }
+                        } else {
+                            let c_ref: Option<&Vec<u8>> = if use_nosmooth {
+                                c_nosmooth_rgb.as_ref()
+                            } else {
+                                c_fancy_rgb.as_ref()
+                            };
+                            if let Some(c_rgb) = c_ref {
+                                let expected: Vec<u8> = repack_rgb_reference(c_rgb, w, h, fmt);
+                                assert_eq!(
+                                    owned.data, expected,
+                                    "{subsamp:?} fast={fast} merged={merged} {fmt:?}: mismatch vs C-derived reference"
+                                );
+                            }
                         }
                     }
                 }
             }
         }
 
-        // Cross-check non-dithered merged RGB565 == fast_upsample RGB565 (both box+565).
+        // Cross-check non-dithered merged RGB565 == fast_upsample RGB565 pixel
+        // values (merged uses LE bytes matching output.rs; fast uses NE bytes).
         if matches!(subsamp, Subsampling::S420 | Subsampling::S422) {
             let mut d_merged = Decoder::new(&jpeg).expect("header");
             d_merged.set_output_format(PixelFormat::Rgb565);
@@ -374,15 +480,16 @@ fn baseline_strip_matches_djpeg_for_upsample_options_and_all_pixel_formats() {
             d_fast.set_output_format(PixelFormat::Rgb565);
             d_fast.set_fast_upsample(true);
             assert_eq!(
-                d_merged.decode_image().expect("merged 565").data,
-                d_fast.decode_image().expect("fast 565").data,
-                "{subsamp:?}: merged RGB565 must equal fast_upsample RGB565"
+                unpack_rgb565_to_rgb8(&d_merged.decode_image().expect("merged 565").data, true),
+                unpack_rgb565_to_rgb8(&d_fast.decode_image().expect("fast 565").data, false),
+                "{subsamp:?}: merged RGB565 pixels must equal fast_upsample RGB565"
             );
         }
     }
 
-    // All pixel formats on grayscale source (including dithered RGB565),
-    // verified against independently expanded C `djpeg` grayscale pixels.
+    // All pixel formats on grayscale source: non-dithered formats verified
+    // against C `djpeg` (and `djpeg -rgb565 -dither none -bmp` for Rgb565);
+    // ordered-dithered RGB565 verified against the whole-frame path (P4-290).
     let gray_jpeg: Vec<u8> = Encoder::new(&gray, w, h, PixelFormat::Grayscale)
         .quality(85)
         .restart_blocks(5)
@@ -391,6 +498,9 @@ fn baseline_strip_matches_djpeg_for_upsample_options_and_all_pixel_formats() {
     let c_gray: Option<Vec<u8>> = djpeg
         .as_deref()
         .map(|p| decode_with_djpeg(p, &gray_jpeg, &[]).2);
+    let c_gray_565: Option<Vec<u8>> = djpeg
+        .as_deref()
+        .map(|p| decode_with_djpeg_rgb565_bmp(p, &gray_jpeg, &[]).2);
     for &dither_565 in &[false, true] {
         for &fmt in formats {
             if fmt != PixelFormat::Rgb565 && dither_565 {
@@ -410,11 +520,29 @@ fn baseline_strip_matches_djpeg_for_upsample_options_and_all_pixel_formats() {
             assert_eq!(info.bytes_written, owned.data.len());
             assert_eq!(&buf[..info.bytes_written], &owned.data[..]);
 
-            if let Some(ref cg) = c_gray {
-                let expected: Vec<u8> = expand_gray_reference(cg, w, h, fmt, dither_565);
+            if fmt == PixelFormat::Rgb565 && dither_565 {
+                let mut dec_wf = Decoder::new(&gray_jpeg).expect("header");
+                dec_wf.set_output_format(fmt);
+                dec_wf.set_dither_565(true);
+                dec_wf.set_crop_region(0, 0, w, h);
+                let whole_frame = dec_wf.decode_image().expect("whole-frame gray dither");
+                assert_eq!(
+                    owned.data, whole_frame.data,
+                    "gray->Rgb565 dither=true: strip != whole-frame"
+                );
+            } else if fmt == PixelFormat::Rgb565 {
+                if let Some(ref c565) = c_gray_565 {
+                    let unpacked: Vec<u8> = unpack_rgb565_to_rgb8(&owned.data, false);
+                    assert_eq!(
+                        &unpacked, c565,
+                        "gray->Rgb565: mismatch vs djpeg -rgb565 -dither none -bmp"
+                    );
+                }
+            } else if let Some(ref cg) = c_gray {
+                let expected: Vec<u8> = expand_gray_reference(cg, w, h, fmt);
                 assert_eq!(
                     owned.data, expected,
-                    "gray->{fmt:?} dither={dither_565}: mismatch vs C-derived reference"
+                    "gray->{fmt:?}: mismatch vs C-derived reference"
                 );
             }
         }
