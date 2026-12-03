@@ -54,13 +54,29 @@ CLAUDE_STUB = textwrap.dedent(
 )
 
 
+# Reports 0 GiB free, or fails, for paths under STUB_DF_ROOT; real df elsewhere.
+DF_STUB = textwrap.dedent(
+    """\
+    #!/usr/bin/env bash
+    path="${!#}"
+    if [[ -n "${STUB_DF_ROOT:-}" && "$path" == "$STUB_DF_ROOT"* ]]; then
+      case "${STUB_DF_MODE:-}" in
+        fail) exit 1 ;;
+        low) printf 'Filesystem 1024-blocks Used Available Capacity Mounted\\nstub 100 100 0 100%% /\\n'; exit 0 ;;
+      esac
+    fi
+    exec /bin/df "$@"
+    """
+)
+
+
 class DriverTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name)
         self.bin = self.root / "bin"
         self.bin.mkdir()
-        for name, body in (("gh", GH_STUB), ("claude", CLAUDE_STUB)):
+        for name, body in (("gh", GH_STUB), ("claude", CLAUDE_STUB), ("df", DF_STUB)):
             path = self.bin / name
             path.write_text(body)
             path.chmod(path.stat().st_mode | stat.S_IXUSR)
@@ -72,9 +88,10 @@ class DriverTest(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def run_driver(self, *args: str, mode: str = "open") -> subprocess.CompletedProcess:
+    def run_driver(self, *args: str, mode: str = "open", **extra_env: str) -> subprocess.CompletedProcess:
         env = dict(os.environ, PATH=f"{self.bin}:{os.environ['PATH']}", STUB_GH_MODE=mode)
         env.pop("CARGO_TARGET_DIR", None)
+        env.update(extra_env)
         return subprocess.run(
             ["bash", str(DRIVER), "--queue-file", str(self.queue), "--log-dir", str(self.log_dir),
              "--min-free-gb", "0", *args],
@@ -107,9 +124,13 @@ class DriverTest(unittest.TestCase):
         self.assertIn("Your task is GitHub issue #716", prompt)
         self.assertIn('Ranking note: "progressive output() panics on a corrupt frame"', prompt)
         self.assertIn("reproduce the problem on current main", prompt)
-        # The driver resolves the log dir with `pwd` (logical path), not realpath.
-        stop = str(self.log_dir / "STOP").replace(" ", "\\ ")
-        self.assertIn(f"touch {stop}", prompt)
+        # Run the halt command as the agent would, from another directory, and
+        # check that it creates the sentinel the driver polls: the quoting is
+        # whatever `printf %q` chose, so compare the effect, not the spelling.
+        marker = "run exactly: "
+        command = next(line for line in prompt.splitlines() if marker in line).split(marker, 1)[1]
+        subprocess.run(["bash", "-c", command], cwd=self.root, check=True)
+        self.assertTrue((self.log_dir / "STOP").exists())
         self.assertIn("Never change dependencies", prompt)  # from issue_loop_prompt.md
 
     def test_an_unreadable_prompt_file_launches_no_agent(self):
@@ -132,6 +153,35 @@ class DriverTest(unittest.TestCase):
         self.assertEqual(
             self.invocations(), [f"CARGO_TARGET_DIR={self.root / 'targets' / '716' / 'target'}"]
         )
+
+    def test_a_literal_target_dir_with_a_trailing_slash_may_be_new(self):
+        target = str(self.root / "new-build") + "/"
+        result = self.run_driver("--max-issues", "1", "--cargo-target-dir", target)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.invocations(), [f"CARGO_TARGET_DIR={target}"])
+
+    def test_a_full_build_volume_launches_no_agent(self):
+        # The build dir is inherited, not passed: the floor must still apply,
+        # measured at the nearest existing directory of the effective target.
+        result = self.run_driver(
+            # --max-issues bounds a regression to one stub run instead of retries.
+            "--once", "--max-issues", "1", "--min-free-gb", "1",
+            CARGO_TARGET_DIR=str(self.root / "inherited" / "target"),
+            STUB_DF_ROOT=str(self.root), STUB_DF_MODE="low",
+        )
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("less than 1GB free", result.stderr)
+        self.assertEqual(self.invocations(), [])
+
+    def test_a_failed_free_space_probe_launches_no_agent(self):
+        (self.root / "targets").mkdir()
+        result = self.run_driver(
+            "--once", "--max-issues", "1", "--cargo-target-dir", str(self.root / "targets" / "loop-{issue}"),
+            STUB_DF_ROOT=str(self.root), STUB_DF_MODE="fail",
+        )
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("cannot measure free space", result.stderr)
+        self.assertEqual(self.invocations(), [])
 
     def test_a_target_dir_on_an_absent_volume_is_not_exported(self):
         # An unmounted volume must not get a phantom directory on the system disk.
