@@ -700,9 +700,47 @@ fn baseline_strip_matches_djpeg_with_horizontal_crop_and_dct_methods() {
         let mut dec = Decoder::new(&jpeg_420).expect("header");
         dec.set_dct_method(method);
         let owned = dec.decode_image().expect("dct");
+
+        let mut dec_into = Decoder::new(&jpeg_420).expect("header");
+        dec_into.set_dct_method(method);
+        let sz: usize = dec_into.output_buffer_size().expect("size");
+        let mut into_buf: Vec<u8> = vec![0x77u8; sz];
+        let info = dec_into.decode_image_into(&mut into_buf).expect("dct into");
+        assert_eq!(&into_buf[..info.bytes_written], &owned.data[..]);
+
+        // Strip output must match the whole-frame `output.rs` path (reached via
+        // full vertical crop) bit-for-bit for every DCT method.
+        let mut dec_wf = Decoder::new(&jpeg_420).expect("header");
+        dec_wf.set_dct_method(method);
+        dec_wf.set_crop_region(0, 0, w, h);
+        let whole_frame = dec_wf.decode_image().expect("dct whole-frame");
+        assert_eq!(
+            owned.data, whole_frame.data,
+            "dct={flag}: strip != whole-frame"
+        );
+
         if let Some(djpeg_path) = djpeg.as_deref() {
             let (_, _, c_rgb) = decode_with_djpeg(djpeg_path, &jpeg_420, &["-dct", flag]);
-            assert_eq!(owned.data, c_rgb, "dct={flag} mismatch vs djpeg");
+            if method == DctMethod::Float {
+                // C's x86_64 `jidctflt-sse2.asm` can differ by +-1 on a chroma
+                // float-IDCT rounding boundary (+-2 in B via 1.772 * dCb):
+                // measured max_diff = 0 on aarch64 (scalar `jidctflt.c`),
+                // measured max_diff = 2 (4 / 11,169 bytes) on x86_64 SSE2.
+                assert_eq!(owned.data.len(), c_rgb.len(), "dct=float length mismatch");
+                let max_diff: u8 = owned
+                    .data
+                    .iter()
+                    .zip(c_rgb.iter())
+                    .map(|(&a, &b)| a.abs_diff(b))
+                    .max()
+                    .unwrap_or(0);
+                assert!(
+                    max_diff <= 2,
+                    "dct=float max_diff={max_diff} vs djpeg (expected <= 2)"
+                );
+            } else {
+                assert_eq!(owned.data, c_rgb, "dct={flag} mismatch vs djpeg");
+            }
         }
     }
 }

@@ -13672,7 +13672,9 @@ a single row arena).
   ordered -bmp` on mid-range YCbCr fixtures, and verifying strip-vs-whole-frame
   parity on full-range/grayscale ordered-dithered fixtures while
   [P4-290](#p4-290-ordered-dithered-rgb565-diverges-from-c-djpeg-on-grayscale-and-clamped-ycbcr-pixels--open)
-  remains open), horizontal crops, 3 DCT methods, non-uniform chroma
+  remains open), horizontal crops, 3 DCT methods (diff=0 vs whole-frame on
+  all three and vs `djpeg` on `int`/`fast`; `max_diff <= 2` vs x86_64
+  `djpeg -dct float` SSE2 rounding), non-uniform chroma
   `(4x1,4x1,1x1)`, 1-component `2x2` grayscale, and lenient truncation.
 - **Criterion 4 (downstream consumer measurement):** local run of
   `experiments/downstream/run.sh --iterations 10 --warmup 3` (stock Cargo
