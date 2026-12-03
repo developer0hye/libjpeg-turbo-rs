@@ -363,7 +363,7 @@ fn a_refused_icc_reassembly_leaves_the_decoder_usable() {
 /// aborted with `SIGABRT` when run; it now passes. The site was
 /// `try_filled_vec`, and since P4-228 it is `try_zeroed_bytes` (`alloc_zeroed`).
 ///
-/// The fixture is 4:2:0, which takes the row-streamed H2V2 path (merged
+/// The fixture is 4:2:0, which takes the iMCU-strip baseline path (merged
 /// upsampling is off by default), so the refused buffer is the caller-visible
 /// destination itself and nothing else in the decode is that size.
 #[test]
@@ -425,15 +425,20 @@ fn refuse_once_on(decoder: &Decoder<'_>, refuse_bytes: usize) -> (JpegError, usi
 const MERGED_WIDTH: usize = 56;
 const MERGED_HEIGHT: usize = 40;
 
-/// Issue #632: the merged-upsampling path (`Decoder::set_merged_upsample`)
-/// builds its RGB image in a buffer of its own rather than through
-/// `take_out_buf`, so fixing the mainline destination left it aborting. It is a
-/// second, distinct converted site on a public API: before P4-209 this test
-/// died with `SIGABRT` (`memory allocation of 6720 bytes failed`).
+/// Issue #632 (and P4-218): verify merged-upsampling allocation refusal on both
+/// the sequential strip path (`strip_output.rs`, via `take_out_buf`) and the
+/// whole-frame fallback (`output.rs`, reached by progressive 4:2:0 merged
+/// decode, which builds its RGB image in `"merged upsample RGB buffer"`).
+/// Before P4-209 the fallback died with `SIGABRT` (`memory allocation of 6720
+/// bytes failed`).
 #[test]
 fn a_refused_merged_upsample_buffer_reports_instead_of_aborting() {
-    let jpeg: Vec<u8> = compress(
-        &gradient_rgb(MERGED_WIDTH, MERGED_HEIGHT),
+    let pixels: Vec<u8> = gradient_rgb(MERGED_WIDTH, MERGED_HEIGHT);
+    let bytes: usize = MERGED_WIDTH * MERGED_HEIGHT * 3;
+
+    // 1. Sequential baseline merged path (`strip_output.rs` -> `take_out_buf`).
+    let baseline_jpeg: Vec<u8> = compress(
+        &pixels,
         MERGED_WIDTH,
         MERGED_HEIGHT,
         PixelFormat::Rgb,
@@ -441,18 +446,43 @@ fn a_refused_merged_upsample_buffer_reports_instead_of_aborting() {
         Subsampling::S420,
     )
     .expect("baseline encode");
-    let mut decoder: Decoder<'_> = Decoder::new(&jpeg).expect("parse headers");
-    decoder.set_merged_upsample(true);
+    let mut baseline_decoder: Decoder<'_> = Decoder::new(&baseline_jpeg).expect("parse headers");
+    baseline_decoder.set_merged_upsample(true);
 
-    let bytes: usize = MERGED_WIDTH * MERGED_HEIGHT * 3;
-    let (error, refusals) = refuse_once_on(&decoder, bytes);
+    let (error, refusals) = refuse_once_on(&baseline_decoder, bytes);
+    assert!(
+        matches!(
+            &error,
+            JpegError::AllocationFailed { what, bytes: refused }
+                if *what == "decode output buffer" && *refused == bytes as u64
+        ),
+        "want the baseline merged output buffer refused, got {error:?}"
+    );
+    assert_eq!(
+        refusals, 1,
+        "exactly the baseline merged buffer must be refused"
+    );
+
+    // 2. Progressive merged path (`output.rs` fallback -> `"merged upsample RGB buffer"`).
+    let progressive_jpeg: Vec<u8> =
+        Encoder::new(&pixels, MERGED_WIDTH, MERGED_HEIGHT, PixelFormat::Rgb)
+            .quality(75)
+            .subsampling(Subsampling::S420)
+            .progressive(true)
+            .encode()
+            .expect("progressive encode");
+    let mut progressive_decoder: Decoder<'_> =
+        Decoder::new(&progressive_jpeg).expect("parse progressive headers");
+    progressive_decoder.set_merged_upsample(true);
+
+    let (error, refusals) = refuse_once_on(&progressive_decoder, bytes);
     assert!(
         matches!(
             &error,
             JpegError::AllocationFailed { what, bytes: refused }
                 if *what == "merged upsample RGB buffer" && *refused == bytes as u64
         ),
-        "want the merged RGB buffer refused, got {error:?}"
+        "want the progressive merged RGB buffer refused, got {error:?}"
     );
     assert_eq!(refusals, 1, "exactly the merged RGB buffer must be refused");
 }

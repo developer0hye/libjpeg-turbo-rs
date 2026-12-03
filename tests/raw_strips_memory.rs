@@ -1,8 +1,8 @@
 //! Peak heap of `Decoder::into_raw_strips` on sequential streams.
 //!
 //! The strip reader exists so a caller can consume raw planes without the
-//! decoder holding a whole-image copy (P4-218 is the same defect on the pixel
-//! path). On a single-scan Huffman stream its working set must therefore be
+//! decoder holding a whole-image copy (P4-218 was the same defect on the pixel
+//! path, closed 2026-12-03). On a single-scan Huffman stream its working set must therefore be
 //! bounded by the frame's width times one iMCU row, not by width x height.
 //! `decode_raw` is measured alongside, so a broken meter cannot pass.
 //!

@@ -108,7 +108,7 @@ fn issue_394_12bit_gray_honours_output_format() {
     assert_eq!(img565.data.len(), advertised);
     let v: u8 = gray.data[0];
     let packed: u16 = (((v as u16) >> 3) << 11) | (((v as u16) >> 2) << 5) | ((v as u16) >> 3);
-    assert_eq!(&img565.data[0..2], &packed.to_ne_bytes(), "565 packing");
+    assert_eq!(&img565.data[0..2], &packed.to_le_bytes(), "565 packing");
 
     // Cmyk is the one target with no 12-bit conversion: typed error, not
     // a panic and not a wrong-format Ok (drift audit on issue #394).

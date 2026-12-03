@@ -16,7 +16,7 @@ use alloc::{
 };
 
 /// Output destination for one decode: an owned vector or caller buffer.
-enum OutBuf<'a> {
+pub(super) enum OutBuf<'a> {
     Owned(Vec<u8>),
     Borrowed(&'a mut [u8]),
 }
@@ -42,11 +42,69 @@ impl core::ops::DerefMut for OutBuf<'_> {
 }
 
 impl OutBuf<'_> {
-    fn into_vec(self) -> Vec<u8> {
+    pub(super) fn into_vec(self) -> Vec<u8> {
         match self {
             OutBuf::Owned(v) => v,
             OutBuf::Borrowed(_) => Vec::new(),
         }
+    }
+}
+
+/// Expand one 8-bit grayscale row into any non-grayscale pixel format
+/// (shared between `output.rs` and `strip_output.rs`).
+pub(super) fn expand_gray_row(
+    out_format: PixelFormat,
+    dither_565: bool,
+    pad_off: Option<usize>,
+    row: &[u8],
+    out_row: &mut [u8],
+    out_width: usize,
+    y: usize,
+) {
+    // For dithered RGB565, use the dedicated row-level function.
+    if out_format == PixelFormat::Rgb565 && dither_565 {
+        crate::decode::color::gray_to_rgb565_dithered_row(row, out_row, out_width, y);
+        return;
+    }
+    // The format is matched once per row, and each arm walks whole pixels, so
+    // the copies vectorize (an interleaved store on NEON); matched per pixel
+    // with indexed stores, the expansion was a fifth of a grayscale RGB decode
+    // on a Cortex-A53 (P4-285).
+    match out_format {
+        PixelFormat::Rgb | PixelFormat::Bgr => {
+            for (px, &v) in out_row.chunks_exact_mut(3).zip(row) {
+                px[0] = v;
+                px[1] = v;
+                px[2] = v;
+            }
+        }
+        // Offset-derived like the CMYK/YCCK arms: the pad/alpha byte position
+        // comes from the format, matching the 3-component color path and C
+        // JCS_EXT_* (issue #369 had Argb/Abgr grouped alpha-last).
+        PixelFormat::Rgba
+        | PixelFormat::Bgra
+        | PixelFormat::Rgbx
+        | PixelFormat::Bgrx
+        | PixelFormat::Xrgb
+        | PixelFormat::Xbgr
+        | PixelFormat::Argb
+        | PixelFormat::Abgr => {
+            let pad: usize = pad_off.expect("4bpp format has a pad offset");
+            for (px, &v) in out_row.chunks_exact_mut(4).zip(row) {
+                let mut pixel: [u8; 4] = [v; 4];
+                pixel[pad] = 255;
+                px.copy_from_slice(&pixel);
+            }
+        }
+        PixelFormat::Rgb565 => {
+            // Grayscale v → pack as R=G=B=v (no dither, little-endian)
+            for (px, &v) in out_row.chunks_exact_mut(2).zip(row) {
+                let packed: u16 =
+                    ((v as u16 >> 3) << 11) | ((v as u16 >> 2) << 5) | (v as u16 >> 3);
+                px.copy_from_slice(&packed.to_le_bytes());
+            }
+        }
+        PixelFormat::Grayscale | PixelFormat::Cmyk => unreachable!(),
     }
 }
 
@@ -67,7 +125,7 @@ pub(super) fn pad_alpha_offset(format: PixelFormat) -> Option<usize> {
 }
 
 /// Claim and size the caller buffer, or allocate an owned output buffer.
-fn take_out_buf<'a>(sink: &mut Option<&'a mut [u8]>, size: usize) -> Result<OutBuf<'a>> {
+pub(super) fn take_out_buf<'a>(sink: &mut Option<&'a mut [u8]>, size: usize) -> Result<OutBuf<'a>> {
     match sink.take() {
         Some(buf) => {
             if buf.len() < size {
@@ -98,6 +156,24 @@ impl<'a> Decoder<'a> {
     /// staged exceptions).
     pub fn decode_image(&self) -> Result<Image> {
         self.decode_image_with_sink(&mut None)
+    }
+
+    /// Whether a chroma component of active width `actual_w` and horizontal
+    /// factor >= 2 uses the fancy triangle filter rather than box replication
+    /// (`jdsample.c:478/506/534`, P4-245 item 3). Shared by `output.rs` and
+    /// `strip_output.rs` so both follow the same rule.
+    #[inline]
+    pub(super) fn allows_fancy_horizontal(&self, actual_w: usize) -> bool {
+        !self.fast_upsample && actual_w > 2
+    }
+
+    /// Whether a chroma component with factors `(hf, vf)` and active width
+    /// `actual_w` resolves to box/nearest replication rather than a fancy
+    /// upsample kernel. Shared by `output.rs` and `strip_output.rs`.
+    #[inline]
+    pub(super) fn is_nearest_chroma_eligible(&self, hf: usize, vf: usize, actual_w: usize) -> bool {
+        let use_box: bool = self.fast_upsample || (actual_w <= 2 && hf >= 2);
+        (hf == 1 && vf == 1) || use_box || !matches!((hf, vf), (2, 1) | (2, 2) | (1, 2))
     }
 
     /// Header-derived limit checks shared by every decode entry point
@@ -311,19 +387,35 @@ impl<'a> Decoder<'a> {
     }
 
     /// Decode into a caller-provided buffer, returning the metadata
-    /// [`Image`] would carry minus the pixel `Vec` (issue #354).
+    /// [`Image`] would carry minus the pixel `Vec` (issue #354, P4-218).
     ///
     /// `out` must hold at least [`Self::output_buffer_size`] bytes; a
     /// short buffer is a typed [`JpegError::BufferTooSmall`], never a
-    /// panic or truncation. The standard baseline/progressive output
-    /// paths (grayscale, 4:4:4, and every streamed subsampling mode)
-    /// write pixels directly into `out` with no output-sized heap
-    /// allocation; the remaining paths (CMYK, 12-bit, lossless, output
-    /// colourspace overrides, vertical crop) stage through an internal
-    /// buffer and copy, which is still allocation-neutral versus
-    /// `decode_image` and byte-identical to it.
+    /// panic or truncation.
     ///
-    /// On error the contents of `out` are unspecified: a decode may
+    /// Working-memory behaviour depends on the decode path:
+    /// - Sequential 8-bit single-scan Huffman grayscale and YCbCr streams
+    ///   (unscaled, without an output colourspace override or vertical crop,
+    ///   with integral sampling factors and uniform chroma upsampling)
+    ///   decode one iMCU strip at a time directly into `out`, using
+    ///   `O(width * strip_height)` working memory and no whole-image
+    ///   component planes. Uncropped grayscale frames whose width and height
+    ///   are multiples of the strip geometry (8×8 for 1×1 sampling) decoded to
+    ///   [`PixelFormat::Grayscale`] decode straight into `out` with no pixel
+    ///   strip scratch (a non-multiple tail allocates one strip scratch).
+    /// - Other direct-output paths (progressive, arithmetic, multi-scan
+    ///   sequential, scaled, direct-RGB, inverted/non-integral sampling, and
+    ///   mixed fancy/nearest chroma) write pixels directly into `out` with no
+    ///   output-sized heap allocation, while still holding whole-image
+    ///   component planes (and coefficient buffers for progressive streams).
+    /// - The remaining paths (CMYK/YCCK, 12-bit, lossless, output
+    ///   colourspace overrides, merged upsampling off the strip path, and
+    ///   vertical crop) stage through an internal buffer and copy, which is
+    ///   still allocation-neutral versus `decode_image` and byte-identical to
+    ///   it (P4-213).
+    ///
+    /// On the strip path `out.len()` is checked before entropy decoding
+    /// starts. On error the contents of `out` are unspecified: a decode may
     /// have written part of the frame before failing.
     pub fn decode_image_into(&self, out: &mut [u8]) -> Result<ImageInfo> {
         // Vertical crop re-slices the finished image below, which cannot
@@ -594,7 +686,7 @@ impl<'a> Decoder<'a> {
                             let packed: u16 = (((v as u16) >> 3) << 11)
                                 | (((v as u16) >> 2) << 5)
                                 | ((v as u16) >> 3);
-                            out.extend_from_slice(&packed.to_ne_bytes());
+                            out.extend_from_slice(&packed.to_le_bytes());
                         }
                         out
                     }
@@ -779,10 +871,10 @@ impl<'a> Decoder<'a> {
         // process when the allocator refused. This function already returns
         // `Result`, so making them fallible costs a helper call rather than the
         // API churn the item anticipated.
-        let icc_profile = self.icc_profile()?;
-        let exif_data = try_clone_opt(&self.metadata.exif_data, "EXIF metadata")?;
-        let xmp_data = try_clone_opt(&self.metadata.xmp_data, "XMP metadata")?;
-        let iptc_data = try_clone_opt(&self.metadata.iptc_data, "IPTC metadata")?;
+        let mut icc_profile = self.icc_profile()?;
+        let mut exif_data = try_clone_opt(&self.metadata.exif_data, "EXIF metadata")?;
+        let mut xmp_data = try_clone_opt(&self.metadata.xmp_data, "XMP metadata")?;
+        let mut iptc_data = try_clone_opt(&self.metadata.iptc_data, "IPTC metadata")?;
 
         // Handle 12-bit JPEG transparently: decode via the 12-bit path, then
         // scale samples from 0-4095 to 0-255 so callers get standard 8-bit output.
@@ -868,6 +960,21 @@ impl<'a> Decoder<'a> {
             self.fractional_chroma_sampling(frame, mcus_x, mcus_y, &comp_block_sizes)
         {
             return Err(error);
+        }
+
+        // Single-pass iMCU-strip fast path for standard 8-bit single-scan
+        // baseline streams (P4-218, P4-286): avoids allocating whole-image
+        // component planes and keeps intermediate samples in L1/L2 cache.
+        if let Some(image) = self.try_decode_baseline_striped(
+            sink,
+            frame,
+            block_size,
+            &mut icc_profile,
+            &mut exif_data,
+            &mut xmp_data,
+            &mut iptc_data,
+        )? {
+            return Ok(image);
         }
 
         // Decode component planes — different paths for baseline vs progressive vs arithmetic
@@ -1091,57 +1198,15 @@ impl<'a> Decoder<'a> {
                     let row = &component_planes[0][y * comp_w + comp_x_offsets[0]
                         ..y * comp_w + comp_x_offsets[0] + out_width];
                     let out_row = &mut data[y * out_width * bpp..(y + 1) * out_width * bpp];
-                    // For dithered RGB565, use the dedicated row-level function.
-                    if out_format == PixelFormat::Rgb565 && self.dither_565 {
-                        crate::decode::color::gray_to_rgb565_dithered_row(
-                            row, out_row, out_width, y,
-                        );
-                        continue;
-                    }
-                    // The format is matched once per row, and each arm walks
-                    // whole pixels, so the copies vectorize (an interleaved
-                    // store on NEON); matched per pixel with indexed stores,
-                    // the expansion was a fifth of a grayscale RGB decode on
-                    // a Cortex-A53 (P4-285).
-                    match out_format {
-                        PixelFormat::Rgb | PixelFormat::Bgr => {
-                            for (px, &v) in out_row.chunks_exact_mut(3).zip(row) {
-                                px[0] = v;
-                                px[1] = v;
-                                px[2] = v;
-                            }
-                        }
-                        // Offset-derived like the CMYK/YCCK arms: the
-                        // pad/alpha byte position comes from the format,
-                        // matching the 3-component color path and C
-                        // JCS_EXT_* (issue #369 had Argb/Abgr grouped
-                        // alpha-last).
-                        PixelFormat::Rgba
-                        | PixelFormat::Bgra
-                        | PixelFormat::Rgbx
-                        | PixelFormat::Bgrx
-                        | PixelFormat::Xrgb
-                        | PixelFormat::Xbgr
-                        | PixelFormat::Argb
-                        | PixelFormat::Abgr => {
-                            let pad: usize = pad_off.expect("4bpp format has a pad offset");
-                            for (px, &v) in out_row.chunks_exact_mut(4).zip(row) {
-                                let mut pixel: [u8; 4] = [v; 4];
-                                pixel[pad] = 255;
-                                px.copy_from_slice(&pixel);
-                            }
-                        }
-                        PixelFormat::Rgb565 => {
-                            // Grayscale v → pack as R=G=B=v (no dither)
-                            for (px, &v) in out_row.chunks_exact_mut(2).zip(row) {
-                                let packed: u16 = ((v as u16 >> 3) << 11)
-                                    | ((v as u16 >> 2) << 5)
-                                    | (v as u16 >> 3);
-                                px.copy_from_slice(&packed.to_ne_bytes());
-                            }
-                        }
-                        PixelFormat::Grayscale | PixelFormat::Cmyk => unreachable!(),
-                    }
+                    expand_gray_row(
+                        out_format,
+                        self.dither_565,
+                        pad_off,
+                        row,
+                        out_row,
+                        out_width,
+                        y,
+                    );
                 }
                 Ok(Image {
                     xmp_data: try_clone_opt(&xmp_data, "XMP metadata")?,
@@ -1253,7 +1318,7 @@ impl<'a> Decoder<'a> {
                                 let packed: u16 = ((r as u16 >> 3) << 11)
                                     | ((g as u16 >> 2) << 5)
                                     | (b as u16 >> 3);
-                                let bytes: [u8; 2] = packed.to_ne_bytes();
+                                let bytes: [u8; 2] = packed.to_le_bytes();
                                 out_row[x * 2] = bytes[0];
                                 out_row[x * 2 + 1] = bytes[1];
                             }
@@ -1508,11 +1573,10 @@ impl<'a> Decoder<'a> {
                 // entire image (the NEON/SIMD fancy path doesn't kick in). Use box
                 // filter (fast_upsample equivalent) to match C exactly.
                 // Only available when both chroma components have the same sampling factors.
-                if !self.fast_upsample
+                if self.allows_fancy_horizontal(actual_cb_w)
                     && uniform_chroma
                     && h_factor == 2
                     && v_factor == 2
-                    && actual_cb_w > 2
                     && block_size == 8
                 {
                     // Row-streaming H2V2: fuse upsample + color convert to avoid
@@ -1625,11 +1689,10 @@ impl<'a> Decoder<'a> {
                 // — box filter only for !do_fancy_upsampling,
                 // downsampled_width <= 2 on 2h1v, or
                 // _min_DCT_scaled_size == 1).
-                if !self.fast_upsample
+                if self.allows_fancy_horizontal(actual_cb_w)
                     && uniform_chroma
                     && h_factor == 2
                     && v_factor == 1
-                    && actual_cb_w > 2
                     && block_size == 8
                 {
                     let data_size: usize = out_width * out_height * bpp;
@@ -1786,13 +1849,9 @@ impl<'a> Decoder<'a> {
                 // block_size == 1 always selects box in the full-plane
                 // path, but the gate below is 8-only so it cannot reach
                 // here; scaled-IDCT streaming is deferred to #353 step 2.
-                let nearest_eligible = |hf: usize, vf: usize, actual_w: usize| -> bool {
-                    let use_box: bool = self.fast_upsample || (actual_w <= 2 && hf >= 2);
-                    (hf == 1 && vf == 1) || use_box || !matches!((hf, vf), (2, 1) | (2, 2) | (1, 2))
-                };
                 if block_size == 8
-                    && nearest_eligible(cb_h_factor, cb_v_factor, actual_cb_w)
-                    && nearest_eligible(cr_h_factor, cr_v_factor, actual_cr_w)
+                    && self.is_nearest_chroma_eligible(cb_h_factor, cb_v_factor, actual_cb_w)
+                    && self.is_nearest_chroma_eligible(cr_h_factor, cr_v_factor, actual_cr_w)
                 {
                     let data_size: usize = out_width * out_height * bpp;
                     let mut data = take_out_buf(sink, data_size)?;

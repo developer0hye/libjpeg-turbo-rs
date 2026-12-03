@@ -35,10 +35,23 @@ pub fn output_buffer_size(data: &[u8], format: PixelFormat) -> Result<usize> {
     decoder.output_buffer_size()
 }
 
-/// Decode into a caller-provided buffer (issue #354): no output-sized
-/// heap allocation on the standard decode paths, so frame loops can
-/// reuse one buffer. Errors with [`crate::JpegError::BufferTooSmall`]
-/// if `out` is shorter than [`output_buffer_size`].
+/// Decode into a caller-provided buffer (issue #354, P4-218).
+///
+/// On sequential 8-bit single-scan Huffman grayscale and YCbCr streams (the
+/// standard baseline/extended paths with integral sampling factors and uniform
+/// chroma upsampling), decoding runs one iMCU strip at a time directly into
+/// `out`, so heap working memory is `O(width * strip_height)` (grayscale
+/// frames whose width and height are multiples of the strip geometry, e.g.
+/// 8×8 for 1×1 sampling, decoded to [`PixelFormat::Grayscale`] allocate no
+/// pixel strip scratch at all; a non-multiple tail allocates one strip
+/// scratch). Other direct-output paths (progressive, arithmetic, multi-scan
+/// sequential, direct-RGB, inverted or non-integral sampling, and mixed
+/// fancy/nearest chroma) still avoid an output-sized allocation while holding
+/// whole-image component planes (and coefficient buffers for progressive
+/// streams). CMYK/YCCK, 12-bit, lossless, and colour-to-[`PixelFormat::Grayscale`]
+/// conversions stage through an owned buffer and copy into `out` (P4-213).
+/// Errors with [`crate::JpegError::BufferTooSmall`] if `out` is shorter than
+/// [`output_buffer_size`].
 pub fn decompress_into(
     data: &[u8],
     format: PixelFormat,
