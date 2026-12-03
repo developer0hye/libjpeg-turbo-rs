@@ -46,9 +46,6 @@ LOOKUP_RETRY_SECONDS=300         # after a GitHub/queue-file error picking the n
 MIN_FREE_GB=15
 EXPECT_USER=""                    # optional: require this gh login before touching the repo
 CARGO_TARGET_DIR_OVERRIDE=""      # optional: agents' build dir; "{issue}" in it becomes the issue number
-# Directories whose children are mount points: a build dir created directly in
-# one of them while its volume is unplugged lands on the system disk.
-VOLUME_ROOTS="${ISSUE_LOOP_VOLUME_ROOTS:-/Volumes:/media:/mnt:/run/media}"
 QUEUE_FILE=""                     # optional: ranked issue list; empty = oldest open issue first
 QUEUE_THEN_OLDEST=0               # with QUEUE_FILE: once it is exhausted, continue oldest-first
 SHOW_QUEUE=0
@@ -71,7 +68,10 @@ while (( $# )); do
     --max-turns) shift; MAX_TURNS="${1:-200}" ;;
     --log-dir) shift; LOG_DIR="${1:-}" ;;
     --expect-user) shift; EXPECT_USER="${1:-}" ;;
-    --cargo-target-dir) shift; CARGO_TARGET_DIR_OVERRIDE="${1:-}" ;;
+    --cargo-target-dir)
+      shift
+      [[ -n "${1:-}" ]] || { echo "--cargo-target-dir needs a path" >&2; exit 2; }
+      CARGO_TARGET_DIR_OVERRIDE="$1" ;;
     --min-free-gb) shift; MIN_FREE_GB="${1:-0}" ;;
     --queue-file)
       shift
@@ -98,18 +98,6 @@ if [[ -n "$QUEUE_FILE" ]]; then
   [[ -f "$QUEUE_FILE" ]] || { echo "queue file not found: $QUEUE_FILE" >&2; exit 1; }
   QUEUE_FILE="$(cd "$(dirname "$QUEUE_FILE")" && pwd)/$(basename "$QUEUE_FILE")"
   command -v python3 >/dev/null || { echo "--queue-file needs python3" >&2; exit 1; }
-fi
-
-# Cargo resolves a relative target dir from each agent's worktree, which the
-# driver never sees, so neither the volume guard nor the disk floor could
-# measure it.
-if [[ -n "$CARGO_TARGET_DIR_OVERRIDE" && "$CARGO_TARGET_DIR_OVERRIDE" != /* ]]; then
-  echo "--cargo-target-dir must be an absolute path: $CARGO_TARGET_DIR_OVERRIDE" >&2
-  exit 2
-fi
-if [[ -z "$CARGO_TARGET_DIR_OVERRIDE" && -n "${CARGO_TARGET_DIR:-}" && "$CARGO_TARGET_DIR" != /* ]]; then
-  echo "inherited CARGO_TARGET_DIR is relative ($CARGO_TARGET_DIR); unset it or pass an absolute --cargo-target-dir" >&2
-  exit 2
 fi
 
 mkdir -p "$LOG_DIR" || exit 1
@@ -173,8 +161,19 @@ if (( SHOW_QUEUE )); then
 fi
 
 # Agent-only prerequisites, checked after --show-queue so the queue can be
-# inspected on a machine that cannot run agents.
+# inspected on a machine that cannot run agents (or with any cargo setup).
 command -v claude >/dev/null || { echo "missing required tool: claude" >&2; exit 1; }
+# Cargo resolves a relative target dir from each agent's worktree, which the
+# driver never sees, so neither the volume guard nor the disk floor could
+# measure it.
+if [[ -n "$CARGO_TARGET_DIR_OVERRIDE" && "$CARGO_TARGET_DIR_OVERRIDE" != /* ]]; then
+  echo "--cargo-target-dir must be an absolute path: $CARGO_TARGET_DIR_OVERRIDE" >&2
+  exit 2
+fi
+if [[ -z "$CARGO_TARGET_DIR_OVERRIDE" && -n "${CARGO_TARGET_DIR:-}" && "$CARGO_TARGET_DIR" != /* ]]; then
+  echo "inherited CARGO_TARGET_DIR is relative ($CARGO_TARGET_DIR); unset it or pass an absolute --cargo-target-dir" >&2
+  exit 2
+fi
 # The repository-specific half of the prompt carries rules the agents cannot
 # infer — running without it silently produces work that ignores them.
 if [[ ! -f "$PROMPT_FILE" ]]; then
@@ -192,16 +191,6 @@ free_gb() {
   local report
   report="$(df -Pk "$1" 2>/dev/null)" || return 1
   awk 'NR==2 && $4 ~ /^[0-9]+$/ {print int($4/1048576); found=1} END {exit !found}' <<<"$report"
-}
-
-# True when $1 is a directory whose children are mount points (VOLUME_ROOTS).
-is_volume_root() {
-  local root
-  local IFS=:
-  for root in $VOLUME_ROOTS; do
-    [[ "${1%/}" == "${root%/}" ]] && return 0
-  done
-  return 1
 }
 
 # Nearest existing directory at or above $1: what df can measure for a build
@@ -359,21 +348,22 @@ while true; do
     # agents' worktrees can link or dlopen another tree's build of the same
     # crate and pass against it — a false green seen here on 2026-10-26.
     target_dir="${CARGO_TARGET_DIR_OVERRIDE//\{issue\}/$issue}"
-    # Only export it when its fixed parent exists, so an unmounted external
-    # volume does not get a phantom directory created on the internal disk.
-    # With "{issue}", that is the parent of whatever precedes the placeholder,
-    # so a per-issue parent ("…/targets/{issue}/target") cargo will create is fine.
+    # Only export it when the part the loop does not create exists, so an
+    # unmounted volume never gets a phantom directory on the system disk. A
+    # parent proves nothing ("/Volumes", "/media/$USER" exist without the
+    # volume), so a literal dir must exist itself; with "{issue}" the directory
+    # holding the placeholder's part must (".../targets/{issue}/target" needs
+    # ".../targets"), and cargo creates the per-issue rest.
     if [[ "$CARGO_TARGET_DIR_OVERRIDE" == *"{issue}"* ]]; then
       fixed_prefix="${CARGO_TARGET_DIR_OVERRIDE%%\{issue\}*}"
-      required_parent="$(dirname "${fixed_prefix}x")"
+      required_dir="$(dirname "${fixed_prefix}x")"
     else
-      required_parent="$(dirname "$target_dir")"
+      required_dir="$target_dir"
     fi
-    # A parent that is a volumes root means the target names the volume itself
-    # ("/Volumes/T7/"): exporting it while that volume is absent is the phantom case.
-    if [[ -d "$required_parent" ]] && ! is_volume_root "$required_parent"; then
+    if [[ -d "$required_dir" ]]; then
       export CARGO_TARGET_DIR="$target_dir"
     else
+      echo "build dir $target_dir not applied: $required_dir does not exist (volume unmounted?) — agents build in their worktrees." >&2
       unset CARGO_TARGET_DIR
     fi
   fi

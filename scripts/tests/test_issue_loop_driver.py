@@ -166,11 +166,18 @@ class DriverTest(unittest.TestCase):
             self.invocations(), [f"CARGO_TARGET_DIR={self.root / 'targets' / '716' / 'target'}"]
         )
 
-    def test_a_literal_target_dir_with_a_trailing_slash_may_be_new(self):
-        target = str(self.root / "new-build") + "/"
-        result = self.run_driver("--max-issues", "1", "--cargo-target-dir", target)
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual(self.invocations(), [f"CARGO_TARGET_DIR={target}"])
+    def test_an_existing_literal_target_dir_is_exported_however_it_is_spelled(self):
+        # A mounted volume named directly, with a trailing slash or a "/./".
+        (self.root / "Volumes" / "Mounted").mkdir(parents=True)
+        for target in (
+            str(self.root / "Volumes" / "Mounted") + "/",
+            str(self.root / "Volumes") + "/./Mounted",
+        ):
+            with self.subTest(target=target):
+                (self.bin / "invocations").unlink(missing_ok=True)
+                result = self.run_driver("--max-issues", "1", "--cargo-target-dir", target)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(self.invocations(), [f"CARGO_TARGET_DIR={target}"])
 
     def test_a_full_build_volume_launches_no_agent(self):
         # The build dir is inherited, not passed: the floor must still apply,
@@ -213,18 +220,37 @@ class DriverTest(unittest.TestCase):
         self.assertEqual(inherited.returncode, 2, inherited.stdout + inherited.stderr)
         self.assertEqual(self.invocations(), [])
 
-    def test_a_literal_target_naming_an_absent_volume_root_is_not_exported(self):
-        # "/Volumes/T7/" with T7 unplugged: its parent "/Volumes" exists, but
-        # creating the target there is the phantom-directory case.
-        volumes = self.root / "Volumes"
-        volumes.mkdir()
-        result = self.run_driver(
-            "--max-issues", "1", "--cargo-target-dir", str(volumes / "Absent") + "/",
-            ISSUE_LOOP_VOLUME_ROOTS=str(volumes),
-        )
+    def test_a_missing_literal_target_dir_is_not_exported(self):
+        # "/Volumes/T7/" with T7 unplugged, however spelled (and the Linux
+        # per-user "/media/$USER/T7" layout): its parent exists whether or not
+        # the volume does, so only the target's own existence can tell. The
+        # override is dropped visibly, never created.
+        (self.root / "Volumes").mkdir()
+        (self.root / "media" / "user").mkdir(parents=True)
+        for target in (
+            str(self.root / "Volumes" / "Absent") + "/",
+            str(self.root / "Volumes") + "/./Absent",
+            str(self.root / "media" / "user" / "T7"),
+        ):
+            with self.subTest(target=target):
+                (self.bin / "invocations").unlink(missing_ok=True)
+                result = self.run_driver("--max-issues", "1", "--cargo-target-dir", target)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(self.invocations(), ["CARGO_TARGET_DIR=unset"])
+                self.assertIn("not applied", result.stdout + result.stderr)
+                self.assertFalse(Path(target).exists())
+
+    def test_an_empty_target_dir_argument_is_refused(self):
+        result = self.run_driver("--once", "--max-issues", "1", "--cargo-target-dir", "")
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertEqual(self.invocations(), [])
+
+    def test_show_queue_ignores_the_build_dir(self):
+        # Inspecting the queue runs no cargo, so a relative CARGO_TARGET_DIR
+        # inherited from the shell must not stop it.
+        result = self.run_driver("--show-queue", CARGO_TARGET_DIR="target")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual(self.invocations(), ["CARGO_TARGET_DIR=unset"])
-        self.assertFalse((volumes / "Absent").exists())
+        self.assertIn("#716", result.stdout)
 
     def test_a_target_dir_on_an_absent_volume_is_not_exported(self):
         # An unmounted volume must not get a phantom directory on the system disk.
