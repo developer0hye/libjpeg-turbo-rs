@@ -17557,3 +17557,90 @@ likely closes both.
    through the shim and matches stock's samples. The existing
    `libtiff_integration` harness does not count: it writes
    `PHOTOMETRIC_RGB`, which libtiff reads through the scanline calls.
+
+## P4-304. The Shared Oracle Lookup Looks for `bin/djpeg`, So a Pinned Windows Prefix Never Finds `djpeg.exe` — **OPEN**
+
+**GitHub:** #739 — found 2026-12-04 by codex review of #738
+([P4-193](#p4-193-the-c-abi-destination-spans-do-not-use-imagelayoutstrided-so-a-decode-forms-a-slice-over-one-rows-padding--closed-2026-12-04),
+#612).
+
+**What it is.** `tests/helpers/oracle_prefix.rs`'s `c_tool_path_under`
+resolves a pinned oracle as `prefix.join("bin").join(name)` and checks
+`Path::exists()` on it. A Windows install holds `bin\djpeg.exe`, so with
+`LIBJPEG_TURBO_PREFIX` set on Windows every caller gets `None`. The prefix is
+exclusive by design, so nothing falls back. Each caller then applies its own
+missing-tool rule: some SKIP, and `capi_layout_adoption`'s 8-bit
+pitched-extent test and `capi_p4_267` fail on a pinned prefix with no tool,
+which here would be a false failure.
+
+**Why deferred.** Not reached today: CI builds the Windows test targets with
+`--no-run` only, and no Windows leg sets `LIBJPEG_TURBO_PREFIX`. It bites the
+first leg or developer that runs oracle tests against a pinned Windows
+install.
+
+**Acceptance criteria.**
+
+1. `c_tool_path_under` looks for `<prefix>/bin/<name>` plus
+   `std::env::consts::EXE_SUFFIX` and stays exclusive to the prefix.
+2. A unit test pins it with a temp prefix holding that file, on every
+   platform.
+3. The no-prefix branch is checked the same way: `/opt/homebrew/bin` is
+   macOS-only, and `which` is not on a plain Windows `PATH`.
+
+## P4-305. The Miri Coverage Gate Reads Suite Source, Not the Runner's Test List — **OPEN**
+
+**GitHub:** #740 — found 2026-12-04 while landing #738
+([P4-193](#p4-193-the-c-abi-destination-spans-do-not-use-imagelayoutstrided-so-a-decode-forms-a-slice-over-one-rows-padding--closed-2026-12-04),
+#612).
+
+**What it is.** `tests/miri_coverage_gate.rs` proves a surface runs by
+reading the suite's text. The named test must exist, carry `#[test]`, and sit
+at the top level with no `cfg` of its own. It must not be ignored without an
+issue. The file may carry no crate-level `cfg`/`cfg_attr` but the wasm32
+exclusion. Five rounds of codex review on #738 each found another spelling
+that compiles the test out of the x86_64 Miri build while the text rules
+stay green, and #738 closed each one. Two remain, checked 2026-12-04:
+`# ![cfg(any())]` (whitespace between `#` and `!`), and `/* note */
+#![cfg(any())]` on one line. Both build a test binary that lists `0 tests`,
+and the line scan misses both. `cargo fmt --check` blocks them today, because
+rustfmt rewrites each into the form the gate catches, so the gate's soundness
+rests on formatting rather than on the mechanism.
+
+**Acceptance criteria.**
+
+1. The Miri job proves from the interpreter's own output that each surface's
+   named test ran. For example, the interpreting step's log shows
+   `test <name> ... ok` for every named test, checked by a step the gate
+   requires, or the same check against the runner's registered test list.
+2. A fixture self-test shows that check failing when a named test is absent
+   from that output.
+3. The source-text rules may stay as early, readable errors, but the gate's
+   doc stops calling them the proof.
+
+## P4-306. `UNSAFE_INVENTORY_CAPI.md` Rows That `capi_layout_adoption` Reaches Under Miri Still Say "Not Miri" — **OPEN**
+
+**GitHub:** #741 — found 2026-12-04 while landing #738
+([P4-193](#p4-193-the-c-abi-destination-spans-do-not-use-imagelayoutstrided-so-a-decode-forms-a-slice-over-one-rows-padding--closed-2026-12-04),
+#612).
+
+**What it is.** Since #738 the CI Miri job interprets
+`capi_layout_adoption.rs` on x86_64. #738 re-read six inventory rows against
+it: `tj3Decompress8`, `tj3Decompress12`, `with_handle`, `libc_malloc`,
+`libc_free` and `tj3Free`. Every other row whose sites that suite reaches
+still says "not Miri" as written on 2026-09-08. That includes the other `tj3*`
+entry points it calls and helpers such as `deliver_compressed_output` and
+`cstr_to_path`, and the inventory's Miri note says so. Those rows understate
+their tool coverage, so
+[P4-191](#p4-191-sixty-nine-inventoried-unsafe-items-have-no-regression-test--partial-criteria-4-and-5-delivered)'s
+count of C-ABI rows with no tool coverage is high by an unmeasured amount.
+
+**Acceptance criteria.**
+
+1. Which `unsafe` sites the Miri selection reaches is **measured**, not read
+   from call graphs: for example, llvm-cov of the same
+   `--test capi_layout_adoption` selection run natively on x86_64.
+2. Each reached row's *Tool coverage* cell credits Miri for exactly the sites
+   it reaches, and the inventory's Miri note drops its "only six rows"
+   caveat.
+3. P4-191's count of C-ABI rows with no tool coverage is recounted from the
+   corrected cells.
