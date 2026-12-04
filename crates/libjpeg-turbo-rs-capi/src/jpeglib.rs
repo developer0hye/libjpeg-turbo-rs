@@ -3060,13 +3060,14 @@ unsafe fn drain_caller_source_mgr(
         }
 
         if accumulator.len() > MAX_BYTES {
-            // Returning frees the 256 MiB before the caller raises. A
-            // conforming caller's `error_exit` ends in `longjmp`, which
-            // unwinds the C way and runs no Rust destructor — and
-            // `accumulator` was moved out of `bridge_partial`, so nothing else
-            // can reach it either. Raised from here with it live, every
-            // rejected stream would strand a quarter gigabyte that not even
+            // Freed here, before the message is allocated and before the
+            // caller raises. A conforming caller's `error_exit` ends in
+            // `longjmp`, which unwinds the C way and runs no Rust destructor,
+            // and `accumulator` was moved out of `bridge_partial`, so nothing
+            // else can reach it either. Raised with it live, every rejected
+            // stream would strand a quarter gigabyte that not even
             // `jpeg_destroy_decompress` could recover.
+            //
             // `Ok(None)` means *suspension* to every caller of this helper,
             // and a source that has already produced 256 MiB without an EOI
             // will never be satisfied by another refill — so the honest answer
@@ -3076,6 +3077,7 @@ unsafe fn drain_caller_source_mgr(
             // 256 MiB each time. The failure is returned, not raised: `c` and
             // `priv_state` are arguments, protected for this whole call, and
             // the handler may free the private state (P4-302).
+            drop(accumulator);
             return Err(record_classic_error(
                 &mut priv_state.last_error,
                 "jpeg_read_header: source produced more than the 256 MiB \
@@ -5897,6 +5899,10 @@ pub unsafe extern "C" fn jpeg_read_coefficients(cinfo: *mut c_void) -> *mut c_vo
                     return std::ptr::null_mut();
                 }
             };
+        // A copy of the whole datastream: gone before `realize_virt_arrays`
+        // below can raise, because an `error_exit` that `longjmp`s runs no
+        // destructor on this frame.
+        drop(bytes);
 
         // Stash the parsed coefficients in a CoefHandle so callers that
         // round-trip through this shim (read_coefficients →
@@ -6010,7 +6016,28 @@ pub unsafe extern "C" fn jpeg_read_coefficients(cinfo: *mut c_void) -> *mut c_vo
         }
 
         // Realize backing storage for every requested virt array.
+        //
+        // The shim's `realize_virt_arrays` raises `JERR_NO_BACKING_STORE` /
+        // `JERR_OUT_OF_MEMORY` through `error_exit`, and the handler may
+        // destroy this decompressor before it leaves (P4-302). No borrow
+        // taken above is used past the call: `c`, `priv_state` and the
+        // parsed coefficients are re-derived from `cinfo`, and a destroyed
+        // object — `jpeg_destroy` nulls `mem`, so the private-state lookup
+        // fails — ends the call without touching it.
         unsafe { realize_virt_arrays(cinfo) };
+        let c: &mut JpegDecompressPublic = match unsafe { cinfo_mut(cinfo) } {
+            Some(c) => c,
+            None => return std::ptr::null_mut(),
+        };
+        let priv_state: &mut DecompressPrivate =
+            match unsafe { priv_from_ptr(decompress_private_of(c)) } {
+                Some(p) => p,
+                None => return std::ptr::null_mut(),
+            };
+        let inner: &libjpeg_turbo_rs::JpegCoefficients = match priv_state.coefficients.as_deref() {
+            Some(handle) => &handle.inner,
+            None => return std::ptr::null_mut(),
+        };
 
         // Populate each barray with the parsed coefficient blocks, copying
         // through `access_virt_barray` so we use the same access pattern
@@ -10262,10 +10289,7 @@ fn run_encoder_and_flush(
 
     match push_status {
         None => Err(ENCODE_FAILED),
-        Some(completed) => match finish_dest_flush(priv_state, completed) {
-            Some(failure) => Err(failure),
-            None => Ok(()),
-        },
+        Some(completed) => finish_dest_flush(priv_state, completed),
     }
 }
 
@@ -10398,7 +10422,10 @@ fn take_pending_dest_error(priv_state: &mut CompressPrivate) -> Option<(c_int, O
 /// the private state under them (P4-302). The `extern "C"` frame raises it,
 /// after the helper's own heap allocations are gone — `error_exit` normally
 /// `longjmp`s away.
-fn finish_dest_flush(priv_state: &mut CompressPrivate, completed: bool) -> Option<ClassicRaise> {
+fn finish_dest_flush(
+    priv_state: &mut CompressPrivate,
+    completed: bool,
+) -> Result<(), ClassicRaise> {
     if let Some((code, parm)) = take_pending_dest_error(priv_state) {
         let context: &str = match code {
             JERR_FILE_WRITE => {
@@ -10413,7 +10440,7 @@ fn finish_dest_flush(priv_state: &mut CompressPrivate, completed: bool) -> Optio
         // The OOM cases carry upstream's `ERREXIT1` payload (`jdatadst.c`
         // case 12 for the growth failure, 13 for an overflowing doubling);
         // case 12 is reachable since P4-120's allocation-failure injection.
-        return Some(record_classic_error(
+        return Err(record_classic_error(
             &mut priv_state.last_error,
             context,
             code,
@@ -10421,7 +10448,7 @@ fn finish_dest_flush(priv_state: &mut CompressPrivate, completed: bool) -> Optio
         ));
     }
     if !completed {
-        return Some(record_classic_error(
+        return Err(record_classic_error(
             &mut priv_state.last_error,
             "destination manager returned FALSE from empty_output_buffer; \
              upstream-style suspension is not supported at the flush boundary \
@@ -10430,7 +10457,7 @@ fn finish_dest_flush(priv_state: &mut CompressPrivate, completed: bool) -> Optio
             None,
         ));
     }
-    None
+    Ok(())
 }
 
 /// Construct a new byte buffer that inserts pending APPn markers and
@@ -11045,7 +11072,7 @@ pub unsafe extern "C" fn jpeg_write_tables(cinfo: *mut c_void) {
         }
         let completed: bool = push_bytes_through_dest_mgr(c, priv_state, &tables_bytes);
         drop(tables_bytes);
-        if let Some(failure) = finish_dest_flush(priv_state, completed) {
+        if let Err(failure) = finish_dest_flush(priv_state, completed) {
             failure.raise(cinfo);
         }
     })
@@ -11552,10 +11579,7 @@ fn run_raw_encoder_and_flush(
 
     match push_status {
         None => Err(ENCODE_FAILED),
-        Some(completed) => match finish_dest_flush(priv_state, completed) {
-            Some(failure) => Err(failure),
-            None => Ok(()),
-        },
+        Some(completed) => finish_dest_flush(priv_state, completed),
     }
 }
 
@@ -11687,10 +11711,7 @@ fn run_raw_encoder_12_and_flush(
 
     match push_status {
         None => Err(ENCODE_FAILED),
-        Some(completed) => match finish_dest_flush(priv_state, completed) {
-            Some(failure) => Err(failure),
-            None => Ok(()),
-        },
+        Some(completed) => finish_dest_flush(priv_state, completed),
     }
 }
 
@@ -12607,10 +12628,7 @@ fn run_coefficient_writer_and_flush(
 
     match push_status {
         None => Err(ENCODE_FAILED),
-        Some(completed) => match finish_dest_flush(priv_state, completed) {
-            Some(failure) => Err(failure),
-            None => Ok(()),
-        },
+        Some(completed) => finish_dest_flush(priv_state, completed),
     }
 }
 

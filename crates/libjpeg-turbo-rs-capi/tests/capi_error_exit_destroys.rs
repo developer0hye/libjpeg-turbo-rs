@@ -34,21 +34,23 @@
 //! object; that is what lets the same test run unchanged under Miri.
 //!
 //! The decode cases fail before any sample is produced and three of the
-//! compress cases before any encode, so they interpret on any target. The
-//! flush case needs a real 1x1 encode: its SSE2 kernels interpret on the
-//! x86_64 Miri job, while aarch64 Miri stops at a NEON intrinsic.
+//! compress cases before any encode. The flush case needs a real 1x1 encode,
+//! and encodes lossless, which reaches no SIMD kernel (aarch64 Miri cannot
+//! interpret the NEON DCT). So every case interprets on any target.
 
 use std::ffi::{c_int, c_void};
 use std::os::raw::c_ulong;
 use std::sync::{Mutex, MutexGuard};
 
 use libjpeg_turbo_rs_capi::jpeglib::{
-    jpeg_CreateCompress, jpeg_CreateDecompress, jpeg_destroy, jpeg_finish_compress, jpeg_mem_dest,
-    jpeg_mem_src, jpeg_read_header, jpeg_set_defaults, jpeg_start_compress, jpeg_start_decompress,
-    jpeg_std_error, jpeg_stdio_dest, jpeg_write_scanlines, live_compress_private_count_for_tests,
+    jpeg_CreateCompress, jpeg_CreateDecompress, jpeg_destroy, jpeg_enable_lossless,
+    jpeg_finish_compress, jpeg_mem_dest, jpeg_mem_src, jpeg_read_coefficients, jpeg_read_header,
+    jpeg_set_defaults, jpeg_start_compress, jpeg_start_decompress, jpeg_std_error, jpeg_stdio_dest,
+    jpeg_write_scanlines, live_compress_private_count_for_tests,
     live_decompress_private_count_for_tests, JpegCompressPublic, JpegDecompressPublic,
     JpegDestinationMgr, JpegErrorMgr,
 };
+use libjpeg_turbo_rs_capi::memmgr::JpegMemoryMgr;
 
 extern "C" {
     /// `jpeg_mem_dest` may hand back a `malloc`ed buffer the caller frees.
@@ -68,6 +70,9 @@ const JERR_BAD_DCT_COEF: c_int = 6;
 const JERR_BAD_STATE: c_int = 21;
 const JERR_BUFFER_SIZE: c_int = 24;
 const JERR_CANT_SUSPEND: c_int = 25;
+/// `jerror.h:114` — "Memory limit exceeded", raised by the shim's own
+/// `realize_virt_arrays` when the virtual arrays exceed `max_memory_to_use`.
+const JERR_NO_BACKING_STORE: c_int = 51;
 const DSTATE_READY: c_int = 202;
 const CSTATE_START: c_int = 100;
 
@@ -239,12 +244,13 @@ fn native_decode_raise_survives_an_error_exit_that_destroys_the_decompressor() {
             "the handler's destroy did not run"
         );
     }
-    let (calls, msg_code, _parm): (c_int, c_int, c_int) = recorded(&err);
+    let (calls, msg_code, parm): (c_int, c_int, c_int) = recorded(&err);
     assert_eq!(calls, 1, "one native failure, one error_exit");
     assert_eq!(
         msg_code, JERR_BAD_DCT_COEF,
         "not the native translator's code"
     );
+    assert_eq!(parm, 0, "the native translator sets no parameter");
     assert_eq!(live_decompress_private_count_for_tests(), live_before);
 }
 
@@ -341,8 +347,8 @@ unsafe extern "C" fn quiet_term_destination(_cinfo: *mut c_void) {}
 /// The flush path: a destination that suspends is `JERR_CANT_SUSPEND` from
 /// `jpeg_finish_compress`. The failure is detected below the entry point, in
 /// the helper that encodes and flushes, which used to raise it with `&mut`
-/// arguments into the compressor's private state. A 1x1 grayscale encode
-/// writes more than 16 bytes, so the first refill already suspends.
+/// arguments into the compressor's private state. A 1x1 grayscale lossless
+/// encode writes more than 16 bytes, so the first refill already suspends.
 #[test]
 fn suspending_destination_raise_survives_an_error_exit_that_destroys_the_compressor() {
     let _guard: MutexGuard<'static, ()> = serial();
@@ -369,6 +375,9 @@ fn suspending_destination_raise_survives_an_error_exit_that_destroys_the_compres
         (*cinfo_ptr).input_components = 1;
         (*cinfo_ptr).in_color_space = JCS_GRAYSCALE;
         jpeg_set_defaults(cv);
+        // Lossless (predictor 1, no point transform): no DCT, so no SIMD
+        // kernel, and the case interprets on every Miri target.
+        jpeg_enable_lossless(cv, 1, 0);
         (*cinfo_ptr).dest = (&mut *dest as *mut SuspendingDestination).cast::<JpegDestinationMgr>();
         jpeg_start_compress(cv, 1);
         let mut row_ptr: *mut u8 = row.as_mut_ptr();
@@ -385,7 +394,39 @@ fn suspending_destination_raise_survives_an_error_exit_that_destroys_the_compres
             "the handler's destroy did not run"
         );
     }
-    assert_eq!(recorded(&err).0, 1, "one suspension, one error_exit");
-    assert_eq!(recorded(&err).1, JERR_CANT_SUSPEND);
+    assert_eq!(recorded(&err), (1, JERR_CANT_SUSPEND, 0));
     assert_eq!(live_compress_private_count_for_tests(), live_before);
+}
+
+/// The shim's memory manager raises too: `jpeg_read_coefficients` realizes
+/// the coefficient arrays through `cinfo->mem->realize_virt_arrays`, which
+/// refuses a working set above `max_memory_to_use` with
+/// `JERR_NO_BACKING_STORE` (`jmemmgr.c` `realize_virt_arrays`, P4-14). The
+/// entry point used to keep borrows of its private state — the parsed
+/// coefficients among them — across that call and read them afterwards, so a
+/// handler that destroyed the decompressor and returned left the copy loop
+/// reading freed memory. A 1-byte budget refuses the 1x1 frame's arrays.
+#[test]
+fn coefficient_budget_raise_survives_an_error_exit_that_destroys_the_decompressor() {
+    let _guard: MutexGuard<'static, ()> = serial();
+    let live_before: usize = live_decompress_private_count_for_tests();
+    let mut err: Box<DestroyingErrorMgr> = DestroyingErrorMgr::boxed();
+    let mut cinfo: Box<JpegDecompressPublic> = Box::new(unsafe { std::mem::zeroed() });
+    let cinfo_ptr: *mut JpegDecompressPublic = &mut *cinfo;
+    let cv: *mut c_void = cinfo_ptr as *mut c_void;
+    unsafe {
+        create_decompress(cinfo_ptr, &mut *err);
+        jpeg_mem_src(cv, ONE_BY_ONE.as_ptr(), ONE_BY_ONE.len() as c_ulong);
+        assert_eq!(jpeg_read_header(cv, 1), JPEG_HEADER_OK);
+        assert_eq!(recorded(&err), (0, 0, 0), "the header raised");
+        (*((*cinfo_ptr).mem as *mut JpegMemoryMgr)).max_memory_to_use = 1;
+
+        assert!(jpeg_read_coefficients(cv).is_null());
+        assert!(
+            (*cinfo_ptr).mem.is_null(),
+            "the handler's destroy did not run"
+        );
+    }
+    assert_eq!(recorded(&err), (1, JERR_NO_BACKING_STORE, 0));
+    assert_eq!(live_decompress_private_count_for_tests(), live_before);
 }

@@ -224,8 +224,10 @@ const CAPI_NO_HANDLE_ERROR_STR_SELECTION: &str = "--test capi_no_handle_error_st
 /// One surface per test, as with the pitched destinations: each test reaches a
 /// different raising frame (the classic and native decompress helpers, the
 /// compress-side classic helper, the destination-reuse check, the encode-and-
-/// flush helpers), and a shared surface would let all but one be ignored.
-const ERROR_EXIT_DESTROYS: [Surface; 5] = [
+/// flush helpers, the memory manager's `realize_virt_arrays` under
+/// `jpeg_read_coefficients`), and a shared surface would let all but one be
+/// ignored.
+const ERROR_EXIT_DESTROYS: [Surface; 6] = [
     Surface {
         named: "C-ABI classic decompress raise under a destroying error_exit (P4-302)",
         suite: CAPI_ERROR_EXIT_DESTROYS,
@@ -257,6 +259,12 @@ const ERROR_EXIT_DESTROYS: [Surface; 5] = [
         tests: &[
             "suspending_destination_raise_survives_an_error_exit_that_destroys_the_compressor",
         ],
+    },
+    Surface {
+        named: "C-ABI memory-manager budget raise under a destroying error_exit (P4-302)",
+        suite: CAPI_ERROR_EXIT_DESTROYS,
+        selection: CAPI_ERROR_EXIT_DESTROYS_SELECTION,
+        tests: &["coefficient_budget_raise_survives_an_error_exit_that_destroys_the_decompressor"],
     },
 ];
 

@@ -386,8 +386,8 @@ jobs:
       # the private state that destroy frees, which is undefined behaviour
       # though nothing reads the memory afterwards — native legs pass either
       # way, and Miri reports the deallocation under a protector. Its flush
-      # case runs a real 1x1 encode: SSE2 interprets on this runner, while
-      # aarch64 Miri stops at a NEON intrinsic.
+      # case encodes lossless, so no SIMD kernel runs and it interprets on any
+      # target.
       #
       # Its own `env`/`timeout-minutes`: a step's settings belong to the step
       # above them in YAML, so appending a bare `run` here would have silently
