@@ -267,6 +267,13 @@ fn every_construct_outside_the_subset_is_refused() {
         "--- {jobs: {build: {steps: [{uses: actions/checkout@v7}]}}}".to_string(),
         "--- &workflow".to_string(),
         "... !tag".to_string(),
+        // Line breaks `str::lines` does not split at, and a byte order mark
+        // in front of a document marker.
+        "      - \"uses\":\r        actions/checkout@v7".to_string(),
+        "      - name: a\u{85}      - uses: actions/checkout@v7".to_string(),
+        "      - name: a\u{2028}x".to_string(),
+        "      - name: a\u{2029}x".to_string(),
+        "\u{feff}--- {jobs: {build: {steps: [{uses: actions/checkout@v7}]}}}".to_string(),
         // A quoted key with an unknown escape.
         "      - \"name\\q\": build".to_string(),
     ] {
@@ -340,6 +347,23 @@ fn a_sibling_after_a_block_scalar_is_read_at_the_real_key_column() {
         "the sibling `uses:` was read as scalar content"
     );
     assert!(problems[0].is_some());
+}
+
+/// A carriage return inside a block scalar's content would end the scalar
+/// for a YAML parser; the line is refused rather than read as content.
+#[test]
+fn a_hidden_line_break_in_a_block_scalar_fails_the_gate() {
+    let workflow: &str = concat!(
+        "      - run: |\n",
+        "          echo hi\r      - uses: actions/checkout@v7\n",
+    );
+    assert!(gate_fails_on(workflow));
+    // A `\r\n` line ending is an ordinary line break.
+    let sha: &str = "0123456789abcdef0123456789abcdef01234567";
+    let crlf: String = format!(
+        "      - run: |\r\n          echo hi\r\n      - uses: actions/checkout@{sha} # v7.0.1\r\n"
+    );
+    assert!(!gate_fails_on(&crlf), "{:?}", fragment_problems(&crlf));
 }
 
 /// A block scalar's content ends at the first non-blank line indented less

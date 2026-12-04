@@ -8,6 +8,12 @@
 //! closed: a workflow GitHub would run may be refused here (rewrite it in the
 //! subset), but no `uses` key in a workflow with no refused line goes unread.
 //!
+//! Lines are split at `\n` (a `\r\n` ending included). A line holding any
+//! other character a YAML parser may break a line at (`\r`, and U+0085,
+//! U+2028, U+2029 under YAML 1.1), or a byte order mark, is refused wherever
+//! it is, inside a block scalar too: the parser would see lines this reader
+//! does not.
+//!
 //! The only state carried from one line to the next is a block scalar
 //! written `key: |` or `key: >` (with an optional `-` or `+`): its content
 //! ends at the first non-blank line indented less than the content's first
@@ -76,6 +82,8 @@ const NODE_PROPERTY: &str = "an anchor, alias or tag (`&a`, `*a`, `!t`)";
 const EXPLICIT_KEY: &str = "an explicit key (`? `)";
 const BLOCK_HEADER: &str =
     "a block scalar header other than `key: |` or `key: >` (with an optional `-` or `+`)";
+const HIDDEN_BREAK: &str =
+    "a carriage return, U+0085, U+2028, U+2029 or byte order mark, which a YAML parser may read as a line break or a stream start";
 const DOCUMENT_MARKER: &str = "a node after a document marker (`--- …`)";
 const UNDECODABLE_KEY: &str = "a quoted key with an escape this reader does not know";
 const UNDECODABLE_VALUE: &str = "a `uses` value this reader cannot decode";
@@ -292,6 +300,17 @@ pub fn lines(text: &str) -> Vec<WorkflowLine<'_>> {
     let mut result: Vec<WorkflowLine<'_>> = Vec::new();
     let mut block: Option<BlockScalar> = None;
     for (index, raw) in text.lines().enumerate() {
+        if raw.contains(['\r', '\u{85}', '\u{2028}', '\u{2029}', '\u{feff}']) {
+            result.push(WorkflowLine {
+                number: index + 1,
+                raw,
+                code: raw,
+                comment: None,
+                is_block_scalar_content: false,
+                outside_subset: Some(HIDDEN_BREAK),
+            });
+            continue;
+        }
         if let Some(scalar) = block.as_mut() {
             if scalar.holds(raw) {
                 result.push(WorkflowLine {
