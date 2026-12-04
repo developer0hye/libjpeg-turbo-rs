@@ -23,17 +23,26 @@ and `git log` between tags.
   callers size from `output_width × output_components`. That overran the rows
   for a `JCS_GRAYSCALE` or other non-default `out_color_space`, for
   `quantize_colors`, for IDCT scaling and for a `jpeg12_crop_scanline` made
-  before the first read, and a reused handle served the previous image's
-  rows.
+  before start or before the first read, and a reused handle served the
+  previous image's rows.
   - `jpeg_start_decompress` now refuses a request it cannot deliver through
-    `error_exit`. The 16-bit lossless refusals are the ones libjpeg makes.
-  - A read before a successful start is refused with `JERR_BAD_STATE`.
+    `error_exit`. The 16-bit lossless refusals of grayscale, YCbCr and
+    quantization are the ones libjpeg makes; the RGB layouts other than
+    `JCS_RGB`/`JCS_EXT_RGB`, which libjpeg reorders lossless RGB into, are
+    refused too (P4-98).
+  - A lossless start switches `raw_data_out` and scaling off, as libjpeg
+    does, so it serves scanlines; lossless output is no longer scaled.
+  - A read of the other precision is refused with `JERR_BAD_PRECISION`, and
+    one before a successful start with `JERR_BAD_STATE`.
   - No read copies more than the published row.
-  - The crop is honoured. `jpeg12_crop_scanline` and `jpeg_crop_scanline`
-    refuse a decompressor of the other precision.
-  - Lossless output is no longer scaled.
+  - `jpeg12_crop_scanline` has libjpeg's guards: `JERR_BAD_STATE` outside
+    start-to-first-read, `JERR_BAD_CROP_SPEC` for a NULL out-parameter,
+    `JERR_WIDTH_OVERFLOW` instead of a clamp. A window chosen before the
+    first read is honoured (not yet widened to an iMCU boundary, P4-98).
+    `jpeg12_crop_scanline` and `jpeg_crop_scanline` refuse a decompressor of
+    the other precision.
 
-  Honouring the refused 12-bit requests is tracked as P4-98 (#717, P4-267).
+  Honouring the refused requests is tracked as P4-98 (#717, P4-267).
 
 ## [0.10.0] - 2026-11-30
 

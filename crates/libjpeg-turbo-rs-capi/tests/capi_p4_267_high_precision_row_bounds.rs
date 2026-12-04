@@ -16,22 +16,27 @@
 //!   start, or on a reused handle whose published row is still the previous
 //!   image's), which upstream refuses with `JERR_BAD_STATE`;
 //! - a row republished after start;
-//! - a crop the reads ignored: made before the first read, or made by the
-//!   crop function of the other precision.
+//! - a crop the reads ignored or the start replaced: made before start,
+//!   before the first read, or by the crop function of the other precision.
 //!
 //! Every row below is sized the way a libjpeg caller sizes it, and its last
 //! sample sits flush against an inaccessible page where the platform allows
-//! it (64-bit macOS and Linux), so an overrun faults instead of passing. On
-//! other platforms a canary tail after the row catches it instead.
+//! it (64-bit macOS, and 64-bit Linux on x86_64, aarch64 and riscv64), so an
+//! overrun faults instead of passing. On other platforms a canary tail after
+//! the row catches it instead.
 //!
 //! **Divergence, not parity.** Stock libjpeg-turbo *honours* the 12-bit lossy
 //! requests refused here (djpeg 3.2.0 on `monkey12.jpg`: `-grayscale`,
 //! `-scale 1/2` and `-colors 16` all succeed). Refusing them is the safe stand
 //! in until P4-98 implements them, and closing P4-98 flips those tests. The
-//! 16-bit lossless cases do match stock, and are compared with djpeg: lossless
-//! refuses a colour conversion with `JERR_CONVERSION_NOTIMPL` (`jdcolor.c`),
-//! refuses quantization with `JERR_BAD_PRECISION` (`jdmaster.c` quantizer
-//! selection), and ignores scaling (`jdmaster.c` hardwires "no scaling").
+//! 16-bit lossless cases tested here match stock, compared with djpeg where
+//! it has the option: lossless output allows no lossy colour conversion, so
+//! grayscale or YCbCr from an RGB frame is `JERR_CONVERSION_NOTIMPL`
+//! (`jdcolor.c`); quantization is `JERR_BAD_PRECISION` (`jdmaster.c`
+//! quantizer selection); and scaling and raw-data output are switched off
+//! (`jdmaster.c` `master_selection`). Not matched yet: upstream reorders
+//! lossless RGB into the other RGB layouts (`JCS_EXT_BGR`, ...), which the
+//! shim refuses (P4-98).
 //!
 //! Fixtures, both made by stock libjpeg-turbo 3.2.0:
 //! - `p4_267_cmyk12_21x13.jpg`: 12-bit CMYK (Adobe transform 0), encoded by
@@ -78,6 +83,10 @@ const JERR_BUFFER_SIZE: c_int = 24;
 const JERR_CONVERSION_NOTIMPL: c_int = 28;
 /// `jerror.h`: "Requested features are incompatible".
 const JERR_NOTIMPL: c_int = 48;
+/// `jerror.h`: "Invalid crop request".
+const JERR_BAD_CROP_SPEC: c_int = 5;
+/// `jerror.h`: "Image too wide for this implementation".
+const JERR_WIDTH_OVERFLOW: c_int = 72;
 /// `jpeglib.h` `JMSG_LENGTH_MAX`.
 const JMSG_LENGTH_MAX: usize = 200;
 
@@ -211,8 +220,8 @@ impl Drop for Decompressor {
 }
 
 /// One output row of `len` samples whose last sample is the last accessible
-/// byte before a `PROT_NONE` page (64-bit macOS/Linux), or which is followed by
-/// a canary tail (elsewhere). The bytes before the row are canary too, so a
+/// byte before a `PROT_NONE` page (the platforms the `guard` module's `cfg`
+/// names), or which is followed by a canary tail (elsewhere). The bytes before the row are canary too, so a
 /// write that lands short of the row is caught as well.
 struct GuardedRow<T: Copy + PartialEq + Debug> {
     storage: guard::Storage,
@@ -383,7 +392,8 @@ mod guard {
 mod guard {
     const CANARY: u8 = 0xA5;
     /// Leading and trailing canary, each larger than any overrun this file
-    /// provokes (at most four samples written per one sized).
+    /// provokes (at most a whole 149 × 3-sample `monkey12.jpg` row, 894
+    /// bytes, written into a narrower one).
     const PAD: usize = 64 * 1024;
 
     /// `[canary][payload][canary]`, the portable fallback for a guard page.
@@ -723,6 +733,181 @@ fn twelve_bit_crop_before_the_first_read_bounds_every_row() {
         interior_differing, 0,
         "interior samples differing from djpeg -crop"
     );
+    let edge_diffs: Vec<u16> = (0..crop_height)
+        .flat_map(|y| [0, crop_width - 1].map(move |x| (y, x)))
+        .flat_map(|(y, x)| (0..channels).map(move |k| (y * crop_width + x) * channels + k))
+        .map(|i| (cropped[i] as u16).abs_diff(expected[i]))
+        .filter(|&d| d != 0)
+        .collect();
+    let edge_max: u16 = edge_diffs.iter().copied().max().unwrap_or(0);
+    assert!(
+        edge_diffs.len() <= 1250 && edge_max <= 53,
+        "edge samples differing from djpeg -crop: {} (measured 1,250), at most {edge_max} apart (measured 53)",
+        edge_diffs.len()
+    );
+}
+
+/// `jpeg12_crop_scanline(cinfo, x, w)`; returns the values written back.
+fn crop12(dec: &mut Decompressor, x: u32, w: u32) -> (u32, u32) {
+    let (mut xoffset, mut width): (u32, u32) = (x, w);
+    // SAFETY: a live decompressor and two live out-parameters.
+    unsafe { jpeg12_crop_scanline(dec.ptr(), &mut xoffset, &mut width) };
+    (xoffset, width)
+}
+
+/// libjpeg allows the crop only between `jpeg_start_decompress` and the first
+/// read (`jdapistd.c`: `JERR_BAD_STATE`). A crop before start used to publish
+/// the 32-pixel window, which the start then replaced with the full 149-pixel
+/// row: a caller that had sized its rows from the crop got 447 samples
+/// written into each 96-sample row.
+#[test]
+fn twelve_bit_crop_before_start_is_refused_like_libjpeg() {
+    let mut dec: Decompressor = Decompressor::new(MONKEY12);
+    let published_width: u32 = dec.cinfo.output_width;
+    assert_eq!(
+        crop12(&mut dec, 16, 32),
+        (16, 32),
+        "out-parameters untouched"
+    );
+    assert_eq!(
+        take_error(),
+        Some((JERR_BAD_STATE, READ_BEFORE_START.to_string()))
+    );
+    assert_eq!(dec.cinfo.output_width, published_width, "nothing published");
+    assert_eq!(dec.start(), 1);
+    assert_eq!(take_error(), None);
+    assert_eq!(
+        dec.cinfo.output_width, 149,
+        "the refused window was not kept"
+    );
+    let mut row: GuardedRow<i16> = GuardedRow::new(dec.published_row_samples(), SENTINEL_12);
+    assert_eq!(dec.read12(&mut row), 1);
+    assert_eq!(take_error(), None);
+    row.assert_surroundings_intact("12-bit row after a refused pre-start crop");
+}
+
+/// Nor after the first read: a narrower window then would shrink rows the
+/// caller has already sized, and a wider one would outgrow them.
+#[test]
+fn twelve_bit_crop_after_the_first_read_is_refused_like_libjpeg() {
+    let mut dec: Decompressor = Decompressor::new(MONKEY12);
+    assert_eq!(dec.start(), 1);
+    assert_eq!(take_error(), None);
+    let mut first: GuardedRow<i16> = GuardedRow::new(dec.published_row_samples(), SENTINEL_12);
+    assert_eq!(dec.read12(&mut first), 1);
+    assert_eq!(take_error(), None);
+    crop12(&mut dec, 16, 32);
+    assert_eq!(
+        take_error(),
+        Some((
+            JERR_BAD_STATE,
+            "Improper call to JPEG library in state 205".to_string()
+        ))
+    );
+    assert_eq!(
+        dec.cinfo.output_width, 149,
+        "the published row is unchanged"
+    );
+    let mut next: GuardedRow<i16> = GuardedRow::new(dec.published_row_samples(), SENTINEL_12);
+    assert_eq!(dec.read12(&mut next), 1);
+    assert_eq!(take_error(), None);
+    next.assert_surroundings_intact("12-bit row after a refused late crop");
+}
+
+/// A window must lie inside the current `output_width` and be non-empty
+/// (`JERR_WIDTH_OVERFLOW`), and the out-parameters must be present
+/// (`JERR_BAD_CROP_SPEC`); the shim used to clamp the first silently and
+/// ignore the second.
+#[test]
+fn twelve_bit_crop_outside_the_row_or_without_out_parameters_is_refused() {
+    let mut dec: Decompressor = Decompressor::new(MONKEY12);
+    assert_eq!(dec.start(), 1);
+    assert_eq!(take_error(), None);
+    for (x, w) in [(140, 32), (0, 150), (149, 1), (16, 0)] {
+        assert_eq!(crop12(&mut dec, x, w), (x, w), "({x}, {w}): out-parameters");
+        assert_eq!(
+            take_error(),
+            Some((
+                JERR_WIDTH_OVERFLOW,
+                "Image too wide for this implementation".to_string()
+            )),
+            "({x}, {w})"
+        );
+    }
+    let mut width: u32 = 32;
+    // SAFETY: a NULL `xoffset` is the case under test; `width` is live.
+    unsafe { jpeg12_crop_scanline(dec.ptr(), std::ptr::null_mut(), &mut width) };
+    assert_eq!(
+        take_error(),
+        Some((JERR_BAD_CROP_SPEC, "Invalid crop request".to_string()))
+    );
+    assert_eq!(
+        dec.cinfo.output_width, 149,
+        "the published row is unchanged"
+    );
+}
+
+/// A crop to the whole current width changes nothing, and upstream checks a
+/// second crop against the width the first one published: after `(16, 32)`,
+/// `(0, 32)` keeps the window at column 16 and `(32, 32)` overflows.
+#[test]
+fn twelve_bit_second_crop_is_checked_against_the_first() {
+    let full: libjpeg_turbo_rs::precision::Image12 =
+        libjpeg_turbo_rs::precision::decompress_12bit(MONKEY12).expect("native 12-bit decode");
+    let mut dec: Decompressor = Decompressor::new(MONKEY12);
+    assert_eq!(dec.start(), 1);
+    assert_eq!(take_error(), None);
+    assert_eq!(crop12(&mut dec, 0, 149), (0, 149));
+    assert_eq!(take_error(), None);
+    assert_eq!(dec.cinfo.output_width, 149);
+    assert_eq!(crop12(&mut dec, 16, 32), (16, 32));
+    assert_eq!(take_error(), None);
+    assert_eq!(crop12(&mut dec, 0, 32), (0, 32));
+    assert_eq!(take_error(), None);
+    assert_eq!(crop12(&mut dec, 32, 32), (32, 32));
+    assert_eq!(
+        take_error(),
+        Some((
+            JERR_WIDTH_OVERFLOW,
+            "Image too wide for this implementation".to_string()
+        ))
+    );
+    assert_eq!(dec.cinfo.output_width, 32);
+    let mut row: GuardedRow<i16> = GuardedRow::new(dec.published_row_samples(), SENTINEL_12);
+    assert_eq!(dec.read12(&mut row), 1);
+    assert_eq!(take_error(), None);
+    row.assert_surroundings_intact("12-bit row after a second crop");
+    let start: usize = 16 * full.num_components;
+    assert_eq!(
+        row.samples(),
+        full.data[start..start + 32 * full.num_components],
+        "the window still starts at column 16"
+    );
+}
+
+/// Each read entry point refuses data of the other precision first, with
+/// `JERR_BAD_PRECISION` (`jdapistd.c` `jpeg_read_scanlines`); the 16-bit read
+/// on a 12-bit decompressor used to fail with only a private message.
+#[test]
+fn reads_of_the_other_precision_are_refused_like_libjpeg() {
+    let mut twelve: Decompressor = Decompressor::new(MONKEY12);
+    assert_eq!(twelve.start(), 1);
+    assert_eq!(take_error(), None);
+    assert_read_refused_16(
+        &mut twelve,
+        JERR_BAD_PRECISION,
+        "Unsupported JPEG data precision 12",
+        "jpeg16_read_scanlines on 12-bit data",
+    );
+    let mut sixteen: Decompressor = Decompressor::new(RGB16);
+    assert_eq!(sixteen.start(), 1);
+    assert_eq!(take_error(), None);
+    assert_read_refused_12(
+        &mut sixteen,
+        JERR_BAD_PRECISION,
+        "Unsupported JPEG data precision 16",
+        "jpeg12_read_scanlines on 16-bit data",
+    );
 }
 
 /// A second `jpeg_start_decompress` once reading has begun is refused by
@@ -759,10 +944,11 @@ fn twelve_bit_second_start_after_a_read_keeps_the_crop_window() {
     next.assert_surroundings_intact("cropped row after a second start");
 }
 
-/// Reads require `DSTATE_SCANNING`, which a buffered-image decompressor
-/// reaches through `jpeg_start_output` (`jdapistd.c` `output_pass_setup`), so
-/// that output pass must still deliver every row, the same rows as a
-/// single-pass decode.
+/// Reads require `DSTATE_SCANNING`, which upstream's buffered-image
+/// decompressor reaches through `jpeg_start_output` (`jdapistd.c`
+/// `output_pass_setup`) and this shim's already at start (P4-104), so that
+/// output pass must still deliver every row, the same rows as a single-pass
+/// decode.
 #[test]
 fn twelve_bit_buffered_image_output_pass_reads_every_row() {
     let mut single_pass: Decompressor = Decompressor::new(MONKEY12);
@@ -781,9 +967,10 @@ fn twelve_bit_buffered_image_output_pass_reads_every_row() {
     assert_eq!(read_all_12(&mut dec), expected);
 }
 
-/// `jpeg12_crop_scanline` on a 16-bit decompressor used to publish the narrower
-/// width while `jpeg16_read_scanlines` kept copying whole rows: 72 samples into
-/// a row sized for 24. Upstream refuses it with `JERR_BAD_PRECISION`.
+/// `jpeg12_crop_scanline` on a 16-bit decompressor used to return silently,
+/// leaving the caller with the width it asked for while `jpeg16_read_scanlines`
+/// kept copying whole rows: 72 samples into a row sized for 24. Upstream
+/// refuses it with `JERR_BAD_PRECISION`.
 #[test]
 fn twelve_bit_crop_on_a_sixteen_bit_decompressor_is_refused() {
     let mut dec: Decompressor = Decompressor::new(RGB16);
@@ -1197,8 +1384,8 @@ fn twelve_bit_ext_rgb_request_is_the_rgb_row() {
 // 16-bit lossless: the same copy, and here libjpeg's own answers are known.
 // ---------------------------------------------------------------------------
 
-/// Lossless allows no colour conversion: stock refuses `-grayscale` with
-/// `JERR_CONVERSION_NOTIMPL`. Before the fix the shim wrote 24 × 3 samples
+/// Lossless output allows no lossy colour conversion: stock refuses
+/// `-grayscale` from this RGB frame with `JERR_CONVERSION_NOTIMPL`. Before the fix the shim wrote 24 × 3 samples
 /// into the 24-sample row.
 #[test]
 fn sixteen_bit_lossless_grayscale_is_refused_like_libjpeg() {
@@ -1317,4 +1504,51 @@ fn sixteen_bit_lossless_null_conversion_returns_the_stored_samples() {
     let (width, height, channels, expected) = parse_wide_pnm(&out.stdout);
     assert_eq!((width, height, channels), (24, 16, 3));
     assert_eq!(image, expected, "the stored samples djpeg writes");
+}
+
+/// The header labels every 3-component frame YCbCr (P4-99), so `JCS_YCbCr`
+/// looks like a null conversion here. It is not one for this RGB-coded frame,
+/// and stock refuses it (`jdcolor.c`: lossless output allows no lossy colour
+/// conversion); the shim refuses it too rather than hand back RGB samples.
+#[test]
+fn sixteen_bit_lossless_ycbcr_from_an_rgb_frame_is_refused() {
+    let mut dec: Decompressor = Decompressor::new(RGB16);
+    dec.cinfo.out_color_space = JCS_YCBCR;
+    assert_refused_16(
+        &mut dec,
+        JERR_CONVERSION_NOTIMPL,
+        "Unsupported color conversion request",
+        "16-bit JCS_YCbCr from RGB",
+    );
+}
+
+/// Master selection switches raw-data output and scaling off for lossless
+/// frames (`jdmaster.c` `master_selection`), so the start serves scanlines.
+/// The shim used to keep `raw_data_out`, leave `DSTATE_RAW_OK` and refuse
+/// every scanline read.
+#[test]
+fn sixteen_bit_lossless_raw_data_request_still_serves_scanlines_like_libjpeg() {
+    let mut dec: Decompressor = Decompressor::new(RGB16);
+    dec.cinfo.raw_data_out = 1;
+    dec.cinfo.scale_num = 1;
+    dec.cinfo.scale_denom = 2;
+    assert_eq!(dec.start(), 1);
+    assert_eq!(take_error(), None);
+    assert_eq!(dec.cinfo.raw_data_out, 0, "raw_data_out is switched off");
+    assert_eq!((dec.cinfo.scale_num, dec.cinfo.scale_denom), (1, 1));
+    let mut image: Vec<u16> = Vec::new();
+    for y in 0..dec.cinfo.output_height {
+        let mut row: GuardedRow<u16> = GuardedRow::new(dec.published_row_samples(), SENTINEL_16);
+        assert_eq!(dec.read16(&mut row), 1, "row {y}");
+        assert_eq!(take_error(), None, "row {y}");
+        row.assert_surroundings_intact("16-bit raw_data_out request");
+        image.extend(row.samples());
+    }
+    let Some(out) = djpeg_with(&["-pnm"], RGB16, "rgb16") else {
+        return;
+    };
+    assert!(out.status.success(), "djpeg rgb16");
+    let (width, height, channels, expected) = parse_wide_pnm(&out.stdout);
+    assert_eq!((width, height, channels), (24, 16, 3));
+    assert_eq!(image, expected, "pixel-identical to djpeg");
 }

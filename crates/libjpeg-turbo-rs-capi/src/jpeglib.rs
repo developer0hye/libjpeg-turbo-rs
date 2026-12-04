@@ -1189,6 +1189,8 @@ const JERR_INPUT_EOF: c_int = 44;
 const JERR_NOTIMPL: c_int = 48;
 /// "Unsupported color conversion request" (`jdcolor.c`).
 const JERR_CONVERSION_NOTIMPL: c_int = 28;
+/// "Invalid crop request" (`jdapistd.c` `jpeg_crop_scanline`, NULL out-parameter).
+const JERR_BAD_CROP_SPEC: c_int = 5;
 #[allow(dead_code)]
 /// "JPEG datastream contains no image"
 const JERR_NO_IMAGE: c_int = 53;
@@ -1272,11 +1274,11 @@ const OOM_CASE_SUSPENDED_BODY_CAP: c_int = 100;
 /// under P4-99's dimension validation.
 #[allow(dead_code)]
 const JPEG_MAX_DIMENSION: c_int = 65500;
-#[allow(dead_code)]
 /// "Image too wide for this implementation" — upstream's code for
 /// `image_width * input_components` exceeding `JDIMENSION`
 /// (`jcmaster.c:190-194`), which is a *different* failure from the
-/// dimension cap `JERR_IMAGE_TOO_BIG` reports.
+/// dimension cap `JERR_IMAGE_TOO_BIG` reports, and for a crop window outside
+/// `output_width` (`jdapistd.c` `jpeg_crop_scanline`).
 const JERR_WIDTH_OVERFLOW: c_int = 72;
 #[allow(dead_code)]
 /// "Unsupported marker type 0x%02x"
@@ -3866,14 +3868,17 @@ pub unsafe extern "C" fn jpeg_start_decompress(cinfo: *mut c_void) -> CBoolean {
         // so a request that publishes a different row is refused here, where
         // upstream's master selection raises its own colour-conversion and
         // quantizer errors (`jdmaster.c`): before the buffered-image early
-        // return, before the over-budget check (`realize_virt_arrays` runs
-        // after master selection) and before the input is cloned, which a
-        // `longjmp` out of `error_exit` would leak. Raw-data output has no
-        // colour conversion and copies component planes, not rows (`jdmaster.c`
-        // skips the deconverter for it), so it is left to
-        // `jpeg12_read_raw_data`. The dimensions are published from this
-        // request and any crop window recorded before now is dropped with
-        // them, so the reads copy exactly the row published here.
+        // return, before the over-budget check (`realize_virt_arrays` runs at
+        // the end of master selection, after the quantizer and deconverter are
+        // chosen) and before the input is cloned, which a `longjmp` out of
+        // `error_exit` would leak. Raw-data output has no colour conversion
+        // and copies component planes, not rows (`jdmaster.c` skips the
+        // deconverter for it), so it is left to `jpeg12_read_raw_data`. The
+        // dimensions are published from this request, so the reads copy
+        // exactly the row published here; no crop window can predate them
+        // (`jpeg12_crop_scanline` refuses a crop before start, and
+        // `jpeg_read_header` clears the previous image's), and the drop below
+        // keeps that true whatever else reaches this point.
         //
         // Only at `DSTATE_READY`, where upstream runs master selection
         // (`jdapistd.c` `jpeg_start_decompress`: "First call"). A retry after
@@ -3882,6 +3887,15 @@ pub unsafe extern "C" fn jpeg_start_decompress(cinfo: *mut c_void) -> CBoolean {
         // yet (P4-298) — must not republish the full width and drop a crop
         // window the caller sized its rows from.
         if c.data_precision > 8 && c.global_state == DSTATE_READY {
+            // Master selection disables raw-data output and IDCT scaling for
+            // lossless frames before it computes the output dimensions
+            // (`jdmaster.c` `master_selection`), so a lossless start serves
+            // scanlines whatever those fields asked for.
+            if priv_state.is_lossless {
+                c.raw_data_out = 0;
+                c.scale_num = 1;
+                c.scale_denom = 1;
+            }
             calc_output_dimensions(c, priv_state.is_lossless);
             priv_state.high_precision.crop12 = None;
             if c.raw_data_out == 0 {
@@ -4471,8 +4485,8 @@ pub unsafe extern "C" fn jpeg_calc_output_dimensions(cinfo: *mut c_void) {
             None => return,
         };
         // SAFETY: `master` is the private state `jpeg_CreateDecompress`
-        // installed (or NULL, which yields `None`); the shared borrow ends
-        // with this expression, before `c` is used again.
+        // installed (or NULL, which yields `None`); the borrow of it, a
+        // separate allocation from `cinfo`, ends with this expression.
         let lossless: bool =
             unsafe { priv_from_ptr(decompress_private_of(c)) }.is_some_and(|p| p.is_lossless);
         calc_output_dimensions(c, lossless);
@@ -4599,9 +4613,12 @@ impl ProducedRow {
 /// The colour space a native 12/16-bit decode delivers for a frame of
 /// `components` components. `decompress_12bit` returns libjpeg's *default*
 /// output colour space for the source (RGB for YCbCr or RGB, CMYK for CMYK or
-/// YCCK, the stored samples otherwise) and `decompress_16bit` the stored
-/// samples, which the header labels the same way; neither honours another
-/// request (P4-98).
+/// YCCK, the stored samples otherwise); neither honours another request
+/// (P4-98). `decompress_16bit` returns the stored samples, so this is right
+/// for RGB- and CMYK-coded lossless frames only: a YCbCr- or YCCK-coded one
+/// comes back unconverted, which upstream refuses for lossless output
+/// (`jdcolor.c`). The header cannot tell them apart yet, because it labels
+/// every 3-component frame YCbCr and every 4-component frame CMYK (P4-99).
 fn native_high_precision_color_space(components: usize) -> c_int {
     match components {
         1 => JCS_GRAYSCALE,
@@ -4616,14 +4633,23 @@ fn native_high_precision_color_space(components: usize) -> c_int {
 ///
 /// Besides the native colour space itself: `JCS_EXT_RGB` is `JCS_RGB`'s
 /// layout under another name, and a 16-bit (lossless) decode returns the
-/// stored samples, which is exactly upstream's null conversion
-/// (`out_color_space == jpeg_color_space`, the only request lossless output
-/// accepts for a frame upstream labels YCbCr, `jdcolor.c`).
+/// stored samples, which is upstream's null conversion (`out_color_space ==
+/// jpeg_color_space`, `jdcolor.c`'s default arm) — for instance after a
+/// caller declares both `JCS_UNKNOWN`. Except a `JCS_YCbCr` one: the header
+/// labels every 3-component frame YCbCr (P4-99), so for the usual RGB-coded
+/// lossless frame that "null conversion" would hand back RGB samples where
+/// upstream refuses the request.
+///
+/// The other RGB layouts (`JCS_EXT_BGR`, `JCS_EXT_RGBX`, ...) are refused
+/// here although upstream reorders RGB samples into them; honouring them is
+/// P4-98.
 fn high_precision_decode_delivers(c: &JpegDecompressPublic, components: usize) -> bool {
     let native: c_int = native_high_precision_color_space(components);
     c.out_color_space == native
         || (native == JCS_RGB && c.out_color_space == JCS_EXT_RGB)
-        || (c.data_precision == 16 && c.out_color_space == c.jpeg_color_space)
+        || (c.data_precision == 16
+            && c.out_color_space == c.jpeg_color_space
+            && c.jpeg_color_space != JCS_YCBCR)
 }
 
 /// Why a 12/16-bit scanline read cannot deliver the request, with the
@@ -4900,6 +4926,10 @@ pub unsafe extern "C" fn jpeg_finish_decompress(cinfo: *mut c_void) -> CBoolean 
             priv_state.raw_image_cache = None;
             priv_state.raw_image_cache_12 = None;
             priv_state.raw_rows_consumed.clear();
+            // The 12/16-bit decode, cursor and crop window: no read is allowed
+            // after finish, so the decoded image would only sit in memory
+            // until the next header (P4-267 review).
+            priv_state.high_precision = HighPrecisionSlot::default();
         }
         // Cleanup done; publish what a caller observes.
         if let Some(c) = unsafe { cinfo_mut(cinfo) } {
@@ -5191,14 +5221,11 @@ pub unsafe extern "C" fn jpeg_crop_scanline(
             Some(p) => p,
             None => return,
         };
-        if xoffset.is_null() || width.is_null() {
-            return;
-        }
         // P4-267: the 12/16-bit reads ignore this window and copy whole rows,
         // so a caller that sized its rows from the width returned here would
-        // be overrun. Upstream refuses the wrong-precision crop the same way
-        // (`jdapistd.c` `jpeg_crop_scanline`).
-        if c.data_precision > 8 {
+        // be overrun. Upstream refuses the wrong-precision crop the same way,
+        // as its first check (`jdapistd.c` `jpeg_crop_scanline`).
+        if c.data_precision != 8 {
             raise_classic_error(
                 cinfo,
                 &mut priv_state.last_error,
@@ -5206,6 +5233,9 @@ pub unsafe extern "C" fn jpeg_crop_scanline(
                 JERR_BAD_PRECISION,
                 Some(c.data_precision),
             );
+            return;
+        }
+        if xoffset.is_null() || width.is_null() {
             return;
         }
         // SAFETY: caller asserts the pointers are valid JDimension pointers.
@@ -6067,10 +6097,11 @@ fn hp_take_or_init_16(
 /// The decode delivers only the frame's default output colour space at full
 /// size; `jpeg_start_decompress` refuses a request that publishes another row
 /// (another `out_color_space`, `quantize_colors`, IDCT scaling), and
-/// honouring it is P4-98. A read before a successful start is refused with
-/// `JERR_BAD_STATE`, as upstream does, and no read copies more than the
-/// published row: a decode wider than it is refused with `JERR_BUFFER_SIZE`
-/// before any row is written (P4-267).
+/// honouring it is P4-98. As upstream does, data of another precision is
+/// refused with `JERR_BAD_PRECISION` and a read before a successful start with
+/// `JERR_BAD_STATE`, and no read copies more than the published row: a decode
+/// wider than it is refused with `JERR_BUFFER_SIZE` before any row is written
+/// (P4-267).
 ///
 /// # Safety
 ///
@@ -6096,10 +6127,9 @@ pub unsafe extern "C" fn jpeg12_read_scanlines(
             Some(p) => p,
             None => return 0,
         };
-        if scanlines.is_null() || max_lines == 0 {
-            return 0;
-        }
-        if let Some(refusal) = high_precision_read_state_refusal(c, "jpeg12_read_scanlines") {
+        if let Some(refusal) =
+            high_precision_read_refusal(c, priv_state.is_lossless, 12, "jpeg12_read_scanlines")
+        {
             raise_classic_error(
                 cinfo,
                 &mut priv_state.last_error,
@@ -6107,6 +6137,9 @@ pub unsafe extern "C" fn jpeg12_read_scanlines(
                 refusal.code,
                 refusal.parm,
             );
+            return 0;
+        }
+        if scanlines.is_null() || max_lines == 0 {
             return 0;
         }
         if priv_state.high_precision.dec12.is_none() {
@@ -6156,16 +6189,34 @@ pub unsafe extern "C" fn jpeg12_read_scanlines(
     })
 }
 
-/// P4-267: upstream reads only in `DSTATE_SCANNING` (`jdapistd.c`
-/// `jpeg_read_scanlines`), the state a *successful* `jpeg_start_decompress`
-/// leaves. Before it, the published row is not this request's: a refused
-/// start publishes the refused request's row and leaves the state alone, and
-/// a reused handle still publishes the previous image's row after the next
-/// header.
-fn high_precision_read_state_refusal(
+/// P4-267: the guards upstream's `jpeg_read_scanlines` raises before it reads
+/// (`jdapistd.c`), in its order, for the `bits`-sample read entry point.
+///
+/// First the precision: lossy data must be exactly `bits`; lossless data may
+/// be up to three bits narrower (9-12 for the 12-bit reads, 13-16 for the
+/// 16-bit ones). Then the state: upstream reads only in `DSTATE_SCANNING`, the
+/// state a *successful* `jpeg_start_decompress` leaves. Before it, the
+/// published row is not this request's: a refused start publishes the refused
+/// request's row and leaves the state alone, and a reused handle still
+/// publishes the previous image's row after the next header.
+fn high_precision_read_refusal(
     c: &JpegDecompressPublic,
+    lossless: bool,
+    bits: c_int,
     entry_point: &'static str,
 ) -> Option<RowRefusal> {
+    let precision_matches: bool = if lossless {
+        (bits - 3..=bits).contains(&c.data_precision)
+    } else {
+        c.data_precision == bits
+    };
+    if !precision_matches {
+        return Some(RowRefusal {
+            code: JERR_BAD_PRECISION,
+            parm: Some(c.data_precision),
+            context: entry_point,
+        });
+    }
     (c.global_state != DSTATE_SCANNING).then_some(RowRefusal {
         code: JERR_BAD_STATE,
         parm: Some(c.global_state),
@@ -6286,18 +6337,18 @@ pub unsafe extern "C" fn jpeg12_skip_scanlines(
 /// `jpeg12_crop_scanline(cinfo, *xoffset, *width)`.
 ///
 /// Records the window `[xoffset, xoffset + width)` for every later 12-bit
-/// read, clamped to the decoded width, writes the honoured values back and
-/// publishes the width as `output_width`, as upstream does (`jdapistd.c`
-/// `jpeg_crop_scanline`). Unlike upstream, the offset is not widened to an
-/// iMCU boundary (P4-98).
+/// read and publishes its width as `output_width`, as upstream does
+/// (`jdapistd.c` `jpeg_crop_scanline`). Unlike upstream, the offset is not
+/// widened to an iMCU boundary, so the caller's values stand (P4-98).
 ///
-/// libjpeg allows the crop only after `jpeg_start_decompress` and before the
-/// first read, when this port has decoded nothing yet. The window used to live
-/// in the decoded state, so a crop made there was dropped and the reads wrote
-/// whole rows into rows sized from the returned width (P4-267). As upstream
-/// does, the crop is refused on a decompressor whose reads would not honour
-/// it: `JERR_BAD_PRECISION` unless the data is 12-bit (the 8- and 16-bit
-/// reads copy whole rows), `JERR_NOTIMPL` for lossless or raw-data output.
+/// Upstream's guards run first, in its order (see [`crop12_refusal`]): the
+/// crop is allowed only between `jpeg_start_decompress` and the first read,
+/// on 12-bit lossy scanline output, for a window inside the current
+/// `output_width`. A request for the whole current width changes nothing.
+/// The window used to live in the decoded state, so a crop made before the
+/// first read was dropped and the reads wrote whole rows into rows sized from
+/// the returned width; a crop before start published a width the start then
+/// replaced (P4-267).
 ///
 /// # Safety
 ///
@@ -6314,13 +6365,14 @@ pub unsafe extern "C" fn jpeg12_crop_scanline(
     width: *mut JDimension,
 ) {
     crate::unwind_guard!((), {
-        if xoffset.is_null() || width.is_null() {
-            return;
-        }
-        // SAFETY: caller-supplied pointers checked for NULL above. Read before
-        // `cinfo` is borrowed, so the read cannot invalidate that borrow if a
-        // caller points one of them into its own decompressor.
-        let (mut x, mut w): (JDimension, JDimension) = unsafe { (*xoffset, *width) };
+        // SAFETY: caller-supplied pointers, read only when neither is NULL.
+        // Read before `cinfo` is borrowed, so the read cannot invalidate that
+        // borrow if a caller points one of them into its own decompressor.
+        let requested: Option<CropRequest> = if xoffset.is_null() || width.is_null() {
+            None
+        } else {
+            Some(unsafe { (*xoffset, *width) })
+        };
         let c: &mut JpegDecompressPublic = match unsafe { cinfo_mut(cinfo) } {
             Some(c) => c,
             None => return,
@@ -6330,59 +6382,95 @@ pub unsafe extern "C" fn jpeg12_crop_scanline(
             Some(p) => p,
             None => return,
         };
-        // Upstream's own guards, in its order (`jdapistd.c` `jpeg_crop_scanline`).
-        if c.data_precision != 12 {
-            raise_classic_error(
-                cinfo,
-                &mut priv_state.last_error,
-                "jpeg12_crop_scanline: the data is not 12-bit",
-                JERR_BAD_PRECISION,
-                Some(c.data_precision),
-            );
-            return;
-        }
-        if priv_state.is_lossless || c.raw_data_out != 0 {
-            raise_classic_error(
-                cinfo,
-                &mut priv_state.last_error,
-                "jpeg12_crop_scanline: lossless and raw-data output cannot be cropped",
-                JERR_NOTIMPL,
-                None,
-            );
-            return;
-        }
-        // The width the reads copy from: the decode once there is one, the
-        // frame before (a successful start decodes it at full size).
-        let out_w: JDimension = match priv_state.high_precision.dec12.as_ref() {
-            Some(dec) => dec.width as JDimension,
-            None => c.image_width,
+        let (x, w): CropRequest = match crop12_refusal(c, priv_state.is_lossless, requested) {
+            Ok(window) => window,
+            Err(refusal) => {
+                raise_classic_error(
+                    cinfo,
+                    &mut priv_state.last_error,
+                    refusal.context,
+                    refusal.code,
+                    refusal.parm,
+                );
+                return;
+            }
         };
-        if x >= out_w {
-            x = out_w;
-            w = 0;
-        } else if x.saturating_add(w) > out_w {
-            w = out_w - x;
+        // "No need to do anything if the caller wants the entire width."
+        if w == c.output_width {
+            return;
         }
         priv_state.high_precision.crop12 = Some(CropWindow {
             x: x as usize,
             width: w as usize,
         });
         c.output_width = w;
-        // SAFETY: as above; `c` is not used past this point.
-        unsafe {
-            *xoffset = x;
-            *width = w;
-        }
     })
+}
+
+/// A `jpeg12_crop_scanline` request: `(xoffset, width)`.
+type CropRequest = (JDimension, JDimension);
+
+/// Upstream's `jpeg_crop_scanline` guards (`jdapistd.c`), in its order:
+/// the precision (`JERR_BAD_PRECISION`; the 8- and 16-bit reads copy whole
+/// rows), lossless or raw-data output (`JERR_NOTIMPL`), the state — only
+/// after a successful start and before the first read (`JERR_BAD_STATE`) —
+/// the out-parameters (`JERR_BAD_CROP_SPEC`), and a window inside the current
+/// `output_width` (`JERR_WIDTH_OVERFLOW`). Upstream checks a later crop
+/// against the width the previous one published, and so does this.
+fn crop12_refusal(
+    c: &JpegDecompressPublic,
+    lossless: bool,
+    requested: Option<CropRequest>,
+) -> Result<CropRequest, RowRefusal> {
+    if c.data_precision != 12 {
+        return Err(RowRefusal {
+            code: JERR_BAD_PRECISION,
+            parm: Some(c.data_precision),
+            context: "jpeg12_crop_scanline: the data is not 12-bit",
+        });
+    }
+    if lossless || c.raw_data_out != 0 {
+        return Err(RowRefusal {
+            code: JERR_NOTIMPL,
+            parm: None,
+            context: "jpeg12_crop_scanline: lossless and raw-data output cannot be cropped",
+        });
+    }
+    let started: bool = c.global_state == DSTATE_SCANNING || c.global_state == DSTATE_BUFIMAGE;
+    if !started || c.output_scanline != 0 {
+        return Err(RowRefusal {
+            code: JERR_BAD_STATE,
+            parm: Some(c.global_state),
+            context: "jpeg12_crop_scanline",
+        });
+    }
+    let Some((x, w)) = requested else {
+        return Err(RowRefusal {
+            code: JERR_BAD_CROP_SPEC,
+            parm: None,
+            context: "jpeg12_crop_scanline",
+        });
+    };
+    if w == 0 || u64::from(x) + u64::from(w) > u64::from(c.output_width) {
+        return Err(RowRefusal {
+            code: JERR_WIDTH_OVERFLOW,
+            parm: None,
+            context: "jpeg12_crop_scanline",
+        });
+    }
+    Ok((x, w))
 }
 
 /// `jpeg16_read_scanlines(cinfo, scanlines, max_lines) -> JDIMENSION`.
 ///
 /// 16-bit variant (lossless-only per SOF3). Emits `u16` samples into rows of
 /// `output_width * output_components`, with the same refusals as
-/// `jpeg12_read_scanlines` (P4-267). For lossless frames these match
-/// upstream: `jpeg_start_decompress` refuses a colour conversion and
-/// quantization above 12 bits, and the output is never scaled.
+/// `jpeg12_read_scanlines` (P4-267). For lossless frames, upstream's own
+/// refusals of grayscale output from colour and of quantization above 12
+/// bits are matched, and the output is never scaled, as upstream; the RGB
+/// layouts other than `JCS_RGB`/`JCS_EXT_RGB`, which upstream reorders into,
+/// are refused (P4-98), and the colour-space labels the checks rely on are
+/// P4-99's (see `high_precision_decode_delivers`).
 ///
 /// # Safety
 ///
@@ -6408,10 +6496,9 @@ pub unsafe extern "C" fn jpeg16_read_scanlines(
             Some(p) => p,
             None => return 0,
         };
-        if scanlines.is_null() || max_lines == 0 {
-            return 0;
-        }
-        if let Some(refusal) = high_precision_read_state_refusal(c, "jpeg16_read_scanlines") {
+        if let Some(refusal) =
+            high_precision_read_refusal(c, priv_state.is_lossless, 16, "jpeg16_read_scanlines")
+        {
             raise_classic_error(
                 cinfo,
                 &mut priv_state.last_error,
@@ -6419,6 +6506,9 @@ pub unsafe extern "C" fn jpeg16_read_scanlines(
                 refusal.code,
                 refusal.parm,
             );
+            return 0;
+        }
+        if scanlines.is_null() || max_lines == 0 {
             return 0;
         }
         if priv_state.high_precision.dec16.is_none() {
@@ -7573,6 +7663,8 @@ pub unsafe extern "C" fn jpeg_abort_decompress(cinfo: *mut c_void) {
             p.raw_image_cache = None;
             p.raw_image_cache_12 = None;
             p.raw_rows_consumed.clear();
+            // As in `jpeg_finish_decompress`: the 12/16-bit decode state.
+            p.high_precision = HighPrecisionSlot::default();
         }
         c.global_state = DSTATE_START;
         c.output_scanline = 0;

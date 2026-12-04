@@ -590,20 +590,34 @@ fn jpeg12_scanlines_and_skip_roundtrip() {
                 .expect("jpeg_start_decompress");
         assert_ne!(jpeg_start_decompress(cinfo_ptr), 0);
 
+        // Crop between start and the first read, the only window libjpeg
+        // allows (`jdapistd.c` raises `JERR_BAD_STATE` after a read; P4-267).
+        let jpeg12_crop_scanline: libloading::Symbol<
+            unsafe extern "C" fn(*mut c_void, *mut u32, *mut u32),
+        > = lib
+            .get(b"jpeg12_crop_scanline")
+            .expect("jpeg12_crop_scanline");
+        let mut xoff: u32 = 4;
+        let mut cwidth: u32 = 8;
+        jpeg12_crop_scanline(cinfo_ptr, &mut xoff, &mut cwidth);
+        assert_eq!(xoff, 4);
+        assert_eq!(cwidth, 8);
+
         let jpeg12_read_scanlines: libloading::Symbol<
             unsafe extern "C" fn(*mut c_void, *mut *mut i16, u32) -> u32,
         > = lib
             .get(b"jpeg12_read_scanlines")
             .expect("jpeg12_read_scanlines");
 
-        // Read two rows at offset 0.
-        let mut rowbufs: Vec<Vec<i16>> =
-            (0..2).map(|_| vec![0i16; width * num_components]).collect();
+        // Read two rows of the window.
+        let mut rowbufs: Vec<Vec<i16>> = (0..2)
+            .map(|_| vec![0i16; cwidth as usize * num_components])
+            .collect();
         let mut ptrs: Vec<*mut i16> = rowbufs.iter_mut().map(|v| v.as_mut_ptr()).collect();
         let got: u32 = jpeg12_read_scanlines(cinfo_ptr, ptrs.as_mut_ptr(), 2);
         assert_eq!(got, 2, "12-bit read returns the requested line count");
-        // The first row should be close to `samples[0..width]` modulo
-        // DCT quantization; just assert it's non-zero and bounded.
+        // The window should be close to `samples[4..12]` modulo DCT
+        // quantization; just assert it's non-zero and bounded.
         assert!(
             rowbufs[0].iter().any(|&v| v > 0),
             "12-bit row should contain non-zero samples"
@@ -621,17 +635,6 @@ fn jpeg12_scanlines_and_skip_roundtrip() {
         // Skip beyond end clamps.
         let rest: u32 = jpeg12_skip_scanlines(cinfo_ptr, 100);
         assert_eq!(rest, (height - 7) as u32);
-
-        let jpeg12_crop_scanline: libloading::Symbol<
-            unsafe extern "C" fn(*mut c_void, *mut u32, *mut u32),
-        > = lib
-            .get(b"jpeg12_crop_scanline")
-            .expect("jpeg12_crop_scanline");
-        let mut xoff: u32 = 4;
-        let mut cwidth: u32 = 8;
-        jpeg12_crop_scanline(cinfo_ptr, &mut xoff, &mut cwidth);
-        assert_eq!(xoff, 4);
-        assert_eq!(cwidth, 8);
 
         let jpeg_destroy_decompress: libloading::Symbol<unsafe extern "C" fn(*mut c_void)> = lib
             .get(b"jpeg_destroy_decompress")

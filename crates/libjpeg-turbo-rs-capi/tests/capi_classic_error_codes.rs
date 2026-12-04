@@ -29,6 +29,8 @@ use std::process::Command;
 /// `crates/libjpeg-turbo-rs-capi/src/jpeglib.rs`; the completeness check below
 /// fails if the shim grows one this table does not cover.
 const EXPECTED: &[(&str, i32, &str)] = &[
+    // Added with P4-267: `jpeg12_crop_scanline` with a NULL out-parameter.
+    ("JERR_BAD_CROP_SPEC", 5, "Invalid crop request"),
     (
         "JERR_BAD_DCT_COEF",
         6,
@@ -61,7 +63,7 @@ const EXPECTED: &[(&str, i32, &str)] = &[
         "Buffer passed to JPEG library is too small",
     ),
     ("JERR_CANT_SUSPEND", 25, "Suspension not allowed here"),
-    // Added with P4-267: what the high-precision reads raise for an
+    // Added with P4-267: what `jpeg_start_decompress` raises for a 12/16-bit
     // `out_color_space` the native decode does not deliver, as `jdcolor.c`
     // does for a conversion it does not implement.
     (
