@@ -33,6 +33,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
+#include <fcntl.h>
+#include <io.h>
+#endif
 
 #include "jpeglib.h"
 
@@ -198,6 +202,11 @@ int main(int argc, char **argv)
     imcu_row++;
   }
 
+#ifdef _WIN32
+  /* The samples are binary; text mode would turn every 0x0A into 0x0D 0x0A
+   * and shift the report the caller compares byte for byte. */
+  _setmode(_fileno(stdout), _O_BINARY);
+#endif
   printf("RAWEXT %d %d %u\n", precision, cinfo.num_components, lines_per_imcu);
   for (ci = 0; ci < cinfo.num_components; ci++) {
     jpeg_component_info *comp = &cinfo.comp_info[ci];

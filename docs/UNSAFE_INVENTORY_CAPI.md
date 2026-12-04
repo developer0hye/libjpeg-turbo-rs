@@ -235,15 +235,16 @@ three things.
 ## `crates/libjpeg-turbo-rs-capi/src/jpeglib.rs` — 499 sites
 
 > **The whole classic surface, and what no sanitizer sees.** This is the largest
-> file in the crate — 13.4k lines, 499 sites, 145 rows — and it is the one a
+> file in the crate — 13.6k lines, 499 sites, 145 rows — and it is the one a
 > stock libjpeg program actually links against. Two facts about its coverage
 > belong here rather than repeated on 145 rows:
 >
 > 1. **No sanitizer executes any site in this file.** `sanitizers.yml` runs
->    `cargo test --workspace --lib`, and this file's four `#[cfg(test)]` modules
->    parse `jpegint.h`, walk marker bytes and compare struct offsets — none of
->    them calls an entry point. The C-boundary ASan harness resolves five `tj3*`
->    symbols and no `jpeg_*` symbol at all. So the rows below say *Miri* or
+>    `cargo test --workspace --lib`, and this file's five `#[cfg(test)]` modules
+>    parse `jpegint.h`, walk marker bytes, compare struct offsets and check the
+>    raw-data copy bound's arithmetic — none of them calls an entry point. The
+>    C-boundary ASan harness resolves five `tj3*` symbols and no `jpeg_*`
+>    symbol at all. So the rows below say *Miri* or
 >    *Integration Tests* where a tool really runs, and nothing where none does.
 > 2. **Miri does reach it, and only here.** `ci.yml` runs `cargo miri test -p
 >    libjpeg-turbo-rs-capi --test capi_create_abi_guards --test

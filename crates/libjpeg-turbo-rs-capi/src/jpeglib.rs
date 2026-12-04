@@ -6719,8 +6719,11 @@ fn raw_copy_extents(
 ///
 /// Delivers one iMCU row of raw component-plane data per call.
 /// Supports 8-bit baseline and progressive JPEGs only. Returns 0 and
-/// sets `last_error` for 12-bit streams, lossless streams, or when
-/// `max_lines` is too small for one full iMCU row.
+/// sets `last_error` for 12-bit streams, a missing source or data pointer,
+/// or a decode failure. It has no lossless check of its own, where upstream
+/// raises `JERR_NOTIMPL` (`jdapistd.c:698-699`, P4-102). A `max_lines` too
+/// small for one full iMCU row also goes to `error_exit` with
+/// `JERR_BUFFER_SIZE`.
 ///
 /// # Safety
 ///
@@ -6776,8 +6779,9 @@ pub unsafe extern "C" fn jpeg_read_raw_data(
             return 0;
         }
 
-        // `max_v_samp_factor` and per-component `v_samp_factor` are set by
-        // `jpeg_read_header` / `jpeg_calc_output_dimensions`.
+        // `max_v_samp_factor` is published by `jpeg_calc_output_dimensions`
+        // only; `jpeg_read_header` and the 8-bit start leave it 0 (P4-162).
+        // Per-component `v_samp_factor` comes from `comp_info` below.
         let max_vsf: usize = c.max_v_samp_factor as usize;
         // For typical DCT-based streams, DCTSIZE = 8.  The public struct
         // exposes `min_DCT_v_scaled_size` (set to 8 in jpeg_calc_output_dimensions);
@@ -6922,7 +6926,9 @@ pub unsafe extern "C" fn jpeg_read_raw_data(
 ///
 /// Returns 0 (and populates `priv_state.last_error`) on precondition
 /// failures: wrong precision, missing data pointer, `max_lines`
-/// smaller than one iMCU row, or a Rust-side decode error. Returns
+/// smaller than one iMCU row, or a Rust-side decode error. A wrong
+/// precision and a too-small `max_lines` also go to `error_exit`
+/// (`JERR_BAD_PRECISION`, `JERR_BUFFER_SIZE`). Returns
 /// `max_v_samp_factor * DCT_v_scaled_size` rows on success.
 ///
 /// # Safety

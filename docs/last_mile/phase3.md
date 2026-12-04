@@ -70,7 +70,7 @@ The two error-exit stubs that previously gated this entry point under `JERR_NOTI
 - `DecompressPrivate::raw_image_cache_12: Option<libjpeg_turbo_rs::raw_data_12::RawImage12>` — lazily-populated decode cache (analog of `raw_image_cache`).
 - `run_raw_encoder_12_and_flush(c, priv_state) -> bool` — encoder helper symmetric to `run_raw_encoder_and_flush`, dispatched from `jpeg_finish_compress` when `c.data_precision == 12 && c.raw_data_in != 0`.
 - `jpeg12_write_raw_data` — full body validates precision/state, computes per-component plane geometry from `comp_info` + `image_width/height` + `max_h_samp_factor/max_v_samp_factor`, copies caller's iMCU rows into the i16 buffer, advances `c.next_scanline`.
-- `jpeg12_read_raw_data` — full body validates precision, lazily materialises `decompress_raw_12`, copies cached i16 rows into the caller's JSAMPIMAGE16 with the same MCU-aligned width contract the 8-bit path uses.
+- `jpeg12_read_raw_data` — full body validates precision, lazily materialises `decompress_raw_12`, copies cached i16 rows into the caller's JSAMPIMAGE16 with the same MCU-aligned width contract the 8-bit path uses. Both narrowed to the block-aligned extent `libjpeg.txt` sizes rows to on 2026-12-04 ([P4-195](phase4.md#p4-195-jpeg_read_raw_data-copies-mcu-aligned-plane-widths-into-caller-buffers-libjpegtxt-sizes-to-dct-blocks--closed-2026-12-04)).
 
 **Verification:**
 

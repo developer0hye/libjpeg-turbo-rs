@@ -1,11 +1,13 @@
 /*
  * libtiff end-to-end JPEG round-trip via our libjpeg shim.
  *
- * This program exercises the jpeg_write_raw_data / jpeg_read_raw_data path
- * that libtiff uses internally when encoding/decoding a COMPRESSION_JPEG TIFF
- * strip.  libtiff calls TIFFjpeg_write_raw_data / TIFFjpeg_read_raw_data
- * (which in turn call the libjpeg C-API entry points) for every strip I/O
- * operation.
+ * This program round-trips COMPRESSION_JPEG TIFF strips through libtiff
+ * with our shim as its JPEG provider. It writes PHOTOMETRIC_RGB, for which
+ * libtiff sets 1x1 sampling and uses jpeg_write_scanlines /
+ * jpeg_read_scanlines. libtiff calls jpeg_write_raw_data /
+ * jpeg_read_raw_data only for subsampled PHOTOMETRIC_YCBCR (tif_jpeg.c,
+ * by reading, not traced), so this harness does not cover the raw-data
+ * path; that is P4-303's acceptance criterion 4.
  *
  * Algorithm:
  *   1. Build a 64x64 RGB checkerboard in memory.

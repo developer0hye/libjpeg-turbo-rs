@@ -8,8 +8,8 @@
 //!  5. Cross-validates the collected planes against
 //!     `libjpeg_turbo_rs::decompress_raw(same_bytes)` inside the extent
 //!     `libjpeg.txt` tells the caller to allocate — `width_in_blocks *
-//!     DCTSIZE` by `height_in_blocks * DCTSIZE` — and checks nothing past it
-//!     was written (P4-195, #615). The exact-size, stock-compared version of
+//!     DCTSIZE` by `height_in_blocks * DCTSIZE` — and checks nothing past its
+//!     width was written (P4-195, #615). The exact-size, stock-compared version of
 //!     that check is `capi_p4_195_raw_data_block_extent.rs`.
 //!
 //! Both tests hard-panic on any Rust library error (CLAUDE.md strict
@@ -223,8 +223,8 @@ unsafe fn collect_raw_planes_via_capi(
     // We derive plane widths by collecting them from the Rust-level
     // `decompress_raw` result pre-call rather than reading width_in_blocks
     // here — the test validates against that result anyway.  For the
-    // allocation we use a generous upper bound: output_width * max_vsf
-    // rounded up to 8.
+    // allocation we use a generous upper bound: `output_width + 16`
+    // samples per row.
     let output_width: u32 = read_u32_at(cinfo_bytes, OUTPUT_WIDTH_OFFSET);
 
     // Allocate accumulation buffers (one Vec per component).
@@ -300,7 +300,9 @@ unsafe fn collect_raw_planes_via_capi(
 /// `libjpeg_turbo_rs::decompress_raw`. Asserts:
 /// - `num_components` matches.
 /// - Per-plane pixel-exact equality (max_diff == 0) for the samples that
-///   fall within the true (non-padded) plane dimensions.
+///   fall within the documented extent (`width_in_blocks * 8` by
+///   `height_in_blocks * 8`).
+/// - Nothing is written past `width_in_blocks * 8` in those rows (P4-195).
 #[test]
 fn raw_data_decode_4_2_0_matches_upstream() {
     let fixture: PathBuf =
