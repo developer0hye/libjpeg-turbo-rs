@@ -37,7 +37,8 @@
 #   2. Private findings and run logs are never readable by, or replaceable
 #      by, another local user: the log dir and security/ must be real
 #      directories owned by this user, writable by nobody else and carrying no
-#      ACL; run logs are new files, created 0600. A directory that fails these
+#      ACL, and no directory above the log dir may let another user replace
+#      it; run logs are new files, created 0600. A directory that fails these
 #      checks is refused, not repaired (one inheriting a parent's default ACL
 #      included).
 #   3. A claude that cannot be started is not an attempt: the loop stops
@@ -155,7 +156,8 @@ die() {
 # A program that cannot be started at all exits with LAUNCH_FAILED (126) and
 # ends its output with a `LAUNCH_FAILED_MARK` line, which the launcher prints
 # when it cannot exec the program (an argument list too long included: the
-# arguments reach the launcher on fd 3, so its own command line stays short).
+# arguments reach the launcher through a pipe on its stdin, so its own command
+# line stays short and no file or /dev/fd entry is needed).
 # An agent that ran and exited 126 prints no such line, so it counts as an
 # attempt like any other failure.
 LAUNCH_FAILED=126
@@ -170,18 +172,21 @@ interruptible() {
   # In its own session, so its process group is exactly what it started; the
   # driver's own group would include the driver. (macOS has no setsid(1).)
   launching=1
-  python3 -I -c '
+  printf '%s\0' "$program" "$@" | python3 -I -c '
 import os, sys
-with os.fdopen(3, "rb") as arguments:
-    argv = arguments.read().split(b"\0")[:-1]
+argv = sys.stdin.buffer.read().split(b"\0")[:-1]
 os.setsid()
 try:
+    # The program gets the stdin the driver gave this call, /dev/null.
+    null = os.open(os.devnull, os.O_RDONLY)
+    os.dup2(null, 0)
+    os.close(null)
     os.execv(argv[0], argv)
 except OSError as error:
     sys.stderr.write(f"{sys.argv[2]} {os.fsdecode(argv[0])}: {error.strerror}\n")
     sys.stderr.flush()
     os._exit(int(sys.argv[1]))
-' "$LAUNCH_FAILED" "$LAUNCH_FAILED_MARK" 3< <(printf '%s\0' "$program" "$@") &
+' "$LAUNCH_FAILED" "$LAUNCH_FAILED_MARK" &
   child_pid=$!
   launching=0
   if [[ -n "$pending_signal" ]]; then
@@ -324,56 +329,85 @@ command -v claude >/dev/null || die 1 "missing required tool: claude"
 # Reads each run's final message for SECURITY-FIX lines; without it they would
 # be dropped silently.
 command -v python3 >/dev/null || die 1 "missing required tool: python3"
-# Prints why $1 cannot hold private files, or nothing if it can. `owner`
+# Prints why $2 cannot hold private files, or nothing if it can. `owner`
 # checks only that it is a real directory (lstat, not a symlink) owned by this
-# user, which must hold before its mode is changed; `private` also requires
-# that nobody else can write it and that it has no ACL, which on macOS can
-# grant access the mode bits do not show (`ls -ld` marks one with `+`).
-# Anything that cannot be inspected is a reason too.
+# user; `private` also requires that nobody else can write it and that it has
+# no ACL, which can grant access the mode bits do not show; `tree` also
+# requires that no directory above it can be written by anyone but its owner
+# (a sticky one, like /tmp, aside), is owned by anyone but this user or root,
+# or has an ACL entry that allows anything (macOS gives home folders
+# deny-only entries). ACLs are read from `ls -lde` on macOS, whose `ls -ld`
+# shows `@` instead of `+` when there is also an extended attribute, and from
+# GNU `ls -ld`'s `+` elsewhere. Anything that cannot be inspected is a reason.
 private_dir_problem() {
-  local kind="$1" dir="$2" problem listing
-  problem="$(python3 -I -c '
-import os, stat, sys
-try:
-    info = os.lstat(sys.argv[2])
-except OSError as error:
-    print(f"cannot be inspected ({error.strerror})")
-    sys.exit(0)
-if stat.S_ISLNK(info.st_mode):
-    print("is a symlink")
-elif not stat.S_ISDIR(info.st_mode):
-    print("is not a directory")
-elif info.st_uid != os.getuid():
-    print("is not owned by you")
-elif sys.argv[1] == "private" and info.st_mode & 0o022:
-    print("is writable by other users")
-' "$kind" "$dir")" || problem="cannot be inspected (python3 failed)"
-  if [[ -z "$problem" && "$kind" == private ]]; then
-    # macOS `ls -ld` marks an ACL with `+` only when there is no extended
-    # attribute (then it shows `@`), so read the ACL entries `ls -lde` lists.
-    # GNU ls marks an ACL with `+` and has no `-e`.
-    if [[ "$(uname)" == Darwin ]]; then
-      if ! listing="$(LC_ALL=C /bin/ls -lde "$dir" 2>/dev/null)"; then
-        problem="cannot be inspected (ls failed)"
-      elif [[ "$(printf '%s\n' "$listing" | sed -n '2,$p' | grep -c '^ *[0-9][0-9]*: ')" != 0 ]]; then
-        problem="has an ACL, which can grant other users access"
-      fi
-    elif ! listing="$(LC_ALL=C ls -ld "$dir" 2>/dev/null)"; then
-      problem="cannot be inspected (ls failed)"
-    elif [[ "${listing%% *}" == *+* ]]; then
-      problem="has an ACL, which can grant other users access"
-    fi
-  fi
-  printf '%s' "$problem"
+  python3 -I -c '
+import os, re, stat, subprocess, sys
+
+kind, target = sys.argv[1], sys.argv[2]
+environment = {"LC_ALL": "C", "PATH": "/usr/bin:/bin"}
+
+def acl_entries(path):
+    if sys.platform == "darwin":
+        listing = subprocess.run(["/bin/ls", "-lde", path], capture_output=True,
+                                 text=True, env=environment, check=True).stdout
+        return [line for line in listing.splitlines()[1:] if re.match(r"\s*\d+: ", line)]
+    listing = subprocess.run(["ls", "-ld", path], capture_output=True,
+                             text=True, env=environment, check=True).stdout
+    return ["+"] if "+" in listing.split(" ", 1)[0] else []
+
+def problem():
+    try:
+        info = os.lstat(target)
+    except OSError as error:
+        return f"cannot be inspected ({error.strerror})"
+    if stat.S_ISLNK(info.st_mode):
+        return "is a symlink"
+    if not stat.S_ISDIR(info.st_mode):
+        return "is not a directory"
+    if info.st_uid != os.getuid():
+        return "is not owned by you"
+    if kind == "owner":
+        return None
+    if info.st_mode & 0o022:
+        return "is writable by other users"
+    try:
+        if acl_entries(target):
+            return "has an ACL, which can grant other users access"
+    except (OSError, subprocess.SubprocessError):
+        return "cannot be inspected (ls failed)"
+    if kind != "tree":
+        return None
+    path = os.path.dirname(target)
+    while True:
+        try:
+            above = os.lstat(path)
+            grants = [entry for entry in acl_entries(path)
+                      if sys.platform != "darwin" or " allow " in entry]
+        except (OSError, subprocess.SubprocessError):
+            return f"is under {path}, which cannot be inspected"
+        if above.st_uid not in (0, os.getuid()):
+            return f"is under {path}, which another user owns"
+        if above.st_mode & 0o022 and not above.st_mode & stat.S_ISVTX:
+            return f"is under {path}, which other users can write"
+        if grants:
+            return f"is under {path}, whose ACL can grant other users access"
+        parent = os.path.dirname(path)
+        if parent == path:
+            return None
+        path = parent
+
+print(problem() or "", end="")
+' "$1" "$2" || printf '%s' "cannot be inspected (python3 failed)"
 }
 # Owner-only: its files are unpublished vulnerability reports. Another user
-# who can write the log dir could swap `security/` after these checks, so the
-# log dir must be writable by its owner alone. `security/` is checked before
-# its mode is changed, so a directory someone else owns is left alone.
-problem="$(private_dir_problem private "$LOG_DIR")"
+# who can write the log dir, or a directory above it, could swap `security/`
+# or a run log after these checks, so neither may be. An existing `security/`
+# is checked in full before its mode is tightened: one others could write is
+# refused, since a mode change cannot vouch for what is already inside.
+problem="$(private_dir_problem tree "$LOG_DIR")"
 [[ -z "$problem" ]] || die 1 "$LOG_DIR $problem — refusing to keep private findings under it."
 if [[ -e "$SECURITY_DIR" || -L "$SECURITY_DIR" ]]; then
-  problem="$(private_dir_problem owner "$SECURITY_DIR")"
+  problem="$(private_dir_problem private "$SECURITY_DIR")"
   [[ -z "$problem" ]] || die 1 "$SECURITY_DIR $problem — refusing to use it."
 else
   ( umask 077; mkdir -m 700 "$SECURITY_DIR" ) || die 1 "cannot create $SECURITY_DIR"

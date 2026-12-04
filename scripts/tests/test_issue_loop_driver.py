@@ -498,6 +498,59 @@ class DriverTest(unittest.TestCase):
         stops = [n for n in self.notifications() if "loop stopped" in n]
         self.assertTrue(any("cannot start claude" in n for n in stops), self.notifications())
 
+    def test_a_log_dir_under_a_directory_others_can_write_is_refused(self):
+        shared = self.root / "shared"
+        shared.mkdir()
+        shared.chmod(0o777)  # not sticky: another user could rename what is inside
+        try:
+            result = self.run_driver("--once", "--log-dir", str(shared / "logs"), mode="closed")
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(self.invocations(), [])
+            self.assertTrue(
+                any("which other users can write" in n for n in self.notifications()),
+                self.notifications(),
+            )
+            # Sticky, like /tmp: only an entry's owner can rename it.
+            shared.chmod(0o1777)
+            result = self.run_driver("--once", "--log-dir", str(shared / "logs"), mode="closed")
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        finally:
+            shared.chmod(0o700)
+
+    @unittest.skipUnless(sys.platform == "darwin", "macOS ACL entries")
+    def test_an_ancestor_acl_is_refused_only_when_it_allows_something(self):
+        parent = self.root / "parent"
+        parent.mkdir()
+        log_dir = parent / "logs"
+        try:
+            # What macOS gives every home folder: deny-only entries.
+            subprocess.run(["/bin/chmod", "+a", "everyone deny delete", str(parent)], check=True)
+            result = self.run_driver("--once", "--log-dir", str(log_dir), mode="closed")
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            subprocess.run(
+                ["/bin/chmod", "+a", "everyone allow add_subdirectory,delete_child", str(parent)],
+                check=True,
+            )
+            result = self.run_driver("--once", "--log-dir", str(log_dir), mode="closed")
+            self.assertNotEqual(result.returncode, 0)
+            self.assertTrue(
+                any("whose ACL can grant" in n for n in self.notifications()), self.notifications()
+            )
+        finally:
+            subprocess.run(["/bin/chmod", "-N", str(parent)], check=False)
+
+    def test_an_existing_findings_dir_others_can_write_is_refused_not_repaired(self):
+        security = self.log_dir / "security"
+        security.mkdir(parents=True)
+        self.log_dir.chmod(0o700)
+        security.chmod(0o770)
+        result = self.run_driver("--once", mode="closed")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(stat.S_IMODE(security.stat().st_mode), 0o770)
+        self.assertTrue(
+            any("writable by other users" in n for n in self.notifications()), self.notifications()
+        )
+
     def test_a_log_dir_with_an_acl_is_refused(self):
         self.log_dir.mkdir(parents=True)
         self.log_dir.chmod(0o700)
