@@ -42,7 +42,7 @@ crates/libjpeg-turbo-rs-capi/src/jpeglib.rs	1	geometry-count	let imcu_row_height
 crates/libjpeg-turbo-rs-capi/src/jpeglib.rs	1	geometry-count	let interval: u32 = (c.restart_in_rows as u32).saturating_mul(mcus_per_row);
 crates/libjpeg-turbo-rs-capi/src/jpeglib.rs	1	geometry-count	let mcu_width: u32 = effective_max_h.saturating_mul(data_unit).max(1);
 crates/libjpeg-turbo-rs-capi/src/jpeglib.rs	1	geometry-count	let stride: u32 = (max_h as u32).saturating_mul(8).max(1);
-crates/libjpeg-turbo-rs-capi/src/jpeglib.rs	2	bounds-check	} else if x.saturating_add(w) > out_w {
+crates/libjpeg-turbo-rs-capi/src/jpeglib.rs	1	bounds-check	} else if x.saturating_add(w) > out_w {
 crates/libjpeg-turbo-rs-capi/src/jpeglib.rs	2	clamped-difference	.saturating_sub(owned.pub_mgr.free_in_buffer);
 crates/libjpeg-turbo-rs-capi/src/jpeglib.rs	2	clamped-difference	let avail: usize = buf.len().saturating_sub(row_start);
 crates/libjpeg-turbo-rs-capi/src/jpeglib.rs	2	clamped-difference	let remaining: JDimension = total_rows.saturating_sub(c.next_scanline);
