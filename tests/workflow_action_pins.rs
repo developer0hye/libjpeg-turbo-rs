@@ -263,6 +263,10 @@ fn every_construct_outside_the_subset_is_refused() {
         "      - |".to_string(),
         "        run: |2".to_string(),
         "        run: | extra".to_string(),
+        // A root node after a document marker.
+        "--- {jobs: {build: {steps: [{uses: actions/checkout@v7}]}}}".to_string(),
+        "--- &workflow".to_string(),
+        "... !tag".to_string(),
         // A quoted key with an unknown escape.
         "      - \"name\\q\": build".to_string(),
     ] {
@@ -289,6 +293,10 @@ fn ordinary_lines_are_inside_the_subset() {
         "      - name: \"Build #2\" # quoted, then a comment",
         "        run: >-",
         "        run: |+",
+        "    needs: [check,\ttest-lib]",
+        "---",
+        "--- # the workflow",
+        "        ---not-a-marker",
     ] {
         let read = lines(line);
         assert_eq!(read[0].outside_subset, None, "refused: {line}");
@@ -335,25 +343,38 @@ fn a_sibling_after_a_block_scalar_is_read_at_the_real_key_column() {
 }
 
 /// A block scalar's content ends at the first non-blank line indented less
-/// than its first line, even when that line is still indented past the key.
+/// than its first line. In valid YAML only a comment can sit between that
+/// and the key's column: it is a comment, not content, and the next key is
+/// read again.
 #[test]
 fn a_block_scalar_ends_where_its_content_indentation_does() {
-    let workflow: &str = concat!(
-        "      - run: |\n",
-        "              echo deeper\n",
-        "\n",
-        "              echo still the script\n",
-        "          uses: actions/checkout@v7\n",
-    );
-    assert_eq!(fragment_problems(workflow).len(), 1);
-    assert!(gate_fails_on(workflow));
-    // Nested sequence entries: the key column is after every `- `.
-    let nested: &str = concat!(
-        "      - - run: |\n",
-        "              echo inside\n",
-        "            uses: actions/checkout@v7\n",
-    );
-    assert!(gate_fails_on(nested));
+    for (workflow, comment_line) in [
+        (
+            concat!(
+                "      - name: |\n",
+                "              a long step name\n",
+                "\n",
+                "          # v9.9.9 is named in a comment, not in the name\n",
+                "        uses: actions/checkout@v7\n",
+            ),
+            3,
+        ),
+        // Nested sequence entries: the key column is after every `- `.
+        (
+            concat!(
+                "      - - name: |\n",
+                "              a long step name\n",
+                "            # a comment\n",
+                "          uses: actions/checkout@v7\n",
+            ),
+            2,
+        ),
+    ] {
+        let read = lines(workflow);
+        assert!(!read[comment_line].is_block_scalar_content, "{workflow}");
+        assert!(read[comment_line].comment.is_some(), "{workflow}");
+        assert!(gate_fails_on(workflow), "{workflow}");
+    }
     // An empty block scalar: the next line at the key's own column is a
     // sibling key, which YAML reads and so must this gate.
     for empty in [
@@ -379,6 +400,8 @@ fn text_that_only_mentions_uses_is_not_a_reference() {
         "        run: sed 's,uses:,step:,g' workflow.yml\n",
         "    branches: [main] # uses the default branch\n",
         "      - \"uses: a quoted entry, not a key\"\n",
+        "      - run: echo\n",
+        "          \"uses\":artifact-3.2.0\n",
     );
     assert!(fragment_problems(workflow).is_empty());
     // The block scalar ends where the indentation does: the next step's

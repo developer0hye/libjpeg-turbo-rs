@@ -18,6 +18,7 @@
 //! - a flow mapping (`{ … }`), or a flow sequence other than a one-line list
 //!   of plain words, paths and quoted scalars (`[main, fuzz/Cargo.toml, 'v*']`);
 //! - an anchor, alias or tag (`&a`, `*a`, `!t`), or an explicit key (`? `);
+//! - anything but a comment after a document marker (`---`, `...`);
 //! - any other block scalar header (`- |`, `key: |2`);
 //! - a quoted key with an escape this reader does not know.
 //!
@@ -75,6 +76,7 @@ const NODE_PROPERTY: &str = "an anchor, alias or tag (`&a`, `*a`, `!t`)";
 const EXPLICIT_KEY: &str = "an explicit key (`? `)";
 const BLOCK_HEADER: &str =
     "a block scalar header other than `key: |` or `key: >` (with an optional `-` or `+`)";
+const DOCUMENT_MARKER: &str = "a node after a document marker (`--- …`)";
 const UNDECODABLE_KEY: &str = "a quoted key with an escape this reader does not know";
 const UNDECODABLE_VALUE: &str = "a `uses` value this reader cannot decode";
 
@@ -116,7 +118,7 @@ fn flow_sequence_end(line: &str, open: usize) -> Option<usize> {
     let mut at: usize = open + 1;
     loop {
         let rest: &str = &line[at..];
-        let entry: &str = rest.trim_start_matches(' ');
+        let entry: &str = rest.trim_start_matches(is_yaml_space);
         at += rest.len() - entry.len();
         let entry_length: usize = match entry.chars().next()? {
             quote @ ('"' | '\'') => quoted_scalar_end(line, at, quote)? - at,
@@ -124,7 +126,7 @@ fn flow_sequence_end(line: &str, open: usize) -> Option<usize> {
         };
         at += entry_length;
         let rest: &str = &line[at..];
-        let after: &str = rest.trim_start_matches(' ');
+        let after: &str = rest.trim_start_matches(is_yaml_space);
         at += rest.len() - after.len();
         match after.chars().next()? {
             ']' => return Some(at + 1),
@@ -147,6 +149,16 @@ fn lex(line: &str) -> Lexed {
         block_indicator_at: None,
         outside_subset: Some(reason),
     };
+    // A root node may follow `---` on its line; only a comment may here.
+    if let Some(after) = line
+        .strip_prefix("---")
+        .or_else(|| line.strip_prefix("..."))
+    {
+        let content: &str = trim_yaml_space(after);
+        if ends_token(after) && !content.is_empty() && !content.starts_with('#') {
+            return refuse(DOCUMENT_MARKER);
+        }
+    }
     let mut block_indicator_at: Option<usize> = None;
     let mut at_node_start: bool = true;
     // After an indicator: a space makes the next character a node start.
@@ -449,9 +461,11 @@ fn block_key(code: &str) -> Result<Option<(String, &str)>, ()> {
         .trim_start_matches(is_yaml_space)
         .strip_prefix(':')
     {
-        Some(value) => Ok(Some((key, value))),
+        // In block style the `:` of a key needs a space or the line's end
+        // after it; `"a":b` is text (a plain scalar's continuation, say).
+        Some(value) if ends_token(value) => Ok(Some((key, value))),
         // A scalar with no `:` after it is a value (a sequence entry), not a key.
-        None => Ok(None),
+        _ => Ok(None),
     }
 }
 
