@@ -163,13 +163,15 @@ pub unsafe extern "C" fn tj3Decompress8(
             // variant and receive RGB/Gray from the decoder. The repack loop
             // rearranges channels row-by-row directly into `dst_buf`, writing
             // `w * bpp` bytes at each row's offset, so every write lands inside
-            // `dst_layout`'s extent — and the slice's bounds checks would turn
-            // one that did not into an error rather than a stray write.
+            // `dst_layout`'s extent — and one that did not would panic on the
+            // slice's bounds check, which the unwind guard reports as -1,
+            // rather than write out of bounds.
             //
-            // SAFETY: the caller guarantees `dst_buf` is valid for the pitched
-            // extent above (`turbojpeg.h`'s `dstBuf` contract), which
-            // `ImageLayout` proved fits `isize::MAX` — `from_raw_parts_mut`'s
-            // own precondition.
+            // SAFETY: the caller guarantees `dst_buf` is valid for the bytes
+            // upstream's row pointers address (`turbojpeg-mp.c:242-246`),
+            // which is exactly `dst_layout`'s extent, and `ImageLayout` proved
+            // that extent fits `isize::MAX` — `from_raw_parts_mut`'s own
+            // precondition.
             let dst: &mut [u8] =
                 unsafe { std::slice::from_raw_parts_mut(dst_buf, dst_layout.total_bytes()) };
 

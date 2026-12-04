@@ -16,8 +16,9 @@
 //! * the concurrency suite's step passes `-Zmiri-many-seeds`, because a single
 //!   interleaving is not a search and the loser branch of a `compare_exchange`
 //!   is what that suite exists to reach;
-//! * the C-ABI pitched-destination tests (P4-193, #612) are selected and not
-//!   ignored — the one fact about them only an interpreter observes is a slice
+//! * the C-ABI pitched-destination tests (P4-193, #612) are selected, each
+//!   one runnable (neither may be ignored), and their step carries no libtest
+//!   filter — the one fact about them only an interpreter observes is a slice
 //!   formed past the caller's allocation, which no write touches;
 //! * the doctests are selected, which `--lib` does not build;
 //! * the pre-existing selections are still there — the `--lib` run with
@@ -37,7 +38,8 @@
 //! * no interpreting step is *forgiven*: `continue-on-error:` on the step or on
 //!   the job lets it run, fail and report green — the same withdrawal from the
 //!   other side, and one line either way;
-//! * no step selecting a `miri_*` suite passes a libtest filter after `--`,
+//! * no step selecting a `miri_*` suite or `capi_layout_adoption` passes a
+//!   libtest filter after `--`,
 //!   which would narrow the suite to a subset while every selection above still
 //!   sees its name (the `--lib` step's `--skip simd::` is required, so filters
 //!   are judged per step);
@@ -154,17 +156,37 @@ const CONCURRENCY: Surface = Surface {
 /// criterion-1 surface, but the same shape of claim: sizing the `&mut` slice at
 /// `pitch * h` writes nothing out of bounds, so the native legs pass either way
 /// and only an interpreter tells the fixed code from the broken code. Stated
-/// here so that dropping the selection, or ignoring the tests under Miri, fails
-/// this gate rather than going unnoticed.
-const PITCHED_DESTINATIONS: Surface = Surface {
-    named: "C-ABI pitched destination extent (P4-193)",
-    suite: "crates/libjpeg-turbo-rs-capi/tests/capi_layout_adoption.rs",
-    selection: "--test capi_layout_adoption",
-    tests: &[
-        "tj3_decompress8_writes_only_the_pitched_extent",
-        "tj3_decompress12_writes_only_the_pitched_extent",
-    ],
-};
+/// here so that dropping the selection, ignoring either test, or narrowing the
+/// step with a libtest filter fails this gate rather than going unnoticed.
+///
+/// One surface per test, not one surface naming both: a surface needs only
+/// *one* runnable test, so a shared surface would let the 8-bit test — the
+/// only one that discriminates P4-193 — be ignored while the 12-bit one kept
+/// the gate green (codex review and rust-code-reviewer, 2026-12-04).
+const PITCHED_DESTINATIONS: [Surface; 2] = [
+    Surface {
+        named: "C-ABI 8-bit pitched destination extent (P4-193)",
+        suite: CAPI_LAYOUT_ADOPTION,
+        selection: CAPI_LAYOUT_ADOPTION_SELECTION,
+        tests: &["tj3_decompress8_writes_only_the_pitched_extent"],
+    },
+    Surface {
+        named: "C-ABI 12-bit pitched destination extent (P4-139, P4-193)",
+        suite: CAPI_LAYOUT_ADOPTION,
+        selection: CAPI_LAYOUT_ADOPTION_SELECTION,
+        tests: &["tj3_decompress12_writes_only_the_pitched_extent"],
+    },
+];
+
+const CAPI_LAYOUT_ADOPTION: &str = "crates/libjpeg-turbo-rs-capi/tests/capi_layout_adoption.rs";
+const CAPI_LAYOUT_ADOPTION_SELECTION: &str = "--test capi_layout_adoption";
+
+/// Selections whose step may carry no libtest filter: the `miri_*` suites, and
+/// `capi_layout_adoption`, whose discriminating test a `-- --skip` would
+/// remove while the selection check above still saw the suite's name (codex
+/// review, 2026-12-04). The `--lib` run is not here: its `--skip simd::` is a
+/// filter this job requires.
+const UNFILTERED_SELECTIONS: [&str; 2] = ["--test miri_", CAPI_LAYOUT_ADOPTION_SELECTION];
 
 const MANY_SEEDS: &str = "-Zmiri-many-seeds";
 
@@ -187,14 +209,14 @@ const DOCTESTS: &str = "--doc";
 
 /// Selections whose suites read files, and therefore need Miri's isolation off.
 /// The root `--lib` run stats fixtures; two C-ABI suites read a JPEG from disk,
-/// and `capi_layout_adoption` writes and reloads PPM/BMP files in a temporary
+/// and `capi_layout_adoption` writes and reloads PPM files in a temporary
 /// directory. The three `miri_*` suites synthesise every byte they use, so they
 /// do not appear here — and are not required to disable isolation.
 const NEEDS_ISOLATION_OFF: [&str; 4] = [
     "--lib",
     "--test capi_create_abi_guards",
     "--test capi_thread_affinity",
-    "--test capi_layout_adoption",
+    CAPI_LAYOUT_ADOPTION_SELECTION,
 ];
 
 // ---------------------------------------------------------------------------
@@ -385,7 +407,8 @@ const OPTIONS_TAKING_A_VALUE: [&str; 12] = [
 ];
 
 /// Arguments that narrow what a step *runs* on a step selecting a `miri_*`
-/// suite: everything after a bare `--`, and any bare positional word before it.
+/// suite or `capi_layout_adoption`: everything after a bare `--`, and any bare
+/// positional word before it.
 ///
 /// Both forms reach libtest. `cargo miri test --test miri_once_init racing`
 /// passes `racing` straight through as a name filter, so a step can be reduced
@@ -393,10 +416,13 @@ const OPTIONS_TAKING_A_VALUE: [&str; 12] = [
 /// selection check above still sees `--test miri_once_init` (codex review,
 /// 2026-09-09).
 ///
-/// Returns nothing for a step that selects no `miri_*` suite, because the
-/// `--lib` run's `--skip simd::` is a filter this job requires.
+/// Returns nothing for a step that selects none of [`UNFILTERED_SELECTIONS`],
+/// because the `--lib` run's `--skip simd::` is a filter this job requires.
 fn suite_filters(script: &str) -> Vec<String> {
-    if !script.contains("--test miri_") {
+    if !UNFILTERED_SELECTIONS
+        .iter()
+        .any(|selection| script.contains(selection))
+    {
         return Vec::new();
     }
     let mut filters: Vec<String> = Vec::new();
@@ -534,7 +560,7 @@ fn selection_problems(workflow: &str, surfaces: &[&Surface]) -> Vec<String> {
         for filter in suite_filters(&step.script) {
             problems.push(format!(
                 "step {:?} passes {filter:?} to libtest, which narrows a \
-                 miri_* suite to a subset of its tests",
+                 suite this job must run whole to a subset of its tests",
                 step.script
             ));
         }
@@ -885,7 +911,8 @@ fn the_miri_job_selects_every_surface_criterion_1_names() {
     let workflow: String = workflow_text();
     let surfaces: Vec<&Surface> = SURFACES
         .iter()
-        .chain([&CONCURRENCY, &PITCHED_DESTINATIONS])
+        .chain([&CONCURRENCY])
+        .chain(PITCHED_DESTINATIONS.iter())
         .collect();
     let problems: Vec<String> = selection_problems(&workflow, &surfaces);
     assert!(
@@ -905,7 +932,11 @@ fn every_named_test_exists_and_at_least_one_runs_per_surface() {
     }
     let mut problems: Vec<String> = Vec::new();
     let mut audited: BTreeSet<&str> = BTreeSet::new();
-    for surface in SURFACES.iter().chain([&CONCURRENCY, &PITCHED_DESTINATIONS]) {
+    for surface in SURFACES
+        .iter()
+        .chain([&CONCURRENCY])
+        .chain(PITCHED_DESTINATIONS.iter())
+    {
         let source: String = suite_text(surface.suite);
         problems.extend(suite_problems(&source, surface));
         if audited.insert(surface.suite) {
@@ -1004,7 +1035,8 @@ fn healthy_job() -> String {
 fn the_rules_reject_each_way_the_job_can_go_stale() {
     let surfaces: Vec<&Surface> = SURFACES
         .iter()
-        .chain([&CONCURRENCY, &PITCHED_DESTINATIONS])
+        .chain([&CONCURRENCY])
+        .chain(PITCHED_DESTINATIONS.iter())
         .collect();
     assert_eq!(
         selection_problems(&healthy_job(), &surfaces),
@@ -1197,7 +1229,8 @@ fn dropping_a_selection_from_the_real_workflow_is_reported() {
     }
     let surfaces: Vec<&Surface> = SURFACES
         .iter()
-        .chain([&CONCURRENCY, &PITCHED_DESTINATIONS])
+        .chain([&CONCURRENCY])
+        .chain(PITCHED_DESTINATIONS.iter())
         .collect();
     let real: String = workflow_text();
     assert_eq!(
@@ -1240,6 +1273,18 @@ fn dropping_a_selection_from_the_real_workflow_is_reported() {
             .iter()
             .any(|problem| problem.contains("libtest")),
         "narrowing a real miri_* step with a libtest filter must be reported"
+    );
+
+    let capi_skip: String = real.replace(
+        "--test capi_layout_adoption",
+        "--test capi_layout_adoption -- --skip tj3_decompress8",
+    );
+    assert!(
+        selection_problems(&capi_skip, &surfaces)
+            .iter()
+            .any(|problem| problem.contains("--skip")),
+        "narrowing the real capi_layout_adoption step with a libtest filter \
+         must be reported"
     );
 
     let positional: String = real.replace(
@@ -1427,7 +1472,11 @@ fn the_cfg_rule_rejects_every_way_a_suite_can_leave_the_interpreter() {
         return;
     }
     let mut audited: BTreeSet<&str> = BTreeSet::new();
-    for surface in SURFACES.iter().chain([&CONCURRENCY, &PITCHED_DESTINATIONS]) {
+    for surface in SURFACES
+        .iter()
+        .chain([&CONCURRENCY])
+        .chain(PITCHED_DESTINATIONS.iter())
+    {
         if audited.insert(surface.suite) {
             let source: String = suite_text(surface.suite);
             assert_eq!(

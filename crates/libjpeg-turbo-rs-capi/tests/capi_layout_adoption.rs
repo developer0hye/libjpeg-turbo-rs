@@ -38,14 +38,14 @@
 //! past the caller's allocation — performs no out-of-bounds access, so ASan
 //! cannot see it either: only an interpreter does. **The CI Miri job runs
 //! this whole file** (`.github/workflows/ci.yml`, the capi step, on x86_64),
-//! and `tests/miri_coverage_gate.rs` fails if that selection is dropped or the
-//! two tests are ignored. Measured 2026-12-04 with
+//! and `tests/miri_coverage_gate.rs` fails if that selection is dropped, if
+//! either of the two tests is ignored, or if the step gains a libtest filter. Measured 2026-12-04 with
 //! `cargo +nightly miri test --target x86_64-unknown-linux-gnu -p
 //! libjpeg-turbo-rs-capi --test capi_layout_adoption`: on the pre-P4-193
 //! `tj3Decompress8`, Miri stops at the slice with "constructing invalid value
 //! of type &mut [u8]: encountered a dangling reference (going beyond the
-//! bounds of its allocation)"; after it, all eleven tests pass in about 40
-//! seconds. That target matters: the dispatcher picks SSE2 kernels there,
+//! bounds of its allocation)"; after it, all eleven tests pass in well under a
+//! minute (16-41 s across local runs). That target matters: the dispatcher picks SSE2 kernels there,
 //! which Miri implements, while on an aarch64 host it stops at the first NEON
 //! intrinsic (measured: `llvm.aarch64.neon.rshrn.v4i16` in the IDCT) before
 //! the slice is formed.
@@ -61,6 +61,9 @@ use std::path::{Path, PathBuf};
 use libjpeg_turbo_rs_capi::{
     tj3Destroy, tj3Free, tj3GetErrorStr, tj3Init, tj3LoadImage8, tj3SaveImage8, tj3Set,
 };
+
+#[path = "../../../tests/helpers/oracle_prefix.rs"]
+mod oracle_prefix;
 
 const TJINIT_COMPRESS: c_int = 0;
 const TJINIT_DECOMPRESS: c_int = 2;
@@ -584,10 +587,10 @@ mod source_span_bounds {
 /// writes only `width * ps` samples into the final row
 /// (`turbojpeg-mp.c:246`). The old guard sized the slice at `pitch * height`,
 /// so `from_raw_parts_mut` covered memory past this `Vec` before a single
-/// sample was written: undefined behaviour on its own terms, and what the
-/// sanitizer legs catch.
+/// sample was written: undefined behaviour on its own terms, and what Miri
+/// catches. ASan cannot: no access ever leaves the extent.
 ///
-/// The content assertions keep the test meaningful without a sanitizer, and
+/// The content assertions keep the test meaningful without Miri, and
 /// are exact rather than tolerant because the reference is *the same JPEG
 /// decoded densely*, not the pre-compression samples: pitch may not change a
 /// single decoded value, whatever the quantiser did to them. (12-bit lossless
@@ -711,14 +714,19 @@ fn tj3_decompress12_writes_only_the_pitched_extent() {
 /// interpreted decodes stay quick, and every row differs, so a row written at
 /// the wrong offset cannot match. The destinations are boxed slices so the
 /// allocation is exactly the length, not a `Vec` capacity that might round up.
-/// The bottom-up case maps image row 0 to the last row in memory, which is the
-/// row whose padding is missing. A 3- and a 4-byte pixel format are both
-/// covered, so the extent's `width * ps` term is not pinned at one value.
+/// A 3- and a 4-byte pixel format are both covered, so the extent's
+/// `width * ps` term is not pinned at one value, and bottom-up is covered
+/// because upstream then writes image row 0 into the last row in memory.
 ///
-/// Pixels are compared exactly against a dense decode of the same stream
-/// (pitch may not change a single value) and that dense decode against C
-/// `djpeg -rgb` — the oracle half is skipped under Miri, which cannot spawn a
-/// process, and when `djpeg` is not installed.
+/// Every padded decode must equal a dense decode of the same stream with the
+/// same parameters (pitch may not change a single value), and every dense
+/// decode must equal the RGB top-down one rearranged as upstream arranges it:
+/// rows reversed for bottom-up (`turbojpeg-mp.c:243-244`), channels in BGRX
+/// order with `_MAXJSAMPLE` in the fourth byte (`jdcolext.c:68`). The RGB
+/// top-down decode is in turn compared with C `djpeg -rgb` byte for byte —
+/// skipped under Miri, which cannot spawn a process, and when no oracle is
+/// installed; the oracle comes from `LIBJPEG_TURBO_PREFIX` when that is set,
+/// as for every differential suite here.
 #[test]
 fn tj3_decompress8_writes_only_the_pitched_extent() {
     use libjpeg_turbo_rs_capi::tj3Decompress8;
@@ -733,54 +741,18 @@ fn tj3_decompress8_writes_only_the_pitched_extent() {
     let decoder: *mut c_void = tj3Init(TJINIT_DECOMPRESS);
     assert!(!decoder.is_null(), "tj3Init");
 
-    // (pixel format, bytes per pixel, bottom-up, label)
-    let cases: [(c_int, usize, c_int, &str); 3] = [
-        (TJPF_RGB, 3, 0, "RGB top-down"),
-        (TJPF_BGRX, 4, 0, "BGRX top-down"),
-        (TJPF_RGB, 3, 1, "RGB bottom-up"),
-    ];
-    let mut dense_rgb_top_down: Option<Vec<u8>> = None;
-    for (pixel_format, bytes_per_pixel, bottom_up, label) in cases {
+    // Decode `jpeg` into `buffer` with the given pitch, format and row order.
+    let decode = |buffer: &mut [u8], pitch: usize, pixel_format: c_int, bottom_up: c_int| {
         // SAFETY: `decoder` is a live instance from `tj3Init`.
-        assert_eq!(
-            unsafe { tj3Set(decoder, TJPARAM_BOTTOMUP, bottom_up) },
-            0,
-            "{label}: set TJPARAM_BOTTOMUP"
-        );
-        let row_bytes: usize = WIDTH * bytes_per_pixel;
-
-        // Reference: the same stream, same parameters, decoded with no pitch.
-        let mut dense: Box<[u8]> = vec![0u8; row_bytes * HEIGHT].into_boxed_slice();
-        // SAFETY: `jpeg` is the whole fixture; `dense` holds the
-        // `width * height * ps` bytes a pitch of 0 declares.
+        assert_eq!(unsafe { tj3Set(decoder, TJPARAM_BOTTOMUP, bottom_up) }, 0);
+        // SAFETY: `jpeg` is the whole fixture, and every caller passes a
+        // buffer of at least the extent `pitch` declares for this geometry.
         let rc: c_int = unsafe {
             tj3Decompress8(
                 decoder,
                 jpeg.as_ptr(),
                 jpeg.len(),
-                dense.as_mut_ptr(),
-                0,
-                pixel_format,
-            )
-        };
-        assert_eq!(
-            rc,
-            0,
-            "{label}: dense decompress: {}",
-            error_string(decoder)
-        );
-
-        let pitch: usize = row_bytes + 7;
-        let extent: usize = (HEIGHT - 1) * pitch + row_bytes;
-        let mut padded: Box<[u8]> = vec![PADDING_SENTINEL; extent].into_boxed_slice();
-        // SAFETY: `padded` is allocated at exactly the pitched extent upstream
-        // touches — the point of the test.
-        let rc: c_int = unsafe {
-            tj3Decompress8(
-                decoder,
-                jpeg.as_ptr(),
-                jpeg.len(),
-                padded.as_mut_ptr(),
+                buffer.as_mut_ptr(),
                 pitch as c_int,
                 pixel_format,
             )
@@ -788,10 +760,54 @@ fn tj3_decompress8_writes_only_the_pitched_extent() {
         assert_eq!(
             rc,
             0,
-            "{label}: padded decompress: {}",
+            "decompress (pitch {pitch}, TJPF {pixel_format}, bottom-up {bottom_up}): {}",
             error_string(decoder)
         );
+    };
 
+    // The reference every other case is checked against: RGB, top-down, dense.
+    let mut reference: Box<[u8]> = vec![0u8; WIDTH * 3 * HEIGHT].into_boxed_slice();
+    decode(&mut reference, 0, TJPF_RGB, 0);
+    let reference_pixel = |x: usize, y: usize| -> [u8; 3] {
+        let at: usize = (y * WIDTH + x) * 3;
+        [reference[at], reference[at + 1], reference[at + 2]]
+    };
+
+    // (pixel format, bytes per pixel, bottom-up, label)
+    let cases: [(c_int, usize, c_int, &str); 3] = [
+        (TJPF_RGB, 3, 0, "RGB top-down"),
+        (TJPF_BGRX, 4, 0, "BGRX top-down"),
+        (TJPF_RGB, 3, 1, "RGB bottom-up"),
+    ];
+    for (pixel_format, bytes_per_pixel, bottom_up, label) in cases {
+        let row_bytes: usize = WIDTH * bytes_per_pixel;
+
+        let mut dense: Box<[u8]> = vec![0u8; row_bytes * HEIGHT].into_boxed_slice();
+        decode(&mut dense, 0, pixel_format, bottom_up);
+        for y in 0..HEIGHT {
+            let source_row: usize = if bottom_up != 0 { HEIGHT - 1 - y } else { y };
+            for x in 0..WIDTH {
+                let [red, green, blue] = reference_pixel(x, source_row);
+                let expected: Vec<u8> = if pixel_format == TJPF_BGRX {
+                    vec![blue, green, red, 0xFF]
+                } else {
+                    vec![red, green, blue]
+                };
+                let at: usize = y * row_bytes + x * bytes_per_pixel;
+                assert_eq!(
+                    &dense[at..at + bytes_per_pixel],
+                    &expected[..],
+                    "{label}: pixel ({x}, {y}) must be reference pixel ({x}, {source_row})"
+                );
+            }
+        }
+
+        let pitch: usize = row_bytes + 7;
+        let extent: usize = (HEIGHT - 1) * pitch + row_bytes;
+        // Allocated at exactly the pitched extent upstream touches — the
+        // point of the test.
+        let mut padded: Box<[u8]> = vec![PADDING_SENTINEL; extent].into_boxed_slice();
+        decode(&mut padded, pitch, pixel_format, bottom_up);
         for y in 0..HEIGHT {
             assert_eq!(
                 &padded[y * pitch..y * pitch + row_bytes],
@@ -809,25 +825,18 @@ fn tj3_decompress8_writes_only_the_pitched_extent() {
                 );
             }
         }
-        if pixel_format == TJPF_RGB && bottom_up == 0 {
-            dense_rgb_top_down = Some(dense.into_vec());
-        }
     }
 
     // SAFETY: `decoder` came from `tj3Init` and is destroyed exactly once.
     unsafe { tj3Destroy(decoder) };
 
-    let dense_rgb: Vec<u8> = dense_rgb_top_down.expect("the RGB top-down case ran");
     if cfg!(miri) {
         eprintln!("SKIP: C oracle comparison (Miri cannot spawn djpeg)");
         return;
     }
-    let djpeg: PathBuf = match find_c_tool("djpeg") {
-        Some(path) => path,
-        None => {
-            eprintln!("SKIP: C oracle `djpeg` not found");
-            return;
-        }
+    let Some(djpeg) = oracle_prefix::c_tool_path("djpeg") else {
+        eprintln!("SKIP: C oracle `djpeg` not found");
+        return;
     };
     let tmp: tempfile::TempDir = tempfile::tempdir().expect("tempdir");
     let input: PathBuf = tmp.path().join("fixture.jpg");
@@ -839,7 +848,8 @@ fn tj3_decompress8_writes_only_the_pitched_extent() {
         .expect("run djpeg");
     assert!(
         output.status.success(),
-        "djpeg failed: {}",
+        "{} failed: {}",
+        djpeg.display(),
         String::from_utf8_lossy(&output.stderr)
     );
     let header: Vec<u8> = format!("P6\n{WIDTH} {HEIGHT}\n255\n").into_bytes();
@@ -849,21 +859,8 @@ fn tj3_decompress8_writes_only_the_pitched_extent() {
     );
     assert_eq!(
         &output.stdout[header.len()..],
-        &dense_rgb[..],
-        "tj3Decompress8 must match C djpeg byte for byte"
+        &reference[..],
+        "tj3Decompress8 must match C djpeg ({}) byte for byte",
+        djpeg.display()
     );
-}
-
-/// A stock C tool (`djpeg`): Homebrew's prefix first, then `PATH`, per the
-/// repository's cross-validation rule.
-fn find_c_tool(name: &str) -> Option<PathBuf> {
-    let homebrew: PathBuf = Path::new("/opt/homebrew/bin").join(name);
-    if homebrew.is_file() {
-        return Some(homebrew);
-    }
-    std::env::var_os("PATH").and_then(|path| {
-        std::env::split_paths(&path)
-            .map(|directory: PathBuf| directory.join(name))
-            .find(|candidate: &PathBuf| candidate.is_file())
-    })
 }
