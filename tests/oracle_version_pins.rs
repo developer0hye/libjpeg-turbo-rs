@@ -4377,6 +4377,167 @@ fn complete_capi_coverage_rejects_compilation_filters_and_wrong_oracles() {
     }
 }
 
+// P4-170 (#743): the classic differential traces must also run optimised.
+// `capi_classic_source_mgr` passed every debug run while its release build
+// failed, because undefined behaviour in its harness was visible only to the
+// optimiser. Every other gate here reads which suites a leg runs, not which
+// profile builds them, so deleting `--release` from this step, or setting a
+// variable that de-optimises it, would keep them all green.
+const RELEASE_CLASSIC_TRACE_COMMAND: &str = "cargo test --locked --release --no-fail-fast \
+     -p libjpeg-turbo-rs-capi --test capi_input_complete_contract \
+     --test capi_consume_input_states --test capi_preload_resume \
+     --test capi_classic_lifecycle_state --test capi_classic_source_mgr \
+     --test capi_p4_164_source_window --test capi_resync_suspend -- --nocapture";
+
+/// Variables that change what `--release` compiles. Any of them in scope for
+/// the release step would make it measure something other than the profile
+/// users ship.
+fn changes_release_codegen(variable: &str) -> bool {
+    variable.starts_with("CARGO_PROFILE_")
+        || variable.ends_with("RUSTFLAGS")
+        || variable.starts_with("CARGO_BUILD_")
+}
+
+/// The top-level `env:` mapping's keys of a workflow.
+fn workflow_env_keys(workflow: &str) -> Vec<String> {
+    let mut keys: Vec<String> = Vec::new();
+    let mut in_env: bool = false;
+    for line in workflow.lines() {
+        if line == "env:" {
+            in_env = true;
+            continue;
+        }
+        if in_env {
+            if !line.starts_with(' ') && !line.trim().is_empty() {
+                break;
+            }
+            if let Some((name, _)) = line.trim().split_once(':') {
+                keys.push(name.trim().to_string());
+            }
+        }
+    }
+    keys
+}
+
+fn has_release_classic_trace_run(workflow: &str, job: &str, prefix: &str) -> bool {
+    if workflow_env_keys(workflow)
+        .iter()
+        .any(|key| changes_release_codegen(key))
+    {
+        return false;
+    }
+    if job.lines().any(|line| {
+        [
+            "    if:",
+            "    continue-on-error:",
+            "    defaults:",
+            "    env:",
+        ]
+        .iter()
+        .any(|key| line.starts_with(key))
+    }) {
+        return false;
+    }
+    steps_in(job).iter().any(|step| {
+        !step.has_execution_override
+            && step
+                .script
+                .split_whitespace()
+                .eq(RELEASE_CLASSIC_TRACE_COMMAND.split_whitespace())
+            && step.environment.len() == 1
+            && step
+                .environment
+                .get("LIBJPEG_TURBO_PREFIX")
+                .map(String::as_str)
+                == Some(prefix)
+    })
+}
+
+#[test]
+fn the_classic_trace_suites_run_in_the_release_profile_on_the_baseline_leg() {
+    if !repository_tree_is_readable() {
+        eprintln!("SKIP: repository tree not readable; see the sibling test.");
+        return;
+    }
+    let workflow: String = workflow_text(CI_WORKFLOW);
+    assert!(
+        has_release_classic_trace_run(
+            &workflow,
+            &job_block(&workflow, BASELINE_LEG_JOB, CI_WORKFLOW),
+            "/tmp/ljt8/prefix"
+        ),
+        "{BASELINE_LEG_JOB} must execute `{RELEASE_CLASSIC_TRACE_COMMAND}` with \
+         LIBJPEG_TURBO_PREFIX=/tmp/ljt8/prefix and nothing else in its env, and \
+         with no workflow- or job-level setting that changes release codegen \
+         (P4-170, #743): a debug-only run of these traces cannot see undefined \
+         behaviour the optimiser exploits"
+    );
+}
+
+#[test]
+fn release_trace_pin_rejects_a_debug_build_and_a_deoptimised_one() {
+    let workflow = |top_env: &str, job_env: &str, command: &str, step_env: &str| {
+        format!(
+            "name: CI\n\nenv:\n  CARGO_TERM_COLOR: always\n{top_env}\njobs:\n  job:\n    runs-on: ubuntu-latest\n{job_env}    steps:\n      - name: traces\n        run: >\n          {command}\n        env:\n          LIBJPEG_TURBO_PREFIX: /oracle\n{step_env}"
+        )
+    };
+    let holds = |text: &str| {
+        has_release_classic_trace_run(text, &job_block(text, "job", "synthetic"), "/oracle")
+    };
+    assert!(holds(&workflow("", "", RELEASE_CLASSIC_TRACE_COMMAND, "")));
+    assert!(!holds(&workflow(
+        "",
+        "",
+        &RELEASE_CLASSIC_TRACE_COMMAND.replace("--release ", ""),
+        ""
+    )));
+    assert!(!holds(&workflow(
+        "",
+        "",
+        &RELEASE_CLASSIC_TRACE_COMMAND.replace("--test capi_classic_source_mgr ", ""),
+        ""
+    )));
+    assert!(!holds(&workflow(
+        "",
+        "",
+        &format!("{RELEASE_CLASSIC_TRACE_COMMAND} || true"),
+        ""
+    )));
+    assert!(!holds(&workflow(
+        "",
+        "",
+        RELEASE_CLASSIC_TRACE_COMMAND,
+        "          CARGO_PROFILE_RELEASE_OPT_LEVEL: 0\n"
+    )));
+    assert!(!holds(&workflow(
+        "  RUSTFLAGS: -Copt-level=0\n",
+        "",
+        RELEASE_CLASSIC_TRACE_COMMAND,
+        ""
+    )));
+    assert!(!holds(&workflow(
+        "",
+        "    env:\n      CARGO_PROFILE_RELEASE_OPT_LEVEL: 0\n",
+        RELEASE_CLASSIC_TRACE_COMMAND,
+        ""
+    )));
+    assert!(!holds(&workflow(
+        "",
+        "    if: false\n",
+        RELEASE_CLASSIC_TRACE_COMMAND,
+        ""
+    )));
+    assert!(!holds(
+        &workflow("", "", RELEASE_CLASSIC_TRACE_COMMAND, "").replace(
+            "        run: >",
+            "        continue-on-error: true\n        run: >"
+        )
+    ));
+    assert!(!holds(
+        &workflow("", "", RELEASE_CLASSIC_TRACE_COMMAND, "").replace("/oracle\n", "/other\n")
+    ));
+}
+
 #[test]
 fn a_measurement_is_any_cargo_command_that_can_reach_the_oracle() {
     // `test-corpus` does not measure with `cargo test`. It generates a corpus

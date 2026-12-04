@@ -170,8 +170,8 @@ unsafe extern "C" fn fake_fill(_c: *mut c_void) -> c_int {
 unsafe extern "C" fn fake_skip(_c: *mut c_void, _n: c_long) {}
 unsafe extern "C" fn fake_term(_c: *mut c_void) {}
 
-/// Drain all rows then finish; append the oracle-format tokens for a
-/// full-decode case.
+/// Read the header, decode every row, and finish unless an error fired;
+/// returns the rows read (`output_scanline`).
 ///
 /// P4-170 (#743): the decompressor is read through `p` alone, the pointer
 /// the entry points write through. This helper used to take a second
