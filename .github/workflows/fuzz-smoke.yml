@@ -70,11 +70,13 @@ jobs:
           # from all of them.
           - fuzz_api_sequence
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: dtolnay/rust-toolchain@nightly
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: nightly
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: |
             .
@@ -91,7 +93,7 @@ jobs:
         # (2026-05-06) under both `--locked` and unlocked installs.
         # The prebuilt binary sidesteps the dep-resolution problem and
         # is also ~5× faster than building from source.
-        uses: taiki-e/install-action@v2
+        uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
         with:
           tool: cargo-fuzz
 
@@ -119,7 +121,7 @@ jobs:
         # a rerun of the same run saves fresh progress); restore-keys picks
         # the most recent save and the post-run save step always writes a
         # new entry — the standard pattern for an evolving cache.
-        uses: actions/cache/restore@v6
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: fuzz/corpus/${{ matrix.target }}
           key: fuzz-corpus-v1-${{ matrix.target }}-${{ github.run_id }}-${{ github.run_attempt }}
@@ -174,7 +176,7 @@ jobs:
         # Save even on failure so the coverage that led to a crash is not
         # lost with the failed job.
         if: always()
-        uses: actions/cache/save@v6
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: fuzz/corpus/${{ matrix.target }}
           key: fuzz-corpus-v1-${{ matrix.target }}-${{ github.run_id }}-${{ github.run_attempt }}
@@ -247,7 +249,7 @@ jobs:
 
       - name: Upload repro metadata
         if: failure()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: fuzz-repro-${{ matrix.target }}
           path: fuzz/repro/${{ matrix.target }}
@@ -256,7 +258,7 @@ jobs:
 
       - name: Upload crash artifacts
         if: failure()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: fuzz-artifacts-${{ matrix.target }}
           path: fuzz/artifacts/${{ matrix.target }}

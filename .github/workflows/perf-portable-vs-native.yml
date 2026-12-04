@@ -73,8 +73,10 @@ jobs:
     steps:
       # No submodules: the job builds against the deb and reads neither
       # reference tree; the fixtures are in-tree under tests/fixtures.
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: stable
       # A second source tree at `main`, so a change's own effect is measured
       # in the same run as the change: `main-portable` below is the plain
       # `cargo build --release` of that tree, timed next to `stock`. Two runs
@@ -244,7 +246,7 @@ jobs:
             { grep -E 'Model name|^rustc|version 3' out/runner.txt || true; }
             echo '```'
           } | tee out/summary.md >> "$GITHUB_STEP_SUMMARY"
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: perf-portable-vs-native-x86_64
