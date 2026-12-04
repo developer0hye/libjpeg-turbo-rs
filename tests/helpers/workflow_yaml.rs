@@ -26,7 +26,8 @@
 //! - an anchor, alias or tag (`&a`, `*a`, `!t`), or an explicit key (`? `);
 //! - anything but a comment after a document marker (`---`, `...`);
 //! - any other block scalar header (`- |`, `key: |2`);
-//! - a quoted key with an escape this reader does not know.
+//! - a quoted scalar opening the line (a key, or a sequence entry after
+//!   `- `) with an escape this reader does not know.
 //!
 //! A plain scalar continued on the next line is read as a line of its own.
 //! That can only refuse or check more, never less: a continuation that
@@ -85,7 +86,8 @@ const BLOCK_HEADER: &str =
 const HIDDEN_BREAK: &str =
     "a carriage return, U+0085, U+2028, U+2029 or byte order mark, which a YAML parser may read as a line break or a stream start";
 const DOCUMENT_MARKER: &str = "a node after a document marker (`--- …`)";
-const UNDECODABLE_KEY: &str = "a quoted key with an escape this reader does not know";
+const UNDECODABLE_KEY: &str =
+    "a quoted scalar opening the line (a key or a sequence entry) with an escape this reader does not know";
 const UNDECODABLE_VALUE: &str = "a `uses` value this reader cannot decode";
 
 /// One line as the lexer sees it.
@@ -458,7 +460,8 @@ fn leading_scalar(text: &str) -> Scalar<'_> {
 }
 
 /// The first key of a block-style line and its value text, if the line has
-/// one. `Err(())` when the line starts with a key this reader cannot decode.
+/// one. `Err(())` when the line starts with a quoted scalar this reader
+/// cannot decode, whether or not a `:` follows it.
 fn block_key(code: &str) -> Result<Option<(String, &str)>, ()> {
     let mut rest: &str = code.trim_start_matches(is_yaml_space);
     // Sequence entry indicators.

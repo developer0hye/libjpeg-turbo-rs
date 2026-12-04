@@ -3,9 +3,10 @@
 //! A tag such as `@v7` or a branch such as `@stable` can be moved to other
 //! code at any time, and the release workflow's jobs hold the crates.io and
 //! npm publish credentials. A SHA cannot move. The pinned release goes in a
-//! trailing `# vX.Y.Z` comment (`# master` for an action with no releases),
-//! which Dependabot's github-actions updater rewrites along with the SHA. A
-//! `docker://` action is fetched from a registry, so it needs an image digest.
+//! trailing `# vX.Y.Z` comment (`# master` for an action with no fixed
+//! release), which Dependabot's github-actions updater rewrites along with the
+//! SHA. A `docker://` action is fetched from a registry, so it needs an image
+//! digest.
 //! The line reader in `helpers/workflow_yaml.rs` follows a strict subset of
 //! YAML's block style, and every line outside it fails this gate with the
 //! reason: a flow mapping, a quote left open at the end of a line, an
@@ -44,8 +45,8 @@ fn is_hex(text: &str, length: usize) -> bool {
     text.len() == length && text.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-/// `v<digits>(.<digits>)*`, or `master` for an action that publishes no
-/// releases (`dtolnay/rust-toolchain`).
+/// `v<digits>(.<digits>)*`, or `master` for an action with no fixed release
+/// (`dtolnay/rust-toolchain`, whose one release tag, `v1`, is re-pointed).
 fn is_release_annotation(comment: Option<&str>) -> bool {
     let Some(first) = comment.and_then(|c| c.split(is_yaml_space).find(|word| !word.is_empty()))
     else {
@@ -131,8 +132,9 @@ fn every_workflow_action_is_pinned_to_a_commit_sha() {
 fn line_problem(found: &ActionReference, line: &WorkflowLine<'_>) -> Option<String> {
     match found {
         ActionReference::Unreadable(reason) => Some(format!(
-            "has {reason}, which this gate does not read; write it in block style, \
-             with steps as `- uses: owner/repo@<sha> # vX.Y.Z`"
+            "has {reason}, which this gate does not read; rewrite it in the subset \
+             `tests/helpers/workflow_yaml.rs` reads (block style, steps as \
+             `- uses: owner/repo@<sha> # vX.Y.Z`)"
         )),
         ActionReference::Block(reference) => {
             pin_problem(reference, line.comment).map(|problem| format!("`{reference}` {problem}"))
@@ -187,7 +189,7 @@ fn the_pin_check_accepts_every_block_spelling_of_a_pinned_step() {
 }
 
 #[test]
-fn the_pin_check_rejects_tags_branches_unnamed_shas_and_flow_steps() {
+fn the_pin_check_rejects_tags_branches_unnamed_shas_and_unreadable_lines() {
     let sha: &str = "0123456789abcdef0123456789abcdef01234567";
     for line in [
         "      - uses: actions/checkout@v7".to_string(),
@@ -204,7 +206,7 @@ fn the_pin_check_rejects_tags_branches_unnamed_shas_and_flow_steps() {
         format!("      - {{ uses: actions/checkout@{sha} }} # v7.0.1"),
         "      - { name: \"Build #2\", uses: actions/checkout@v7 }".to_string(),
         format!("      - {{ uses: actions/checkout@{sha}, name: \"Build #2\" }} # v7.0.1"),
-        // An apostrophe in a plain scalar does not hide the key after it.
+        // Refused at its `{`, before the apostrophe is read.
         "      - { name: Don't cache, uses: actions/checkout@v7 }".to_string(),
         "      - \"uses\": actions/checkout@v7".to_string(),
         // YAML does not separate a comment with a non-breaking space: the
@@ -241,8 +243,9 @@ fn every_construct_outside_the_subset_is_refused() {
         format!("      - {{ uses: actions/checkout@{sha} }} # v7.0.1"),
         "      - { name: build,".to_string(),
         "on: {push: &event}".to_string(),
-        // Flow sequences other than a one-line list of plain words: a
-        // mapping entry, a nested flow, a quoted entry, one left open.
+        // Flow sequences other than a one-line list of plain words, paths
+        // and quoted scalars: a mapping entry (a quoted key too), a nested
+        // flow, one left open, an empty entry, a `*`, a missing `,`.
         format!("    steps: [uses: actions/checkout@{sha}]"),
         "    steps: [name: Build]".to_string(),
         "    steps: [{uses: actions/checkout@v7}]".to_string(),

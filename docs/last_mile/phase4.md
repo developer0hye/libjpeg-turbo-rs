@@ -10919,8 +10919,8 @@ can repoint, and nothing checks what arrived:
   sites arrived on 2026-08-18 with P4-130's `-current-oracle` twins, which is
   the point: every leg this repository pairs adds a fetch, so the inventory
   grows with the coverage rather than with this gap.
-- **seven** source clones — `full-c-parity.yml:60,158` and `ci.yml:1140,1261`
-  at `--branch 3.1.4.1`, and `full-c-parity.yml:199` and `ci.yml:1215,885` at
+- **seven** source clones — `full-c-parity.yml:63,161` and `ci.yml:1140,1261`
+  at `--branch 3.1.4.1`, and `full-c-parity.yml:202` and `ci.yml:1215,885` at
   `--branch 3.2.0`, the last of them for the `trace-current` v8-ABI oracle.
   `ci.yml:1140` is `test-cross-encode`, which became a source clone on
   2026-08-18 when P4-130 replaced its `brew install jpeg-turbo`, and
