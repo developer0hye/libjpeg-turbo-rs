@@ -1,7 +1,7 @@
 //! Issue #736 (P4-303): the classic decompressor must publish the frame
 //! geometry `jdinput.c` `initial_setup` publishes during `jpeg_read_header`.
 //!
-//! `libjpeg.txt` ("Raw data" section) tells a raw-data caller to size each
+//! `libjpeg.txt` ("Raw (downsampled) image data") tells a raw-data caller to size each
 //! component's rows from `comp_info[i].width_in_blocks * DCTSIZE` samples and
 //! `height_in_blocks * DCTSIZE` rows. Stock sets both at the first SOS
 //! (`jdinput.c:119-124`), together with `max_h_samp_factor` /
@@ -49,7 +49,7 @@ use libjpeg_turbo_rs_capi::memmgr::{JpegMemoryMgr, JPOOL_IMAGE};
 const DCTSIZE: u32 = 8;
 /// `JPEG_HEADER_OK`.
 const JPEG_HEADER_OK: c_int = 1;
-/// The manual's worked example (`libjpeg.txt`, "Raw data" section).
+/// The manual's worked example (`libjpeg.txt`, "Raw (downsampled) image data").
 const WIDTH: usize = 101;
 const HEIGHT: usize = 101;
 
@@ -604,8 +604,9 @@ fn header_publishes_the_manuals_4_2_0_example() {
 
 /// Issue #736 (P4-303): every 8-bit geometry, through each sequence, equals
 /// stock at every step. The two sequences without `jpeg_calc_output_dimensions`
-/// are P4-162's: the 8-bit `jpeg_start_decompress` never runs it, so what a
-/// caller reads after start is what `jpeg_read_header` published.
+/// are P4-162's: the 8-bit `jpeg_start_decompress` runs it only on its
+/// buffered-image path, so what a caller reads after start is what
+/// `jpeg_read_header` published.
 #[test]
 fn header_geometry_matches_stock_8bit() {
     let oracle: Option<PathBuf> = oracle();

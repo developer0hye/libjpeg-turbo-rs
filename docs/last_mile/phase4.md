@@ -594,7 +594,7 @@ So the partial-coverage story is "v2 / v3 / numbered-variant TJ surface wired; v
 | `capi_libvips_compat` | `crates/libjpeg-turbo-rs-capi/tests/capi_libvips_compat.rs` | Symlinks cdylib as `libjpeg.so.62`/`.62.dylib` + `LD_PRELOAD`, runs `vips copy input.ppm out.jpg[Q=75]` and the reverse. libvips uses `setjmp`-based classic libjpeg error path. | **T3 test.** Catches gaps the ImageMagick/Pillow harnesses miss because of the `setjmp` error-path difference. |
 | `capi_sdl_image_compat` | `crates/libjpeg-turbo-rs-capi/tests/capi_sdl_image_compat.rs` | **Decode-only** — SDL_image routes only `IMG_LoadJPG_RW` through libjpeg; encode goes through stb_image_write (not our shim). The Rust test encodes a fixture in-process via `libjpeg_turbo_rs::Encoder`, then has SDL_image decode the bytes via our staged cdylib. | **T3 decode test.** No encode coverage; no TJ coverage. |
 | `tjunittest_compat` | `tests/tjunittest_compat.rs` | Top-of-file comment: `/// Synthetic pattern encode/decode matrix tests.` Imports `libjpeg_turbo_rs::{compress, compress_arithmetic, ...}` — the **Rust crate API**. Generates synthetic RGB / grayscale patterns via local `gen_rgb` / `gen_gray` helpers and cross-validates against `djpeg`. The "tjunittest" in the filename refers to the tjunittest-style coverage matrix, not to upstream `tjunittest.c` or its reference images. | **T1 test (Rust crate API), not T2 or T3.** Does not touch our cdylib at all. Irrelevant to P4-18 evidence. |
-| `libtiff_integration` | `crates/libjpeg-turbo-rs-capi/tests/libtiff_integration.rs` | C harness opens a TIFF with `COMPRESSION_JPEG`, writes/reads strips via `TIFFWriteEncodedStrip` / `TIFFReadEncodedStrip`. The harness writes `PHOTOMETRIC_RGB`, for which libtiff uses the scanline calls; it reaches `jpeg_*_raw_data` only for subsampled YCbCr. | **T3 test** — classic scanline path; it does **not** exercise the raw-data path (corrected 2026-12-04; libtiff's raw read is P4-303 criterion 4). Not P4-18 evidence. |
+| `libtiff_integration` | `crates/libjpeg-turbo-rs-capi/tests/libtiff_integration.rs` | C harness opens a TIFF with `COMPRESSION_JPEG`, writes/reads strips via `TIFFWriteEncodedStrip` / `TIFFReadEncodedStrip`. The harness writes `PHOTOMETRIC_RGB`, for which libtiff uses the scanline calls; it reaches `jpeg_*_raw_data` only for subsampled YCbCr. | **T3 test** — classic scanline path; it does **not** exercise the raw-data path (corrected 2026-12-04; libtiff's raw read is replayed without libtiff by `libtiff_shaped_raw_read_matches_stock` in `capi_p4_303_header_block_geometry.rs`, P4-303 criterion 4). Not P4-18 evidence. |
 
 **Honest framing for the P4-18 closure decision:** the in-repo evidence base does **not yet contain a test that would fail if any of the 18 missing legacy TJ aliases is needed by a real downstream consumer.** `tjunittest_link.rs` is close but exercises upstream tjunittest, which uses TJ3+numbered legacy variants we already have. Closing P4-18 Option A (implement) should add a targeted `tests/capi_legacy_tj_aliases.rs` that `dlsym`s each of the 18 symbols and exercises a minimal happy path; closing Option B (deprecate-with-rationale) should at minimum add a `dlsym`-fails-cleanly negative test so a future contributor sees the missing-symbol failure as policy rather than oversight. Other `*compat*.rs` files in `tests/` (`reference_image_compat.rs`, `cross_encoder_compat.rs`, `crop_c_compat.rs`) are unrelated to T2/T3 SONAME shimming and are not part of the P4-18 evidence base.
 
@@ -2385,6 +2385,15 @@ that consumes the marker without interpreting it, stock ignores the
 transform byte and classified the transform-1 RGB16 twin as RGB, refusing
 `JCS_YCbCr`, while the shim served it. Neither (c) nor (d) writes past a
 row, and `main` served both requests too.
+
+**Note (2026-12-04, from P4-303).** The root cause's block-rounded
+per-component downsampled dimensions are gone at 1/1: `calc_output_dimensions`
+publishes `jdmaster.c`'s unrounded sizes, compared with stock on odd sizes by
+`capi_p4_303_header_block_geometry.rs`, and the writer assumption it cited had
+no reader (`wrppm.c` and `wrbmp.c` read neither field). Scaled per-component
+DCT and downsampled sizes still differ from stock; that part of the
+acceptance criteria is filed on its own as
+[P4-307](#p4-307-a-scaled-jpeg_calc_output_dimensions-publishes-unscaled-dct-and-downsampled-sizes--open).
 
 ## P4-100. Classic Codec Failures Are Reported as Suspension or Silent Success — **PARTIAL: translator + finish/start entry points landed; batch continues**
 
@@ -10209,8 +10218,9 @@ the header on, and the 8-bit start no longer needs a calc call to have them.
 `capi_p4_303_header_block_geometry.rs` compares every one of those fields
 with stock 3.2.0 after the header, after calc and after start, with and
 without the calc call, for 4:2:0, 4:2:2, 4:4:0, 4:1:1, 4:4:4, grayscale, CMYK,
-two mixed four-component samplings and progressive 4:2:0 at 8 bits, the same
-plus a CMYK fixture at 12 bits, and lossless frames. Its
+a mixed four-component sampling, a 3x2 sampling and progressive 4:2:0 at 8
+bits, the five three-component samplings, grayscale and a CMYK fixture at 12
+bits, and lossless frames. Its
 `libtiff_shaped_raw_read_matches_stock` is probe s2's shape (no calc,
 `max_v_samp_factor * DCTSIZE` lines a call): every sample equals stock's and
 `jpeg_finish_decompress` returns TRUE. `capi_jpeg_read_raw_data.rs` no
@@ -17585,11 +17595,11 @@ likely closes both.
    `PHOTOMETRIC_RGB`, which libtiff reads through the scanline calls.
 
 **Status (2026-12-04): closed.** `jpeg_read_header` now ends with
-`publish_initial_setup` (`jpeglib.rs`), the arithmetic of `jdinput.c:45-157`'s
+`publish_initial_setup` (`jpeglib.rs`), the arithmetic of `jdinput.c:46-157`'s
 `initial_setup`: `max_*_samp_factor`, `block_size`, `min_DCT_*_scaled_size`,
 `total_iMCU_rows` and, per component, the DCT sizes, `width_in_blocks` /
 `height_in_blocks` and `downsampled_width` / `downsampled_height`, with a
-data unit of 1 for a lossless frame (`:50`). `calc_output_dimensions` no
+data unit of 1 for a lossless frame (`:52`). `calc_output_dimensions` no
 longer block-aligns `downsampled_*` and leaves a lossless frame's sizes as
 the header published them, as `jdmaster.c:330-331` does. Measured on `main`
 before the fix: 0 for every block count, `total_iMCU_rows` 0, `downsampled_*`
@@ -17603,11 +17613,13 @@ prefix makes the C oracle (`examples/header_geometry_oracle.c`) mandatory.
 1. `header_geometry_matches_stock_8bit` / `_12bit` / `_lossless` print every
    field after the header, after calc and after start, through raw and
    scanline sequences with and without the calc call, and require stock's
-   text byte for byte: 4:2:0, 4:2:2, 4:4:0, 4:1:1, 4:4:4, grayscale, CMYK, two
-   mixed four-component samplings and progressive 4:2:0 at 8 bits; the five
+   text byte for byte: 4:2:0, 4:2:2, 4:4:0, 4:1:1, 4:4:4, grayscale, CMYK, a
+   mixed four-component sampling, a three-component 3x2 sampling and
+   progressive 4:2:0 at 8 bits; the five
    three-component samplings, grayscale and the committed 21x13 CMYK fixture
    at 12 bits (the 12-bit encoder takes one or three components); 8-bit
-   grayscale and RGB and two 16-bit fixtures lossless.
+   grayscale and RGB and two 16-bit fixtures lossless (scanline sequences
+   only).
    `header_publishes_the_manuals_4_2_0_example` pins the 101x101 numbers
    without an oracle.
 2. `capi_p4_195_raw_data_block_extent.rs` reads `width_in_blocks`,
@@ -17765,7 +17777,7 @@ counts, which are of `**none**` in the *Regression test* column.)
 (#736).
 
 **What it is.** With `scale_num` / `scale_denom` set, stock
-`jpeg_calc_output_dimensions` (`jdmaster.c:284-323`) picks each component's
+`jpeg_calc_output_dimensions` (`jdmaster.c:280-323`) picks each component's
 IDCT size and publishes `min_DCT_*_scaled_size`, every component's
 `DCT_*_scaled_size`, and `downsampled_width` / `downsampled_height` =
 `ceil(image_dim * samp * DCT_scaled / (max_samp * DCTSIZE))`. The shim
@@ -17775,7 +17787,10 @@ against stock 3.2.0: at 1/2 stock publishes `min_DCT` 4, Y DCT 4, chroma DCT
 8 and 51x51 for every component; at 3/8, 3, 3, 6 and 38x38. The shim
 publishes `min_DCT` 8, every DCT 8, Y 101x101 and chroma 51x51 at both. The
 output sizes (51x51, 38x38) already match. Unscaled decodes are exact since
-P4-303. `calc_output_dimensions` carries `TODO(P4-307)`.
+P4-303. `calc_output_dimensions` carries `TODO(P4-307)`. This is the scaled
+per-component part of
+[P4-99](#p4-99-classic-decode-dispatcher-ignores-output-options-and-colorspace-metadata--open)'s
+acceptance criteria, filed on its own.
 
 **Who it hits.** A caller that reads the scaled per-component sizes after
 calc, for example to size per-component buffers for a scaled decode. The
@@ -17800,7 +17815,8 @@ every requested array (`jdmaster.c:747`). The shim's `jpeg_start_decompress`
 never calls `realize_virt_arrays`, so `access_virt_sarray` returns NULL
 (`memmgr.rs`: `mem_buffer` is null) and `put_pixel_rows` writes through it:
 `EXC_BAD_ACCESS` at address 0, `put_pixel_rows + 104`. Stock raises
-`JERR_VIRTUAL_BUG` for an unrealized array instead of returning NULL.
+`JERR_BAD_VIRTUAL_ACCESS` for an unrealized array (`jmemmgr.c:936-938`)
+instead of returning NULL.
 Measured 2026-12-04 with stock 3.2.0's `djpeg -bmp` built against the shim:
 exit 139 on all 11 8-bit test inputs (baseline, progressive, arithmetic,
 lossless), on `main` before and after P4-303; stock exits 0 on each. At
@@ -17831,7 +17847,7 @@ same and with different tables into a 101x101 4:2:0 frame, with and without
 `-trim`: stock exits 0 on all four, the shim fails all four. Before P4-303 it
 failed earlier, at `transupp.c`'s sampling check (`JERR_BAD_DROP_SAMPLING`)
 while the maxima were 0; now it fails in `adjust_quant`. `dequant_comp` /
-`requant_comp` (`:93-150`), which loop on the block counts P4-303 published,
+`requant_comp` (`:93-173`), which loop on the block counts P4-303 published,
 are still never reached. [P4-101](#p4-101-classic-header-parse-does-not-publish-coding-tables-or-scan-state--open)
 covers the `quant_tbl_ptrs` slots; this is the per-component latch.
 
@@ -17855,7 +17871,7 @@ never sets it; `lim_Se` is already 63, as stock's is. Nothing inside
 libjpeg-turbo reads the field (its codecs use the global table), so stock
 tools are unaffected; an application or out-of-tree module that walks
 coefficients through `cinfo->natural_order`, public since `JPEG_LIB_VERSION`
-70, dereferences NULL.
+80, dereferences NULL.
 
 **Acceptance criteria.**
 

@@ -300,8 +300,9 @@ unsafe fn decode_12bit_via_capi(
     // Deliberately skip the optional `jpeg_calc_output_dimensions`
     // helper. The standard libjpeg sequence is
     // `jpeg_read_header → jpeg_start_decompress → jpeg12_read_raw_data`;
-    // `jpeg_start_decompress` itself must populate `output_height` /
-    // `max_v_samp_factor` / `min_DCT_v_scaled_size` for the 12-bit
+    // `jpeg_start_decompress` itself must populate `output_height`
+    // (`max_v_samp_factor` / `min_DCT_v_scaled_size` are
+    // `jpeg_read_header`'s since P4-303) for the 12-bit
     // raw-data EOF guard to fire correctly. This test exercises that
     // contract — codex review of f0dc137 caught the missing
     // population that previously made `output_height` stay at zero.

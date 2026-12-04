@@ -76,15 +76,16 @@ and `git log` between tags.
   (#736, P4-303; every published capi, 0.1.0-0.3.0, by reading the tag
   trees). The decompressor left `comp_info[].width_in_blocks` /
   `height_in_blocks`, `max_h_samp_factor` / `max_v_samp_factor`,
-  `min_DCT_*_scaled_size`, `block_size` and `total_iMCU_rows` at 0 after
-  `jpeg_read_header`, and the 8-bit `jpeg_start_decompress` never set the
-  maxima. `libjpeg.txt` tells a raw-data caller to size each row as
+  `min_DCT_*_scaled_size` and `total_iMCU_rows` at 0 after
+  `jpeg_read_header` (and `block_size` at 8 on a lossless frame, where
+  libjpeg sets 1), and the 8-bit `jpeg_start_decompress` set the maxima
+  only on its buffered-image path. `libjpeg.txt` tells a raw-data caller to size each row as
   `width_in_blocks * DCTSIZE` samples, so a caller that allocated its own
   rows got zero-sample rows that `jpeg_read_raw_data` then wrote past.
   libtiff, which allocates them with `alloc_sarray`, failed to decode
   subsampled JPEG-in-TIFF instead. `jpeg_read_header` now publishes every
-  field `jdinput.c`'s `initial_setup` does, compared field by field with
-  libjpeg-turbo 3.2.
+  field `jdinput.c`'s `initial_setup` does except `natural_order` (#747,
+  P4-310); every geometry field is compared with libjpeg-turbo 3.2's.
 - **`jpegtran` crash on a lossless JPEG** (#736, P4-303). Through the shim,
   stock `jpegtran` dereferenced NULL (SIGSEGV) on most transforms of a
   lossless file, because `jpeg_read_coefficients` returned NULL without

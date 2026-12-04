@@ -261,7 +261,7 @@
 | C Function | Description | Rust | Status |
 |---|---|---|---|
 | `jpeg_calc_output_dimensions(cinfo)` | Compute scaled output size | Calculation exists; actual classic decode does not honor it (P4-99). Unscaled per-component sizes match stock (P4-303); scaled DCT and downsampled sizes do not (P4-307) | 🔶 |
-| `jpeg_core_output_dimensions(cinfo)` | Core dimension calculation | Helper exists; odd-size public component geometry remains P4-99 | 🔶 |
+| `jpeg_core_output_dimensions(cinfo)` | Core dimension calculation | Helper exists and forwards to `jpeg_calc_output_dimensions`, so its unscaled odd-size component geometry is that function's (P4-303); scaled DCT and downsampled sizes remain P4-307 (P4-99) | 🔶 |
 
 ### Marker Management
 

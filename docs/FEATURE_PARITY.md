@@ -243,7 +243,7 @@
 - [ ] Full classic `jpeg_input_complete()` state/streaming contract — answers upstream's `eoi_reached` (P4-104 closed 2026-08-14); deeper streaming fidelity is P4-26
 
 ### Scanline-Level Decode API
-- [ ] Full classic `jpeg_read_header()` public state/tables contract — entry guard and post-parse state match stock (P4-104 closed 2026-08-14); metadata/tables are P4-99/P4-101; resetting the decompression parameters on a reused handle is P4-299
+- [ ] Full classic `jpeg_read_header()` public state/tables contract — entry guard and post-parse state match stock (P4-104 closed 2026-08-14); metadata/tables are P4-99/P4-101; frame geometry matches stock since P4-303 (2026-12-04) except `natural_order`, which stays NULL (P4-310); resetting the decompression parameters on a reused handle is P4-299
 - [ ] Full classic `jpeg_start_decompress()` option/state contract — native decoder works; P4-96/P4-99 (published state closed with P4-104 2026-08-14, except `DSTATE_BUFIMAGE` → P4-13)
 - [ ] Full classic `jpeg_read_scanlines()` option/error contract — basic rows work; P4-96/P4-99/P4-100
 - [x] `jpeg_skip_scanlines()` — Skip rows during decode (`ScanlineDecoder::skip_scanlines()`)
@@ -253,7 +253,7 @@
 - [ ] Full classic `jpeg12_read/skip/crop_scanline` lifecycle/options — native precision decode exists; P4-98
 - [ ] Full classic `jpeg16_read_scanlines` lifecycle/options — native precision decode exists; P4-98
 - [ ] Classic calculated dimensions matching actual scaled decode — helpers exist; P4-99
-- [ ] Classic public component/core dimensions for odd-size sampling — P4-99
+- [ ] Classic public component/core dimensions for odd-size sampling — unscaled sizes match stock since P4-303; scaled DCT and downsampled sizes are P4-307 (P4-99)
 - [x] `output_scanline` tracking (`ScanlineDecoder::output_scanline()`)
 
 ### Color Quantization (8-bit indexed output)

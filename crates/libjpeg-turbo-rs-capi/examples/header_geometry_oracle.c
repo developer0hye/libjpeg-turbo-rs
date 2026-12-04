@@ -7,7 +7,7 @@
  * `min_DCT_h_scaled_size` / `min_DCT_v_scaled_size`, `total_iMCU_rows` and,
  * per component, `DCT_h_scaled_size` / `DCT_v_scaled_size`,
  * `width_in_blocks` / `height_in_blocks` and `downsampled_width` /
- * `downsampled_height`. `libjpeg.txt` ("Raw data" section) tells a raw-data
+ * `downsampled_height`. `libjpeg.txt` ("Raw (downsampled) image data") tells a raw-data
  * caller to size its rows from those block counts. This program prints every
  * one of those fields at each step of a decode sequence, so the shim's values
  * can be compared with stock's rather than with a formula.
@@ -40,6 +40,7 @@
  *     (one per component)
  * then, in coefs mode only:
  *   COEFS OK            (a coefficient array came back)
+ *   COEFS NULL          (NULL came back without error_exit)
  *   COEFS ERROR <code>  (error_exit ran with that msg_code)
  * or, in libtiff mode only:
  *   LIBTIFF <lines_per_call> <calls> <finish_returned>

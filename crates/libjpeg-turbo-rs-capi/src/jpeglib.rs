@@ -4583,18 +4583,20 @@ fn calc_output_dimensions(c: &mut JpegDecompressPublic, lossless: bool) {
     c.rec_outbuf_height = 1;
 }
 
-/// `jdinput.c` `initial_setup` (`:45-157`): the frame geometry upstream
+/// `jdinput.c` `initial_setup` (`:46-157`): the frame geometry upstream
 /// publishes when `jpeg_read_header` reaches the first SOS, before any
 /// `jpeg_calc_output_dimensions` or `jpeg_start_decompress`.
 ///
-/// `libjpeg.txt` ("Raw data" section, `:2976-2981`) tells a raw-data caller
+/// `libjpeg.txt` ("Raw (downsampled) image data", `:2924-2927` and
+/// `:2976-2981`) tells a raw-data caller
 /// to size its rows from `width_in_blocks` / `height_in_blocks`, and libtiff
 /// reads them, and `max_v_samp_factor`, straight after
 /// `jpeg_start_decompress` without the optional calc call. The shim used to
-/// leave every one of these at 0 until master selection, and the block counts
-/// at 0 for good (P4-303, #736; P4-162).
+/// leave every one of these at 0 until `jpeg_calc_output_dimensions` ran,
+/// which the 8-bit start called only for a buffered-image body still
+/// draining, and the block counts at 0 for good (P4-303, #736; P4-162).
 ///
-/// A lossless frame's data unit is one sample (`:50`), so its "blocks" are
+/// A lossless frame's data unit is one sample (`:52`), so its "blocks" are
 /// samples and its DCT sizes are 1. Of `initial_setup`'s other outputs,
 /// `lim_Se` is already 63 from `jpeg_CreateDecompress`, and `natural_order`
 /// stays NULL (P4-310).
@@ -5614,8 +5616,8 @@ pub unsafe extern "C" fn jpeg_read_coefficients(cinfo: *mut c_void) -> *mut c_vo
         // `jdtrans.c:51-52`: a lossless frame has no DCT coefficients, and
         // upstream refuses it before touching any state. The shim used to
         // return NULL without `error_exit`, and transupp dereferenced that
-        // NULL. Every `jpegtran` transform of a lossless file crashed there,
-        // and since P4-303 published the frame geometry at
+        // NULL. Most `jpegtran` transforms of a lossless file crashed there
+        // (9 of 14 measured), and since P4-303 published the frame geometry at
         // `jpeg_read_header`, `-perfect` reaches it too instead of stopping
         // at a "not perfect" check that had read zero MCU dimensions.
         if priv_state.is_lossless {
@@ -6123,11 +6125,11 @@ unsafe fn snapshot_src_for_copy(srcinfo: *mut c_void) -> Option<SrcCriticalSnaps
 /// the destination workspace for `jpegtran -rotate / -transpose / …`.
 /// We forward to `jpeg_calc_output_dimensions` because our shim does
 /// not model a separate pre-crop path (cropping is applied at
-/// scanline emission time). That function republishes the output size,
-/// `min_DCT_*_scaled_size` (which transupp reads through its `_min_DCT_*`
-/// accessors) and each component's DCT and downsampled sizes; the sampling
-/// maxima and `width_in_blocks / height_in_blocks` are `jpeg_read_header`'s
-/// (`publish_initial_setup`, P4-303).
+/// scanline emission time). That function republishes the output size and,
+/// for a lossy frame, `min_DCT_*_scaled_size` (which transupp reads through
+/// its `_min_DCT_*` accessors) and each component's DCT and downsampled
+/// sizes; the sampling maxima and `width_in_blocks / height_in_blocks` are
+/// `jpeg_read_header`'s (`publish_initial_setup`, P4-303).
 ///
 /// # Safety
 ///
@@ -6886,8 +6888,9 @@ pub unsafe extern "C" fn jpeg_read_raw_data(
         // upstream's `lines_per_iMCU_row` does without the optional calc
         // call. Per-component `v_samp_factor` comes from `comp_info` below.
         let max_vsf: usize = c.max_v_samp_factor as usize;
-        // DCTSIZE stands in only before any header has been read, where
-        // the public field is still 0.
+        // DCTSIZE stands in only if a caller zeroed the published field:
+        // before any header, `output_height` is 0 and the read returned
+        // above.
         let dct_size: usize = if c.min_DCT_v_scaled_size > 0 {
             c.min_DCT_v_scaled_size as usize
         } else {
