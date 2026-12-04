@@ -17719,8 +17719,9 @@ does before `exit`. It drives six paths:
   CI). Stock accepts the 1x1 fixture there, so that frame would lean on the
   shim's stricter budget. The test asserts the geometry behind stock's
   refusal: some coefficient array is taller than its `v_samp_factor`-row
-  access window (`jdcoefct.c:897-909`, `jmemmgr.c:793-800`). Swapping the
-  1x1 fixture back fails that assertion.
+  access window, five windows for a progressive frame (`jdcoefct.c:897-909`,
+  `jmemmgr.c:793-800`). Swapping the 1x1 fixture back fails that
+  assertion.
 
 Each test checks the code and parameter `error_exit` received, and that
 the private state was freed. Where the error carries no parameter, the

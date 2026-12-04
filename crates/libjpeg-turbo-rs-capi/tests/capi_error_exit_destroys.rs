@@ -459,17 +459,24 @@ fn coefficient_budget_raise_survives_an_error_exit_that_destroys_the_decompresso
         jpeg_mem_src(cv, ONE_BY_HUNDRED.as_ptr(), ONE_BY_HUNDRED.len() as c_ulong);
         assert_eq!(jpeg_read_header(cv, 1), JPEG_HEADER_OK);
         assert_eq!(recorded(&err), (0, 0, 0), "the header raised");
-        // Stock requests each component's array with `v_samp_factor` rows of
-        // access window (`jdcoefct.c:897-909`) and, short of budget, keeps
-        // one window per array in memory; an array taller than its window
-        // needs backing store, which `jmemnobs.c` refuses
-        // (`jmemmgr.c:793-800`). So stock refuses this frame only if some
-        // array is taller than its window; the 1x1 frame's are not.
+        // Stock requests each component's array with an access window of
+        // `v_samp_factor` rows, five times that for a progressive frame
+        // (`jdcoefct.c:897-909`), and, short of budget, keeps one window per
+        // array in memory; an array taller than its window needs backing
+        // store, which `jmemnobs.c` refuses (`jmemmgr.c:793-800`). So stock
+        // refuses this frame only if some array is taller than its window;
+        // the 1x1 frame's are not.
         let components: usize = (*cinfo_ptr).num_components as usize;
+        let window_factor: u32 = if (*cinfo_ptr).progressive_mode != 0 {
+            5
+        } else {
+            1
+        };
         let taller_than_window: bool = (0..components).any(|ci: usize| {
             let comp = (*cinfo_ptr).comp_info.add(ci);
-            let window: u32 = (*comp).v_samp_factor.max(1) as u32;
-            (*comp).height_in_blocks.div_ceil(window) * window > window
+            let v_samp: u32 = (*comp).v_samp_factor.max(1) as u32;
+            let rows_in_array: u32 = (*comp).height_in_blocks.div_ceil(v_samp) * v_samp;
+            rows_in_array > v_samp * window_factor
         });
         assert!(
             taller_than_window,
