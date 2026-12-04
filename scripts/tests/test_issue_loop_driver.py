@@ -60,9 +60,15 @@ CLAUDE_STUB = textwrap.dedent(
     # Long enough for a test to signal the loop while an agent runs; exec, so
     # the recorded pid is the process that must be stopped.
     [[ -n "${STUB_CLAUDE_SLEEP:-}" ]] && exec sleep "$STUB_CLAUDE_SLEEP"
+    # An agent that starts a worker (a build, a gh call) and waits on it.
+    if [[ -n "${STUB_CLAUDE_WORKER:-}" ]]; then
+      sleep 30 &
+      echo $! > "$dir/worker.pid"
+      wait
+    fi
     # A run that records a private finding, as the prompt tells an agent to.
     [[ -n "${STUB_CLAUDE_FINDING:-}" ]] && echo "${STUB_CLAUDE_FINDING_TEXT:-finding}" > "$STUB_CLAUDE_FINDING"
-    printf '{"is_error":false,"result":"%s"}\n' "${STUB_CLAUDE_RESULT:-stub}"
+    printf '{"is_error":false,"result":"%s"}\\n' "${STUB_CLAUDE_RESULT:-stub}"
     """
 )
 
@@ -114,9 +120,20 @@ class DriverTest(unittest.TestCase):
             ("gh", GH_STUB), ("claude", CLAUDE_STUB), ("df", DF_STUB), ("cat", CAT_STUB),
             ("terminal-notifier", NOTIFIER_STUB),
         ):
+            # A stub without a shebang is not run as a stub: a launcher that
+            # gets ENOEXEC may go on to the next `claude` on PATH, a real
+            # agent. That happened once (an escape broke this dedent).
+            self.assertTrue(body.startswith("#!"), f"stub {name} does not start with a shebang")
             path = self.bin / name
             path.write_text(body)
             path.chmod(path.stat().st_mode | stat.S_IXUSR)
+        # Right after the stubs on PATH: anything that searches past the stub
+        # `claude` finds this one, which fails loudly, never a real agent.
+        self.failsafe = self.root / "failsafe"
+        self.failsafe.mkdir()
+        guard = self.failsafe / "claude"
+        guard.write_text("#!/bin/sh\necho 'test reached past the claude stub' >&2\nexit 97\n")
+        guard.chmod(0o755)
         # A space in the log dir checks that the halt command is quoted.
         self.log_dir = self.root / "loop logs"
         self.queue = self.root / "QUEUE"
@@ -126,7 +143,7 @@ class DriverTest(unittest.TestCase):
         self.tmp.cleanup()
 
     def run_driver(self, *args: str, mode: str = "open", **extra_env: str) -> subprocess.CompletedProcess:
-        env = dict(os.environ, PATH=f"{self.bin}:{os.environ['PATH']}", STUB_GH_MODE=mode)
+        env = dict(os.environ, PATH=f"{self.bin}:{self.failsafe}:{os.environ['PATH']}", STUB_GH_MODE=mode)
         env.pop("CARGO_TARGET_DIR", None)
         # The caller's own notifier would receive test alerts and bypass the stub.
         env.pop("ISSUE_LOOP_NOTIFIER", None)
@@ -236,7 +253,7 @@ class DriverTest(unittest.TestCase):
         self.assertIn("gh is not authenticated", stops[0])
 
     def start_driver(self, *args: str, **extra_env: str) -> subprocess.Popen:
-        env = dict(os.environ, PATH=f"{self.bin}:{os.environ['PATH']}", STUB_GH_MODE="open", **extra_env)
+        env = dict(os.environ, PATH=f"{self.bin}:{self.failsafe}:{os.environ['PATH']}", STUB_GH_MODE="open", **extra_env)
         env.pop("CARGO_TARGET_DIR", None)
         env.pop("ISSUE_LOOP_NOTIFIER", None)
         return subprocess.Popen(
@@ -293,6 +310,59 @@ class DriverTest(unittest.TestCase):
                 os.killpg(driver.pid, signal.SIGKILL)
         self.assert_stopped_by("SIGTERM")
 
+    def assert_gone(self, pid: int, what: str):
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                return
+            time.sleep(0.1)
+        self.fail(f"{what} outlived the driver")
+
+    def test_a_signal_to_the_driver_stops_what_the_agent_started(self):
+        driver = self.start_driver("--max-issues", "1", STUB_CLAUDE_WORKER="1")
+        worker_file = self.bin / "worker.pid"
+        try:
+            self.wait_for_agent()
+            deadline = time.monotonic() + 30
+            while not worker_file.exists() and time.monotonic() < deadline:
+                time.sleep(0.1)
+            worker = int(worker_file.read_text())
+            os.kill(driver.pid, signal.SIGTERM)
+            self.assertEqual(driver.wait(timeout=20), 143)
+            self.assert_gone(worker, "the agent's worker")
+        finally:
+            if driver.poll() is None:
+                os.killpg(driver.pid, signal.SIGKILL)
+        self.assert_stopped_by("SIGTERM")
+
+    def test_a_log_dir_others_can_write_is_refused(self):
+        self.log_dir.mkdir(parents=True)
+        self.log_dir.chmod(0o775)
+        result = self.run_driver("--once", mode="closed")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.invocations(), [])
+        self.assertTrue(any("writable by other users" in n for n in self.notifications()), self.notifications())
+
+    def test_an_existing_run_log_is_never_reused(self):
+        # Pre-create, world-readable, every name the next few seconds could use.
+        self.log_dir.mkdir(parents=True)
+        now = time.time()
+        planted = []
+        for offset in range(0, 6):
+            stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime(now + offset))
+            path = self.log_dir / f"issue-716-{stamp}.json"
+            path.write_text("old\n")
+            path.chmod(0o644)
+            planted.append(path)
+        self.run_driver("--max-issues", "1")
+        for path in planted:
+            self.assertEqual(path.read_text(), "old\n", path)
+        logs = [p for p in self.log_dir.glob("issue-716-*.json") if p not in planted]
+        self.assertEqual(len(logs), 1, logs)
+        self.assertEqual(stat.S_IMODE(logs[0].stat().st_mode), 0o600)
+
     def test_a_missing_queue_file_raises_a_notification_with_its_reason(self):
         self.queue.unlink()
         result = self.run_driver("--once")
@@ -339,11 +409,11 @@ class DriverTest(unittest.TestCase):
         self.run_driver("--max-issues", "1", STUB_CLAUDE_FINDING=str(self.log_dir / "security" / "f.md"))
         ledger = self.log_dir / "security" / ".announced"
         self.assertTrue(ledger.exists())
-        ledger.chmod(0o400)
-        try:
-            result = self.run_driver("--once", mode="closed")
-        finally:
-            ledger.chmod(0o600)
+        # A directory cannot be appended to whatever the privileges (root can
+        # write a 0400 file).
+        ledger.unlink()
+        ledger.mkdir()
+        result = self.run_driver("--once", mode="closed")
         self.assertIn("an earlier run: private security finding recorded", result.stdout)
         self.assertIn("cannot write", result.stderr)
 
@@ -397,7 +467,7 @@ class DriverTest(unittest.TestCase):
         # --log-dir must be resolved before it goes into the prompt.
         work = self.root / "caller"
         work.mkdir()
-        env = dict(os.environ, PATH=f"{self.bin}:{os.environ['PATH']}", STUB_GH_MODE="open")
+        env = dict(os.environ, PATH=f"{self.bin}:{self.failsafe}:{os.environ['PATH']}", STUB_GH_MODE="open")
         env.pop("CARGO_TARGET_DIR", None)
         result = subprocess.run(
             ["bash", str(DRIVER), "--queue-file", str(self.queue), "--log-dir", "rel logs",

@@ -30,7 +30,7 @@
 # $ISSUE_LOOP_NOTIFIER; skipped when absent).
 #
 # Requirements: `git`, `claude` (logged in), `gh` (authenticated with push access),
-# and `python3` for --queue-file.
+# and `python3` (it reads each run's final message, and the --queue-file queue).
 set -u
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -76,9 +76,27 @@ on_exit() {
   local status=$?
   notify "loop stopped" "$stop_reason (exit $status)"
 }
+# Stops the child's whole process group (an agent's builds and gh calls, not
+# only the agent), so nothing it started is still running when the stop is
+# reported. The agent is reaped first (a zombie would keep its group alive),
+# with a watchdog in case it ignores SIGTERM; stragglers get 3 s, then SIGKILL.
+stop_child() {
+  [[ -n "$child_pid" ]] || return 0
+  kill -TERM -- "-$child_pid" 2>/dev/null
+  ( sleep 10; kill -KILL -- "-$child_pid" 2>/dev/null ) &
+  local watchdog=$! waited=0
+  wait "$child_pid" 2>/dev/null
+  while kill -0 -- "-$child_pid" 2>/dev/null && (( waited < 30 )); do
+    sleep 0.1
+    waited=$((waited + 1))
+  done
+  kill -KILL -- "-$child_pid" 2>/dev/null
+  kill "$watchdog" 2>/dev/null
+  return 0
+}
 on_signal() {
   stop_reason="interrupted by $1"
-  [[ -n "$child_pid" ]] && kill -TERM "$child_pid" 2>/dev/null
+  stop_child
   exit "$2"
 }
 die() {
@@ -92,7 +110,15 @@ die() {
 # a signal sent to the driver alone is handled at once rather than when the
 # child finishes, and the child is stopped with it.
 interruptible() {
-  "$@" &
+  # By absolute path: Python's execvp treats a file it cannot execute as a
+  # miss and goes on to the next match on PATH, which ran a real agent in
+  # place of a broken test stub once.
+  local program
+  program="$(command -v "$1")" || return 127
+  shift
+  # In its own session, so its process group is exactly what it started; the
+  # driver's own group would include the driver. (macOS has no setsid(1).)
+  python3 -c 'import os, sys; os.setsid(); os.execv(sys.argv[1], sys.argv[1:])' "$program" "$@" &
   child_pid=$!
   wait "$child_pid"
   local status=$?
@@ -230,6 +256,10 @@ command -v python3 >/dev/null || die 1 "missing required tool: python3"
 [[ -L "$SECURITY_DIR" ]] && die 1 "$SECURITY_DIR is a symlink — refusing to use it."
 mkdir -p "$SECURITY_DIR" || die 1 "cannot create $SECURITY_DIR"
 [[ -O "$LOG_DIR" && -O "$SECURITY_DIR" ]] || die 1 "$SECURITY_DIR or its log dir is not owned by $(id -un) — refusing to use it."
+# Another user who can write the log dir could replace `security/` after
+# these checks, so the log dir must be writable by its owner alone.
+[[ -z "$(find "$LOG_DIR" -maxdepth 0 \( -perm -020 -o -perm -002 \) 2>/dev/null)" ]] \
+  || die 1 "$LOG_DIR is writable by other users — refusing to keep private findings under it."
 chmod 700 "$SECURITY_DIR" || die 1 "cannot make $SECURITY_DIR owner-only"
 # Cargo resolves a relative target dir from each agent's worktree, which the
 # driver never sees, so neither the volume guard nor the disk floor could
@@ -312,6 +342,23 @@ open_ref_pr() {
 }
 
 security_findings() { (cd "$SECURITY_DIR" && find . -type f ! -path ./.announced | LC_ALL=C sort); }
+
+# Creates a new, owner-only run log and prints its path: the agent's output may
+# describe a private finding. Exclusive (noclobber), so an existing file, with
+# whatever mode it has, is never reused.
+new_private_log() {
+  local stem="$LOG_DIR/issue-$1-$(date +%Y%m%d-%H%M%S)" candidate suffix=""
+  local attempt
+  for attempt in 1 2 3 4 5 6 7 8 9; do
+    candidate="$stem$suffix.json"
+    if ( umask 077; set -C; : > "$candidate" ) 2>/dev/null; then
+      printf '%s\n' "$candidate"
+      return 0
+    fi
+    suffix="-$attempt"
+  done
+  return 1
+}
 
 # What identifies one report: its checksum and its name. A new report that
 # reuses the name of one the owner archived is a different report.
@@ -532,7 +579,7 @@ while true; do
   fi
 
   merged_before="$(merged_refs "$issue")"
-  log="$LOG_DIR/issue-${issue}-$(date +%Y%m%d-%H%M%S).json"
+  log="$(new_private_log "$issue")" || { stop_reason="cannot create a run log in $LOG_DIR"; exit_status=1; break; }
   echo "[$(date +%H:%M:%S)] issue #$issue attempt $((last_issue_attempts + 1)) -> $log${reason:+ ($reason)}"
 
   # Built apart from the launch so a failure stops it: the no-dependency rule
@@ -547,8 +594,6 @@ while true; do
   claude_args=(-p "$prompt" --dangerously-skip-permissions
                --max-turns "$MAX_TURNS" --output-format json)
   [[ -n "$MODEL" ]] && claude_args+=(--model "$MODEL")
-  # Owner-only: the agent's output may describe a private finding.
-  ( umask 077; : > "$log" ) || { stop_reason="cannot create $log"; exit_status=1; break; }
   interruptible claude "${claude_args[@]}" > "$log" 2>&1 < /dev/null
   rc=$?
   processed=$((processed + 1))
