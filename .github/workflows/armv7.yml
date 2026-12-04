@@ -121,19 +121,32 @@ jobs:
       # on ILP32 the same call is refused one step earlier by the usize
       # wrap, which proves a different arm. The other 8 run.
       #
+      # P4-196 (#616): the generic `jpeg_abort` / `jpeg_destroy` and the
+      # memory manager's `alloc_sarray` precision probe pick a mirror by
+      # `is_decompressor`, which sits at byte 16 here and at byte 32 on every
+      # 64-bit leg. The shim read it at a literal 32 — `image_height` on this
+      # target — so only this leg can fail on that offset.
+      # capi_p4_196_common_dispatch tears a configured compressor and a
+      # headerless decompressor down through the dispatching entry points
+      # (not `jpeg_destroy_compress` / `_decompress`), and
+      # capi_alloc_sarray_precision sizes 12- and 16-bit rows through the
+      # probe on both kinds of object. Under the literal, four of the first
+      # suite's seven tests and three of the second's five fail here.
+      #
       # Selected by name because a blanket capi test build would drag in
-      # suites that compile C against a real libjpeg install; neither suite
-      # named here links an oracle at all. One test,
+      # suites that compile C against a real libjpeg install; none of the
+      # suites named here links an oracle at all. One test,
       # `tj3_decompress8_writes_only_the_pitched_extent` (P4-193), spawns a
       # `djpeg` process if it finds one and prints SKIP for that comparison
       # if not; its extent and row assertions run either way.
-      - name: Run C-ABI crate under qemu-arm (P4-139, 32-bit spans)
+      - name: Run C-ABI crate under qemu-arm (P4-139 spans, P4-196 dispatch)
         run: |
           set -euo pipefail
           cargo test --locked --release --target armv7-unknown-linux-gnueabihf --no-run \
             --message-format=json \
             -p libjpeg-turbo-rs-capi --lib \
             --test capi_layout_adoption --test capi_span_overflow_guards \
+            --test capi_p4_196_common_dispatch --test capi_alloc_sarray_precision \
             | jq -r 'select(.executable != null) | .executable' \
             | while read -r binary; do
                 echo "=== $binary ==="

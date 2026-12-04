@@ -2055,6 +2055,31 @@ unsafe fn zero_public_struct_preserving_err_and_client_data(
 /// `jpeg_abort` entry points must read it before they know which one they have.
 const COMMON_MEM_OFFSET: usize = std::mem::offset_of!(JpegDecompressPublic, mem);
 
+/// Byte offset of `is_decompressor` in the `jpeg_common_fields` prefix: the
+/// flag `jpeg_abort`, `jpeg_destroy` and the memory manager's `alloc_sarray`
+/// precision probe read to learn which mirror a `j_common_ptr` really is.
+///
+/// The prefix is four pointers and then the flag (`jpeglib.h:318-324`), so this
+/// is 32 on a 64-bit target and 16 on a 32-bit one. It was a literal 32 until
+/// P4-196 (#616): on 32-bit targets that byte is `image_height` in both
+/// mirrors, and the teardown dispatched on the image height.
+pub(crate) const COMMON_IS_DECOMPRESSOR_OFFSET: usize =
+    std::mem::offset_of!(JpegDecompressPublic, is_decompressor);
+
+// The two `COMMON_*` offsets above are read before the shim knows which mirror
+// it has, so both mirrors must agree on them — at every pointer width. The
+// LP64 tables further down pin absolute values and are gated to 64-bit
+// targets; these are not gated, because a 32-bit target is exactly where a
+// hard-coded 64-bit offset goes wrong.
+const _: () = {
+    use std::mem::{offset_of, size_of};
+    assert!(COMMON_MEM_OFFSET == offset_of!(JpegCompressPublic, mem));
+    assert!(COMMON_IS_DECOMPRESSOR_OFFSET == offset_of!(JpegCompressPublic, is_decompressor));
+    // `err`, `mem`, `progress`, `client_data`, then the flag.
+    assert!(COMMON_MEM_OFFSET == size_of::<*mut c_void>());
+    assert!(COMMON_IS_DECOMPRESSOR_OFFSET == 4 * size_of::<*mut c_void>());
+};
+
 /// Reads the `mem` slot without forming a reference to the whole struct.
 ///
 /// `jpeg_destroy_*` runs on objects that were never successfully created —
@@ -8152,8 +8177,9 @@ pub unsafe extern "C" fn jpeg_abort_decompress(cinfo: *mut c_void) {
     })
 }
 
-/// `jpeg_abort(cinfo)` — common-struct abort. Dispatches via the
-/// `is_decompressor` flag at offset 32 of the common prefix.
+/// `jpeg_abort(cinfo)` — common-struct abort. Dispatches on the
+/// `is_decompressor` flag of the common prefix: byte 32 on 64-bit targets,
+/// 16 on 32-bit ones.
 ///
 /// # Safety
 ///
@@ -8166,9 +8192,10 @@ pub unsafe extern "C" fn jpeg_abort_decompress(cinfo: *mut c_void) {
 #[no_mangle]
 pub unsafe extern "C" fn jpeg_abort(cinfo: *mut c_void) {
     crate::unwind_guard!((), {
-        // Both struct prefixes carry `is_decompressor` at offset 32. We
-        // only need to read the flag through whichever struct was
-        // originally allocated; field offset is identical.
+        // Both struct prefixes carry `is_decompressor` at
+        // `COMMON_IS_DECOMPRESSOR_OFFSET` (asserted equal for the two mirrors
+        // at every pointer width), so it is read through the prefix before
+        // the shim knows which mirror it was handed.
         if cinfo.is_null() {
             return;
         }
@@ -8181,7 +8208,11 @@ pub unsafe extern "C" fn jpeg_abort(cinfo: *mut c_void) {
         if common_mem_is_null(cinfo, COMMON_MEM_OFFSET) {
             return;
         }
-        let is_decompressor: CBoolean = unsafe { *(cinfo as *const u8).add(32).cast::<CBoolean>() };
+        let is_decompressor: CBoolean = unsafe {
+            *(cinfo as *const u8)
+                .add(COMMON_IS_DECOMPRESSOR_OFFSET)
+                .cast::<CBoolean>()
+        };
         if is_decompressor != 0 {
             unsafe { jpeg_abort_decompress(cinfo) };
         } else {
@@ -8216,7 +8247,11 @@ pub unsafe extern "C" fn jpeg_destroy(cinfo: *mut c_void) {
         if common_mem_is_null(cinfo, COMMON_MEM_OFFSET) {
             return;
         }
-        let is_decompressor: CBoolean = unsafe { *(cinfo as *const u8).add(32).cast::<CBoolean>() };
+        let is_decompressor: CBoolean = unsafe {
+            *(cinfo as *const u8)
+                .add(COMMON_IS_DECOMPRESSOR_OFFSET)
+                .cast::<CBoolean>()
+        };
         if is_decompressor != 0 {
             unsafe { jpeg_destroy_decompress(cinfo) };
         } else {
