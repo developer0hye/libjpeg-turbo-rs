@@ -6,10 +6,11 @@
 //! trailing `# vX.Y.Z` comment (`# master` for an action with no releases),
 //! which Dependabot's github-actions updater rewrites along with the SHA. A
 //! `docker://` action is fetched from a registry, so it needs an image digest.
-//! Every flow mapping (`{ … }`) fails too, whatever its keys spell: a
-//! flow-style step is one, and the line reader in `helpers/workflow_yaml.rs`
-//! does not parse them. So does a `uses` key it cannot decode: a reference it
-//! cannot read must not pass unchecked. Workflows here are block style.
+//! The line reader in `helpers/workflow_yaml.rs` follows a strict subset of
+//! YAML's block style, and every line outside it fails this gate with the
+//! reason: a flow mapping, a quote left open at the end of a line, an
+//! anchor, and so on. A reference it cannot read must not pass unchecked, so
+//! a valid workflow may be refused here; rewrite it in the subset.
 //!
 //! **Environment:** this reads the repository tree, so it reports an explicit
 //! SKIP where that tree is absent — a packaged crate, or a sandboxed target
@@ -20,9 +21,7 @@ use std::path::{Path, PathBuf};
 #[path = "helpers/workflow_yaml.rs"]
 mod workflow_yaml;
 
-use workflow_yaml::{
-    action_reference, ends_clean, is_yaml_space, lines, ActionReference, WorkflowLine,
-};
+use workflow_yaml::{action_reference, is_yaml_space, lines, ActionReference, WorkflowLine};
 
 const WORKFLOW_DIR: &str = ".github/workflows";
 
@@ -106,12 +105,6 @@ fn every_workflow_action_is_pinned_to_a_commit_sha() {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
-        if !ends_clean(&text) {
-            problems.push(format!(
-                "{name}: the reader ends inside a quoted scalar or flow collection, so \
-                 its lines after that point were not read reliably"
-            ));
-        }
         for line in lines(&text) {
             let Some(found) = action_reference(&line) else {
                 continue;
@@ -137,10 +130,10 @@ fn every_workflow_action_is_pinned_to_a_commit_sha() {
 /// Why an action reference on this line is not acceptable, if it is not.
 fn line_problem(found: &ActionReference, line: &WorkflowLine<'_>) -> Option<String> {
     match found {
-        ActionReference::Flow => Some(
-            "is a flow mapping (`{ … }`) or a `uses` key this gate cannot decode; write steps in block style, as `- uses: owner/repo@<sha> # vX.Y.Z`"
-                .to_string(),
-        ),
+        ActionReference::Unreadable(reason) => Some(format!(
+            "has {reason}, which this gate does not read; write it in block style, \
+             with steps as `- uses: owner/repo@<sha> # vX.Y.Z`"
+        )),
         ActionReference::Block(reference) => {
             pin_problem(reference, line.comment).map(|problem| format!("`{reference}` {problem}"))
         }
@@ -153,6 +146,19 @@ fn fragment_problems(text: &str) -> Vec<Option<String>> {
         .iter()
         .filter_map(|line| action_reference(line).map(|found| line_problem(&found, line)))
         .collect()
+}
+
+/// Does the gate fail on this fragment?
+fn gate_fails_on(text: &str) -> bool {
+    fragment_problems(text).iter().any(Option::is_some)
+}
+
+/// Is this one line outside the reader's subset (not merely unpinned)?
+fn is_refused(line: &str) -> bool {
+    lines(line)
+        .first()
+        .and_then(action_reference)
+        .is_some_and(|found| matches!(found, ActionReference::Unreadable(_)))
 }
 
 #[test]
@@ -175,8 +181,6 @@ fn the_pin_check_accepts_every_block_spelling_of_a_pinned_step() {
         format!("      -   uses: actions/checkout@{sha} # v7.0.1"),
         // A quoted key may be followed by spaces before its `:`.
         format!("      - \"uses\" : actions/checkout@{sha} # v7.0.1"),
-        // An anchor before the key.
-        format!("      - &checkout uses: actions/checkout@{sha} # v7.0.1"),
     ] {
         assert_eq!(fragment_problems(&line), vec![None], "rejected: {line}");
     }
@@ -210,10 +214,10 @@ fn the_pin_check_rejects_tags_branches_unnamed_shas_and_flow_steps() {
         "      - \"u\\x73es\": actions/checkout@v7".to_string(),
         // A quoted key this reader cannot decode, on a line naming `uses`.
         "      - \"uses\\q\": actions/checkout@v7".to_string(),
-        // An anchored, quoted value in a flow mapping, and a nested mapping
-        // before a quoted key: nothing in a flow collection is read.
         "      - { name: &label \"Build #2\", uses: actions/checkout@v7 }".to_string(),
         format!("      - {{ with: {{ a: 1 }}, \"uses\": actions/checkout@{sha} }} # v7.0.1"),
+        // An anchor before a pinned key is refused like any anchor.
+        format!("      - &checkout uses: actions/checkout@{sha} # v7.0.1"),
         // A quoted value with text after its closing quote.
         format!("      - uses: \"actions/checkout@{sha}\" extra # v7.0.1"),
     ] {
@@ -223,23 +227,86 @@ fn the_pin_check_rejects_tags_branches_unnamed_shas_and_flow_steps() {
     }
 }
 
-/// A flow-style step is a flow mapping, which may span lines. Every flow
-/// mapping is refused where it opens, whatever its keys spell, so no
-/// spelling of `uses` inside one can pass unread.
+/// Each construct outside the subset is refused on the line where it
+/// appears, whatever it holds: a pinned step inside one is refused too.
 #[test]
-fn a_flow_step_over_several_lines_is_refused() {
+fn every_construct_outside_the_subset_is_refused() {
+    let sha: &str = "0123456789abcdef0123456789abcdef01234567";
+    for line in [
+        // A quote left open: the scalar continues on the next line.
+        "      - name: \"a long".to_string(),
+        "      - name: 'a long".to_string(),
+        "          '90s fixtures".to_string(),
+        // Flow mappings, on one line or opening several.
+        format!("      - {{ uses: actions/checkout@{sha} }} # v7.0.1"),
+        "      - { name: build,".to_string(),
+        "on: {push: &event}".to_string(),
+        // Flow sequences other than a one-line list of plain words: a
+        // mapping entry, a nested flow, a quoted entry, one left open.
+        format!("    steps: [uses: actions/checkout@{sha}]"),
+        "    steps: [name: Build]".to_string(),
+        "    steps: [{uses: actions/checkout@v7}]".to_string(),
+        "    branches: [\"main\": x]".to_string(),
+        "    branches: ['uses': actions/checkout@v7]".to_string(),
+        "    branches: [main,".to_string(),
+        "    branches: [main,, dev]".to_string(),
+        "    branches: [release/*]".to_string(),
+        "    branches: ['main' 'dev']".to_string(),
+        // Anchors, aliases and tags.
+        format!("      - &checkout uses: actions/checkout@{sha} # v7.0.1"),
+        "        uses: *checkout".to_string(),
+        "        uses: !!str actions/checkout@v7".to_string(),
+        // Explicit keys.
+        "      - ? uses".to_string(),
+        "      ?".to_string(),
+        // Block scalar headers other than `key: |` / `key: >`.
+        "      - |".to_string(),
+        "        run: |2".to_string(),
+        "        run: | extra".to_string(),
+        // A quoted key with an unknown escape.
+        "      - \"name\\q\": build".to_string(),
+    ] {
+        assert!(is_refused(&line), "not refused: {line}");
+    }
+}
+
+/// Plain scalars that merely start with an indicator character, `${{ }}`
+/// expressions and one-line lists of words are inside the subset.
+#[test]
+fn ordinary_lines_are_inside_the_subset() {
+    for line in [
+        "    branches: [main, release-1.x]",
+        "        manifest: [Cargo.toml, fuzz/Cargo.toml]",
+        "    tags: ['v*', \"wasm-v*\", 'capi-v*']",
+        "    needs: [ check ,test-lib ]",
+        "        os: [ubuntu-latest, macos-latest, windows-latest]",
+        "    needs: []",
+        "        name: -O2 build",
+        "        name: ?maybe",
+        "    if: ${{ !cancelled() && needs.check.result == 'success' }}",
+        "        run: echo x:|",
+        "        name: Don't cache # it's a comment",
+        "      - name: \"Build #2\" # quoted, then a comment",
+        "        run: >-",
+        "        run: |+",
+    ] {
+        let read = lines(line);
+        assert_eq!(read[0].outside_subset, None, "refused: {line}");
+    }
+}
+
+/// A flow mapping spread over lines fails the gate on its first line; after
+/// it, block steps are read as before.
+#[test]
+fn a_flow_step_over_several_lines_fails_the_gate() {
     let sha: &str = "0123456789abcdef0123456789abcdef01234567";
     for workflow in [
         "      - { name: build,\n          with: x, uses: actions/checkout@v7 }\n".to_string(),
         format!("      - {{ name: build,\n          uses: actions/checkout@{sha} }} # v7.0.1\n"),
         format!("      - {{\n          name: build,\n          uses: actions/checkout@{sha} # v7.0.1\n        }}\n"),
     ] {
-        let problems: Vec<Option<String>> = fragment_problems(&workflow);
-        assert_eq!(problems.len(), 1, "no reference found in: {workflow}");
-        assert!(problems[0].is_some(), "accepted: {workflow}");
+        assert!(gate_fails_on(&workflow), "accepted: {workflow}");
     }
-    // A flow mapping with no `uses` at all is refused too; after it closes,
-    // block steps are read as before.
     let after: String = format!(
         "      - {{ name: build,\n          run: make }}\n      - uses: actions/checkout@{sha} # v7.0.1\n"
     );
@@ -247,16 +314,6 @@ fn a_flow_step_over_several_lines_is_refused() {
     assert_eq!(problems.len(), 2, "{problems:?}");
     assert!(problems[0].is_some());
     assert_eq!(problems[1], None);
-    // A quoted key that decodes to `uses` without spelling it.
-    let escaped: &str = "      - { \"u\\x73es\": actions/checkout@v7 }\n";
-    assert!(fragment_problems(escaped).iter().all(Option::is_some));
-    assert!(!fragment_problems(escaped).is_empty());
-    // An anchor on an empty node ends at the closing brace: the mapping
-    // closes, and the next step is a block step again.
-    let anchored: String =
-        format!("on: {{push: &event}}\n      - uses: actions/checkout@{sha} # v7.0.1\n");
-    assert!(ends_clean(&anchored));
-    assert_eq!(fragment_problems(&anchored).last(), Some(&None));
 }
 
 /// More than one space after `-` moves the step's key column; a sibling of a
@@ -277,53 +334,35 @@ fn a_sibling_after_a_block_scalar_is_read_at_the_real_key_column() {
     assert!(problems[0].is_some());
 }
 
-/// A quoted scalar may span lines; its continuation is content, so a `[` that
-/// starts one opens nothing and the next step is read as a block step.
+/// A block scalar's content ends at the first non-blank line indented less
+/// than its first line, even when that line is still indented past the key.
 #[test]
-fn a_quoted_name_over_several_lines_is_content() {
-    let sha: &str = "0123456789abcdef0123456789abcdef01234567";
-    let workflow: String = format!(
-        "      - name: \"a long\n          [draft] uses: not-a-key@v1\"\n        uses: actions/checkout@{sha} # v7.0.1\n"
+fn a_block_scalar_ends_where_its_content_indentation_does() {
+    let workflow: &str = concat!(
+        "      - run: |\n",
+        "              echo deeper\n",
+        "\n",
+        "              echo still the script\n",
+        "          uses: actions/checkout@v7\n",
     );
-    assert!(ends_clean(&workflow));
-    assert_eq!(fragment_problems(&workflow), vec![None]);
-    // The same after an anchor: the quote still opens the scalar.
-    let anchored: String = workflow.replace("name: \"a long", "name: &title \"a long");
-    assert!(ends_clean(&anchored));
-    assert_eq!(fragment_problems(&anchored), vec![None]);
-}
-
-/// An indented continuation of a plain scalar is content, so a quote that
-/// starts it is a character, and a quoted value that starts on the next line
-/// may mention `uses` without being a key.
-#[test]
-fn scalar_continuations_are_content() {
-    let sha: &str = "0123456789abcdef0123456789abcdef01234567";
-    for workflow in [
-        format!(
-            "      - name: Test\n          '90s fixtures\n        uses: actions/checkout@{sha} # v7.0.1\n"
-        ),
-        format!(
-            "      - name:\n          \"uses the cache\n          and more\"\n        uses: actions/checkout@{sha} # v7.0.1\n"
-        ),
+    assert_eq!(fragment_problems(workflow).len(), 1);
+    assert!(gate_fails_on(workflow));
+    // Nested sequence entries: the key column is after every `- `.
+    let nested: &str = concat!(
+        "      - - run: |\n",
+        "              echo inside\n",
+        "            uses: actions/checkout@v7\n",
+    );
+    assert!(gate_fails_on(nested));
+    // An empty block scalar: the next line at the key's own column is a
+    // sibling key, which YAML reads and so must this gate.
+    for empty in [
+        "      - run: |\n        uses: actions/checkout@v7\n",
+        "      - - run: |\n          uses: actions/checkout@v7\n",
+        "      -   run: >-\n          uses: actions/checkout@v7\n",
     ] {
-        assert!(ends_clean(&workflow), "{workflow}");
-        assert_eq!(fragment_problems(&workflow), vec![None], "{workflow}");
+        assert!(gate_fails_on(empty), "read as content: {empty}");
     }
-}
-
-/// A file the lexer leaves inside a quote fails the gate as a whole.
-#[test]
-fn a_file_left_inside_a_quote_is_not_clean() {
-    assert!(!ends_clean(
-        "      - name: \"never closed\n        uses: actions/checkout@v7\n"
-    ));
-    assert!(!ends_clean(
-        "      - { name: build,\n        uses: actions/checkout@v7\n"
-    ));
-    assert!(ends_clean(
-        "      - name: \"closed\"\n        uses: actions/checkout@v7\n"
-    ));
 }
 
 #[test]
