@@ -615,9 +615,14 @@ fn suite_problems(source: &str, surface: &Surface) -> Vec<String> {
     // one, compiles the whole file out instead, and libtest then lists zero
     // tests and passes (codex review, 2026-12-04). The one file gate the Miri
     // suites carry, the wasm32 exclusion, cannot fire on the x86_64 runner, so it
-    // is the only form allowed. Only column-0 lines are crate scope: an inner
-    // attribute inside a helper `mod` is indented and gates that module alone.
-    for line in source.lines().filter(|line| line.starts_with("#![")) {
+    // is the only form allowed. Indentation is not read as scope, since a
+    // leading space keeps a crate attribute crate-wide (codex review): an inner
+    // `cfg` in a helper `mod` is reported too, and belongs on the `mod` line as
+    // an outer `#[cfg]` instead.
+    for line in source
+        .lines()
+        .filter(|line| line.trim_start().starts_with("#!["))
+    {
         let code: &str = line.split("//").next().unwrap_or(line);
         let gate: String = compact(code);
         if gate.starts_with("#![cfg") && gate != FILE_GATE_ALLOWED {
@@ -638,13 +643,12 @@ fn suite_problems(source: &str, surface: &Surface) -> Vec<String> {
             )),
             // Indented means nested in a `mod` or block, whose own `cfg` this
             // gate does not read; the surfaces' tests all sit at the top level.
-            // Judged on the declaration `test_attributes` read, the first one,
-            // so a top-level namesake cannot vouch for a nested test.
+            // `test_attributes` reads the top-level declaration when there is
+            // one, so a nested namesake neither hides nor stands in for it.
             Some(_)
                 if !source
                     .lines()
-                    .find(|line| line.trim_start().starts_with(&format!("fn {test}(")))
-                    .is_some_and(|line| line.starts_with(&format!("fn {test}("))) =>
+                    .any(|line| line.starts_with(&format!("fn {test}("))) =>
             {
                 problems.push(format!(
                     "{}::{test} is not defined at the top level, so an enclosing \
@@ -713,16 +717,24 @@ fn suite_problems(source: &str, surface: &Surface) -> Vec<String> {
 const FILE_GATE_ALLOWED: &str = "#![cfg(not(target_arch=\"wasm32\"))]";
 
 /// The attributes immediately above `fn <name>`, each joined onto one line, or
-/// `None` if the function is not defined at all.
+/// `None` if the function is not defined at all. The top-level declaration
+/// wins over an earlier nested namesake, since that is the one a surface
+/// names (codex review, 2026-12-04).
 ///
 /// Driven by [`attribute_spans`] rather than by a line heuristic, so a
 /// `rustfmt`-split attribute is one entry here instead of a `)]` fragment the
 /// walk stops at (rust-code-reviewer, 2026-09-09).
 fn test_attributes(source: &str, name: &str) -> Option<Vec<String>> {
     let lines: Vec<&str> = source.lines().collect();
+    let declaration: String = format!("fn {name}(");
     let at: usize = lines
         .iter()
-        .position(|line| line.trim_start().starts_with(&format!("fn {name}(")))?;
+        .position(|line| line.starts_with(&declaration))
+        .or_else(|| {
+            lines
+                .iter()
+                .position(|line| line.trim_start().starts_with(&declaration))
+        })?;
     let spans: Vec<(String, usize, usize)> = attribute_spans(source);
 
     let mut collected: Vec<String> = Vec::new();
@@ -1423,16 +1435,9 @@ fn the_suite_rules_reject_a_missing_or_silently_ignored_test() {
         "a trailing comment does not change the allowed exclusion"
     );
 
-    let helper_module: String =
-        format!("{healthy}\nmod helper {{\n    #![cfg(windows)]\n    pub fn tool() {{}}\n}}\n");
-    assert_eq!(
-        suite_problems(&helper_module, &surface),
-        Vec::<String>::new(),
-        "an inner cfg inside a helper module gates that module, not the suite"
-    );
-
     for file_gate in [
         "#![cfg(target_pointer_width = \"32\")]",
+        " #![cfg(target_pointer_width = \"32\")]",
         "#![cfg_attr(target_pointer_width = \"64\", cfg(any()))]",
     ] {
         let file_gated: String = format!("{file_gate}\n{healthy}");
@@ -1448,8 +1453,16 @@ fn the_suite_rules_reject_a_missing_or_silently_ignored_test() {
     assert!(
         suite_problems(shadowed, &surface)
             .iter()
-            .any(|problem| problem.contains("not defined at the top level")),
+            .any(|problem| problem.contains("is not a `#[test]`")),
         "a top-level namesake must not vouch for a nested test"
+    );
+
+    let nested_first: String =
+        format!("mod inner {{\n    #[test]\n    fn alpha() {{}}\n}}\n\n{healthy}");
+    assert_eq!(
+        suite_problems(&nested_first, &surface),
+        Vec::<String>::new(),
+        "an earlier nested namesake must not hide the top-level test"
     );
 
     let nested: &str = "#[cfg(target_pointer_width = \"32\")]\nmod inner {\n    #[test]\n    fn alpha() {}\n}\n\n#[test]\nfn beta() {}\n";
