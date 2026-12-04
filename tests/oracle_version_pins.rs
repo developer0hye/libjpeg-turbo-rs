@@ -4713,12 +4713,11 @@ fn release_trace_pin_rejects_a_debug_build_and_a_deoptimised_one() {
         "env:\n  CARGO_TERM_COLOR: always\n",
         "env:\n  ${{ fromJSON(vars.WORKFLOW_ENV) }}\n"
     )));
-    // An escaped header is still the header.
-    assert!(!holds(&workflow(
-        "",
-        "    \"\\u0065nv\":\n      CARGO_PROFILE_RELEASE_OPT_LEVEL: '0'\n",
-        RELEASE_CLASSIC_TRACE_COMMAND,
-        ""
+    // An escaped header is still the header. At workflow scope, where the
+    // job's escape refusal does not reach, only decoding the key catches it.
+    assert!(!holds(&clean.replace(
+        "env:\n  CARGO_TERM_COLOR: always\n",
+        "\"\\u0065nv\":\n  CARGO_PROFILE_RELEASE_OPT_LEVEL: '0'\n"
     )));
     // An escape in a double-quoted value spells the expression's `$`.
     assert!(!holds(&clean.replace(
