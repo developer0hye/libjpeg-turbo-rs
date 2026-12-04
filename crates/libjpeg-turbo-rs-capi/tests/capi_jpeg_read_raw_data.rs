@@ -6,7 +6,11 @@
 //!  3. Sets `cinfo.raw_data_out = TRUE`, calls `jpeg_start_decompress`.
 //!  4. Iterates `jpeg_read_raw_data` until `output_scanline >= output_height`.
 //!  5. Cross-validates the collected planes against
-//!     `libjpeg_turbo_rs::decompress_raw(same_bytes)`.
+//!     `libjpeg_turbo_rs::decompress_raw(same_bytes)` inside the extent
+//!     `libjpeg.txt` tells the caller to allocate — `width_in_blocks *
+//!     DCTSIZE` by `height_in_blocks * DCTSIZE` — and checks nothing past it
+//!     was written (P4-195, #615). The exact-size, stock-compared version of
+//!     that check is `capi_p4_195_raw_data_block_extent.rs`.
 //!
 //! Both tests hard-panic on any Rust library error (CLAUDE.md strict
 //! assertion rule). Skip only when a fixture file is absent (submodule
@@ -261,9 +265,9 @@ unsafe fn collect_raw_planes_via_capi(
         );
 
         // Harvest rows: for each component, read `comp_vsf[i] * dct_size`
-        // rows. Keep all rows including MCU padding — this matches what
-        // the C API actually delivers and what `decompress_raw` returns
-        // (both are MCU-aligned per upstream's raw-data contract).
+        // rows. Rows of entirely dummy block rows in the last call are not
+        // written (upstream's contract, P4-195), so they hold the previous
+        // call's samples; callers compare only the block-aligned extent.
         for comp_idx in 0..num_components {
             let rows_this_imcu: usize = comp_vsf[comp_idx] * dct_size;
             for row_in_imcu in 0..rows_this_imcu {
@@ -334,28 +338,30 @@ fn raw_data_decode_4_2_0_matches_upstream() {
         reference.num_components
     );
 
-    // Cross-validate each component plane.
+    // Cross-validate each component plane inside the documented extent.
+    let extents: Vec<(usize, usize)> = documented_extents(&jpeg_bytes);
     for comp_idx in 0..reference.num_components {
         let ref_width: usize = reference.plane_widths[comp_idx];
-        let ref_height: usize = reference.plane_heights[comp_idx];
+        let (block_width, block_height): (usize, usize) = extents[comp_idx];
         let capi_w: usize = capi_widths[comp_idx];
         let capi_h: usize = capi_heights[comp_idx];
 
         assert!(
-            capi_h >= ref_height,
-            "comp[{comp_idx}] C-API height {capi_h} < reference height {ref_height}"
+            capi_h >= block_height,
+            "comp[{comp_idx}] C-API height {capi_h} < documented height {block_height}"
         );
         assert!(
-            capi_w >= ref_width,
-            "comp[{comp_idx}] C-API width {capi_w} < reference width {ref_width}"
+            capi_w >= block_width,
+            "comp[{comp_idx}] C-API width {capi_w} < documented width {block_width}"
         );
 
         let ref_plane: &[u8] = &reference.planes[comp_idx];
         let capi_plane: &[u8] = &capi_planes[comp_idx];
 
         let mut max_diff: u32 = 0;
-        for row in 0..ref_height {
-            for col in 0..ref_width {
+        let mut written_past_extent: usize = 0;
+        for row in 0..block_height {
+            for col in 0..block_width {
                 let ref_val: u8 = ref_plane[row * ref_width + col];
                 let capi_val: u8 = capi_plane[row * capi_w + col];
                 let diff: u32 = (ref_val as i32 - capi_val as i32).unsigned_abs();
@@ -363,6 +369,12 @@ fn raw_data_decode_4_2_0_matches_upstream() {
                     max_diff = diff;
                 }
             }
+            // The row buffers start zeroed and nothing may write past the
+            // documented width (P4-195, #615).
+            written_past_extent += capi_plane[row * capi_w + block_width..(row + 1) * capi_w]
+                .iter()
+                .filter(|&&sample| sample != 0)
+                .count();
         }
         // Target: pixel-identical (max_diff == 0).
         assert_eq!(
@@ -370,7 +382,44 @@ fn raw_data_decode_4_2_0_matches_upstream() {
             "comp[{comp_idx}]: pixel mismatch between C-API and Rust decompress_raw \
              (max_diff={max_diff}); expected 0 (bit-exact)"
         );
+        assert_eq!(
+            written_past_extent, 0,
+            "comp[{comp_idx}]: jpeg_read_raw_data wrote past width_in_blocks * 8 = \
+             {block_width} samples (P4-195, #615)"
+        );
     }
+}
+
+/// Per component, `(width_in_blocks * 8, height_in_blocks * 8)` from the
+/// frame header with upstream's formula (`jdinput.c` `initial_setup`) — the
+/// buffer `libjpeg.txt` tells a raw-data caller to allocate.
+fn documented_extents(jpeg: &[u8]) -> Vec<(usize, usize)> {
+    let decoder = libjpeg_turbo_rs::Decoder::new(jpeg)
+        .unwrap_or_else(|e| panic!("parse the fixture header: {e}"));
+    let frame = decoder.header();
+    let max_h: usize = frame
+        .components
+        .iter()
+        .map(|comp| comp.horizontal_sampling as usize)
+        .max()
+        .expect("components");
+    let max_v: usize = frame
+        .components
+        .iter()
+        .map(|comp| comp.vertical_sampling as usize)
+        .max()
+        .expect("components");
+    frame
+        .components
+        .iter()
+        .map(|comp| {
+            let width_in_blocks: usize =
+                (frame.width() * comp.horizontal_sampling as usize).div_ceil(max_h * 8);
+            let height_in_blocks: usize =
+                (frame.height() * comp.vertical_sampling as usize).div_ceil(max_v * 8);
+            (width_in_blocks * 8, height_in_blocks * 8)
+        })
+        .collect()
 }
 
 /// **`raw_data_decode_grayscale`**
