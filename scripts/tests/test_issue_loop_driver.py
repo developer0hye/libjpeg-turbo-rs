@@ -56,10 +56,12 @@ CLAUDE_STUB = textwrap.dedent(
     dir="$(dirname "$0")"
     echo "CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-unset}" >> "$dir/invocations"
     printf '%s' "$2" > "$dir/prompt.txt"
-    # Long enough for a test to signal the loop while an agent runs.
-    [[ -n "${STUB_CLAUDE_SLEEP:-}" ]] && sleep "$STUB_CLAUDE_SLEEP"
+    echo $$ > "$dir/agent.pid"
+    # Long enough for a test to signal the loop while an agent runs; exec, so
+    # the recorded pid is the process that must be stopped.
+    [[ -n "${STUB_CLAUDE_SLEEP:-}" ]] && exec sleep "$STUB_CLAUDE_SLEEP"
     # A run that records a private finding, as the prompt tells an agent to.
-    [[ -n "${STUB_CLAUDE_FINDING:-}" ]] && echo "finding" > "$STUB_CLAUDE_FINDING"
+    [[ -n "${STUB_CLAUDE_FINDING:-}" ]] && echo "${STUB_CLAUDE_FINDING_TEXT:-finding}" > "$STUB_CLAUDE_FINDING"
     printf '{"is_error":false,"result":"%s"}\n' "${STUB_CLAUDE_RESULT:-stub}"
     """
 )
@@ -231,32 +233,119 @@ class DriverTest(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         stops = [n for n in self.notifications() if "loop stopped" in n]
         self.assertEqual(len(stops), 1, self.notifications())
-        self.assertIn("a startup check failed", stops[0])
+        self.assertIn("gh is not authenticated", stops[0])
 
-    def test_a_signal_while_an_agent_runs_raises_a_notification(self):
-        env = dict(os.environ, PATH=f"{self.bin}:{os.environ['PATH']}", STUB_GH_MODE="open",
-                   STUB_CLAUDE_SLEEP="30")
+    def start_driver(self, *args: str, **extra_env: str) -> subprocess.Popen:
+        env = dict(os.environ, PATH=f"{self.bin}:{os.environ['PATH']}", STUB_GH_MODE="open", **extra_env)
         env.pop("CARGO_TARGET_DIR", None)
         env.pop("ISSUE_LOOP_NOTIFIER", None)
-        driver = subprocess.Popen(
+        return subprocess.Popen(
             ["bash", str(DRIVER), "--queue-file", str(self.queue), "--log-dir", str(self.log_dir),
-             "--min-free-gb", "0", "--max-issues", "1"],
+             "--min-free-gb", "0", *args],
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env, start_new_session=True,
         )
+
+    def wait_for_agent(self) -> int:
+        pid_file = self.bin / "agent.pid"
+        deadline = time.monotonic() + 60
+        while not pid_file.exists() and time.monotonic() < deadline:
+            time.sleep(0.1)
+        self.assertTrue(pid_file.exists(), "the agent never started")
+        time.sleep(0.3)  # let the stub reach its exec
+        return int(pid_file.read_text())
+
+    def assert_stopped_by(self, signal_name: str):
+        stops = [n for n in self.notifications() if "loop stopped" in n]
+        self.assertEqual(len(stops), 1, self.notifications())
+        self.assertIn(f"interrupted by {signal_name}", stops[0])
+
+    def test_ctrl_c_on_the_process_group_raises_a_notification(self):
+        driver = self.start_driver("--max-issues", "1", STUB_CLAUDE_SLEEP="30")
         try:
-            deadline = time.monotonic() + 60
-            while not self.invocations() and time.monotonic() < deadline:
-                time.sleep(0.1)
-            self.assertTrue(self.invocations(), "the agent never started")
-            # As Ctrl+C does: the whole foreground process group.
-            os.killpg(driver.pid, signal.SIGTERM)
+            self.wait_for_agent()
+            os.killpg(driver.pid, signal.SIGINT)
             self.assertEqual(driver.wait(timeout=30), 130)
         finally:
             if driver.poll() is None:
                 os.killpg(driver.pid, signal.SIGKILL)
+        self.assert_stopped_by("SIGINT")
+
+    def test_a_signal_to_the_driver_alone_stops_it_and_its_agent_promptly(self):
+        # A supervisor signals the driver's pid, not its process group. Bash
+        # would defer the trap until a foreground agent (or an hour's sleep)
+        # finished.
+        driver = self.start_driver("--max-issues", "1", STUB_CLAUDE_SLEEP="30")
+        try:
+            agent = self.wait_for_agent()
+            os.kill(driver.pid, signal.SIGTERM)
+            self.assertEqual(driver.wait(timeout=10), 143)
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                try:
+                    os.kill(agent, 0)
+                except ProcessLookupError:
+                    break
+                time.sleep(0.1)
+            else:
+                self.fail("the agent outlived the driver")
+        finally:
+            if driver.poll() is None:
+                os.killpg(driver.pid, signal.SIGKILL)
+        self.assert_stopped_by("SIGTERM")
+
+    def test_a_missing_queue_file_raises_a_notification_with_its_reason(self):
+        self.queue.unlink()
+        result = self.run_driver("--once")
+        self.assertEqual(result.returncode, 1)
         stops = [n for n in self.notifications() if "loop stopped" in n]
         self.assertEqual(len(stops), 1, self.notifications())
-        self.assertIn("interrupted by a signal", stops[0])
+        self.assertIn("queue file not found", stops[0])
+
+    def test_a_symlinked_findings_dir_is_refused_and_its_target_left_alone(self):
+        elsewhere = self.root / "elsewhere"
+        elsewhere.mkdir()
+        elsewhere.chmod(0o755)
+        self.log_dir.mkdir(parents=True)
+        (self.log_dir / "security").symlink_to(elsewhere)
+        result = self.run_driver("--once", mode="closed")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.invocations(), [])
+        self.assertEqual(stat.S_IMODE(elsewhere.stat().st_mode), 0o755)
+        self.assertTrue(any("symlink" in n for n in self.notifications()), self.notifications())
+
+    def test_no_file_others_can_read_names_a_private_finding(self):
+        finding = self.log_dir / "security" / "p4-999-heap-overflow-in-raw-data.md"
+        # An agent that names its report anyway: the run log must not show it.
+        self.run_driver(
+            "--max-issues", "1", STUB_CLAUDE_FINDING=str(finding), STUB_CLAUDE_RESULT=f"see {finding.name}"
+        )
+        self.assertTrue(finding.exists())
+        for path in self.log_dir.rglob("*"):
+            if path.is_file() and stat.S_IMODE(path.stat().st_mode) & 0o044:
+                self.assertNotIn(finding.name, path.read_text(errors="replace"), path)
+        self.assertEqual(stat.S_IMODE(finding.parent.stat().st_mode), 0o700)
+
+    def test_a_new_report_that_reuses_an_archived_name_is_announced(self):
+        finding = self.log_dir / "security" / "raw-data.md"
+        self.run_driver("--max-issues", "1", STUB_CLAUDE_FINDING=str(finding), STUB_CLAUDE_FINDING_TEXT="first")
+        finding.unlink()  # the owner handled and archived it
+        (self.bin / "notifications").unlink()
+        result = self.run_driver(
+            "--max-issues", "1", STUB_CLAUDE_FINDING=str(finding), STUB_CLAUDE_FINDING_TEXT="second"
+        )
+        self.assertIn(f"issue #716: private security finding recorded — {finding}", result.stdout)
+
+    def test_an_unwritable_ledger_announces_rather_than_hides(self):
+        self.run_driver("--max-issues", "1", STUB_CLAUDE_FINDING=str(self.log_dir / "security" / "f.md"))
+        ledger = self.log_dir / "security" / ".announced"
+        self.assertTrue(ledger.exists())
+        ledger.chmod(0o400)
+        try:
+            result = self.run_driver("--once", mode="closed")
+        finally:
+            ledger.chmod(0o600)
+        self.assertIn("an earlier run: private security finding recorded", result.stdout)
+        self.assertIn("cannot write", result.stderr)
 
     def test_no_notification_shares_a_replaceable_group(self):
         # terminal-notifier keeps only the newest notification of a -group, so

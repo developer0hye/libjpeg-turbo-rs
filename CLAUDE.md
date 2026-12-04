@@ -235,7 +235,7 @@ loop logs when it is not.
 prompt — the LAST_MILE reading order, the C cross-validation rule, the `.githooks`
 install, the no-dependency-changes rule, and the instruction to land one honest milestone
 rather than fake a whole program. Edit that file, not the driver, when these rules change.
-The driver gives each agent the absolute command that halts the loop (`touch …/STOP`) and an owner-only findings dir (`target/issue-loop-logs/security/`) for vulnerabilities the prompt forbids publishing. It logs each finding once (a ledger beside it lists those announced, so one left by an interrupted run is announced at the next start) and each standalone `SECURITY-FIX:` line of the final message, and `terminal-notifier` (or `$ISSUE_LOOP_NOTIFIER`) raises a desktop notification for those and for every exit, including failed startup checks and signals, with its reason.
+The driver gives each agent the absolute command that halts the loop (`touch …/STOP`) and an owner-only findings dir (`target/issue-loop-logs/security/`) for vulnerabilities the prompt forbids publishing. It logs each finding once (a ledger inside it lists those announced by checksum and name, so one left by an interrupted run is announced at the next start; run logs are owner-only too) and each standalone `SECURITY-FIX:` line of the final message, and `terminal-notifier` (or `$ISSUE_LOOP_NOTIFIER`) raises a desktop notification for those and for every exit, including failed startup checks and signals, with its reason.
 
 A run counts as progress when the issue closes **or** a pull request citing it merges,
 because the gaps tracked here are programs that advance one milestone at a time and stay

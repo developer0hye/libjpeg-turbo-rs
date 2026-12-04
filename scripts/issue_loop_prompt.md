@@ -41,11 +41,14 @@ wrong most often; they do not replace those documents.
   harness describes above. Give the defect with `file:line`, what triggers it,
   the published versions that contain it, and how you know: reproduced, or by
   reading. Find the published versions from the source tree each one was
-  published from, which `docs/security/AFFECTED_VERSIONS.md` §1 maps: read it
-  with `git show <tree>:<path>`. A tag is not always that tree (core 0.2.1 is
-  untagged; published 0.5.0 is not `v0.5.0`), and releases after that table
-  are their `vX.Y.Z` / `capi-vX.Y.Z` tags. Then finish your own issue. The
-  owner's session drafts the advisory and schedules the fix.
+  published from, and read it with `git show <tree>:<path>`. A tag's name is
+  not the crate version it published. `docs/security/AFFECTED_VERSIONS.md` §1
+  maps the early releases (core 0.2.1 is untagged; published 0.5.0 is not
+  `v0.5.0`). For a later release, the version is the one in that tag's own
+  manifest (`git show <tag>:crates/libjpeg-turbo-rs-capi/Cargo.toml`): capi
+  0.2.0 and 0.3.0 shipped from `v0.9.0` and `v0.10.0`, and there is no
+  `capi-v0.2.0`. Then finish your own issue. The owner's session drafts the
+  advisory and schedules the fix.
   - A defect your assigned issue already describes is not new: fix it as usual.
   - A defect only in code no release contains yet is not a vulnerability: file
     it as usual. If you cannot tell whether a release contains it, report it

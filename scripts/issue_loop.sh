@@ -57,9 +57,55 @@ SHOW_QUEUE=0
 ONCE=0
 MAX_ISSUES=0
 
+NOTIFIER="${ISSUE_LOOP_NOTIFIER:-terminal-notifier}"
+
+# A desktop notification, so a stop or a security finding reaches the owner
+# without anyone reading the log. Best effort: no notifier, no notification.
+# No -group: terminal-notifier keeps only the newest notification of a group,
+# so a routine stop would replace the security alert before it.
+notify() {
+  command -v "$NOTIFIER" >/dev/null 2>&1 || return 0
+  "$NOTIFIER" -title "issue-loop" -subtitle "$1" -message "$2" >/dev/null 2>&1 || true
+}
+
+# Every exit notifies with the reason the code that stopped set: a failed
+# startup check (through `die`), a signal, or the loop's own stop.
+stop_reason="stopped during startup"
+child_pid=""
+on_exit() {
+  local status=$?
+  notify "loop stopped" "$stop_reason (exit $status)"
+}
+on_signal() {
+  stop_reason="interrupted by $1"
+  [[ -n "$child_pid" ]] && kill -TERM "$child_pid" 2>/dev/null
+  exit "$2"
+}
+die() {
+  local status="$1"
+  shift
+  stop_reason="$*"
+  echo "$*" >&2
+  exit "$status"
+}
+# Runs a long wait (an agent, a sleep) in the background and waits for it, so
+# a signal sent to the driver alone is handled at once rather than when the
+# child finishes, and the child is stopped with it.
+interruptible() {
+  "$@" &
+  child_pid=$!
+  wait "$child_pid"
+  local status=$?
+  child_pid=""
+  return "$status"
+}
+trap on_exit EXIT
+trap 'on_signal SIGINT 130' INT
+trap 'on_signal SIGTERM 143' TERM
+
 # The header comment above is the help text; it ends at `set -u`, the first line
 # that is not a comment.
-usage() { sed -n '2,/^set -u/p' "${BASH_SOURCE[0]}" | sed '$d' | sed 's/^# \{0,1\}//'; exit 0; }
+usage() { trap - EXIT; sed -n '2,/^set -u/p' "${BASH_SOURCE[0]}" | sed '$d' | sed 's/^# \{0,1\}//'; exit 0; }
 
 while (( $# )); do
   case "$1" in
@@ -75,81 +121,56 @@ while (( $# )); do
     --expect-user) shift; EXPECT_USER="${1:-}" ;;
     --cargo-target-dir)
       shift
-      [[ -n "${1:-}" ]] || { echo "--cargo-target-dir needs a path" >&2; exit 2; }
+      [[ -n "${1:-}" ]] || die 2 "--cargo-target-dir needs a path"
       CARGO_TARGET_DIR_OVERRIDE="$1" ;;
     --min-free-gb) shift; MIN_FREE_GB="${1:-0}" ;;
     --queue-file)
       shift
       # An empty value (a trailing flag, or an unset variable) must not fall
       # back to oldest-first: that would widen the run to unrelated issues.
-      [[ -n "${1:-}" ]] || { echo "--queue-file needs a path" >&2; exit 2; }
+      [[ -n "${1:-}" ]] || die 2 "--queue-file needs a path"
       QUEUE_FILE="$1" ;;
     --queue-then-oldest) QUEUE_THEN_OLDEST=1 ;;
     --show-queue) SHOW_QUEUE=1 ;;
     -h|--help) usage ;;
-    *) echo "unknown argument: $1 (try --help)" >&2; exit 2 ;;
+    *) die 2 "unknown argument: $1 (try --help)" ;;
   esac
   shift
 done
 
 if (( SHOW_QUEUE || QUEUE_THEN_OLDEST )) && [[ -z "$QUEUE_FILE" ]]; then
-  echo "--show-queue and --queue-then-oldest need --queue-file" >&2
-  exit 2
+  die 2 "--show-queue and --queue-then-oldest need --queue-file"
 fi
 if [[ -n "$QUEUE_FILE" ]]; then
   # Resolve before the cd below, so a path relative to the caller's directory
   # still names the same file. A missing queue is an error, not an empty
   # queue: idling on a typo'd path would look exactly like "nothing to do".
-  [[ -f "$QUEUE_FILE" ]] || { echo "queue file not found: $QUEUE_FILE" >&2; exit 1; }
+  [[ -f "$QUEUE_FILE" ]] || die 1 "queue file not found: $QUEUE_FILE"
   QUEUE_FILE="$(cd "$(dirname "$QUEUE_FILE")" && pwd)/$(basename "$QUEUE_FILE")"
-  command -v python3 >/dev/null || { echo "--queue-file needs python3" >&2; exit 1; }
+  command -v python3 >/dev/null || die 1 "--queue-file needs python3"
 fi
 
-mkdir -p "$LOG_DIR" || exit 1
+mkdir -p "$LOG_DIR" || die 1 "cannot create the log dir $LOG_DIR"
 # Absolute, because agents run the STOP command from their own worktrees.
 LOG_DIR="$(cd "$LOG_DIR" && pwd)"
 STOP_FILE="$LOG_DIR/STOP"
 # Vulnerabilities an agent finds but must not publish (the repository's
 # instructions decide which). Under the log dir, so outside every git tree.
 SECURITY_DIR="$LOG_DIR/security"
-# Owner-only: its files are unpublished vulnerability reports. A directory
-# someone else owns could be read or swapped by them, so it is refused.
-mkdir -p "$SECURITY_DIR" && chmod 700 "$SECURITY_DIR" || exit 1
-[[ -O "$SECURITY_DIR" ]] || { echo "$SECURITY_DIR is not owned by $(id -un) — refusing to use it." >&2; exit 1; }
-# Names of the findings already announced, so a report written just before an
-# interrupted exit is still announced at the next start, and none twice.
-SECURITY_LEDGER="$LOG_DIR/security-announced"
-NOTIFIER="${ISSUE_LOOP_NOTIFIER:-terminal-notifier}"
-
-# A desktop notification, so a stop or a security finding reaches the owner
-# without anyone reading the log. Best effort: no notifier, no notification.
-# No -group: terminal-notifier keeps only the newest notification of a group,
-# so a routine stop would replace the security alert before it.
-notify() {
-  command -v "$NOTIFIER" >/dev/null 2>&1 || return 0
-  "$NOTIFIER" -title "issue-loop" -subtitle "$1" -message "$2" >/dev/null 2>&1 || true
-}
-
-# Every exit from here on, including a failed startup check and a signal,
-# notifies with the reason the code that stopped set.
-stop_reason="a startup check failed (see the loop's output)"
-on_exit() {
-  local status=$?
-  notify "loop stopped" "$stop_reason (exit $status)"
-}
-trap on_exit EXIT
-trap 'stop_reason="interrupted by a signal"; exit 130' INT TERM
-cd "$REPO_ROOT" || exit 1
+# Identities (checksum and name) of the findings already announced, so a report
+# written just before an interrupted exit is still announced at the next start,
+# and none twice. Inside the findings dir, so it is owner-only too.
+SECURITY_LEDGER="$SECURITY_DIR/.announced"
+cd "$REPO_ROOT" || die 1 "cannot enter $REPO_ROOT"
 
 for tool in gh git; do
-  command -v "$tool" >/dev/null || { echo "missing required tool: $tool" >&2; exit 1; }
+  command -v "$tool" >/dev/null || die 1 "missing required tool: $tool"
 done
 
 gh_login="$(gh api user --jq .login 2>/dev/null || true)"
-[[ -z "$gh_login" ]] && { echo "gh is not authenticated" >&2; exit 1; }
+[[ -z "$gh_login" ]] && die 1 "gh is not authenticated"
 if [[ -n "$EXPECT_USER" && "$gh_login" != "$EXPECT_USER" ]]; then
-  echo "gh is authenticated as '$gh_login', expected '$EXPECT_USER' — aborting." >&2
-  exit 1
+  die 1 "gh is authenticated as '$gh_login', expected '$EXPECT_USER' — aborting."
 fi
 
 # The search qualifiers that make an open issue eligible for an agent.
@@ -199,23 +220,30 @@ fi
 
 # Agent-only prerequisites, checked after --show-queue so the queue can be
 # inspected on a machine that cannot run agents (or with any cargo setup).
-command -v claude >/dev/null || { echo "missing required tool: claude" >&2; exit 1; }
+command -v claude >/dev/null || die 1 "missing required tool: claude"
+# Reads each run's final message for SECURITY-FIX lines; without it they would
+# be dropped silently.
+command -v python3 >/dev/null || die 1 "missing required tool: python3"
+# Owner-only: its files are unpublished vulnerability reports. A symlink would
+# send chmod and the ownership check to some other directory, and a directory
+# someone else owns (or under a log dir they own) could be read or swapped.
+[[ -L "$SECURITY_DIR" ]] && die 1 "$SECURITY_DIR is a symlink — refusing to use it."
+mkdir -p "$SECURITY_DIR" || die 1 "cannot create $SECURITY_DIR"
+[[ -O "$LOG_DIR" && -O "$SECURITY_DIR" ]] || die 1 "$SECURITY_DIR or its log dir is not owned by $(id -un) — refusing to use it."
+chmod 700 "$SECURITY_DIR" || die 1 "cannot make $SECURITY_DIR owner-only"
 # Cargo resolves a relative target dir from each agent's worktree, which the
 # driver never sees, so neither the volume guard nor the disk floor could
 # measure it.
 if [[ -n "$CARGO_TARGET_DIR_OVERRIDE" && "$CARGO_TARGET_DIR_OVERRIDE" != /* ]]; then
-  echo "--cargo-target-dir must be an absolute path: $CARGO_TARGET_DIR_OVERRIDE" >&2
-  exit 2
+  die 2 "--cargo-target-dir must be an absolute path: $CARGO_TARGET_DIR_OVERRIDE"
 fi
 if [[ -z "$CARGO_TARGET_DIR_OVERRIDE" && -n "${CARGO_TARGET_DIR:-}" && "$CARGO_TARGET_DIR" != /* ]]; then
-  echo "inherited CARGO_TARGET_DIR is relative ($CARGO_TARGET_DIR); unset it or pass an absolute --cargo-target-dir" >&2
-  exit 2
+  die 2 "inherited CARGO_TARGET_DIR is relative ($CARGO_TARGET_DIR); unset it or pass an absolute --cargo-target-dir"
 fi
 # The repository-specific half of the prompt carries rules the agents cannot
 # infer — running without it silently produces work that ignores them.
 if [[ ! -f "$PROMPT_FILE" ]]; then
-  echo "prompt file not found: $PROMPT_FILE" >&2
-  exit 1
+  die 1 "prompt file not found: $PROMPT_FILE"
 fi
 
 gh label create "$BLOCKED_LABEL" --force --color B60205 \
@@ -283,19 +311,35 @@ open_ref_pr() {
     2>/dev/null
 }
 
-security_findings() { (cd "$SECURITY_DIR" && find . -type f | LC_ALL=C sort); }
+security_findings() { (cd "$SECURITY_DIR" && find . -type f ! -path ./.announced | LC_ALL=C sort); }
+
+# What identifies one report: its checksum and its name. A new report that
+# reuses the name of one the owner archived is a different report.
+finding_identity() {
+  local sum
+  sum="$(cksum < "$SECURITY_DIR/$1" 2>/dev/null)" || return 1
+  printf '%s %s' "${sum// /-}" "$1"
+}
 
 # Announces every finding not yet in the ledger, then records it there. The
-# owner turns each one into a private advisory.
+# owner turns each one into a private advisory. If the ledger cannot be
+# written, every finding is announced: a repeat is better than a miss.
 announce_findings() {
-  local source="$1" found
-  touch "$SECURITY_LEDGER" || return 0
+  local source="$1" found identity ledger_is_usable=1
+  ( umask 077; touch "$SECURITY_LEDGER" ) 2>/dev/null && [[ -f "$SECURITY_LEDGER" && -w "$SECURITY_LEDGER" ]] \
+    || ledger_is_usable=0
+  (( ledger_is_usable )) || echo "warning: cannot write $SECURITY_LEDGER; announcing every finding" >&2
   while IFS= read -r found; do
     [[ -z "$found" ]] && continue
-    grep -qxF -- "$found" "$SECURITY_LEDGER" && continue
+    identity="$(finding_identity "$found")" || identity="unreadable $found"
+    if (( ledger_is_usable )) && grep -qxF -- "$identity" "$SECURITY_LEDGER"; then
+      continue
+    fi
     echo "$source: private security finding recorded — $SECURITY_DIR/${found#./}"
     notify "security finding ($source)" "${found#./} — handle privately"
-    printf '%s\n' "$found" >> "$SECURITY_LEDGER"
+    if (( ledger_is_usable )); then
+      printf '%s\n' "$identity" >> "$SECURITY_LEDGER" || echo "warning: cannot record $found in $SECURITY_LEDGER" >&2
+    fi
   done < <(security_findings)
 }
 
@@ -303,7 +347,6 @@ announce_findings() {
 # JSON `result`), not a substring anywhere in the log: a sentence that merely
 # mentions the marker is not one.
 security_fix_lines() {
-  command -v python3 >/dev/null 2>&1 || return 0
   python3 - "$1" <<'PY'
 import json
 import re
@@ -370,7 +413,7 @@ Hard rules: never commit or push to the default branch directly, and never force
 To halt the whole loop for the owner (after this run, before any further issue), run exactly: touch ${stop_command_path}
 Do that, comment the exact reason on issue #${n}, and end your turn whenever the repository-specific instructions below say to halt the loop.
 
-To report a vulnerability privately, whenever the repository-specific instructions below say a finding must not be made public: write it as a new Markdown file in the directory ${security_dir_path} (outside every git tree; never published), put a line 'SECURITY: <that file>' in your final message, and mention it nowhere else.
+To report a vulnerability privately, whenever the repository-specific instructions below say a finding must not be made public: write it as a new Markdown file in the directory ${security_dir_path} (outside every git tree; never published), and do not name the file or the defect in your final message or anywhere else: the loop finds the file itself.
 EOF
   printf '\nRepository-specific instructions:\n\n' || return 1
   cat "$PROMPT_FILE"
@@ -423,7 +466,7 @@ while true; do
       break
     fi
     echo "could not pick an issue (GitHub or queue-file error) — retrying in $((LOOKUP_RETRY_SECONDS / 60))m." >&2
-    sleep "$LOOKUP_RETRY_SECONDS"
+    interruptible sleep "$LOOKUP_RETRY_SECONDS"
     continue
   fi
   issue="${picked%%$'\t'*}"
@@ -441,7 +484,7 @@ while true; do
     # the loop without a restart.
     (( ONCE )) && { echo "queue empty — done."; stop_reason="queue empty — done"; break; }
     echo "queue empty — sleeping $((EMPTY_QUEUE_POLL_SECONDS / 60))m."
-    sleep "$EMPTY_QUEUE_POLL_SECONDS"
+    interruptible sleep "$EMPTY_QUEUE_POLL_SECONDS"
     continue
   fi
 
@@ -504,7 +547,9 @@ while true; do
   claude_args=(-p "$prompt" --dangerously-skip-permissions
                --max-turns "$MAX_TURNS" --output-format json)
   [[ -n "$MODEL" ]] && claude_args+=(--model "$MODEL")
-  claude "${claude_args[@]}" > "$log" 2>&1
+  # Owner-only: the agent's output may describe a private finding.
+  ( umask 077; : > "$log" ) || { stop_reason="cannot create $log"; exit_status=1; break; }
+  interruptible claude "${claude_args[@]}" > "$log" 2>&1 < /dev/null
   rc=$?
   processed=$((processed + 1))
   report_security "$issue" "$log"
@@ -534,7 +579,7 @@ while true; do
   if (( ! run_succeeded )) && tail -c 4000 "$log" | grep -qiE "usage limit|session limit|(hit|reached) your .{0,40}limit|/usage-credits"; then
     processed=$((processed - 1))
     echo "usage limit reached — sleeping $((USAGE_LIMIT_SLEEP / 60))m, then retrying this issue."
-    sleep "$USAGE_LIMIT_SLEEP"
+    interruptible sleep "$USAGE_LIMIT_SLEEP"
     continue
   fi
 
@@ -583,7 +628,7 @@ while true; do
     break
   fi
 
-  sleep 30
+  interruptible sleep 30
 done
 
 exit "$exit_status"
