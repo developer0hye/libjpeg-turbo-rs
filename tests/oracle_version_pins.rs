@@ -4398,9 +4398,11 @@ const RELEASE_CLASSIC_TRACE_COMMAND: &str = "cargo test --locked --release --no-
 const RELEASE_STEP_INHERITABLE_ENV: [&str; 2] = ["CARGO_TERM_COLOR", "RUST_BACKTRACE"];
 
 /// The keys of every `env:` mapping whose header sits at exactly
-/// `header_indent` spaces (0 for the workflow's, 4 for a job's), unquoted. An
-/// `env:` with a value on its own line (`env: ${{ fromJSON(...) }}`) cannot be
-/// read key by key, so it is reported as a key no allowlist holds.
+/// `header_indent` spaces (0 for the workflow's, 4 for a job's), unquoted.
+/// The header's own key is decoded too (`'env':` and `env :` are `env:` to
+/// Actions). Anything in or on the header that is not a readable `KEY: value`
+/// entry (`env: ${{ fromJSON(...) }}`, or that expression on the next line)
+/// cannot be read key by key, so it is reported as a key no allowlist holds.
 fn env_keys_at(lines: &[workflow_yaml::WorkflowLine<'_>], header_indent: usize) -> Vec<String> {
     let mut keys: Vec<String> = Vec::new();
     let mut in_env: bool = false;
@@ -4413,17 +4415,24 @@ fn env_keys_at(lines: &[workflow_yaml::WorkflowLine<'_>], header_indent: usize) 
         if in_env && indent <= header_indent {
             in_env = false;
         }
+        let entry: Option<(&str, &str)> = code
+            .trim()
+            .split_once(':')
+            .map(|(key, value)| (key.trim().trim_matches(['"', '\'']), value.trim()));
         if in_env {
-            if let Some((name, _)) = code.trim().split_once(':') {
-                keys.push(name.trim().trim_matches(['"', '\'']).to_string());
-            }
+            keys.push(match entry {
+                Some((key, _)) => key.to_string(),
+                None => format!("<unreadable: {}>", code.trim()),
+            });
             continue;
         }
-        if indent == header_indent && code.trim_start().starts_with("env:") {
-            if code.trim() == "env:" {
-                in_env = true;
-            } else {
-                keys.push(format!("<unreadable: {}>", code.trim()));
+        if indent == header_indent {
+            if let Some(("env", value)) = entry {
+                if value.is_empty() {
+                    in_env = true;
+                } else {
+                    keys.push(format!("<unreadable: {}>", code.trim()));
+                }
             }
         }
     }
@@ -4482,14 +4491,16 @@ fn has_release_classic_trace_run(workflow: &str, job: &str, prefix: &str) -> boo
         .chain(env_keys_at(&job_lines, 4).iter())
         .all(|key| RELEASE_STEP_INHERITABLE_ENV.contains(&key.as_str()));
     // A step that appends to the Actions environment file sets variables for
-    // every later step with no `env:` mapping showing them. The file is named
-    // `$GITHUB_ENV` in the shell and `${{ github.env }}` in an expression
-    // (case-insensitively). This job writes neither, so any mention is refused
-    // rather than parsed for what it might export.
-    let lowered: String = job.to_ascii_lowercase();
-    let job_names_the_env_file: bool =
-        lowered.contains("github_env") || lowered.contains("github.env");
-    if !inherits_only_allowed_env || job_names_the_env_file {
+    // every later step with no `env:` mapping showing them. In the shell the
+    // file is `$GITHUB_ENV`; an expression can name it in unboundedly many
+    // spellings (`github.env`, `github['env']`, ...). This job uses neither,
+    // so any mention of the first and any expression at all are refused,
+    // rather than parsed for what they might export. The pin reads YAML, not
+    // shell: a script that computes the file's name, or writes Cargo
+    // configuration, is beyond it, and is a reviewed change, not an accident.
+    let job_names_the_env_file: bool = job.to_ascii_uppercase().contains("GITHUB_ENV");
+    let job_has_an_expression: bool = job.contains("${{");
+    if !inherits_only_allowed_env || job_names_the_env_file || job_has_an_expression {
         return false;
     }
     if job.lines().any(|line| {
@@ -4645,21 +4656,40 @@ fn release_trace_pin_rejects_a_debug_build_and_a_deoptimised_one() {
     )));
     // Anything else in scope is refused, however it is spelled: a quoted
     // profile key, a target runner that would hand each test binary to
-    // `echo`, or an `env:` built by an expression.
+    // `echo`, a quoted or spaced header, or an `env:` built by an expression,
+    // inline or on the next line.
     for job_env in [
         "    env:\n      'CARGO_PROFILE_RELEASE_OPT_LEVEL': '0'\n",
         "    env:\n      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: echo\n",
+        "    'env':\n      CARGO_PROFILE_RELEASE_OPT_LEVEL: 0\n",
+        "    env :\n      CARGO_PROFILE_RELEASE_OPT_LEVEL: 0\n",
         "    env: ${{ fromJSON(vars.JOB_ENV) }}\n",
+        "    env:\n      ${{ fromJSON(vars.JOB_ENV) }}\n",
     ] {
         assert!(
             !holds(&workflow("", job_env, RELEASE_CLASSIC_TRACE_COMMAND, "")),
             "{job_env}"
         );
     }
-    // The Actions environment file written through its expression spelling.
-    assert!(!holds(&clean.replace(
-        "      - name: traces\n",
-        "      - name: setup\n        run: echo \"CARGO_PROFILE_RELEASE_OPT_LEVEL=0\" >> \"${{ github.env }}\"\n      - name: traces\n"
+    // The Actions environment file written through its expression spellings.
+    for env_file in ["${{ github.env }}", "${{ github['env'] }}"] {
+        assert!(
+            !holds(&clean.replace(
+                "      - name: traces\n",
+                &format!(
+                    "      - name: setup\n        run: echo \"CARGO_PROFILE_RELEASE_OPT_LEVEL=0\" >> \"{env_file}\"\n      - name: traces\n"
+                )
+            )),
+            "{env_file}"
+        );
+    }
+    // The workflow's own env, from an expression on the line under its
+    // header: no job-level check sees it.
+    assert!(!holds(&workflow(
+        "  ${{ fromJSON(vars.WORKFLOW_ENV) }}\n",
+        "",
+        RELEASE_CLASSIC_TRACE_COMMAND,
+        ""
     )));
     // A comment indented less than the command is outside the folded
     // scalar, so the shell never sees it.
