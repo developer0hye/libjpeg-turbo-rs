@@ -243,7 +243,7 @@
 - [ ] Full classic `jpeg_input_complete()` state/streaming contract — answers upstream's `eoi_reached` (P4-104 closed 2026-08-14); deeper streaming fidelity is P4-26
 
 ### Scanline-Level Decode API
-- [ ] Full classic `jpeg_read_header()` public state/tables contract — entry guard and post-parse state match stock (P4-104 closed 2026-08-14); metadata/tables are P4-99/P4-101; resetting the decompression parameters on a reused handle is P4-299
+- [ ] Full classic `jpeg_read_header()` public state/tables contract — entry guard and post-parse state match stock (P4-104 closed 2026-08-14); metadata/tables are P4-99/P4-101; frame geometry matches stock since P4-303 (2026-12-04) except `natural_order`, which stays NULL (P4-310); resetting the decompression parameters on a reused handle is P4-299
 - [ ] Full classic `jpeg_start_decompress()` option/state contract — native decoder works; P4-96/P4-99 (published state closed with P4-104 2026-08-14, except `DSTATE_BUFIMAGE` → P4-13)
 - [ ] Full classic `jpeg_read_scanlines()` option/error contract — basic rows work; P4-96/P4-99/P4-100
 - [x] `jpeg_skip_scanlines()` — Skip rows during decode (`ScanlineDecoder::skip_scanlines()`)
@@ -253,7 +253,7 @@
 - [ ] Full classic `jpeg12_read/skip/crop_scanline` lifecycle/options — native precision decode exists; P4-98
 - [ ] Full classic `jpeg16_read_scanlines` lifecycle/options — native precision decode exists; P4-98
 - [ ] Classic calculated dimensions matching actual scaled decode — helpers exist; P4-99
-- [ ] Classic public component/core dimensions for odd-size sampling — P4-99
+- [ ] Classic public component/core dimensions for odd-size sampling — unscaled sizes match stock since P4-303; scaled DCT and downsampled sizes are P4-307 (P4-99)
 - [x] `output_scanline` tracking (`ScanlineDecoder::output_scanline()`)
 
 ### Color Quantization (8-bit indexed output)
@@ -541,7 +541,7 @@ closed 2026-08-08.
 - **DoS bounds**: cross-platform peak-RSS + wall-clock measure helper, Huffman bomb (max 16-bit codes), progressive 5000-scan bomb with `SCANLIMIT` mitigation, restart-interval=1 4096×4096 bomb. Bounds documented from measured reality per CLAUDE.md tolerance rule.
 - **Concurrency stress**: rayon-substituted `std::thread` stress (1000 concurrent decodes, interleaved Encoder/Decoder handoff via mpsc, shared custom quant table), plus loom permutation skeleton gated on `#[cfg(loom)]`.
 - **CI C-tool enforcement**: `require_c_tool!` panics in CI when a required stock tool is missing, `helpers::optional_c_tool` does the same for a cross-check that is one part of a larger test, and `helpers::skip_missing_c_capability` does it for a probed switch the installed toolchain lacks. The earlier 90-file root-suite migration did not cover every workspace-private helper or exact matrix accounting; that residual audit closed as P4-116 on 2026-08-08.
-- **libtiff end-to-end test wired** (`examples/libtiff_integration/` + `crates/libjpeg-turbo-rs-capi/tests/libtiff_integration.rs`): a C program opens a TIFF with `COMPRESSION_JPEG`, writes/reads strips via `TIFFWriteEncodedStrip` / `TIFFReadEncodedStrip`, with our cdylib staged as the JPEG provider via `DYLD_LIBRARY_PATH` / `LD_LIBRARY_PATH`. It writes `PHOTOMETRIC_RGB`, so libtiff uses 1x1 sampling and the scanline calls; libtiff reaches `jpeg_write_raw_data` / `jpeg_read_raw_data` only for subsampled `PHOTOMETRIC_YCBCR` (`tif_jpeg.c`, by reading), which this harness does not cover (P4-303 criterion 4; corrected 2026-12-04 by the P4-195 docs audit) (PR #240/#241). The test is active now; it soft-skips only when `cc`/libtiff are absent or on Windows. The former `JPEG_HEADER_TABLES_ONLY` gap is closed by the tables-only prefix splice path recorded in `docs/LAST_MILE.md`.
+- **libtiff end-to-end test wired** (`examples/libtiff_integration/` + `crates/libjpeg-turbo-rs-capi/tests/libtiff_integration.rs`): a C program opens a TIFF with `COMPRESSION_JPEG`, writes/reads strips via `TIFFWriteEncodedStrip` / `TIFFReadEncodedStrip`, with our cdylib staged as the JPEG provider via `DYLD_LIBRARY_PATH` / `LD_LIBRARY_PATH`. It writes `PHOTOMETRIC_RGB`, so libtiff uses 1x1 sampling and the scanline calls; libtiff reaches `jpeg_write_raw_data` / `jpeg_read_raw_data` only for subsampled `PHOTOMETRIC_YCBCR` (`tif_jpeg.c`, by reading), which this harness does not cover (corrected 2026-12-04 by the P4-195 docs audit). That read's allocation and call shape is replayed without libtiff, against stock, by `libtiff_shaped_raw_read_matches_stock` (`capi_p4_303_header_block_geometry.rs`; P4-303 criterion 4, closed 2026-12-04) (PR #240/#241). The test is active now; it soft-skips only when `cc`/libtiff are absent or on Windows. The former `JPEG_HEADER_TABLES_ONLY` gap is closed by the tables-only prefix splice path recorded in `docs/LAST_MILE.md`.
 
 ## Documentation Policy
 
