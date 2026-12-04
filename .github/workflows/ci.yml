@@ -761,7 +761,9 @@ jobs:
       # optimised. --no-fail-fast so one failing suite does not hide the
       # rest. The build took 42 and 52 s on this runner (#764) and 43 s
       # clean on macOS aarch64; the bound leaves room for a cold cache.
-      # tests/oracle_version_pins.rs pins this command and its env.
+      # tests/oracle_version_pins.rs pins this command and its env, and
+      # fails closed on the whole job: no workflow- or job-level env outside
+      # its allowlist, no GITHUB_ENV, expression or YAML escape in any step.
       - name: Classic C-ABI state transitions, release profile (P4-170)
         run: >
           cargo test --locked --release --no-fail-fast -p libjpeg-turbo-rs-capi

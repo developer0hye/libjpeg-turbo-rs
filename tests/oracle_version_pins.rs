@@ -4574,11 +4574,20 @@ fn the_classic_trace_suites_run_in_the_release_profile_on_the_baseline_leg() {
             &job_block(&workflow, BASELINE_LEG_JOB, CI_WORKFLOW),
             "/tmp/ljt8/prefix"
         ),
-        "{BASELINE_LEG_JOB} must execute `{RELEASE_CLASSIC_TRACE_COMMAND}` with \
-         LIBJPEG_TURBO_PREFIX=/tmp/ljt8/prefix and nothing else in its env, and \
-         with no workflow- or job-level setting that changes release codegen \
-         (P4-170, #743): a debug-only run of these traces cannot see undefined \
-         behaviour the optimiser exploits"
+        "the release-profile classic trace pin (P4-170, #743) refused the \
+         {BASELINE_LEG_JOB} job. It fails closed on the whole job, not just the \
+         step, so check each of these:\n\
+         - a step runs exactly `{RELEASE_CLASSIC_TRACE_COMMAND}`, with no `#` \
+           line inside its folded `run: >`, no `if:`/`continue-on-error:`/\
+           `shell:`/`working-directory:`, and an `env:` holding only \
+           LIBJPEG_TURBO_PREFIX=/tmp/ljt8/prefix;\n\
+         - workflow- and job-level `env:` keys are only {RELEASE_STEP_INHERITABLE_ENV:?}, \
+           and the job has no `if:`/`continue-on-error:`/`defaults:`;\n\
+         - no step in the job mentions GITHUB_ENV, uses a `${{{{ … }}}}` \
+           expression, or has a backslash in YAML code outside a block scalar;\n\
+         - no line of the workflow is outside the subset tests/helpers/workflow_yaml.rs reads.\n\
+         Each guards the release build against de-optimisation: a debug-only run \
+         of these traces cannot see undefined behaviour the optimiser exploits."
     );
 }
 
