@@ -4377,7 +4377,7 @@ fn complete_capi_coverage_rejects_compilation_filters_and_wrong_oracles() {
     }
 }
 
-// P4-170 (#743): the classic differential traces must also run optimised.
+// P4-170 (#743): the classic C-ABI trace suites must also run optimised.
 // `capi_classic_source_mgr` passed every debug run while its release build
 // failed, because undefined behaviour in its harness was visible only to the
 // optimiser. Every other gate here reads which suites a leg runs, not which
@@ -4393,8 +4393,8 @@ const RELEASE_CLASSIC_TRACE_COMMAND: &str = "cargo test --locked --release --no-
 /// its job. Everything else is refused rather than classified. Besides the
 /// `CARGO_PROFILE_*` and `*RUSTFLAGS` variables that change what `--release`
 /// compiles, `CARGO_TARGET_<triple>_RUNNER` can hand every test binary to
-/// `echo` and report success, and a quoted key is spelled differently here
-/// than Actions reads it. An allowlist does not have to enumerate those.
+/// `echo` and report success, and YAML can spell any key several ways
+/// (quoted, escaped). An allowlist does not have to enumerate those.
 const RELEASE_STEP_INHERITABLE_ENV: [&str; 2] = ["CARGO_TERM_COLOR", "RUST_BACKTRACE"];
 
 /// The keys of every `env:` mapping whose header sits at exactly

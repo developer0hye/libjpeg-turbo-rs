@@ -2,9 +2,11 @@
 //! trace-compared verbatim against stock libjpeg.
 //!
 //! The upstream contracts under test (`jdatasrc.c`, measured by
-//! `examples/classic_source_mgr_oracle.c` against stock libjpeg — 3.1.4.1
-//! locally, and in CI the pinned 3.2.0 submodule build the step points
-//! `LIBJPEG_TURBO_PREFIX` at; see `docs/oracle_versions.tsv`):
+//! `examples/classic_source_mgr_oracle.c` against stock libjpeg — whichever
+//! install `helpers::build_classic_oracle` finds locally (Homebrew 3.2.0 on
+//! 2026-12-05), and in CI the pinned 3.2.0 submodule build the steps point
+//! `LIBJPEG_TURBO_PREFIX` at, in debug and in `--release` (P4-170); see
+//! `docs/oracle_versions.tsv`):
 //!
 //! * `jpeg_mem_src` rejects NULL/empty input (`JERR_INPUT_EMPTY`, 43) and
 //!   refuses to overwrite a source manager it did not create

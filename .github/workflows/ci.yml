@@ -752,7 +752,7 @@ jobs:
           # to prevent.
           LIBJPEG_TURBO_PREFIX: /tmp/ljt8/prefix
 
-      # P4-170 (#743): the same differential traces, built with the release
+      # P4-170 (#743): the same seven suites, built with the release
       # profile users ship (opt-level 3, fat LTO). Undefined behaviour is
       # whatever the optimiser makes of it, so a debug-only run cannot see
       # it: capi_classic_source_mgr passed every debug run from P4-109's

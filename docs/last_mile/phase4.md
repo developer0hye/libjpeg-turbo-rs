@@ -10842,9 +10842,11 @@ of these reaches LLVM as `noalias`, and they are tracked as
 **CI (criterion 3).** The Integration Tests job (Linux x86_64, the pinned
 3.2.0 submodule build at `/tmp/ljt8/prefix`) gains
 `Classic C-ABI state transitions, release profile (P4-170)`. It runs the seven
-classic differential-trace suites, `capi_classic_source_mgr` included, with
-`--release --no-fail-fast`. The guard landed first, alone, in `3346f4b2`, so
-that CI would show the Linux red before the fix. It did: in run 47407921823 the
+suites of the debug P4-104 step, `capi_classic_source_mgr` included, with
+`--release --no-fail-fast`: six differential traces against stock, and
+`capi_input_complete_contract`, which states its contract directly. The guard
+landed first, alone, in `3346f4b2`, so that CI would show the Linux red before
+the fix. It did: in run 47407921823 the
 release build took 51.5 s, `capi_classic_source_mgr` failed 2 of 3 with 69
 (`m4`, `f1`, `f2` against stock's 64 rows), and the other six suites passed.
 With the fix, in run 47411705913 on `d82eb731`, the step passes on Linux
@@ -10862,7 +10864,7 @@ pins the step, and it fails closed. It requires:
 
 Dropping `--release` from the step fails it. The pin reads YAML, not shell, so
 a script that computes the env file's name or writes Cargo configuration is
-beyond it. Four review rounds (codex) shaped these refusals, and
+beyond it. Five review rounds (codex) shaped these refusals, and
 `release_trace_pin_rejects_a_debug_build_and_a_deoptimised_one` covers each
 one.
 
@@ -18551,16 +18553,22 @@ aliasing model, and a refactor that moves one into a helper argument
 reproduces P4-170.
 
 1. **Write through the owning `Box` after deriving the raw pointer.**
-   `let cinfo_ptr: *mut c_void = &mut *cinfo as ...;` is followed by
-   `cinfo.err = ...` / `cinfo.image_width = ...` through the `Box`, and
-   `cinfo_ptr` is used afterwards. Stacked Borrows removes the pointer's
-   permission and Tree Borrows disables its tag. Seen in
-   `capi_classic_source_mgr.rs` (`make_source`),
-   `capi_classic_lifecycle_state.rs`, `capi_classic_decode_budget.rs`,
-   `capi_alloc_failure_injection.rs` and `capi_p4_258_short_segment.rs`.
-   `capi_classic_compress_precision.rs` and
-   `capi_p4_267_high_precision_row_bounds.rs` derive `cinfo_ptr` the same
-   way and need checking.
+   `let cinfo_ptr: *mut c_void = &mut *cinfo as ...;` (or `let p = h.ptr();`)
+   is followed by `cinfo.err = ...` / `cinfo.image_width = ...` through the
+   `Box`, and the pointer is used afterwards. Stacked Borrows removes the
+   pointer's permission and Tree Borrows disables its tag. Seen in eleven
+   suites (derivation → owner write, lines at `67563f7b`; found by grep, so a
+   lower bound): `capi_classic_source_mgr.rs` (`make_source`, 93 → 99),
+   `capi_classic_lifecycle_state.rs` (138 → 144, 236 → 239),
+   `capi_classic_decode_budget.rs` (102 → 108, 157 → 166, 279 → 285),
+   `capi_alloc_failure_injection.rs` (81 → 86),
+   `capi_p4_258_short_segment.rs` (82 → 89),
+   `capi_classic_compress_precision.rs` (72 → 90, 205 → 213),
+   `capi_p4_267_high_precision_row_bounds.rs` (1181 → 1183; 196-197 derives
+   after its write and is clean), `capi_consume_input_states.rs` (57 → 63),
+   `capi_preload_resume.rs` (167 → 173, 361 → 368),
+   `capi_suspended_body_cap.rs` (182 → 189, 300 → 307) and
+   `capi_input_complete_contract.rs` (172 → 175, then 187).
 2. **A `&mut` held across a call that writes the struct.**
    `capi_jpeglib_encode.rs` (around lines 300-310) makes
    `state: &mut JpegCompressPrefix` from `cinfo_ptr`, keeps it live across
@@ -18582,3 +18590,20 @@ reproduces P4-170.
 **Why deferred.** Test-only and latent: no shim or library code is involved,
 and no build currently miscompiles these sites. P4-170 was scoped to the
 failing helper.
+
+## P4-320. `LAST_MILE.md`'s Stage 0 List Repeats the P4-139 and P4-141 Bullets — **OPEN**
+
+**Motivation.** Filed 2026-12-05 (#766) by the docs-drift audit of #764,
+which does not touch these lines. On `main` (`2a454ea0`) the Stage 0
+soundness list in `docs/LAST_MILE.md` has two bullets each for P4-139 and
+P4-141. `P4-139 — PARTIAL as of 2026-08-14` comes before
+`P4-139 — PARTIAL as of 2026-10-07`, and the first is the superseded state.
+The `P4-141 — PARTIAL as of 2026-09-09` bullet appears twice with the same
+text. The index is the gate's single source of truth, so a reader can take
+the stale P4-139 state.
+
+**Acceptance criteria.**
+
+1. One bullet each for P4-139 and P4-141, each matching its phase-file
+   section.
+2. Nothing else in the Stage 0 list is duplicated or older than its section.

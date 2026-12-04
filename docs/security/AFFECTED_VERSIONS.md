@@ -134,7 +134,7 @@ All rows below were introduced before the `v0.6.0` tag (2026-04-18/19 unless sta
 11. **P4-134 is not a soundness item.** On `main`, P4-134 is "No RISC-V RVV SIMD backend" (performance). The 2026-08-09 audit items were renumbered to P4-135..P4-141 after an ID collision (`5fc72c9`). Older notes that tie "P4-134" to the unsound-safe-API headline mean today's P4-135.
 
 12. **Unclassified and needing a decision.**
-    - Also not assessed: the npm `libjpeg-turbo-rs-wasm` package beyond its API surface, and `git`-dependency users of the unpublished `v0.6.0` capi tree.
+    - Not assessed: the npm `libjpeg-turbo-rs-wasm` package beyond its API surface, and `git`-dependency users of the unpublished `v0.6.0` capi tree.
 
 13. **Severity ordering for disclosure.**
     - The C-ABI rows driven by *file input* or *standard API use* (P4-125, P4-195, P4-267, P4-303, P4-165, P4-145(b), P4-108, P4-234) carry the most real-world risk. Every capi version through 0.1.2 is affected by all of them. capi 0.2.0 fixes P4-125, P4-165, P4-145(b), P4-108 and P4-234 (the first tag of each fix commit is `v0.9.0`; the 0.9.0 changelog names only P4-234 and P4-165); capi 0.3.1 fixes P4-195, P4-267 and P4-303, which affect every version through 0.3.0. P4-164 gap 1 (#742) affects every version through 0.3.0, and 0.3.1 too if `v0.10.1` is tagged at its prep commit `3b674a92`: the fix merged after it. P4-301 (#734) affects every published capi version, 0.3.1 included; its fix is on `main` and unreleased. P4-302 (#735) affects capi 0.1.1 through 0.3.1; its fix is on `main` and unreleased.
