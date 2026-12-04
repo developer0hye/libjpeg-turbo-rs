@@ -33,7 +33,7 @@ GH_STUB = textwrap.dedent(
     args="$*"
     case "$1 $2" in
       "api user") [[ "$STUB_GH_MODE" == noauth ]] && exit 1; echo stub-user ;;
-      "label create"|"issue edit"|"issue comment") exit 0 ;;
+      "label create"|"issue edit"|"issue comment") echo "$args" >> "$(dirname "$0")/gh_writes"; exit 0 ;;
       "issue view")
         case "$STUB_GH_MODE" in
           fail) echo "HTTP 502: Bad Gateway" >&2; exit 1 ;;
@@ -60,9 +60,15 @@ CLAUDE_STUB = textwrap.dedent(
     # Long enough for a test to signal the loop while an agent runs; exec, so
     # the recorded pid is the process that must be stopped.
     [[ -n "${STUB_CLAUDE_SLEEP:-}" ]] && exec sleep "$STUB_CLAUDE_SLEEP"
-    # An agent that starts a worker (a build, a gh call) and waits on it.
+    # An agent that ignores SIGTERM, which the driver must still stop.
+    if [[ -n "${STUB_CLAUDE_IGNORE_TERM:-}" ]]; then
+      trap '' TERM
+      exec sleep 60
+    fi
+    # An agent that starts a worker (a build, a gh call) and waits on it. The
+    # worker records a SIGTERM, which lets a build clean up before it ends.
     if [[ -n "${STUB_CLAUDE_WORKER:-}" ]]; then
-      sleep 30 &
+      ( trap 'echo term > "$dir/worker.term"; exit 0' TERM; sleep 30 & wait ) &
       echo $! > "$dir/worker.pid"
       wait
     fi
@@ -99,6 +105,19 @@ DF_STUB = textwrap.dedent(
     """
 )
 
+# date with a fixed run-log stamp when STUB_DATE_STAMP is set, so a test can
+# plant the exact name the driver will try first.
+DATE_STUB = textwrap.dedent(
+    """\
+    #!/usr/bin/env bash
+    if [[ -n "${STUB_DATE_STAMP:-}" && "$1" == "+%Y%m%d-%H%M%S" ]]; then
+      echo "$STUB_DATE_STAMP"
+      exit 0
+    fi
+    exec /bin/date "$@"
+    """
+)
+
 # cat that fails when it reads stdin (the heredoc parts of the prompt) and
 # behaves normally when given files, when STUB_CAT_FAIL_STDIN is set.
 CAT_STUB = textwrap.dedent(
@@ -113,12 +132,13 @@ CAT_STUB = textwrap.dedent(
 class DriverTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
-        self.root = Path(self.tmp.name)
+        # Physical, as the driver resolves its log dir (`/var` is a link on macOS).
+        self.root = Path(self.tmp.name).resolve()
         self.bin = self.root / "bin"
         self.bin.mkdir()
         for name, body in (
             ("gh", GH_STUB), ("claude", CLAUDE_STUB), ("df", DF_STUB), ("cat", CAT_STUB),
-            ("terminal-notifier", NOTIFIER_STUB),
+            ("terminal-notifier", NOTIFIER_STUB), ("date", DATE_STUB),
         ):
             # A stub without a shebang is not run as a stub: a launcher that
             # gets ENOEXEC may go on to the next `claude` on PATH, a real
@@ -142,7 +162,9 @@ class DriverTest(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def run_driver(self, *args: str, mode: str = "open", **extra_env: str) -> subprocess.CompletedProcess:
+    def run_driver(
+        self, *args: str, mode: str = "open", umask: int = 0o022, **extra_env: str
+    ) -> subprocess.CompletedProcess:
         env = dict(os.environ, PATH=f"{self.bin}:{self.failsafe}:{os.environ['PATH']}", STUB_GH_MODE=mode)
         env.pop("CARGO_TARGET_DIR", None)
         # The caller's own notifier would receive test alerts and bypass the stub.
@@ -152,6 +174,7 @@ class DriverTest(unittest.TestCase):
             ["bash", str(DRIVER), "--queue-file", str(self.queue), "--log-dir", str(self.log_dir),
              "--min-free-gb", "0", *args],
             capture_output=True, text=True, env=env, timeout=120,
+            preexec_fn=lambda: os.umask(umask),
         )
 
     def invocations(self) -> list:
@@ -252,14 +275,16 @@ class DriverTest(unittest.TestCase):
         self.assertEqual(len(stops), 1, self.notifications())
         self.assertIn("gh is not authenticated", stops[0])
 
-    def start_driver(self, *args: str, **extra_env: str) -> subprocess.Popen:
+    def start_driver(self, *args: str, capture: bool = False, **extra_env: str) -> subprocess.Popen:
         env = dict(os.environ, PATH=f"{self.bin}:{self.failsafe}:{os.environ['PATH']}", STUB_GH_MODE="open", **extra_env)
         env.pop("CARGO_TARGET_DIR", None)
         env.pop("ISSUE_LOOP_NOTIFIER", None)
         return subprocess.Popen(
             ["bash", str(DRIVER), "--queue-file", str(self.queue), "--log-dir", str(self.log_dir),
              "--min-free-gb", "0", *args],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env, start_new_session=True,
+            stdout=subprocess.PIPE if capture else subprocess.DEVNULL,
+            stderr=subprocess.PIPE if capture else subprocess.DEVNULL,
+            env=env, start_new_session=True,
         )
 
     def wait_for_agent(self) -> int:
@@ -311,14 +336,62 @@ class DriverTest(unittest.TestCase):
         self.assert_stopped_by("SIGTERM")
 
     def assert_gone(self, pid: int, what: str):
+        # A zombie is not running: under an init that reaps orphans slowly the
+        # stopped worker can linger as one, and `kill(pid, 0)` still succeeds.
         deadline = time.monotonic() + 5
         while time.monotonic() < deadline:
-            try:
-                os.kill(pid, 0)
-            except ProcessLookupError:
+            state = subprocess.run(
+                ["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True
+            ).stdout.strip()
+            if not state or state.startswith("Z"):
                 return
             time.sleep(0.1)
         self.fail(f"{what} outlived the driver")
+
+    def test_a_hangup_stops_the_agent_too(self):
+        # A closed terminal sends SIGHUP to the driver's process group; the
+        # agent, in its own session, does not get it.
+        driver = self.start_driver("--max-issues", "1", STUB_CLAUDE_SLEEP="30")
+        try:
+            agent = self.wait_for_agent()
+            os.killpg(driver.pid, signal.SIGHUP)
+            self.assertEqual(driver.wait(timeout=20), 129)
+            self.assert_gone(agent, "the agent")
+        finally:
+            if driver.poll() is None:
+                os.killpg(driver.pid, signal.SIGKILL)
+        self.assert_stopped_by("SIGHUP")
+
+    def test_a_stopped_idle_driver_releases_its_output_at_once(self):
+        # Idle: an empty queue, so the driver sleeps. A supervisor reading
+        # its output waits for EOF, which a leftover timer holding the pipe
+        # (the watchdog this replaced) delayed by 10 s.
+        self.queue.write_text("# nothing ranked\n")
+        driver = self.start_driver(capture=True)
+        try:
+            time.sleep(2)
+            self.assertIsNone(driver.poll(), "the driver should be sleeping on the empty queue")
+            started = time.monotonic()
+            os.kill(driver.pid, signal.SIGTERM)
+            driver.communicate(timeout=8)
+            self.assertLess(time.monotonic() - started, 5)
+            self.assertEqual(driver.returncode, 143)
+        finally:
+            if driver.poll() is None:
+                os.killpg(driver.pid, signal.SIGKILL)
+        self.assert_stopped_by("SIGTERM")
+
+    def test_an_agent_that_ignores_sigterm_is_killed(self):
+        driver = self.start_driver("--max-issues", "1", STUB_CLAUDE_IGNORE_TERM="1")
+        try:
+            agent = self.wait_for_agent()
+            os.kill(driver.pid, signal.SIGTERM)
+            self.assertEqual(driver.wait(timeout=30), 143)
+            self.assert_gone(agent, "an agent ignoring SIGTERM")
+        finally:
+            if driver.poll() is None:
+                os.killpg(driver.pid, signal.SIGKILL)
+        self.assert_stopped_by("SIGTERM")
 
     def test_a_signal_to_the_driver_stops_what_the_agent_started(self):
         driver = self.start_driver("--max-issues", "1", STUB_CLAUDE_WORKER="1")
@@ -332,10 +405,55 @@ class DriverTest(unittest.TestCase):
             os.kill(driver.pid, signal.SIGTERM)
             self.assertEqual(driver.wait(timeout=20), 143)
             self.assert_gone(worker, "the agent's worker")
+            # Stopped with SIGTERM first, not only the final SIGKILL.
+            self.assertTrue((self.bin / "worker.term").exists(), "the worker got no SIGTERM")
         finally:
             if driver.poll() is None:
                 os.killpg(driver.pid, signal.SIGKILL)
         self.assert_stopped_by("SIGTERM")
+
+    def test_a_claude_that_cannot_start_stops_the_loop_without_an_attempt(self):
+        # An indented shebang: execv fails with ENOEXEC. Nothing ran, so the
+        # issue must not be counted, labelled or commented on.
+        broken = self.bin / "claude"
+        broken.write_text("    #!/usr/bin/env bash\necho ran >> \"$(dirname \"$0\")/invocations\"\n")
+        broken.chmod(0o755)
+        result = self.run_driver("--max-issues", "1")
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.invocations(), [])
+        writes_file = self.bin / "gh_writes"
+        writes = writes_file.read_text().splitlines() if writes_file.exists() else []
+        # Creating the label at startup is not an issue write.
+        self.assertEqual([w for w in writes if not w.startswith("label create")], [])
+        logs = list(self.log_dir.glob("issue-716-*.json"))
+        self.assertEqual(len(logs), 1, logs)
+        text = logs[0].read_text()
+        self.assertIn("issue_loop: cannot execute", text)
+        self.assertNotIn("test reached past the claude stub", text)
+        stops = [n for n in self.notifications() if "loop stopped" in n]
+        self.assertTrue(any("cannot start claude" in n for n in stops), self.notifications())
+
+    def test_a_symlinked_log_dir_is_checked_where_it_points(self):
+        shared = self.root / "shared"
+        shared.mkdir()
+        shared.chmod(0o775)
+        self.log_dir.symlink_to(shared)
+        result = self.run_driver("--once", mode="closed")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.invocations(), [])
+        self.assertTrue(any("writable by other users" in n for n in self.notifications()), self.notifications())
+        # The same link to a private directory is fine: what counts is the
+        # directory the files go into.
+        shared.chmod(0o700)
+        result = self.run_driver("--once", mode="closed")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertTrue((shared / "security").is_dir())
+
+    def test_a_first_start_under_a_group_writable_umask_works(self):
+        result = self.run_driver("--once", mode="closed", umask=0o002)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(stat.S_IMODE(self.log_dir.stat().st_mode), 0o700)
+        self.assertEqual(stat.S_IMODE((self.log_dir / "security").stat().st_mode), 0o700)
 
     def test_a_log_dir_others_can_write_is_refused(self):
         self.log_dir.mkdir(parents=True)
@@ -346,22 +464,22 @@ class DriverTest(unittest.TestCase):
         self.assertTrue(any("writable by other users" in n for n in self.notifications()), self.notifications())
 
     def test_an_existing_run_log_is_never_reused(self):
-        # Pre-create, world-readable, every name the next few seconds could use.
+        # The names the driver tries first: a world-readable old log, then a
+        # FIFO, which a redirection would block on. It must skip both.
         self.log_dir.mkdir(parents=True)
-        now = time.time()
-        planted = []
-        for offset in range(0, 6):
-            stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime(now + offset))
-            path = self.log_dir / f"issue-716-{stamp}.json"
-            path.write_text("old\n")
-            path.chmod(0o644)
-            planted.append(path)
-        self.run_driver("--max-issues", "1")
-        for path in planted:
-            self.assertEqual(path.read_text(), "old\n", path)
-        logs = [p for p in self.log_dir.glob("issue-716-*.json") if p not in planted]
-        self.assertEqual(len(logs), 1, logs)
-        self.assertEqual(stat.S_IMODE(logs[0].stat().st_mode), 0o600)
+        self.log_dir.chmod(0o700)
+        stamp = "20261204-120000"
+        planted = self.log_dir / f"issue-716-{stamp}.json"
+        planted.write_text("old\n")
+        planted.chmod(0o644)
+        os.mkfifo(self.log_dir / f"issue-716-{stamp}-1.json")
+        result = self.run_driver("--max-issues", "1", STUB_DATE_STAMP=stamp)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(planted.read_text(), "old\n")
+        self.assertEqual(stat.S_IMODE(planted.stat().st_mode), 0o644)
+        created = self.log_dir / f"issue-716-{stamp}-2.json"
+        self.assertEqual(stat.S_IMODE(created.stat().st_mode), 0o600)
+        self.assertIn('"is_error":false', created.read_text())
 
     def test_a_missing_queue_file_raises_a_notification_with_its_reason(self):
         self.queue.unlink()

@@ -22,8 +22,10 @@
 #   scripts/issue_loop.sh --queue-file Q --queue-then-oldest  # then fall back to oldest
 #
 # Stop it gracefully with `touch target/issue-loop-logs/STOP` (or the absolute STOP
-# path the loop prints at startup; finishes the current issue first) or Ctrl+C.
-# Per-run reports land in target/issue-loop-logs/. Agents record vulnerabilities they
+# path the loop prints at startup; finishes the current issue first). Ctrl+C, SIGTERM
+# or a hangup stops it at once, with the agent and everything the agent started.
+# Per-run reports land in target/issue-loop-logs/, which must be writable by its
+# owner alone (the loop creates it 0700). Agents record vulnerabilities they
 # must not publish under its security/ subdirectory; the loop reports each new file
 # and each SECURITY-FIX line, and raises a desktop notification for those and for
 # every stop, including startup failures and signals (terminal-notifier, or
@@ -78,20 +80,35 @@ on_exit() {
 }
 # Stops the child's whole process group (an agent's builds and gh calls, not
 # only the agent), so nothing it started is still running when the stop is
-# reported. The agent is reaped first (a zombie would keep its group alive),
-# with a watchdog in case it ignores SIGTERM; stragglers get 3 s, then SIGKILL.
+# reported. Before the launcher's setsid() there is no group yet, so the pid
+# itself is signalled then. The agent gets 10 s to exit (a zombie has exited:
+# it waits for this shell to reap it), then SIGKILL; once it is reaped, any
+# stragglers in its group get 3 s, then SIGKILL. No timer runs in the
+# background, so nothing outlives the stop or holds the driver's output open.
 stop_child() {
   [[ -n "$child_pid" ]] || return 0
-  kill -TERM -- "-$child_pid" 2>/dev/null
-  ( sleep 10; kill -KILL -- "-$child_pid" 2>/dev/null ) &
-  local watchdog=$! waited=0
-  wait "$child_pid" 2>/dev/null
-  while kill -0 -- "-$child_pid" 2>/dev/null && (( waited < 30 )); do
+  local target="$child_pid" waited=0 state
+  kill -TERM -- "-$target" 2>/dev/null || kill -TERM "$target" 2>/dev/null
+  while state="$(ps -o stat= -p "$target" 2>/dev/null)"; do
+    state="${state//[[:space:]]/}"
+    [[ -z "$state" || "$state" == Z* ]] && break
+    if (( waited >= 100 )); then
+      kill -KILL -- "-$target" 2>/dev/null || kill -KILL "$target" 2>/dev/null
+      break
+    fi
     sleep 0.1
     waited=$((waited + 1))
   done
-  kill -KILL -- "-$child_pid" 2>/dev/null
-  kill "$watchdog" 2>/dev/null
+  wait "$target" 2>/dev/null
+  waited=0
+  while kill -0 -- "-$target" 2>/dev/null; do
+    if (( waited >= 30 )); then
+      kill -KILL -- "-$target" 2>/dev/null
+      break
+    fi
+    sleep 0.1
+    waited=$((waited + 1))
+  done
   return 0
 }
 on_signal() {
@@ -109,16 +126,29 @@ die() {
 # Runs a long wait (an agent, a sleep) in the background and waits for it, so
 # a signal sent to the driver alone is handled at once rather than when the
 # child finishes, and the child is stopped with it.
+# A program that cannot be started at all exits with LAUNCH_FAILED and a
+# `LAUNCH_FAILED_MARK` line on stderr, so the loop can tell a broken local
+# install from an agent's failed attempt at an issue.
+LAUNCH_FAILED=126
+LAUNCH_FAILED_MARK="issue_loop: cannot execute"
 interruptible() {
   # By absolute path: Python's execvp treats a file it cannot execute as a
   # miss and goes on to the next match on PATH, which ran a real agent in
   # place of a broken test stub once.
   local program
-  program="$(command -v "$1")" || return 127
+  program="$(command -v "$1")" || { echo "$LAUNCH_FAILED_MARK $1: not found" >&2; return "$LAUNCH_FAILED"; }
   shift
   # In its own session, so its process group is exactly what it started; the
   # driver's own group would include the driver. (macOS has no setsid(1).)
-  python3 -c 'import os, sys; os.setsid(); os.execv(sys.argv[1], sys.argv[1:])' "$program" "$@" &
+  python3 -I -c '
+import os, sys
+os.setsid()
+try:
+    os.execv(sys.argv[3], sys.argv[3:])
+except OSError as error:
+    sys.stderr.write(f"{sys.argv[2]} {sys.argv[3]}: {error.strerror}\n")
+    os._exit(int(sys.argv[1]))
+' "$LAUNCH_FAILED" "$LAUNCH_FAILED_MARK" "$program" "$@" &
   child_pid=$!
   wait "$child_pid"
   local status=$?
@@ -128,6 +158,9 @@ interruptible() {
 trap on_exit EXIT
 trap 'on_signal SIGINT 130' INT
 trap 'on_signal SIGTERM 143' TERM
+# A closed terminal or a dropped SSH session: the agent, in its own session,
+# would not get the hangup, so the driver must stop it.
+trap 'on_signal SIGHUP 129' HUP
 
 # The header comment above is the help text; it ends at `set -u`, the first line
 # that is not a comment.
@@ -176,9 +209,12 @@ if [[ -n "$QUEUE_FILE" ]]; then
   command -v python3 >/dev/null || die 1 "--queue-file needs python3"
 fi
 
-mkdir -p "$LOG_DIR" || die 1 "cannot create the log dir $LOG_DIR"
-# Absolute, because agents run the STOP command from their own worktrees.
-LOG_DIR="$(cd "$LOG_DIR" && pwd)"
+# Created owner-only: it will hold run logs and private findings.
+( umask 077; mkdir -p "$LOG_DIR" ) || die 1 "cannot create the log dir $LOG_DIR"
+# Absolute, because agents run the STOP command from their own worktrees, and
+# physical, so the checks below inspect the directory the files go into
+# rather than a symlink to it.
+LOG_DIR="$(cd "$LOG_DIR" && pwd -P)"
 STOP_FILE="$LOG_DIR/STOP"
 # Vulnerabilities an agent finds but must not publish (the repository's
 # instructions decide which). Under the log dir, so outside every git tree.
@@ -250,17 +286,38 @@ command -v claude >/dev/null || die 1 "missing required tool: claude"
 # Reads each run's final message for SECURITY-FIX lines; without it they would
 # be dropped silently.
 command -v python3 >/dev/null || die 1 "missing required tool: python3"
-# Owner-only: its files are unpublished vulnerability reports. A symlink would
-# send chmod and the ownership check to some other directory, and a directory
-# someone else owns (or under a log dir they own) could be read or swapped.
+# Prints why $1 cannot hold private files, or nothing if it can: it must be a
+# real directory (lstat, not a symlink), owned by this user, that nobody else
+# can write. Anything that cannot be inspected is a reason too.
+private_dir_problem() {
+  python3 -I -c '
+import os, stat, sys
+try:
+    info = os.lstat(sys.argv[1])
+except OSError as error:
+    print(f"cannot be inspected ({error.strerror})")
+    sys.exit(0)
+if stat.S_ISLNK(info.st_mode):
+    print("is a symlink")
+elif not stat.S_ISDIR(info.st_mode):
+    print("is not a directory")
+elif info.st_uid != os.getuid():
+    print("is not owned by you")
+elif info.st_mode & 0o022:
+    print("is writable by other users")
+' "$1" || echo "cannot be inspected (python3 failed)"
+}
+# Owner-only: its files are unpublished vulnerability reports. Another user
+# who can write the log dir could swap `security/` after these checks, so the
+# log dir must be writable by its owner alone. A symlinked `security/` would
+# send chmod to some other directory.
+problem="$(private_dir_problem "$LOG_DIR")"
+[[ -z "$problem" ]] || die 1 "$LOG_DIR $problem — refusing to keep private findings under it."
 [[ -L "$SECURITY_DIR" ]] && die 1 "$SECURITY_DIR is a symlink — refusing to use it."
-mkdir -p "$SECURITY_DIR" || die 1 "cannot create $SECURITY_DIR"
-[[ -O "$LOG_DIR" && -O "$SECURITY_DIR" ]] || die 1 "$SECURITY_DIR or its log dir is not owned by $(id -un) — refusing to use it."
-# Another user who can write the log dir could replace `security/` after
-# these checks, so the log dir must be writable by its owner alone.
-[[ -z "$(find "$LOG_DIR" -maxdepth 0 \( -perm -020 -o -perm -002 \) 2>/dev/null)" ]] \
-  || die 1 "$LOG_DIR is writable by other users — refusing to keep private findings under it."
+( umask 077; mkdir -p "$SECURITY_DIR" ) || die 1 "cannot create $SECURITY_DIR"
 chmod 700 "$SECURITY_DIR" || die 1 "cannot make $SECURITY_DIR owner-only"
+problem="$(private_dir_problem "$SECURITY_DIR")"
+[[ -z "$problem" ]] || die 1 "$SECURITY_DIR $problem — refusing to use it."
 # Cargo resolves a relative target dir from each agent's worktree, which the
 # driver never sees, so neither the volume guard nor the disk floor could
 # measure it.
@@ -344,20 +401,37 @@ open_ref_pr() {
 security_findings() { (cd "$SECURITY_DIR" && find . -type f ! -path ./.announced | LC_ALL=C sort); }
 
 # Creates a new, owner-only run log and prints its path: the agent's output may
-# describe a private finding. Exclusive (noclobber), so an existing file, with
-# whatever mode it has, is never reused.
+# describe a private finding. Created exclusively (O_EXCL, so any existing
+# entry, a FIFO included, is skipped for the next name) with mode 0600 set
+# explicitly after the open, which also narrows a Linux default ACL's mask;
+# on macOS any inherited ACL is removed. The agent's output is then
+# redirected to that path, which nobody else can replace: the log dir is
+# writable by this user alone.
 new_private_log() {
-  local stem="$LOG_DIR/issue-$1-$(date +%Y%m%d-%H%M%S)" candidate suffix=""
-  local attempt
-  for attempt in 1 2 3 4 5 6 7 8 9; do
-    candidate="$stem$suffix.json"
-    if ( umask 077; set -C; : > "$candidate" ) 2>/dev/null; then
-      printf '%s\n' "$candidate"
-      return 0
-    fi
-    suffix="-$attempt"
-  done
-  return 1
+  python3 -I -c '
+import os, sys
+stem = sys.argv[1]
+for attempt in range(10):
+    path = stem + ("" if attempt == 0 else f"-{attempt}") + ".json"
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    except FileExistsError:
+        continue
+    os.fchmod(fd, 0o600)
+    os.close(fd)
+    print(path)
+    sys.exit(0)
+sys.exit(1)
+' "$LOG_DIR/issue-$1-$(date +%Y%m%d-%H%M%S)" || return 1
+}
+# The new log's path, after new_private_log, with any macOS ACL removed.
+private_log_or_fail() {
+  local path
+  path="$(new_private_log "$1")" || return 1
+  if [[ "$(uname -s)" == Darwin ]]; then
+    /bin/chmod -N "$path" 2>/dev/null || { rm -f "$path"; return 1; }
+  fi
+  printf '%s\n' "$path"
 }
 
 # What identifies one report: its checksum and its name. A new report that
@@ -579,7 +653,7 @@ while true; do
   fi
 
   merged_before="$(merged_refs "$issue")"
-  log="$(new_private_log "$issue")" || { stop_reason="cannot create a run log in $LOG_DIR"; exit_status=1; break; }
+  log="$(private_log_or_fail "$issue")" || { stop_reason="cannot create a run log in $LOG_DIR"; exit_status=1; break; }
   echo "[$(date +%H:%M:%S)] issue #$issue attempt $((last_issue_attempts + 1)) -> $log${reason:+ ($reason)}"
 
   # Built apart from the launch so a failure stops it: the no-dependency rule
@@ -596,6 +670,14 @@ while true; do
   [[ -n "$MODEL" ]] && claude_args+=(--model "$MODEL")
   interruptible claude "${claude_args[@]}" > "$log" 2>&1 < /dev/null
   rc=$?
+  # Nothing ran: a broken local install is not an attempt at the issue, so
+  # stop before touching the counters or the issue's labels.
+  if (( rc == LAUNCH_FAILED )) && tail -n 1 "$log" | grep -q "^$LAUNCH_FAILED_MARK "; then
+    stop_reason="cannot start claude — $(tail -n 1 "$log")"
+    echo "$stop_reason" >&2
+    exit_status=1
+    break
+  fi
   processed=$((processed + 1))
   report_security "$issue" "$log"
 
