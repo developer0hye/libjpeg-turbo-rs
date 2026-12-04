@@ -256,7 +256,13 @@ unsafe fn libtiff_read(c: *mut JpegDecompressPublic, text: &mut String) -> Vec<V
         .collect();
     let mut image: Vec<*mut *mut u8> = layouts.iter().map(|layout| layout.3).collect();
     let mut calls: u32 = 0;
-    while (*c).output_scanline < (*c).output_height {
+    // `jpeg_read_raw_data` advances `output_scanline` through `cinfo_ptr`, a
+    // mutation clippy cannot see through the raw pointer, so this is a
+    // `loop` with an explicit exit rather than a `while` on the fields.
+    loop {
+        if (*c).output_scanline >= (*c).output_height {
+            break;
+        }
         let got: u32 = if precision == 8 {
             jpeg_read_raw_data(cinfo_ptr, image.as_mut_ptr(), lines_per_call)
         } else {
