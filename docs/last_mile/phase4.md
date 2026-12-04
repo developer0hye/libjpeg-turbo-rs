@@ -17937,9 +17937,11 @@ grayscale frame the native 12-bit decode is exactly those samples, and capi
 0.3.0 served them without an overrun (`v0.10.0`'s `jpeg12_read_scanlines`
 copies `width * num_components`; by reading, not run). On YCbCr- and
 YCCK-coded frames 0.3.0 returned converted samples for the same request, so
-those never worked. Lossy frames only: 0.3.0's `decompress_12bit_impl`
-refused 12-bit lossless frames, which returned no rows then and still start
-and return none (#733, P4-300). A two-component frame is unaffected: its
+those never worked. Lossy frames only: on a 12-bit lossless frame 0.3.0
+returned no rows for this request (`decompress_12bit_impl` refused lossless
+frames), and 0.3.1 refuses it at start with `JERR_CONVERSION_NOTIMPL`. The
+default request on such a frame still starts and returns no rows (#733,
+P4-300). A two-component frame is unaffected: its
 native colour space is already `JCS_UNKNOWN`, so the request is accepted
 (by reading; the codex review ran it against stock 3.2.0, which also
 returns rows).
@@ -17958,8 +17960,9 @@ it is a regression in a patch release.
    sample-identical to the native read.
 2. On YCbCr- and YCCK-coded frames it is refused, or honoured with the
    stored samples; serving converted samples for it is not acceptable.
-3. The ignored test passes un-ignored. It compares with the native decode,
-   which another test holds to stock's CMYK output (the same `null_convert`
-   in stock); a libjpeg client that sets both fields to `JCS_UNKNOWN` and
-   compares its rows with stock 3.2 directly is part of the fix.
+3. The ignored test passes un-ignored. It compares with stock 3.2.0's
+   `JCS_CMYK` rows for the fixture (`p4_267_cmyk12_21x13.stock-cmyk.i16le`;
+   stock serves both requests through the same `null_convert`); a libjpeg
+   client that sets both fields to `JCS_UNKNOWN` and compares directly is
+   part of the fix.
 
