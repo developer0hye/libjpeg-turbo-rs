@@ -2446,6 +2446,12 @@ guarantee across the layers: the encode helpers raise destination-manager and
 suspension failures themselves, so finish must be able to tell "already
 reported" from "failed silently".
 
+*Since 2026-12-05 (P4-302):* the two helpers are `record_classic_error` /
+`record_native_error`, which record the message and return a `ClassicRaise`
+for the `extern "C"` entry point to raise. `error_reported` is gone: the
+`run_*_and_flush` helpers return their failure as
+`Result<(), ClassicRaise>`, and `jpeg_finish_compress` raises it once.
+
 `tests/capi_classic_error_codes.rs` asks the C compiler for every `JERR_*` the
 shim defines — value *and* message text — and fails if the shim adds one the
 table does not cover. That is worth its own test: `jerror.h`'s enum is
@@ -15902,7 +15908,7 @@ frees
 ([P4-301](#p4-301-tjgeterrorstr2null--tj3geterrorstrnull-return-a-pointer-into-a-process-global-string-the-next-no-handle-error-frees--closed-2026-12-05),
 #734), that `raise_classic_error` keeps a protected reference into the
 decompressor while `error_exit` runs
-([P4-302](#p4-302-raise_classic_error--raise_native_error-hold-a-protected-mut-into-the-decompressor-while-error_exit-runs--open),
+([P4-302](#p4-302-raise_classic_error--raise_native_error-hold-a-protected-mut-into-the-decompressor-while-error_exit-runs--closed-2026-12-05),
 #735; #732 adds 7 call sites to the 16 the two helpers have on `main`),
 and that a 9-15-bit lossless frame starts but can never be read
 ([P4-300](#p4-300-classic-1216-bit-scanline-reads-cannot-decode-a-lossless-frame-below-16-bits-and-return-0-without-error_exit--open)).
@@ -17632,7 +17638,7 @@ replacement. The review found
 handle error, NULL-handle rejection, `tjDestroy` call and `tj3Init` failure,
 and the shim still does not.
 
-## P4-302. `raise_classic_error` / `raise_native_error` Hold a Protected `&mut` Into the Decompressor While `error_exit` Runs — **OPEN**
+## P4-302. `raise_classic_error` / `raise_native_error` Hold a Protected `&mut` Into the Decompressor While `error_exit` Runs — **CLOSED 2026-12-05**
 
 **GitHub:** #735.
 
@@ -17666,6 +17672,106 @@ Acceptance:
    destroys the decompressor before returning, reached through at least one
    `raise_classic_error` site and one `raise_native_error` site.
 
+**Status (2026-12-05): closed** by PR #763. Every `error_exit` the shim
+raises itself now runs with no Rust reference into `cinfo` or the private
+state live. No
+reference argument holds one, and no local borrow is used after the call.
+Recording and raising are split. `record_classic_error` /
+`record_native_error` store the message and end their borrow, returning a
+`#[must_use]` `ClassicRaise`. The `extern "C"` entry point then calls
+`ClassicRaise::raise(cinfo)` with `cinfo` alone and returns. `invoke_error_exit`
+writes `msg_code` through a raw place and copies the handler out, so it takes
+no reference into `err` either.
+
+There were 24 call sites on `main` `31f53991` (23 classic, 1 native), not
+the 23 counted above. The fix also covers the shim-raised members the
+issue did not list:
+
+- `drain_caller_source_mgr`'s 256 MiB cap and `finish_body_drain` now
+  return their failure to the entry point. The cap frees its accumulator
+  before it allocates the message.
+- `dest_mgr_is_reusable` (`JERR_BUFFER_SIZE` from `jpeg_stdio_dest` /
+  `jpeg_mem_dest`) is now a predicate.
+- `raise_cant_suspend` was folded into `finish_dest_flush`, the
+  destination-error raise of the four `run_*_and_flush` helpers and
+  `jpeg_write_tables`, which now returns `Result<(), ClassicRaise>` instead
+  of raising.
+- `jpeg_read_coefficients` calls `cinfo->mem->realize_virt_arrays`, whose
+  shim implementation raises `JERR_NO_BACKING_STORE` / `JERR_OUT_OF_MEMORY`
+  (P4-14). The entry point used to read its borrowed coefficients after
+  that call. Under a handler that destroyed the object and returned, Miri
+  reported a use-after-free at the copy loop. Natively, the call returned a
+  non-null array built from freed state. The input copy is now dropped
+  before the call, and everything after it is re-derived from `cinfo`. A
+  destroyed object returns NULL untouched.
+
+The Miri suite is `crates/libjpeg-turbo-rs-capi/tests/capi_error_exit_destroys.rs`.
+Its `error_exit` calls `jpeg_destroy` and returns, as stock `jerror.c`
+does before `exit`. It drives six paths:
+
+- `jpeg_read_header` in the wrong state (classic);
+- an undefined Huffman table in the scan (native);
+- `jpeg_finish_compress` before `jpeg_start_compress`;
+- `jpeg_stdio_dest` after `jpeg_mem_dest`;
+- a suspending destination during a lossless `jpeg_finish_compress`;
+- `jpeg_read_coefficients` over a 1-byte `max_memory_to_use`, on a 1x100
+  frame that stock libjpeg-turbo refuses at that budget too (Homebrew
+  `libjpeg.8.dylib`, `JERR_NO_BACKING_STORE`; measured locally, not in
+  CI). Stock accepts the 1x1 fixture there, so that frame would lean on the
+  shim's stricter budget. The test asserts the geometry behind stock's
+  refusal: some coefficient array is taller than its `v_samp_factor`-row
+  access window, five windows for a progressive frame (`jdcoefct.c:897-909`,
+  `jmemmgr.c:793-800`). Swapping the 1x1 fixture back fails that
+  assertion.
+
+Each test checks the code and parameter `error_exit` received, and that
+the private state was freed. Where the error carries no parameter, the
+test seeds `msg_parm` with a sentinel and checks that it survived, as
+stock's `ERREXIT` leaves it. The flush case encodes lossless, so it reaches
+no SIMD kernel, and all six interpret on x86_64 and aarch64 Miri (no
+other target was tried). Proof:
+`cargo +nightly miri test --locked -p libjpeg-turbo-rs-capi --test capi_error_exit_destroys`
+(the capi Miri step in `.github/workflows/ci.yml`; pinned by
+`tests/miri_coverage_gate.rs`).
+
+Results by Borrows model and commit:
+
+| Model | Commit | Result |
+|---|---|---|
+| Stacked | pre-fix source `31f53991` | the first five fail at the protected argument: `raise_classic_error`'s and `raise_native_error`'s `last_error`, `dest_mgr_is_reusable`'s `c`, `raise_cant_suspend`'s `priv_state`; the budget case fails with a use-after-free |
+| Tree | pre-fix source `31f53991` | same failures as Stacked |
+| Stacked | fix | all six pass, on aarch64 and x86_64 |
+| Tree | fix | all six pass, on aarch64 and x86_64 |
+
+Natively on `31f53991` (aarch64 macOS, debug), four cases pass, because
+nothing reads the memory after the free. The other two read freed state
+once the handler returns. The suspending case crashes with SIGSEGV: the old
+`jpeg_finish_compress` read `error_reported` after the helper had raised.
+The budget case returns a non-NULL array. By reading, a third path did the
+same from capi 0.2.0: after the 256 MiB no-EOI cap in
+`drain_caller_source_mgr` raised, `jpeg_read_header` went on to read
+`bridge_partial`. Today it returns at once (below).
+
+A mutant that raises inside `run_encoder_and_flush` again fails only the
+suspending test. That run was on x86_64 with the DCT encode the test used
+before it switched to lossless; both encodes reach `run_encoder_and_flush`.
+
+Covered by reading only, under a destroying handler: the other three
+`run_*_and_flush` helpers; `jpeg_write_tables`; the library-destination
+branch of `finish_dest_flush` (`JERR_FILE_WRITE` and the OOM cases); the two
+256 MiB caps; the `record_*` sites the six tests do not reach; and every
+direct `invoke_error_exit*` call. Those 32 direct calls (30 in
+`jpeglib.rs`, 2 in `memmgr.rs`) were audited on 2026-12-05. Each is
+followed by a `return`, or falls through to one, without touching `cinfo`'s
+private state. The two raw-pointer helpers that raise
+(`create_abi_guards_pass`, `write_scanlines_highprec`) hold no reference
+argument, and their callers return at once.
+
+One change is visible to a handler that returns, which libjpeg.txt does not allow:
+the header-drain cap now returns `JPEG_SUSPENDED` straight away. The old
+code went on to overwrite `last_error` with "no JPEG source attached" and
+set `DSTATE_INHEADER` first. The code, parameter and return value are
+unchanged.
 
 ## P4-303. Classic Decompress Publishes `comp_info` `width_in_blocks` / `height_in_blocks` as 0, So a `libjpeg.txt` Raw-Data Caller Sizes Its Rows to Zero — **CLOSED 2026-12-04**
 
@@ -17900,6 +18006,17 @@ P4-301 (#734) added `capi_no_handle_error_str` to the same Miri step on
 `copy_handle_error_to_no_handle_slot`, `tjLoadImage`, `tjGetErrorStr2`,
 `tj3GetErrorStr`). It also reaches `cstr_to_path`, `tj3LoadImage8` and
 `tj3Destroy`, whose rows still say "not Miri".
+
+P4-302 (#735) added `capi_error_exit_destroys` to the same step on
+2026-12-05 and re-read three rows (`invoke_error_exit`,
+`jpeg_start_decompress`, `jpeg_read_coefficients`). By reading, not
+measured: its coefficient-budget test calls `jpeg_read_coefficients`, which
+allocates through the memory manager (`alloc_small`, `request_virt_barray`,
+then `realize_virt_arrays`'s budget check) before the handler destroys the
+object. So `memmgr.rs` rows that say "Not Miri" (`pool_from_cinfo`,
+`alloc_small_impl`, `request_virt_barray_impl`, `realize_virt_arrays_impl`)
+may understate, and `free_pool`'s "Miri reaches the function and not this
+site", which rests on "no `jpeg_read_coefficients`", may now be false.
 
 **Acceptance criteria.**
 
@@ -18273,3 +18390,38 @@ Acceptance:
    one passes.
 3. Named constants replace the bare integers.
 
+
+## P4-318. `jpeg_start_decompress` Raises `error_exit` With a Copy of the Whole Input Still a Live Local — **OPEN**
+
+**GitHub:** #762 — found 2026-12-05 by the code review of the
+[P4-302](#p4-302-raise_classic_error--raise_native_error-hold-a-protected-mut-into-the-decompressor-while-error_exit-runs--closed-2026-12-05)
+(#735) pull request.
+
+**What it is.** `jpeg_start_decompress` copies the datastream into a local
+`bytes: Vec<u8>` and raises through `error_exit` with that copy still in
+scope at two sites:
+
+- the `max_memory_to_use` refusal (`JERR_NO_BACKING_STORE`, after
+  `classic_budget_refuses_start`);
+- a native decode failure from `run_decoder_for_start`, where the
+  `JpegError` value is live as well.
+
+A conforming `error_exit` ends in `longjmp` or `exit` and runs no Rust
+destructor on the frames it leaves. A stack-owned `Vec` is out of
+`jpeg_destroy_decompress`'s reach, so a `setjmp`/`longjmp` caller leaks one
+input-sized allocation per stream rejected at either site. This is the
+hazard the [P4-104](#p4-104-classic-decompressor-state-constants-transitions-and-finish-lifecycle-diverge--closed-2026-08-14)
+section states for the 256 MiB header-drain cap: "Any raise site with a
+live local allocation has this problem". The 12/16-bit start path raises its
+refusal before the copy is made, and since P4-302
+`jpeg_read_coefficients` drops its copy before `realize_virt_arrays` can
+raise. By reading; not measured.
+
+**Acceptance criteria.**
+
+1. No heap-owning local is live when `jpeg_start_decompress` raises.
+2. Every other `ClassicRaise::raise` / `invoke_error_exit*` site in
+   `jpeglib.rs` is audited for the same shape and listed as clean or fixed.
+3. A test pins it without relying on a leak checker that native CI does
+   not run (for example an allocation counter across a raise whose handler
+   does not return into the frame).

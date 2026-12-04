@@ -48,6 +48,28 @@ and `git log` between tags.
   each thread sees only its own errors. **Behaviour change:** a message longer
   than 199 bytes is cut, as upstream cuts it, and a thread that has not failed
   a no-handle call reads "No error" even when another thread has.
+- **Freed memory under a live reference when `error_exit` destroys the
+  object** (#735, P4-302; capi 0.1.1-0.3.1, by reading the tag trees, and
+  reproduced under Miri on `main`). Sometimes the classic shim raises an
+  error itself: a call in the wrong state, a failed decode, a refused
+  destination, or a destination that suspends. It used to call `error_exit`
+  while one of its own functions still held a Rust reference into the
+  object's private state. If `error_exit` destroys the object before it
+  leaves, as libjpeg's default `jerror.c` handler does before `exit`, that
+  memory was freed under the live reference. This is undefined behaviour
+  under Rust's aliasing rules. A handler that leaves by `longjmp` or `exit`,
+  as libjpeg.txt requires, never let the shim touch the memory again. A
+  handler that destroys the object and *returns* also made capi 0.2.0-0.3.1
+  read the freed private state in three places. Two were observed:
+  `jpeg_finish_compress` after a failed flush, and `jpeg_read_coefficients`
+  after `max_memory_to_use` refused the coefficient arrays. The third is by
+  reading: `jpeg_read_header` after its 256 MiB no-EOI cap. capi 0.1.1 and
+  0.1.2 have only the suspending-destination path, with no read afterwards.
+  Every such raise now runs with no reference live, and the entry point
+  returns without touching the freed private state. It may still read the
+  caller-owned `cinfo` struct, as `jpeg_read_coefficients` does to see
+  whether the object was destroyed. For a handler that does not return, the
+  error codes, parameters and messages are unchanged.
 
 ## [0.10.1] - 2026-12-04
 

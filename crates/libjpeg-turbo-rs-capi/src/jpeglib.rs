@@ -1339,7 +1339,7 @@ const M_RST7: c_int = 0xD7;
 ///   for the entropy case and is used as the documented default.
 ///
 /// Returning the pair rather than raising directly keeps this pure and unit
-/// testable; [`raise_native_error`] is the one place that calls `error_exit`.
+/// testable; [`record_native_error`] is the one caller.
 fn classic_error_for(err: &libjpeg_turbo_rs::JpegError) -> (c_int, Option<c_int>) {
     use libjpeg_turbo_rs::JpegError as E;
     match err {
@@ -1371,52 +1371,77 @@ fn classic_error_for(err: &libjpeg_turbo_rs::JpegError) -> (c_int, Option<c_int>
     }
 }
 
-/// Report a native codec failure to the application the way stock libjpeg
-/// would: publish the message code (and parameter) and leave through
-/// `cinfo->err->error_exit` — exactly once.
+/// A failure the shim has recorded and must now report through
+/// `cinfo->err->error_exit`, carried as a value so that the report can be made
+/// from a frame that holds no reference into the object.
 ///
-/// P4-100: the classic entry points used to record these in a private
+/// P4-100: the classic entry points used to record failures in a private
 /// `last_error` string that no C consumer can read, then return `FALSE`. In
 /// classic libjpeg `FALSE` means *source suspension*, so a caller doing the
 /// documented thing — refill the source and retry — would spin on a stream
 /// that can never decode. `FALSE` is now reserved for real suspension and
-/// every ordinary failure comes through here.
+/// every ordinary failure leaves through `error_exit`. `last_error` is still
+/// set, because the crate's own diagnostics read it, but it is no longer the
+/// *only* record of the failure.
 ///
-/// `last_error` is still set, because the crate's own diagnostics read it, but
-/// it is no longer the *only* record of the failure.
-///
-/// Like the other `error_exit` paths, this must be called only once the
-/// caller's heap-owning locals are out of scope: a consumer's handler normally
-/// `longjmp`s and will not run Rust destructors.
-fn raise_native_error(
-    cinfo: *mut c_void,
-    last_error: &mut CString,
-    context: &str,
-    err: &libjpeg_turbo_rs::JpegError,
-) {
-    *last_error = CString::new(format!("{context}: {err}")).unwrap_or_default();
-    let (code, parm) = classic_error_for(err);
-    match parm {
-        Some(p) => invoke_error_exit_parm(cinfo, code, p),
-        None => invoke_error_exit(cinfo, code),
+/// P4-302 (#735): `error_exit` may destroy the object before it leaves.
+/// Upstream's default handler calls `jpeg_destroy` and then `exit`, and a
+/// custom one commonly calls `jpeg_destroy_decompress` before its `longjmp`.
+/// Either frees the shim's private state while every shim frame below the
+/// handler is still live, and a reference *argument* into that state or into
+/// `cinfo` is protected for its whole call under Stacked and Tree Borrows:
+/// freeing or writing the memory it points to is undefined behaviour even if
+/// nothing reads it afterwards. So recording ([`record_classic_error`],
+/// [`record_native_error`]) is a call that returns before anything is raised,
+/// [`ClassicRaise::raise`] takes `cinfo` alone, and a helper that detects a
+/// failure below an entry point returns it instead of raising it, so the raise
+/// happens in the `extern "C"` frame, whose references are locals.
+#[must_use = "a recorded failure must still be raised through `error_exit`"]
+struct ClassicRaise {
+    code: c_int,
+    parm: Option<c_int>,
+}
+
+impl ClassicRaise {
+    /// Publish the message code (and parameter) and leave through
+    /// `cinfo->err->error_exit` — exactly once.
+    ///
+    /// Like the other `error_exit` paths, call this only once the caller's
+    /// heap-owning locals are out of scope: a consumer's handler normally
+    /// `longjmp`s and will not run Rust destructors. If the handler returns
+    /// instead, it may have destroyed the object, so the caller must return
+    /// without touching `cinfo` or its private state again.
+    fn raise(self, cinfo: *mut c_void) {
+        match self.parm {
+            Some(p) => invoke_error_exit_parm(cinfo, self.code, p),
+            None => invoke_error_exit(cinfo, self.code),
+        }
     }
 }
 
-/// [`raise_native_error`] for a failure the shim detects itself, with no
+/// Record a native codec failure in `last_error` and return the code (and
+/// parameter) stock libjpeg would report for it, ready to raise.
+fn record_native_error(
+    last_error: &mut CString,
+    context: &str,
+    err: &libjpeg_turbo_rs::JpegError,
+) -> ClassicRaise {
+    *last_error = CString::new(format!("{context}: {err}")).unwrap_or_default();
+    let (code, parm): (c_int, Option<c_int>) = classic_error_for(err);
+    ClassicRaise { code, parm }
+}
+
+/// [`record_native_error`] for a failure the shim detects itself, with no
 /// native `JpegError` behind it (a bad call order, a missing source, an
-/// unsupported configuration). Same contract: exactly one `error_exit`.
-fn raise_classic_error(
-    cinfo: *mut c_void,
+/// unsupported configuration).
+fn record_classic_error(
     last_error: &mut CString,
     context: &str,
     code: c_int,
     parm: Option<c_int>,
-) {
+) -> ClassicRaise {
     *last_error = CString::new(context.to_string()).unwrap_or_default();
-    match parm {
-        Some(p) => invoke_error_exit_parm(cinfo, code, p),
-        None => invoke_error_exit(cinfo, code),
-    }
+    ClassicRaise { code, parm }
 }
 
 /// Invoke `cinfo->err->error_exit(cinfo)` with the given `msg_code`,
@@ -1445,9 +1470,12 @@ pub(crate) fn invoke_error_exit(cinfo: *mut c_void, msg_code: c_int) {
         if err_ptr.is_null() {
             return;
         }
-        let err: &mut JpegErrorMgr = &mut *err_ptr;
-        err.msg_code = msg_code;
-        if let Some(exit) = err.error_exit {
+        // Raw place accesses, and the callback copied out first: `error_exit`
+        // receives `cinfo` and reaches `err` through it (stock's formats the
+        // message from it), so no reference into it is live across the call.
+        (&raw mut (*err_ptr).msg_code).write(msg_code);
+        let exit: Option<unsafe extern "C" fn(*mut c_void)> = (*err_ptr).error_exit;
+        if let Some(exit) = exit {
             exit(cinfo);
         }
     }
@@ -2947,11 +2975,13 @@ fn unconsumed_stdio_window(priv_state: &DecompressPrivate) -> &[u8] {
 ///      drain again — repeat until EOI or `fill_input_buffer` returns
 ///      FALSE (suspension) or the safety cap (256 MiB) is reached.
 ///
-/// Returns `None` when no source manager is present, when `init_source`
-/// is missing AND `bytes_in_buffer` is 0, or when the safety cap is
-/// hit. Callers should fall through to the existing
-/// `JpegSource::None` "no JPEG source attached" error path in that
-/// case.
+/// Returns `Ok(None)` when no source manager is present or when
+/// `fill_input_buffer` suspends before EOI (the partial accumulation is
+/// parked in `bridge_partial` for the retry). Callers fall through to their
+/// suspension handling, which ends at the `JpegSource::None` "no JPEG source
+/// attached" path when nothing was parked. Returns `Err` when the safety cap
+/// is hit: the failure is recorded in `last_error`, and the `extern "C"`
+/// caller raises it once this frame has returned (P4-302).
 ///
 /// # Safety
 /// `c` must be a live `JpegDecompressPublic` that the caller continues
@@ -2961,10 +2991,10 @@ fn unconsumed_stdio_window(priv_state: &DecompressPrivate) -> &[u8] {
 unsafe fn drain_caller_source_mgr(
     c: &mut JpegDecompressPublic,
     priv_state: &mut DecompressPrivate,
-) -> Option<Vec<u8>> {
+) -> Result<Option<Vec<u8>>, ClassicRaise> {
     let src_ptr: *mut JpegSourceMgr = c.src;
     if src_ptr.is_null() {
-        return None;
+        return Ok(None);
     }
     let cinfo_ptr: *mut c_void = c as *mut JpegDecompressPublic as *mut c_void;
 
@@ -3026,34 +3056,35 @@ unsafe fn drain_caller_source_mgr(
             && accumulator[accumulator.len() - 2] == 0xFF
             && accumulator[accumulator.len() - 1] == 0xD9;
         if saw_eoi {
-            return Some(accumulator);
+            return Ok(Some(accumulator));
         }
 
         if accumulator.len() > MAX_BYTES {
-            // Free the 256 MiB before raising. A conforming caller's
-            // `error_exit` ends in `longjmp`, which unwinds the C way and runs
-            // no Rust destructor on this frame — and `accumulator` was moved
-            // out of `bridge_partial`, so nothing else can reach it either.
-            // Left live, every rejected stream would strand a quarter gigabyte
-            // that not even `jpeg_destroy_decompress` could recover. The same
-            // hazard applies to any local allocation live at a raise site.
+            // Freed here, before the message is allocated and before the
+            // caller raises. A conforming caller's `error_exit` ends in
+            // `longjmp`, which unwinds the C way and runs no Rust destructor,
+            // and `accumulator` was moved out of `bridge_partial`, so nothing
+            // else can reach it either. Raised with it live, every rejected
+            // stream would strand a quarter gigabyte that not even
+            // `jpeg_destroy_decompress` could recover.
+            //
+            // `Ok(None)` means *suspension* to every caller of this helper,
+            // and a source that has already produced 256 MiB without an EOI
+            // will never be satisfied by another refill — so the honest answer
+            // is an error, not "try again". Without it the header drain
+            // reports the same thing a momentarily-dry socket does, and a
+            // conforming caller retries forever, re-accumulating a fresh
+            // 256 MiB each time. The failure is returned, not raised: `c` and
+            // `priv_state` are arguments, protected for this whole call, and
+            // the handler may free the private state (P4-302).
             drop(accumulator);
-            // `None` means *suspension* to every caller of this helper, and a
-            // source that has already produced 256 MiB without an EOI will
-            // never be satisfied by another refill — so the honest answer is
-            // an error, not "try again". Without it the header drain reports
-            // the same thing a momentarily-dry socket does, and a conforming
-            // caller retries forever, re-accumulating a fresh 256 MiB each
-            // time (`accumulator` is dropped on this path).
-            raise_classic_error(
-                cinfo_ptr,
+            return Err(record_classic_error(
                 &mut priv_state.last_error,
                 "jpeg_read_header: source produced more than the 256 MiB \
                  buffering cap without an EOI marker",
                 JERR_OUT_OF_MEMORY,
                 Some(OOM_CASE_SUSPENDED_BODY_CAP),
-            );
-            return None;
+            ));
         }
 
         // Step 3: fetch more bytes from the caller.
@@ -3064,7 +3095,7 @@ unsafe fn drain_caller_source_mgr(
                 Some(f) => f,
                 // No callback and no EOI yet → end of stream from a
                 // pre-loaded buffer (typical static-source case).
-                None => return Some(accumulator),
+                None => return Ok(Some(accumulator)),
             };
         // SAFETY: caller-supplied callback. A FALSE return means
         // "suspended; come back later". Park the partial accumulator
@@ -3075,13 +3106,13 @@ unsafe fn drain_caller_source_mgr(
         let ok: CBoolean = unsafe { fill(cinfo_ptr) };
         if ok == 0 {
             priv_state.bridge_partial = accumulator;
-            return None;
+            return Ok(None);
         }
         // SAFETY: re-read after the callback, which is expected to have
         // rewritten these fields.
         if unsafe { (*src_ptr).bytes_in_buffer } == 0 {
             // Successful fill but no bytes — treat as end of stream.
-            return Some(accumulator);
+            return Ok(Some(accumulator));
         }
     }
 }
@@ -3166,14 +3197,19 @@ unsafe fn pull_more_from_source_mgr(
 
 /// Finish draining a `body_incomplete` (P4-13) stream to EOI, resuming the live
 /// source manager and counting each later SOS into `input_scan_number`. Returns
-/// `true` once the body is complete (`eoi_seen` set, `body_incomplete` cleared),
-/// or `false` if the source suspended (caller should report suspension and be
-/// retried) or the 256 MiB cap tripped. Shared by `jpeg_start_decompress`
+/// `Ok(true)` once the body is complete (`eoi_seen` set, `body_incomplete`
+/// cleared), or `Ok(false)` if the source suspended (caller should report
+/// suspension and be retried). Returns `Err` when the 256 MiB cap trips: the
+/// failure is recorded in `last_error`, and the `extern "C"` caller raises it
+/// once this frame has returned (P4-302). Shared by `jpeg_start_decompress`
 /// (non-buffered), `jpeg_read_coefficients`, and `jpeg_read_raw_data`, which all
 /// need the complete buffer before parsing.
-fn finish_body_drain(c: &mut JpegDecompressPublic, priv_state: &mut DecompressPrivate) -> bool {
+fn finish_body_drain(
+    c: &mut JpegDecompressPublic,
+    priv_state: &mut DecompressPrivate,
+) -> Result<bool, ClassicRaise> {
     if !priv_state.body_incomplete {
-        return true;
+        return Ok(true);
     }
     loop {
         let cursor: usize = priv_state.body_scan_cursor;
@@ -3187,7 +3223,7 @@ fn finish_body_drain(c: &mut JpegDecompressPublic, priv_state: &mut DecompressPr
                 priv_state.eoi_seen = true;
                 priv_state.body_incomplete = false;
                 rebuild_marker_list_from_source(c, priv_state);
-                return true;
+                return Ok(true);
             }
             Some(MarkerBoundary::Sos(off)) => {
                 priv_state.body_scan_cursor = off;
@@ -3203,7 +3239,7 @@ fn finish_body_drain(c: &mut JpegDecompressPublic, priv_state: &mut DecompressPr
         let pull: PullResult = match priv_state.source.as_owned_mut() {
             // SAFETY: `c` and `priv_state` are disjoint allocations.
             Some(buf) => unsafe { pull_more_from_source_mgr(c, buf) },
-            None => return false,
+            None => return Ok(false),
         };
         match pull {
             PullResult::Progressed => {
@@ -3211,30 +3247,30 @@ fn finish_body_drain(c: &mut JpegDecompressPublic, priv_state: &mut DecompressPr
                     // Cap tripped: clear `body_incomplete` so a retry can't
                     // re-enter the drain and append past the cap (bounds memory).
                     priv_state.body_incomplete = false;
-                    // This is terminal, so say so. Returning a bare `false`
-                    // spells *suspension* to a classic caller — "refill and
+                    // This is terminal, so say so. `Ok(false)` would spell
+                    // *suspension* to a classic caller — "refill and
                     // retry" — and no refill can ever satisfy a stream that
                     // has already exceeded the cap. Worse, the drain has
                     // stopped short of EOI while looking, to every later
                     // query, exactly like one that finished. A resource limit
-                    // is an error; raise it as one.
-                    let cinfo: *mut c_void = (c as *mut JpegDecompressPublic).cast::<c_void>();
-                    raise_classic_error(
-                        cinfo,
+                    // is an error; report it as one. Returned rather than
+                    // raised: `c` and `priv_state` are arguments, protected
+                    // for this whole call, and the handler may free the
+                    // private state (P4-302).
+                    return Err(record_classic_error(
                         &mut priv_state.last_error,
                         "jpeg decode: suspended body exceeds the 256 MiB buffering cap",
                         JERR_OUT_OF_MEMORY,
                         Some(OOM_CASE_SUSPENDED_BODY_CAP),
-                    );
-                    return false;
+                    ));
                 }
             }
-            PullResult::Suspended => return false,
+            PullResult::Suspended => return Ok(false),
             PullResult::Ended => {
                 priv_state.eoi_seen = true;
                 priv_state.body_incomplete = false;
                 rebuild_marker_list_from_source(c, priv_state);
-                return true;
+                return Ok(true);
             }
         }
     }
@@ -3382,13 +3418,13 @@ pub unsafe extern "C" fn jpeg_read_header(cinfo: *mut c_void, require_image: CBo
         // the parameter, as stock does (measured: probes u1/u2 of the
         // #468 review — stock `err 21 parm 202/210`).
         if c.global_state != DSTATE_START && c.global_state != DSTATE_INHEADER {
-            raise_classic_error(
-                cinfo,
+            record_classic_error(
                 &mut priv_state.last_error,
                 "jpeg_read_header: improper call sequence",
                 JERR_BAD_STATE,
                 Some(c.global_state),
-            );
+            )
+            .raise(cinfo);
             return JPEG_SUSPENDED;
         }
 
@@ -3428,14 +3464,14 @@ pub unsafe extern "C" fn jpeg_read_header(cinfo: *mut c_void, require_image: CBo
                     // Same failure the caller-source bridge raises at its
                     // 256 MiB cap; the drain freed the accumulation
                     // before returning (longjmp runs no Rust destructor).
-                    raise_classic_error(
-                        cinfo,
+                    record_classic_error(
                         &mut priv_state.last_error,
                         "jpeg_read_header: stdio stream produced more than the \
                          256 MiB buffering cap without an EOI marker",
                         JERR_OUT_OF_MEMORY,
                         Some(OOM_CASE_SUSPENDED_BODY_CAP),
-                    );
+                    )
+                    .raise(cinfo);
                     return JPEG_SUSPENDED;
                 }
             }
@@ -3455,10 +3491,17 @@ pub unsafe extern "C" fn jpeg_read_header(cinfo: *mut c_void, require_image: CBo
             // SAFETY: c is a live JpegDecompressPublic; if c.src is non-NULL,
             // the caller asserts it points at a libjpeg-ABI source manager.
             match unsafe { drain_caller_source_mgr(c, priv_state) } {
-                Some(drained) => {
+                Err(failure) => {
+                    // The 256 MiB cap. Raised here, where `c` and
+                    // `priv_state` are locals rather than protected arguments
+                    // (P4-302); nothing below touches the object again.
+                    failure.raise(cinfo);
+                    return JPEG_SUSPENDED;
+                }
+                Ok(Some(drained)) => {
                     priv_state.source = JpegSource::Owned(drained);
                 }
-                None => {
+                Ok(None) => {
                     // The source manager suspended (`fill_input_buffer` → FALSE)
                     // before EOI. P4-13: if the bytes drained so far already
                     // contain a complete header (through the first SOS), promote
@@ -4088,13 +4131,13 @@ pub unsafe extern "C" fn jpeg_start_decompress(cinfo: *mut c_void) -> CBoolean {
                 if let Some(refusal) =
                     high_precision_row_refusal(c, priv_state.is_lossless, source, header_row)
                 {
-                    raise_classic_error(
-                        cinfo,
+                    record_classic_error(
                         &mut priv_state.last_error,
                         refusal.context,
                         refusal.code,
                         refusal.parm,
-                    );
+                    )
+                    .raise(cinfo);
                     return 0;
                 }
             }
@@ -4146,8 +4189,13 @@ pub unsafe extern "C" fn jpeg_start_decompress(cinfo: *mut c_void) -> CBoolean {
             // READY guard, report `REACHED_SOS` without consuming, and never
             // make progress no matter how many bytes arrive.
             c.global_state = DSTATE_PRELOAD;
-            if !finish_body_drain(c, priv_state) {
-                return 0;
+            match finish_body_drain(c, priv_state) {
+                Ok(true) => {}
+                Ok(false) => return 0,
+                Err(failure) => {
+                    failure.raise(cinfo);
+                    return 0;
+                }
             }
             // Source is now complete; fall through to the normal decode path.
         }
@@ -4159,13 +4207,13 @@ pub unsafe extern "C" fn jpeg_start_decompress(cinfo: *mut c_void) -> CBoolean {
                 // suspension* in classic libjpeg, so a caller following the
                 // documented contract would refill and retry forever. Having
                 // no source at all is not suspension — report it.
-                raise_classic_error(
-                    cinfo,
+                record_classic_error(
                     &mut priv_state.last_error,
                     "jpeg_start_decompress: no source manager is installed",
                     JERR_NO_IMAGE,
                     None,
-                );
+                )
+                .raise(cinfo);
                 return 0;
             }
         };
@@ -4176,14 +4224,14 @@ pub unsafe extern "C" fn jpeg_start_decompress(cinfo: *mut c_void) -> CBoolean {
         // bounded the same way (upstream's 12-bit build shares
         // `realize_virt_arrays`, `jdmaster.c:720-725`).
         if classic_budget_refuses_start(&bytes, classic_decode_budget(c), c.buffered_image != 0) {
-            raise_classic_error(
-                cinfo,
+            record_classic_error(
                 &mut priv_state.last_error,
                 "jpeg_start_decompress: max_memory_to_use cannot hold the \
                  whole-image coefficient arrays",
                 crate::memmgr::JERR_NO_BACKING_STORE,
                 None,
-            );
+            )
+            .raise(cinfo);
             return 0;
         }
 
@@ -4239,12 +4287,8 @@ pub unsafe extern "C" fn jpeg_start_decompress(cinfo: *mut c_void) -> CBoolean {
                     // conforming caller "refill and retry" about a stream that
                     // can never decode; route it through the shared translator
                     // so `msg_code` matches what stock libjpeg reports.
-                    raise_native_error(
-                        cinfo,
-                        &mut priv_state.last_error,
-                        "jpeg_start_decompress",
-                        &e,
-                    );
+                    record_native_error(&mut priv_state.last_error, "jpeg_start_decompress", &e)
+                        .raise(cinfo);
                     return 0;
                 }
             };
@@ -5069,26 +5113,26 @@ pub unsafe extern "C" fn jpeg_finish_decompress(cinfo: *mut c_void) -> CBoolean 
                 if c.output_scanline < c.output_height {
                     let priv_ptr: *mut c_void = decompress_private_of(c);
                     if let Some(priv_state) = unsafe { priv_from_ptr(priv_ptr) } {
-                        raise_classic_error(
-                            cinfo,
+                        record_classic_error(
                             &mut priv_state.last_error,
                             "jpeg_finish_decompress: not all scanlines were read",
                             JERR_TOO_LITTLE_DATA,
                             None,
-                        );
+                        )
+                        .raise(cinfo);
                     }
                     return 0;
                 }
             } else if !(in_pass && buffered) && state != DSTATE_STOPPING {
                 let priv_ptr: *mut c_void = decompress_private_of(c);
                 if let Some(priv_state) = unsafe { priv_from_ptr(priv_ptr) } {
-                    raise_classic_error(
-                        cinfo,
+                    record_classic_error(
                         &mut priv_state.last_error,
                         "jpeg_finish_decompress: improper call sequence",
                         JERR_BAD_STATE,
                         Some(state),
-                    );
+                    )
+                    .raise(cinfo);
                 }
                 return 0;
             }
@@ -5521,13 +5565,13 @@ pub unsafe extern "C" fn jpeg_crop_scanline(
         // be overrun. Upstream refuses the wrong-precision crop the same way,
         // as its first check (`jdapistd.c` `jpeg_crop_scanline`).
         if c.data_precision != 8 {
-            raise_classic_error(
-                cinfo,
+            record_classic_error(
                 &mut priv_state.last_error,
                 "jpeg_crop_scanline: the data is not 8-bit; use jpeg12_crop_scanline",
                 JERR_BAD_PRECISION,
                 Some(c.data_precision),
-            );
+            )
+            .raise(cinfo);
             return;
         }
         if xoffset.is_null() || width.is_null() {
@@ -5785,13 +5829,13 @@ pub unsafe extern "C" fn jpeg_read_coefficients(cinfo: *mut c_void) -> *mut c_vo
         // `jpeg_read_header`, `-perfect` reaches it too instead of stopping
         // at a "not perfect" check that had read zero MCU dimensions.
         if priv_state.is_lossless {
-            raise_classic_error(
-                cinfo,
+            record_classic_error(
                 &mut priv_state.last_error,
                 "jpeg_read_coefficients: a lossless frame has no DCT coefficients",
                 JERR_NOTIMPL,
                 None,
-            );
+            )
+            .raise(cinfo);
             return std::ptr::null_mut();
         }
 
@@ -5827,8 +5871,15 @@ pub unsafe extern "C" fn jpeg_read_coefficients(cinfo: *mut c_void) -> *mut c_vo
         // coefficients (upstream `jpeg_read_coefficients` consumes to EOI). On
         // suspension, return null so the caller refills and retries — from
         // `RDCOEFS`, exactly as upstream's `return NULL` does.
-        if priv_state.body_incomplete && !finish_body_drain(c, priv_state) {
-            return std::ptr::null_mut();
+        if priv_state.body_incomplete {
+            match finish_body_drain(c, priv_state) {
+                Ok(true) => {}
+                Ok(false) => return std::ptr::null_mut(),
+                Err(failure) => {
+                    failure.raise(cinfo);
+                    return std::ptr::null_mut();
+                }
+            }
         }
 
         let bytes: Vec<u8> = match priv_state.source.as_bytes() {
@@ -5848,6 +5899,10 @@ pub unsafe extern "C" fn jpeg_read_coefficients(cinfo: *mut c_void) -> *mut c_vo
                     return std::ptr::null_mut();
                 }
             };
+        // A copy of the whole datastream: gone before `realize_virt_arrays`
+        // below can raise, because an `error_exit` that `longjmp`s runs no
+        // destructor on this frame.
+        drop(bytes);
 
         // Stash the parsed coefficients in a CoefHandle so callers that
         // round-trip through this shim (read_coefficients →
@@ -5961,7 +6016,28 @@ pub unsafe extern "C" fn jpeg_read_coefficients(cinfo: *mut c_void) -> *mut c_vo
         }
 
         // Realize backing storage for every requested virt array.
+        //
+        // The shim's `realize_virt_arrays` raises `JERR_NO_BACKING_STORE` /
+        // `JERR_OUT_OF_MEMORY` through `error_exit`, and the handler may
+        // destroy this decompressor before it leaves (P4-302). No borrow
+        // taken above is used past the call: `c`, `priv_state` and the
+        // parsed coefficients are re-derived from `cinfo`, and a destroyed
+        // object — `jpeg_destroy` nulls `mem`, so the private-state lookup
+        // fails — ends the call without touching it.
         unsafe { realize_virt_arrays(cinfo) };
+        let c: &mut JpegDecompressPublic = match unsafe { cinfo_mut(cinfo) } {
+            Some(c) => c,
+            None => return std::ptr::null_mut(),
+        };
+        let priv_state: &mut DecompressPrivate =
+            match unsafe { priv_from_ptr(decompress_private_of(c)) } {
+                Some(p) => p,
+                None => return std::ptr::null_mut(),
+            };
+        let inner: &libjpeg_turbo_rs::JpegCoefficients = match priv_state.coefficients.as_deref() {
+            Some(handle) => &handle.inner,
+            None => return std::ptr::null_mut(),
+        };
 
         // Populate each barray with the parsed coefficient blocks, copying
         // through `access_virt_barray` so we use the same access pattern
@@ -6444,13 +6520,13 @@ pub unsafe extern "C" fn jpeg12_read_scanlines(
         if let Some(refusal) =
             high_precision_read_refusal(c, priv_state.is_lossless, 12, "jpeg12_read_scanlines")
         {
-            raise_classic_error(
-                cinfo,
+            record_classic_error(
                 &mut priv_state.last_error,
                 refusal.context,
                 refusal.code,
                 refusal.parm,
-            );
+            )
+            .raise(cinfo);
             return 0;
         }
         if scanlines.is_null() || max_lines == 0 {
@@ -6485,13 +6561,13 @@ pub unsafe extern "C" fn jpeg12_read_scanlines(
             window.width * dec.num_components,
             "jpeg12_read_scanlines",
         ) {
-            raise_classic_error(
-                cinfo,
+            record_classic_error(
                 &mut priv_state.last_error,
                 refusal.context,
                 refusal.code,
                 refusal.parm,
-            );
+            )
+            .raise(cinfo);
             return 0;
         }
         let produced: JDimension = read_scanlines_12_inner(dec, window, scanlines, max_lines);
@@ -6699,13 +6775,13 @@ pub unsafe extern "C" fn jpeg12_crop_scanline(
         let (x, w): CropRequest = match crop12_refusal(c, priv_state.is_lossless, requested) {
             Ok(window) => window,
             Err(refusal) => {
-                raise_classic_error(
-                    cinfo,
+                record_classic_error(
                     &mut priv_state.last_error,
                     refusal.context,
                     refusal.code,
                     refusal.parm,
-                );
+                )
+                .raise(cinfo);
                 return;
             }
         };
@@ -6818,13 +6894,13 @@ pub unsafe extern "C" fn jpeg16_read_scanlines(
         if let Some(refusal) =
             high_precision_read_refusal(c, priv_state.is_lossless, 16, "jpeg16_read_scanlines")
         {
-            raise_classic_error(
-                cinfo,
+            record_classic_error(
                 &mut priv_state.last_error,
                 refusal.context,
                 refusal.code,
                 refusal.parm,
-            );
+            )
+            .raise(cinfo);
             return 0;
         }
         if scanlines.is_null() || max_lines == 0 {
@@ -6853,13 +6929,13 @@ pub unsafe extern "C" fn jpeg16_read_scanlines(
             .expect("just inserted above");
         let row_samples: usize = dec.width * dec.num_components;
         if let Some(refusal) = published_row_refusal(c, row_samples, "jpeg16_read_scanlines") {
-            raise_classic_error(
-                cinfo,
+            record_classic_error(
                 &mut priv_state.last_error,
                 refusal.context,
                 refusal.code,
                 refusal.parm,
-            );
+            )
+            .raise(cinfo);
             return 0;
         }
         let produced: JDimension = {
@@ -7030,8 +7106,15 @@ pub unsafe extern "C" fn jpeg_read_raw_data(
         // `jpeg_start_decompress` finished it, but a caller that reaches here
         // with `body_incomplete` must complete the drain before the raw cache
         // is built from `priv_state.source`). On suspension, return 0.
-        if priv_state.body_incomplete && !finish_body_drain(c, priv_state) {
-            return 0;
+        if priv_state.body_incomplete {
+            match finish_body_drain(c, priv_state) {
+                Ok(true) => {}
+                Ok(false) => return 0,
+                Err(failure) => {
+                    failure.raise(cinfo);
+                    return 0;
+                }
+            }
         }
 
         // EOF sentinel: output_scanline >= output_height → return 0 (no error,
@@ -7581,14 +7664,14 @@ pub unsafe extern "C" fn jpeg_consume_input(cinfo: *mut c_void) -> c_int {
                                         // `error_exit` returns instead of unwinding.
                                         let cinfo_ptr: *mut c_void =
                                             (c as *mut JpegDecompressPublic).cast::<c_void>();
-                                        raise_classic_error(
-                                            cinfo_ptr,
+                                        record_classic_error(
                                             &mut priv_state.last_error,
                                             "jpeg_consume_input: suspended body exceeds the \
                                              256 MiB buffering cap",
                                             JERR_OUT_OF_MEMORY,
                                             Some(OOM_CASE_SUSPENDED_BODY_CAP),
-                                        );
+                                        )
+                                        .raise(cinfo_ptr);
                                         return JPEG_SUSPENDED;
                                     }
                                     continue;
@@ -7823,13 +7906,13 @@ pub unsafe extern "C" fn jpeg_start_output(cinfo: *mut c_void, scan_number: c_in
         if !(in_pass && c.buffered_image != 0) {
             let priv_ptr: *mut c_void = decompress_private_of(c);
             if let Some(p) = unsafe { priv_from_ptr(priv_ptr) } {
-                raise_classic_error(
-                    cinfo,
+                record_classic_error(
                     &mut p.last_error,
                     "jpeg_start_output: improper call sequence",
                     JERR_BAD_STATE,
                     Some(state),
-                );
+                )
+                .raise(cinfo);
             }
             return 0;
         }
@@ -7868,13 +7951,13 @@ pub unsafe extern "C" fn jpeg_finish_output(cinfo: *mut c_void) -> CBoolean {
         if !(in_pass && c.buffered_image != 0) && state != DSTATE_BUFPOST {
             let priv_ptr: *mut c_void = decompress_private_of(c);
             if let Some(p) = unsafe { priv_from_ptr(priv_ptr) } {
-                raise_classic_error(
-                    cinfo,
+                record_classic_error(
                     &mut p.last_error,
                     "jpeg_finish_output: improper call sequence",
                     JERR_BAD_STATE,
                     Some(state),
-                );
+                )
+                .raise(cinfo);
             }
             return 0;
         }
@@ -8584,14 +8667,6 @@ enum JpegDest {
 /// Private encoder state held behind `JpegCompressPublic::priv_ptr`.
 #[allow(dead_code)] // fields populated across C2-1..C2-5 subtasks
 struct CompressPrivate {
-    /// Whether a failure on this handle already left through
-    /// `cinfo->err->error_exit`.
-    ///
-    /// P4-100 requires *exactly one* `error_exit` per failure. The encode
-    /// helpers raise destination-manager and suspension failures themselves,
-    /// so `jpeg_finish_compress` must be able to tell "this already reported"
-    /// from "this failed silently and I have to report it".
-    error_reported: bool,
     /// The library-provided destination manager, if one is installed, together
     /// with the private state its callbacks need. Deliberately *not* split
     /// into separate `CompressPrivate` fields — see `OwnedDestMgr`.
@@ -8670,7 +8745,6 @@ impl Default for CompressPrivate {
     fn default() -> Self {
         LIVE_COMPRESS_PRIVATE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Self {
-            error_reported: false,
             dest_mgr: None,
             pixels_u8: Vec::new(),
             pixels_u16: Vec::new(),
@@ -9337,9 +9411,12 @@ fn dest_mgr_is_ours(c: &JpegCompressPublic, priv_state: &CompressPrivate) -> boo
 /// the recorded kind, which decides the same question without depending on
 /// function-pointer identity surviving linker identical-code folding.
 ///
-/// Returns `true` when the caller may proceed.
+/// Returns `true` when the caller may proceed. On `false` the caller raises
+/// `JERR_BUFFER_SIZE` itself, once this call has returned: `c` and
+/// `priv_state` are reference arguments, protected for the whole call, and an
+/// `error_exit` that destroys the compressor writes `cinfo` and frees the
+/// private state under them (P4-302).
 fn dest_mgr_is_reusable(
-    cinfo: *mut c_void,
     c: &JpegCompressPublic,
     priv_state: &CompressPrivate,
     want_mem: bool,
@@ -9347,16 +9424,11 @@ fn dest_mgr_is_reusable(
     if c.dest.is_null() {
         return true;
     }
-    let compatible: bool = dest_mgr_is_ours(c, priv_state)
+    dest_mgr_is_ours(c, priv_state)
         && priv_state
             .dest_mgr
             .as_ref()
-            .is_some_and(|mgr| matches!(mgr.kind, JpegDest::Mem(_)) == want_mem);
-    if !compatible {
-        invoke_error_exit(cinfo, JERR_BUFFER_SIZE);
-        return false;
-    }
-    true
+            .is_some_and(|mgr| matches!(mgr.kind, JpegDest::Mem(_)) == want_mem)
 }
 
 /// Install a destination manager that streams bytes into a `FILE *`.
@@ -9386,7 +9458,8 @@ pub unsafe extern "C" fn jpeg_stdio_dest(cinfo: *mut c_void, outfile: *mut c_voi
             Some(p) => p,
             None => return,
         };
-        if !dest_mgr_is_reusable(cinfo, c, priv_state, /*want_mem=*/ false) {
+        if !dest_mgr_is_reusable(c, priv_state, /*want_mem=*/ false) {
+            invoke_error_exit(cinfo, JERR_BUFFER_SIZE);
             return;
         }
         install_dest_mgr(
@@ -9442,7 +9515,8 @@ pub unsafe extern "C" fn jpeg_mem_dest(
             Some(p) => p,
             None => return,
         };
-        if !dest_mgr_is_reusable(cinfo, c, priv_state, /*want_mem=*/ true) {
+        if !dest_mgr_is_reusable(c, priv_state, /*want_mem=*/ true) {
+            invoke_error_exit(cinfo, JERR_BUFFER_SIZE);
             return;
         }
 
@@ -10037,14 +10111,30 @@ pub unsafe extern "C" fn jpeg_write_scanlines(
     })
 }
 
+/// What a `run_*_and_flush` helper returns when the encode failed before any
+/// byte reached the destination. The reason is already in `last_error`.
+///
+/// P4-100: these failures used to be discarded and the state reset to
+/// `CSTATE_START` regardless, so a failed encode was indistinguishable from a
+/// successful one — the caller got a clean return and, at best, an empty
+/// file. Upstream has no single code for "the encoder refused"; this is the
+/// documented default the native translator also uses for corrupt data.
+const ENCODE_FAILED: ClassicRaise = ClassicRaise {
+    code: JERR_BAD_DCT_COEF,
+    parm: None,
+};
+
 /// Actually invoke the Rust encoder over the accumulated pixels. On
 /// success, push the resulting bytes through the installed destination
 /// manager (via `empty_output_buffer` flushes + `term_destination`).
-fn run_encoder_and_flush(c: &mut JpegCompressPublic, priv_state: &mut CompressPrivate) -> bool {
+fn run_encoder_and_flush(
+    c: &mut JpegCompressPublic,
+    priv_state: &mut CompressPrivate,
+) -> Result<(), ClassicRaise> {
     let width: usize = c.image_width as usize;
     let height: usize = c.image_height as usize;
     if width == 0 || height == 0 {
-        return false;
+        return Err(ENCODE_FAILED);
     }
     let pf: PixelFormat = input_pixel_format(c);
     let subsamp: libjpeg_turbo_rs::Subsampling =
@@ -10166,11 +10256,11 @@ fn run_encoder_and_flush(c: &mut JpegCompressPublic, priv_state: &mut CompressPr
     };
 
     // Encode + marker injection + push live entirely inside this scope
-    // so the encoded `Vec`(s) drop on block exit. `raise_cant_suspend`
-    // (called below if the destination signalled suspension via
-    // `empty_output_buffer` returning `FALSE`) may `longjmp` past Rust
-    // destructors; if any heap-owning local is still alive at that
-    // call site, longjmp leaks it. Capture only the boolean status.
+    // so the encoded `Vec`(s) drop on block exit, before the flush is
+    // judged. A flush failure is raised by `jpeg_finish_compress` after
+    // this helper returns (P4-302), and that `error_exit` may `longjmp`
+    // past Rust destructors, so nothing heap-owning may outlive the
+    // helper. Capture only the boolean status.
     let push_status: Option<bool> = (|| -> Option<bool> {
         let encoded: Vec<u8> = match bytes_result {
             Ok(b) => b,
@@ -10198,12 +10288,8 @@ fn run_encoder_and_flush(c: &mut JpegCompressPublic, priv_state: &mut CompressPr
     })();
 
     match push_status {
-        None => false,
-        Some(completed) => {
-            let failed: bool = !completed || dest_flush_failed(priv_state);
-            finish_dest_flush(c, priv_state, completed);
-            !failed
-        }
+        None => Err(ENCODE_FAILED),
+        Some(completed) => finish_dest_flush(priv_state, completed),
     }
 }
 
@@ -10214,9 +10300,13 @@ fn run_encoder_and_flush(c: &mut JpegCompressPublic, priv_state: &mut CompressPr
 /// Returns `true` on completion (`term_destination` invoked). Returns
 /// `false` when the destination manager returned `FALSE` from
 /// `empty_output_buffer`; in that case `term_destination` is *not*
-/// called and the caller is responsible for dropping any local heap
-/// state and then invoking `cinfo->err->error_exit` (per the
-/// `JERR_CANT_SUSPEND` contract documented at the call sites). Doing
+/// called. Neither value is the whole verdict: a library destination
+/// manager records an I/O or allocation failure in its `pending_error`
+/// and may still return `TRUE` (a failed final write in
+/// `term_destination`) or `FALSE`. So the caller drops any local heap
+/// state and passes *either* result to `finish_dest_flush`, which returns
+/// the recorded failure or `JERR_CANT_SUSPEND`; the `extern "C"` entry
+/// point raises that through `cinfo->err->error_exit` (P4-302). Doing
 /// the `error_exit` here directly would `longjmp` past live Rust `Vec`
 /// allocations on the caller's stack, leaking them — so the contract
 /// is split: this function reports the status, the caller signals it.
@@ -10231,7 +10321,7 @@ fn run_encoder_and_flush(c: &mut JpegCompressPublic, priv_state: &mut CompressPr
 /// 25 at `JPEG_LIB_VERSION = 80`, exact message "Suspension not
 /// allowed here") — anything else either silently drops bytes (the
 /// pre-fix defect) or invents a non-upstream resume contract.
-#[must_use = "callers must handle FALSE-return suspension by dropping local state and then invoking error_exit"]
+#[must_use = "pass the result, TRUE or FALSE, to `finish_dest_flush` and raise what it returns"]
 fn push_bytes_through_dest_mgr(
     c: &mut JpegCompressPublic,
     _priv_state: &mut CompressPrivate,
@@ -10306,34 +10396,6 @@ fn push_bytes_through_dest_mgr(
     true
 }
 
-/// Stash the `JERR_CANT_SUSPEND` diagnostic in `priv_state.last_error`
-/// and signal the caller via `cinfo->err->error_exit`. Must be called
-/// only AFTER any caller-stack `Vec` allocations have been dropped /
-/// moved out of scope, because `error_exit` may `longjmp` and skip
-/// Rust destructors.
-fn raise_cant_suspend(c: &mut JpegCompressPublic, priv_state: &mut CompressPrivate) {
-    priv_state.last_error = CString::new(
-        "destination manager returned FALSE from empty_output_buffer; \
-         upstream-style suspension is not supported at the flush boundary \
-         — see push_bytes_through_dest_mgr in jpeglib.rs",
-    )
-    .unwrap_or_default();
-    priv_state.error_reported = true;
-    invoke_error_exit(
-        c as *mut JpegCompressPublic as *mut c_void,
-        JERR_CANT_SUSPEND,
-    );
-}
-
-/// Whether the library destination manager recorded a failure during the last
-/// flush. Peeks without consuming, so `finish_dest_flush` still reports it.
-fn dest_flush_failed(priv_state: &CompressPrivate) -> bool {
-    priv_state
-        .dest_mgr
-        .as_ref()
-        .is_some_and(|mgr| mgr.pending_error.is_some())
-}
-
 /// Consume the failure the library destination manager recorded, if any.
 ///
 /// Safe to reach through `&mut CompressPrivate` because no destination
@@ -10346,8 +10408,9 @@ fn take_pending_dest_error(priv_state: &mut CompressPrivate) -> Option<(c_int, O
         .and_then(|mgr| mgr.pending_error.take())
 }
 
-/// Close out a `push_bytes_through_dest_mgr` call: report whatever the
-/// destination manager signalled through `cinfo->err->error_exit`.
+/// Close out a `push_bytes_through_dest_mgr` call: record whatever the
+/// destination manager signalled, and return it for the caller to raise
+/// through `cinfo->err->error_exit`.
 ///
 /// Two distinct failures arrive here. A library destination manager that hit
 /// an I/O or allocation failure recorded its upstream `JERR_*` code in
@@ -10357,15 +10420,18 @@ fn take_pending_dest_error(priv_state: &mut CompressPrivate) -> Option<(c_int, O
 /// `empty_output_buffer` is asking for suspension, which the deferred-encode
 /// shim cannot honour, so it gets `JERR_CANT_SUSPEND`.
 ///
-/// Like `raise_cant_suspend`, this must run only after the caller's own heap
-/// allocations are out of scope: `error_exit` normally `longjmp`s away.
+/// Returned, not raised: every caller but `jpeg_write_tables` is a
+/// `run_*_and_flush` helper whose `c` and `priv_state` are protected
+/// reference arguments, and an `error_exit` that destroys the compressor frees
+/// the private state under them (P4-302). The `extern "C"` frame raises it,
+/// after the helper's own heap allocations are gone — `error_exit` normally
+/// `longjmp`s away.
 fn finish_dest_flush(
-    c: &mut JpegCompressPublic,
     priv_state: &mut CompressPrivate,
     completed: bool,
-) {
+) -> Result<(), ClassicRaise> {
     if let Some((code, parm)) = take_pending_dest_error(priv_state) {
-        priv_state.last_error = CString::new(match code {
+        let context: &str = match code {
             JERR_FILE_WRITE => {
                 "destination stream rejected the encoded bytes (short write or \
                  stream error at flush) — JERR_FILE_WRITE"
@@ -10374,21 +10440,28 @@ fn finish_dest_flush(
                 "could not grow the jpeg_mem_dest output buffer — JERR_OUT_OF_MEMORY"
             }
             _ => "destination manager reported a fatal error",
-        })
-        .unwrap_or_default();
-        priv_state.error_reported = true;
+        };
         // The OOM cases carry upstream's `ERREXIT1` payload (`jdatadst.c`
         // case 12 for the growth failure, 13 for an overflowing doubling);
         // case 12 is reachable since P4-120's allocation-failure injection.
-        match parm {
-            Some(p) => invoke_error_exit_parm(c as *mut JpegCompressPublic as *mut c_void, code, p),
-            None => invoke_error_exit(c as *mut JpegCompressPublic as *mut c_void, code),
-        }
-        return;
+        return Err(record_classic_error(
+            &mut priv_state.last_error,
+            context,
+            code,
+            parm,
+        ));
     }
     if !completed {
-        raise_cant_suspend(c, priv_state);
+        return Err(record_classic_error(
+            &mut priv_state.last_error,
+            "destination manager returned FALSE from empty_output_buffer; \
+             upstream-style suspension is not supported at the flush boundary \
+             — see push_bytes_through_dest_mgr in jpeglib.rs",
+            JERR_CANT_SUSPEND,
+            None,
+        ));
     }
+    Ok(())
 }
 
 /// Construct a new byte buffer that inserts pending APPn markers and
@@ -10530,13 +10603,13 @@ pub unsafe extern "C" fn jpeg_finish_compress(cinfo: *mut c_void) {
                 if c.next_scanline < c.image_height {
                     let short_by: c_int = c.image_height.saturating_sub(c.next_scanline) as c_int;
                     priv_state.have_started = false;
-                    raise_classic_error(
-                        cinfo,
+                    record_classic_error(
                         &mut priv_state.last_error,
                         "jpeg_finish_compress: image is short by rows that were never written",
                         JERR_TOO_LITTLE_DATA,
                         Some(short_by),
-                    );
+                    )
+                    .raise(cinfo);
                     return;
                 }
             }
@@ -10544,33 +10617,32 @@ pub unsafe extern "C" fn jpeg_finish_compress(cinfo: *mut c_void) {
             other => {
                 // Covers a finish with no matching start (still CSTATE_START)
                 // and any other out-of-order call.
-                raise_classic_error(
-                    cinfo,
+                record_classic_error(
                     &mut priv_state.last_error,
                     "jpeg_finish_compress: called in a state that cannot finish an image",
                     JERR_BAD_STATE,
                     Some(other),
-                );
+                )
+                .raise(cinfo);
                 return;
             }
         }
         if !priv_state.have_started {
-            raise_classic_error(
-                cinfo,
+            record_classic_error(
                 &mut priv_state.last_error,
                 "jpeg_finish_compress: called without a matching jpeg_start_compress",
                 JERR_BAD_STATE,
                 Some(c.global_state),
-            );
+            )
+            .raise(cinfo);
             return;
         }
         priv_state.have_started = false;
-        priv_state.error_reported = false;
         // CSTATE_WRCOEFS branch: jpegtran-style lossless transcode flow.
         // Emit the bytes from the coefficient handle stashed by the matching
         // `jpeg_write_coefficients` call. Otherwise fall through to the
         // pixel-encoding path.
-        let completed: bool = if c.global_state == CSTATE_WRCOEFS {
+        let flushed: Result<(), ClassicRaise> = if c.global_state == CSTATE_WRCOEFS {
             run_coefficient_writer_and_flush(c, priv_state)
         } else if c.raw_data_in != 0 {
             // Raw-data encode path: flush accumulated per-component planes
@@ -10587,24 +10659,15 @@ pub unsafe extern "C" fn jpeg_finish_compress(cinfo: *mut c_void) {
             run_encoder_and_flush(c, priv_state)
         };
 
-        if !completed {
-            // P4-100: the helper's result used to be discarded and the state
-            // reset to CSTATE_START regardless, so a failed encode was
-            // indistinguishable from a successful one — the caller got a
-            // clean return and, at best, an empty file. Report it, and leave
-            // the handle in its failed state: upstream's `error_exit` normally
-            // `longjmp`s out, and the application is then required to call
-            // `jpeg_abort_compress` / `jpeg_destroy_compress`.
-            if !priv_state.error_reported {
-                let message: String = priv_state.last_error.to_string_lossy().into_owned();
-                raise_classic_error(
-                    cinfo,
-                    &mut priv_state.last_error,
-                    &message,
-                    JERR_BAD_DCT_COEF,
-                    None,
-                );
-            }
+        if let Err(failure) = flushed {
+            // P4-100: report the failure — exactly once, since the helpers
+            // only record it — and leave the handle in its failed state:
+            // upstream's `error_exit` normally `longjmp`s out, and the
+            // application is then required to call `jpeg_abort_compress` /
+            // `jpeg_destroy_compress`. Raised here, where `c` and
+            // `priv_state` are locals, because the handler may destroy the
+            // compressor (P4-302).
+            failure.raise(cinfo);
             return;
         }
         c.global_state = CSTATE_START;
@@ -11013,7 +11076,9 @@ pub unsafe extern "C" fn jpeg_write_tables(cinfo: *mut c_void) {
         }
         let completed: bool = push_bytes_through_dest_mgr(c, priv_state, &tables_bytes);
         drop(tables_bytes);
-        finish_dest_flush(c, priv_state, completed);
+        if let Err(failure) = finish_dest_flush(priv_state, completed) {
+            failure.raise(cinfo);
+        }
     })
 }
 
@@ -11383,18 +11448,21 @@ pub unsafe extern "C" fn jpeg_write_raw_data(
 /// Invoke `libjpeg_turbo_rs::compress_raw` over the raw planes accumulated by
 /// `jpeg_write_raw_data` calls and push the result through the destination
 /// manager.  Called from `jpeg_finish_compress` on the `raw_data_in` path.
-fn run_raw_encoder_and_flush(c: &mut JpegCompressPublic, priv_state: &mut CompressPrivate) -> bool {
+fn run_raw_encoder_and_flush(
+    c: &mut JpegCompressPublic,
+    priv_state: &mut CompressPrivate,
+) -> Result<(), ClassicRaise> {
     let image_width: usize = c.image_width as usize;
     let image_height: usize = c.image_height as usize;
     if image_width == 0 || image_height == 0 {
-        return false;
+        return Err(ENCODE_FAILED);
     }
     if priv_state.raw_plane_buffers.is_empty() {
         priv_state.last_error = CString::new(
             "jpeg_finish_compress: no raw planes accumulated (jpeg_write_raw_data was not called)",
         )
         .unwrap_or_default();
-        return false;
+        return Err(ENCODE_FAILED);
     }
 
     let num_components: usize = priv_state.raw_plane_buffers.len();
@@ -11473,7 +11541,8 @@ fn run_raw_encoder_and_flush(c: &mut JpegCompressPublic, priv_state: &mut Compre
 
     // Encode + push live in this scope so all heap-owning locals
     // (`compact_planes`, `planes`, `encoded`, `with_markers`) are
-    // dropped before any `raise_cant_suspend` that may `longjmp`.
+    // dropped before the flush is judged; `jpeg_finish_compress` raises
+    // any failure after this helper returns, and that may `longjmp`.
     let push_status: Option<bool> = (|| -> Option<bool> {
         let result: Result<Vec<u8>, _> = libjpeg_turbo_rs::compress_raw(
             &planes,
@@ -11513,12 +11582,8 @@ fn run_raw_encoder_and_flush(c: &mut JpegCompressPublic, priv_state: &mut Compre
     drop(logical_plane_widths);
 
     match push_status {
-        None => false,
-        Some(completed) => {
-            let failed: bool = !completed || dest_flush_failed(priv_state);
-            finish_dest_flush(c, priv_state, completed);
-            !failed
-        }
+        None => Err(ENCODE_FAILED),
+        Some(completed) => finish_dest_flush(priv_state, completed),
     }
 }
 
@@ -11530,18 +11595,18 @@ fn run_raw_encoder_and_flush(c: &mut JpegCompressPublic, priv_state: &mut Compre
 fn run_raw_encoder_12_and_flush(
     c: &mut JpegCompressPublic,
     priv_state: &mut CompressPrivate,
-) -> bool {
+) -> Result<(), ClassicRaise> {
     let image_width: usize = c.image_width as usize;
     let image_height: usize = c.image_height as usize;
     if image_width == 0 || image_height == 0 {
-        return false;
+        return Err(ENCODE_FAILED);
     }
     if priv_state.raw_plane_buffers_12.is_empty() {
         priv_state.last_error = CString::new(
             "jpeg_finish_compress: no raw planes accumulated (jpeg12_write_raw_data was not called)",
         )
         .unwrap_or_default();
-        return false;
+        return Err(ENCODE_FAILED);
     }
 
     let num_components: usize = priv_state.raw_plane_buffers_12.len();
@@ -11607,7 +11672,8 @@ fn run_raw_encoder_12_and_flush(
     let planes: Vec<&[i16]> = compact_planes.iter().map(|v| v.as_slice()).collect();
 
     // Encode + push live in this scope so all heap-owning locals are
-    // dropped before any `raise_cant_suspend` that may longjmp.
+    // dropped before the flush is judged; `jpeg_finish_compress` raises
+    // any failure after this helper returns, and that may longjmp.
     let push_status: Option<bool> = (|| -> Option<bool> {
         let result: Result<Vec<u8>, _> = libjpeg_turbo_rs::raw_data_12::compress_raw_12(
             &planes,
@@ -11648,12 +11714,8 @@ fn run_raw_encoder_12_and_flush(
     drop(logical_plane_widths);
 
     match push_status {
-        None => false,
-        Some(completed) => {
-            let failed: bool = !completed || dest_flush_failed(priv_state);
-            finish_dest_flush(c, priv_state, completed);
-            !failed
-        }
+        None => Err(ENCODE_FAILED),
+        Some(completed) => finish_dest_flush(priv_state, completed),
     }
 }
 
@@ -12413,12 +12475,12 @@ fn materialize_foreign_coef_arrays(
 fn run_coefficient_writer_and_flush(
     c: &mut JpegCompressPublic,
     priv_state: &mut CompressPrivate,
-) -> bool {
+) -> Result<(), ClassicRaise> {
     let handle: *const c_void = priv_state.pending_coef_arrays;
     if handle.is_null() {
         priv_state.last_error =
             CString::new("jpeg_finish_compress: no stashed coefficient handle").unwrap_or_default();
-        return false;
+        return Err(ENCODE_FAILED);
     }
     // Two valid handle shapes are accepted:
     //
@@ -12461,7 +12523,7 @@ fn run_coefficient_writer_and_flush(
             Ok(coeffs) => coeffs,
             Err(msg) => {
                 priv_state.last_error = CString::new(msg).unwrap_or_default();
-                return false;
+                return Err(ENCODE_FAILED);
             }
         }
     } else {
@@ -12480,7 +12542,7 @@ fn run_coefficient_writer_and_flush(
                 Ok(coeffs) => coeffs,
                 Err(msg) => {
                     priv_state.last_error = CString::new(msg).unwrap_or_default();
-                    return false;
+                    return Err(ENCODE_FAILED);
                 }
             },
         }
@@ -12525,8 +12587,9 @@ fn run_coefficient_writer_and_flush(
     // top of this file.
     let force_optimize: bool = c.data_precision > 8;
     // Encode + push live in this scope so all heap-owning locals
-    // (`adjusted`, `encoded`, `with_markers`) are dropped before any
-    // `raise_cant_suspend` that may `longjmp` past Rust destructors.
+    // (`adjusted`, `encoded`, `with_markers`) are dropped before the flush
+    // is judged; `jpeg_finish_compress` raises any failure after this helper
+    // returns, and that may `longjmp` past Rust destructors.
     let push_status: Option<bool> = (|| -> Option<bool> {
         let bytes_result: libjpeg_turbo_rs::Result<Vec<u8>> =
             if c.progressive_mode != 0 && c.arith_code != 0 {
@@ -12568,12 +12631,8 @@ fn run_coefficient_writer_and_flush(
     priv_state.pending_coef_arrays = std::ptr::null();
 
     match push_status {
-        None => false,
-        Some(completed) => {
-            let failed: bool = !completed || dest_flush_failed(priv_state);
-            finish_dest_flush(c, priv_state, completed);
-            !failed
-        }
+        None => Err(ENCODE_FAILED),
+        Some(completed) => finish_dest_flush(priv_state, completed),
     }
 }
 
