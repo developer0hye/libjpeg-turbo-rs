@@ -17715,8 +17715,12 @@ does before `exit`. It drives six paths:
 - a suspending destination during a lossless `jpeg_finish_compress`;
 - `jpeg_read_coefficients` over a 1-byte `max_memory_to_use`, on a 1x100
   frame that stock libjpeg-turbo refuses at that budget too (Homebrew
-  `libjpeg.8.dylib`, `JERR_NO_BACKING_STORE`). Stock accepts the 1x1
-  fixture there, so that frame would lean on the shim's stricter budget.
+  `libjpeg.8.dylib`, `JERR_NO_BACKING_STORE`; measured locally, not in
+  CI). Stock accepts the 1x1 fixture there, so that frame would lean on the
+  shim's stricter budget. The test asserts the geometry behind stock's
+  refusal: some coefficient array is taller than its `v_samp_factor`-row
+  access window (`jdcoefct.c:897-909`, `jmemmgr.c:793-800`). Swapping the
+  1x1 fixture back fails that assertion.
 
 Each test checks the code and parameter `error_exit` received, and that
 the private state was freed. Where the error carries no parameter, the
@@ -17741,7 +17745,10 @@ Natively on `31f53991` (aarch64 macOS, debug), four cases pass, because
 nothing reads the memory after the free. The other two read freed state
 once the handler returns. The suspending case crashes with SIGSEGV: the old
 `jpeg_finish_compress` read `error_reported` after the helper had raised.
-The budget case returns a non-NULL array.
+The budget case returns a non-NULL array. By reading, a third path did the
+same from capi 0.2.0: after the 256 MiB no-EOI cap in
+`drain_caller_source_mgr` raised, `jpeg_read_header` went on to read
+`bridge_partial`. Today it returns at once (below).
 
 A mutant that raises inside `run_encoder_and_flush` again fails only the
 suspending test. That run was on x86_64 with the DCT encode the test used

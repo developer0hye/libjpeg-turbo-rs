@@ -10300,10 +10300,13 @@ fn run_encoder_and_flush(
 /// Returns `true` on completion (`term_destination` invoked). Returns
 /// `false` when the destination manager returned `FALSE` from
 /// `empty_output_buffer`; in that case `term_destination` is *not*
-/// called and the caller is responsible for dropping any local heap
-/// state and then returning the `JERR_CANT_SUSPEND` failure
-/// `finish_dest_flush` records, which the `extern "C"` entry point raises
-/// through `cinfo->err->error_exit` (P4-302). Doing
+/// called. Neither value is the whole verdict: a library destination
+/// manager records an I/O or allocation failure in its `pending_error`
+/// and may still return `TRUE` (a failed final write in
+/// `term_destination`) or `FALSE`. So the caller drops any local heap
+/// state and passes *either* result to `finish_dest_flush`, which returns
+/// the recorded failure or `JERR_CANT_SUSPEND`; the `extern "C"` entry
+/// point raises that through `cinfo->err->error_exit` (P4-302). Doing
 /// the `error_exit` here directly would `longjmp` past live Rust `Vec`
 /// allocations on the caller's stack, leaking them — so the contract
 /// is split: this function reports the status, the caller signals it.
@@ -10318,7 +10321,7 @@ fn run_encoder_and_flush(
 /// 25 at `JPEG_LIB_VERSION = 80`, exact message "Suspension not
 /// allowed here") — anything else either silently drops bytes (the
 /// pre-fix defect) or invents a non-upstream resume contract.
-#[must_use = "a FALSE return is a suspension: drop local state, pass it to `finish_dest_flush`, and raise what that returns"]
+#[must_use = "pass the result, TRUE or FALSE, to `finish_dest_flush` and raise what it returns"]
 fn push_bytes_through_dest_mgr(
     c: &mut JpegCompressPublic,
     _priv_state: &mut CompressPrivate,

@@ -280,9 +280,12 @@ fn native_decode_raise_survives_an_error_exit_that_destroys_the_decompressor() {
         msg_code, JERR_BAD_DCT_COEF,
         "not the native translator's code"
     );
+    // Shim-specific: stock raises `JERR_NO_HUFF_TABLE` with the table number
+    // as its parameter here (`jdhuff.c`), but the shim's translation is the
+    // parameterless `JERR_BAD_DCT_COEF`, so the slot must stay as seeded.
     assert_eq!(
         parm, PARM_SENTINEL,
-        "the native translator wrote a parameter stock's ERREXIT leaves alone"
+        "the shim's parameterless native translation wrote msg_parm"
     );
     assert_eq!(live_decompress_private_count_for_tests(), live_before);
 }
@@ -340,6 +343,7 @@ fn destination_refusal_survives_an_error_exit_that_destroys_the_compressor() {
         assert_eq!(recorded(&err), (0, 0, 0), "jpeg_mem_dest raised");
 
         let placeholder_file: *mut c_void = std::ptr::NonNull::<u64>::dangling().as_ptr().cast();
+        seed_parm_sentinel(cv);
         jpeg_stdio_dest(cv, placeholder_file);
         assert!(
             (*cinfo_ptr).mem.is_null(),
@@ -349,7 +353,8 @@ fn destination_refusal_survives_an_error_exit_that_destroys_the_compressor() {
             free(out_buffer.cast());
         }
     }
-    assert_eq!(recorded(&err), (1, JERR_BUFFER_SIZE, 0));
+    // Stock's `ERREXIT` (`jdatadst.c`) carries no parameter.
+    assert_eq!(recorded(&err), (1, JERR_BUFFER_SIZE, PARM_SENTINEL));
     assert_eq!(live_compress_private_count_for_tests(), live_before);
 }
 
@@ -454,6 +459,22 @@ fn coefficient_budget_raise_survives_an_error_exit_that_destroys_the_decompresso
         jpeg_mem_src(cv, ONE_BY_HUNDRED.as_ptr(), ONE_BY_HUNDRED.len() as c_ulong);
         assert_eq!(jpeg_read_header(cv, 1), JPEG_HEADER_OK);
         assert_eq!(recorded(&err), (0, 0, 0), "the header raised");
+        // Stock requests each component's array with `v_samp_factor` rows of
+        // access window (`jdcoefct.c:897-909`) and, short of budget, keeps
+        // one window per array in memory; an array taller than its window
+        // needs backing store, which `jmemnobs.c` refuses
+        // (`jmemmgr.c:793-800`). So stock refuses this frame only if some
+        // array is taller than its window; the 1x1 frame's are not.
+        let components: usize = (*cinfo_ptr).num_components as usize;
+        let taller_than_window: bool = (0..components).any(|ci: usize| {
+            let comp = (*cinfo_ptr).comp_info.add(ci);
+            let window: u32 = (*comp).v_samp_factor.max(1) as u32;
+            (*comp).height_in_blocks.div_ceil(window) * window > window
+        });
+        assert!(
+            taller_than_window,
+            "stock would fit this frame's arrays in a 1-byte budget"
+        );
         (*((*cinfo_ptr).mem as *mut JpegMemoryMgr)).max_memory_to_use = 1;
 
         seed_parm_sentinel(cv);

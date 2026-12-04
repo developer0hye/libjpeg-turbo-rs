@@ -60,13 +60,16 @@ and `git log` between tags.
   under Rust's aliasing rules. A handler that leaves by `longjmp` or `exit`,
   as libjpeg.txt requires, never let the shim touch the memory again. A
   handler that destroys the object and *returns* also made capi 0.2.0-0.3.1
-  read the freed state in two places: in `jpeg_finish_compress` after a
-  failed flush, and in `jpeg_read_coefficients` after `max_memory_to_use`
-  refused the coefficient arrays. capi 0.1.1 and 0.1.2 have only the
-  suspending-destination path, with no read afterwards. Every such raise
-  now runs with no reference live, and the entry point returns without
-  touching the object. For a handler that does not return, the error codes,
-  parameters and messages are unchanged.
+  read the freed private state in three places. Two were observed:
+  `jpeg_finish_compress` after a failed flush, and `jpeg_read_coefficients`
+  after `max_memory_to_use` refused the coefficient arrays. The third is by
+  reading: `jpeg_read_header` after its 256 MiB no-EOI cap. capi 0.1.1 and
+  0.1.2 have only the suspending-destination path, with no read afterwards.
+  Every such raise now runs with no reference live, and the entry point
+  returns without touching the freed private state. It may still read the
+  caller-owned `cinfo` struct, as `jpeg_read_coefficients` does to see
+  whether the object was destroyed. For a handler that does not return, the
+  error codes, parameters and messages are unchanged.
 
 ## [0.10.1] - 2026-12-04
 
