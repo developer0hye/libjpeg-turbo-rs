@@ -20,6 +20,10 @@
 //!   one runnable (neither may be ignored), and their step carries no libtest
 //!   filter — the one fact about them only an interpreter observes is a slice
 //!   formed past the caller's allocation, which no write touches;
+//! * every surface's named test sits at the top level of its file with no `cfg`
+//!   of its own, and the file carries no inner `cfg` but the wasm32 exclusion —
+//!   any of those can compile the test out of the x86_64 Miri build while its
+//!   name stays in the file and libtest reports green;
 //! * the doctests are selected, which `--lib` does not build;
 //! * the pre-existing selections are still there — the `--lib` run with
 //!   `--skip simd::` and the two C-ABI suites — so this gate covers the whole
@@ -606,12 +610,42 @@ fn suite_problems(source: &str, surface: &Surface) -> Vec<String> {
     let mut problems: Vec<String> = Vec::new();
     let mut runnable: usize = 0;
 
+    // The per-test rules below read only the attributes on the function. An
+    // inner `#![cfg(...)]` compiles the whole file out instead, and libtest then
+    // lists zero tests and passes (codex review, 2026-12-04). The one file gate
+    // the Miri suites carry, the wasm32 exclusion, cannot fire on the x86_64
+    // runner, so it is the only form allowed.
+    for line in source.lines() {
+        let gate: String = compact(line);
+        if gate.starts_with("#![cfg(") && gate != FILE_GATE_ALLOWED {
+            problems.push(format!(
+                "{} carries {} at file level, which can compile every test in it \
+                 out of the Miri runner's build",
+                surface.suite,
+                line.trim()
+            ));
+        }
+    }
+
     for test in surface.tests {
         match test_attributes(source, test) {
             None => problems.push(format!(
                 "{} does not define {test} — the {} surface names it",
                 surface.suite, surface.named
             )),
+            // Indented means nested in a `mod` or block, whose own `cfg` this
+            // gate does not read; the surfaces' tests all sit at the top level.
+            Some(_)
+                if !source
+                    .lines()
+                    .any(|line| line.starts_with(&format!("fn {test}("))) =>
+            {
+                problems.push(format!(
+                    "{}::{test} is not defined at the top level, so an enclosing \
+                     module's attributes could compile it out unseen",
+                    surface.suite
+                ))
+            }
             Some(attributes) => {
                 let registered: bool = attributes
                     .iter()
@@ -667,6 +701,10 @@ fn suite_problems(source: &str, surface: &Surface) -> Vec<String> {
     }
     problems
 }
+
+/// The only inner `cfg` a surface's suite may carry, whitespace removed: it
+/// excludes wasm32, which the Miri job never targets.
+const FILE_GATE_ALLOWED: &str = "#![cfg(not(target_arch=\"wasm32\"))]";
 
 /// The attributes immediately above `fn <name>`, each joined onto one line, or
 /// `None` if the function is not defined at all.
@@ -1362,6 +1400,29 @@ fn the_suite_rules_reject_a_missing_or_silently_ignored_test() {
             .any(|problem| problem.contains("compile it out")),
         "a named test behind a target cfg must be reported, since the Miri \
          runner may never build it"
+    );
+
+    let wasm_excluded: String = format!("#![cfg(not(target_arch = \"wasm32\"))]\n{healthy}");
+    assert_eq!(
+        suite_problems(&wasm_excluded, &surface),
+        Vec::<String>::new(),
+        "the wasm32 exclusion the Miri suites carry is allowed"
+    );
+
+    let file_gated: String = format!("#![cfg(target_pointer_width = \"32\")]\n{healthy}");
+    assert!(
+        suite_problems(&file_gated, &surface)
+            .iter()
+            .any(|problem| problem.contains("at file level")),
+        "a file-level cfg that can compile the whole suite out must be reported"
+    );
+
+    let nested: &str = "#[cfg(target_pointer_width = \"32\")]\nmod inner {\n    #[test]\n    fn alpha() {}\n}\n\n#[test]\nfn beta() {}\n";
+    assert!(
+        suite_problems(nested, &surface)
+            .iter()
+            .any(|problem| problem.contains("not defined at the top level")),
+        "a named test inside a module the gate does not read must be reported"
     );
 
     let unregistered: &str = "fn alpha() {}\n\n#[test]\nfn beta() {}\n";
