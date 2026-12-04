@@ -6,9 +6,9 @@
 //! trailing `# vX.Y.Z` comment (`# master` for an action with no releases),
 //! which Dependabot's github-actions updater rewrites along with the SHA. A
 //! `docker://` action is fetched from a registry, so it needs an image digest.
-//! A flow-style step (`- { uses: … }`) fails too: the line reader in
-//! `helpers/workflow_yaml.rs` does not parse flow mappings, and a reference it
-//! cannot read must not pass unchecked.
+//! A flow-style step (`- { uses: … }`, on one line or several) fails too, as
+//! does any other `uses:` key the line reader in `helpers/workflow_yaml.rs`
+//! cannot parse: a reference it cannot read must not pass unchecked.
 //!
 //! **Environment:** this reads the repository tree, so it reports an explicit
 //! SKIP where that tree is absent — a packaged crate, or a sandboxed target
@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 #[path = "helpers/workflow_yaml.rs"]
 mod workflow_yaml;
 
-use workflow_yaml::{action_reference, lines, ActionReference, WorkflowLine};
+use workflow_yaml::{action_reference, is_yaml_space, lines, ActionReference, WorkflowLine};
 
 const WORKFLOW_DIR: &str = ".github/workflows";
 
@@ -45,7 +45,8 @@ fn is_hex(text: &str, length: usize) -> bool {
 /// `v<digits>(.<digits>)*`, or `master` for an action that publishes no
 /// releases (`dtolnay/rust-toolchain`).
 fn is_release_annotation(comment: Option<&str>) -> bool {
-    let Some(first) = comment.and_then(|c| c.split_whitespace().next()) else {
+    let Some(first) = comment.and_then(|c| c.split(is_yaml_space).find(|word| !word.is_empty()))
+    else {
         return false;
     };
     if first == "master" {
@@ -128,7 +129,7 @@ fn every_workflow_action_is_pinned_to_a_commit_sha() {
 fn line_problem(found: &ActionReference, line: &WorkflowLine<'_>) -> Option<String> {
     match found {
         ActionReference::Flow => Some(
-            "is a flow-style step (`{ uses: … }`); write it in block style so this gate can read it"
+            "is not a block-style `uses:` key (a flow-style step such as `{ uses: … }`, say); write it as `- uses: owner/repo@<sha> # vX.Y.Z` so this gate can read it"
                 .to_string(),
         ),
         ActionReference::Block(reference) => {
@@ -157,6 +158,12 @@ fn the_pin_check_accepts_every_block_spelling_of_a_pinned_step() {
         format!("      - uses: dtolnay/rust-toolchain@{sha} # master"),
         "      - uses: ./.github/actions/local".to_string(),
         format!("      - uses: docker://alpine@sha256:{}", "a".repeat(64)),
+        // An apostrophe inside a plain scalar is literal, not a quote: the
+        // comment after it is still the annotation.
+        format!("      - uses: owner/repo/it's@{sha} # v1.2.0"),
+        // A quoted key is the same key.
+        format!("      - 'uses': actions/checkout@{sha} # v7.0.1"),
+        format!("      -   uses: actions/checkout@{sha} # v7.0.1"),
     ] {
         assert_eq!(fragment_problems(&line), vec![None], "rejected: {line}");
     }
@@ -180,11 +187,56 @@ fn the_pin_check_rejects_tags_branches_unnamed_shas_and_flow_steps() {
         format!("      - {{ uses: actions/checkout@{sha} }} # v7.0.1"),
         "      - { name: \"Build #2\", uses: actions/checkout@v7 }".to_string(),
         format!("      - {{ uses: actions/checkout@{sha}, name: \"Build #2\" }} # v7.0.1"),
+        // An apostrophe in a plain scalar does not hide the key after it.
+        "      - { name: Don't cache, uses: actions/checkout@v7 }".to_string(),
+        "      - \"uses\": actions/checkout@v7".to_string(),
+        // YAML does not separate a comment with a non-breaking space: the
+        // value YAML reads is the SHA with the "comment" attached.
+        format!("      - uses: actions/checkout@{sha}\u{a0}# v7.0.1"),
     ] {
         let problems: Vec<Option<String>> = fragment_problems(&line);
         assert_eq!(problems.len(), 1, "no reference found in: {line}");
         assert!(problems[0].is_some(), "accepted: {line}");
     }
+}
+
+/// A flow mapping may span lines; every `uses:` inside it is refused, on
+/// whichever line it falls.
+#[test]
+fn a_flow_step_over_several_lines_is_refused() {
+    let sha: &str = "0123456789abcdef0123456789abcdef01234567";
+    for workflow in [
+        "      - { name: build,\n          with: x, uses: actions/checkout@v7 }\n".to_string(),
+        format!("      - {{ name: build,\n          uses: actions/checkout@{sha} }} # v7.0.1\n"),
+        format!("      - {{\n          name: build,\n          uses: actions/checkout@{sha} # v7.0.1\n        }}\n"),
+    ] {
+        let problems: Vec<Option<String>> = fragment_problems(&workflow);
+        assert_eq!(problems.len(), 1, "no reference found in: {workflow}");
+        assert!(problems[0].is_some(), "accepted: {workflow}");
+    }
+    // After the mapping closes, block steps are read as before.
+    let after: String = format!(
+        "      - {{ name: build,\n          run: make }}\n      - uses: actions/checkout@{sha} # v7.0.1\n"
+    );
+    assert_eq!(fragment_problems(&after), vec![None]);
+}
+
+/// More than one space after `-` moves the step's key column; a sibling of a
+/// block scalar `name:` is aligned with that column, and is a key.
+#[test]
+fn a_sibling_after_a_block_scalar_is_read_at_the_real_key_column() {
+    let workflow: &str = concat!(
+        "      -   name: |\n",
+        "            a long step name\n",
+        "          uses: actions/checkout@v7\n",
+    );
+    let problems: Vec<Option<String>> = fragment_problems(workflow);
+    assert_eq!(
+        problems.len(),
+        1,
+        "the sibling `uses:` was read as scalar content"
+    );
+    assert!(problems[0].is_some());
 }
 
 #[test]
@@ -196,6 +248,8 @@ fn text_that_only_mentions_uses_is_not_a_reference() {
         "          uses: not-a-step@v1\n",
         "          echo \"- uses: also-not@v2\"\n",
         "      - name: after the script\n",
+        "      - name: Don't stop\n",
+        "        run: echo ${{ matrix.os }} it's # uses: a-comment@v3\n",
     );
     assert!(fragment_problems(workflow).is_empty());
     // The block scalar ends where the indentation does: the next step's
