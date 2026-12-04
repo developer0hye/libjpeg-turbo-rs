@@ -19,6 +19,20 @@ and `git log` between tags.
 
 ### Security
 
+- **32-bit targets tore objects down as the wrong kind** (#616, P4-196; capi
+  0.2.0-0.3.1 on 32-bit targets only, by reading the tag trees, and
+  reproduced under Miri for `armv7-unknown-linux-gnueabihf` on `main`).
+  `jpeg_abort`, `jpeg_destroy` and the memory manager's `alloc_sarray` read
+  the `is_decompressor` flag at byte 32, its offset on 64-bit targets. On a
+  32-bit target the flag is at byte 16 and byte 32 is `image_height`. So a
+  compressor whose image size was set was aborted or destroyed as a
+  decompressor, and a decompressor that had not read a frame header yet
+  (its source suspended, or an error handler called `jpeg_destroy` after a
+  failed `jpeg_read_header`) as a compressor. `alloc_sarray` took
+  `data_precision` from an unrelated field and sized 12- and 16-bit rows at
+  one byte per sample. The flag is now read at its offset for the target.
+  64-bit targets were not affected, and capi 0.1.0-0.1.2 do not build for a
+  32-bit target.
 - **Use-after-free read of the classic stdio source window** (#742, P4-164
   gap 1; every published capi, 0.1.0-0.3.0, by reading the tag trees, and
   reproduced under ASan on code unchanged since 0.3.0; the 0.10.1

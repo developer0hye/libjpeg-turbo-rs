@@ -8644,8 +8644,8 @@ the harness first would only pin current behaviour.
   (#615, closed 2026-12-04), where `jpeg_read_raw_data` copied an MCU-aligned plane width into
   a buffer `libjpeg.txt` sizes to DCT blocks — eight bytes past every row of
   the manual's own 101x101 4:2:0 example, sixteen in the 12-bit twin — and
-  [P4-196](#p4-196-jpeg_abort--jpeg_destroy-and-the-memory-managers-precision-probe-hardcode-is_decompressor-at-byte-32-which-is-an-lp64-only-offset--open)
-  (#616), a literal `.add(32)` for `is_decompressor` that is the LP64 offset
+  [P4-196](#p4-196-jpeg_abort--jpeg_destroy-and-the-memory-managers-precision-probe-hardcode-is_decompressor-at-byte-32-which-is-an-lp64-only-offset--closed-2026-12-05)
+  (#616, closed 2026-12-05), a literal `.add(32)` for `is_decompressor` that is the LP64 offset
   only, with the `const _` pinning it gated to 64-bit so it compiles out
   exactly where it is wrong. And a coverage
   fact the document recorded per site: **no sanitizer executes a single
@@ -11719,6 +11719,11 @@ closed on 2026-09-09 (`tests/miri_once_init.rs` races the first initialisation
 and reaches the losing `compare_exchange` arm). That answer is the criterion's product,
 not a defect in it — a raw count could not have named one of them.
 
+**Progress (2026-12-05, P4-196 — #616).** The `jpeg_abort` row leaves
+`**none**`: its 32-bit dispatch now has `capi_p4_196_common_dispatch`, which
+`armv7.yml` runs. The same count gives thirty-six C-ABI rows and, with the
+root inventory's twenty, fifty-six in all.
+
 **Progress (2026-12-04, P4-193 — #612).** The `tj3Decompress8` row leaves
 `**none**` (criterion 7). Counted over the item rows with
 ``grep -c '^| `.*\*\*none\*\*'``, which skips the column-key row that also
@@ -12200,8 +12205,9 @@ saturating counters and bound checks, not these.
    pair whose product overflows `usize` and asserts that the caller's
    `error_exit` ran with the expected code — not that NULL came back and not
    that a wrapped allocation succeeded — on a 64-bit host and on the 32-bit
-   ARMv7 leg (`capi_layout_adoption` and `capi_span_overflow_guards` are the
-   two suites ARMv7 already runs, so it belongs in one of them).
+   ARMv7 leg (`capi_layout_adoption`, `capi_span_overflow_guards`,
+   `capi_p4_196_common_dispatch` and `capi_alloc_sarray_precision` are the
+   suites ARMv7 runs, so it belongs in one of them).
    `capi_alloc_failure_injection.rs` is the shape to copy for observing an
    `error_exit` from a test.
 4. The `alloc_sarray_impl` / `alloc_barray_impl` rows in
@@ -12316,7 +12322,7 @@ Both changed the same day: #736 publishes the block counts and the maxima at
 `jpeg_read_header`, which closed P4-303 and left P4-162 partial.
 The raw reads still ignore scaling and block smoothing (P4-102, P4-249).
 
-## P4-196. `jpeg_abort` / `jpeg_destroy` and the Memory Manager's Precision Probe Hardcode `is_decompressor` at Byte 32, Which Is an LP64-Only Offset — **OPEN**
+## P4-196. `jpeg_abort` / `jpeg_destroy` and the Memory Manager's Precision Probe Hardcode `is_decompressor` at Byte 32, Which Is an LP64-Only Offset — **CLOSED 2026-12-05**
 
 **GitHub:** [#616](https://github.com/developer0hye/libjpeg-turbo-rs/issues/616) — found 2026-09-09 by the P4-141 criterion-4 `jpeglib.rs` inventory; under the [#481](https://github.com/developer0hye/libjpeg-turbo-rs/issues/481) umbrella.
 
@@ -12374,6 +12380,53 @@ line — the offset, not the value.
 request, which is a documentation-and-gate change: the fix touches three call
 sites plus a CI leg, and criterion 3 of it is a workflow edit whose value is
 that it *runs*, which a documentation PR cannot demonstrate.
+
+**Status (2026-12-05): closed.** Each criterion as written:
+
+1. All three sites read the flag at `COMMON_IS_DECOMPRESSOR_OFFSET`, a
+   `pub(crate)` constant in `jpeglib.rs` defined as
+   `offset_of!(JpegDecompressPublic, is_decompressor)` beside
+   `COMMON_MEM_OFFSET`; `memmgr.rs`'s probe uses the same constant.
+2. An ungated `const _` next to the two constants asserts that both mirrors
+   agree on the `is_decompressor` and `mem` offsets, and that they are one
+   and four pointer widths. It compiles on every target; the LP64 `== 32`
+   pins stay gated as before.
+3. `armv7.yml`'s C-ABI step runs two more suites under `qemu-arm`.
+   `capi_p4_196_common_dispatch` creates a compressor and a decompressor and
+   tears each down through `jpeg_abort` and through `jpeg_destroy`, the
+   dispatching entry points. It uses the two objects the literal
+   misdispatched on 32-bit targets: a compressor mid-image, whose
+   `image_height` is set, and a decompressor suspended inside its header,
+   whose `image_height` is still 0. It adds a companion on the other side of
+   each. `capi_alloc_sarray_precision` gains compressor twins of its
+   12/16/8-bit row-size tests. The criterion asked for a compressor through
+   `jpeg_destroy` and a decompressor through `jpeg_abort`. On 32-bit the
+   compressor pairing takes the right branch by accident until
+   `image_height` is set, and the decompressor pairing once a header has been
+   read, so the suite runs both entry points on both objects in both states.
+4. `docs/UNSAFE_INVENTORY_CAPI.md`'s `jpeg_abort`, `jpeg_destroy` and
+   `sarray_sample_size` rows state the derived offset and the new tests.
+
+Proof that the tests can fail: under
+`cargo +nightly miri test --locked --target armv7-unknown-linux-gnueabihf
+-p libjpeg-turbo-rs-capi --test capi_p4_196_common_dispatch --test
+capi_alloc_sarray_precision --no-fail-fast` with `main`'s two source files
+(`MIRIFLAGS=-Zmiri-disable-stacked-borrows`), four of the eight dispatch
+tests and four of the six sarray tests fail; the companions and the 8-bit
+cases pass. The abort cases report state 200 for the compressor and 100 for
+the decompressor; the destroy cases leave the private state behind `master`.
+With the fix all fourteen pass there. Natively on aarch64 macOS they pass
+before and after, because 32 is the right offset on a 64-bit target. The qemu-arm leg runs
+`--release`, natively. There a misdispatched destroy may crash the binary
+rather than fail an assertion, and that fails the step too.
+
+Not covered: no 32-bit target other than armv7 runs these suites (i686 and
+32-bit Windows were not built), and the published-version scope is in
+`docs/security/AFFECTED_VERSIONS.md`. Found along the way and filed:
+[P4-321](#p4-321-the-memmgr-unit-tests-cinfomock-is-smaller-than-the-mirror-the-sarray-precision-probe-reads-on-32-bit-targets--open)
+(#767) and
+[P4-322](#p4-322-jpeg_abort_compress-rewinds-next_scanline-which-stock-leaves-for-jpeg_start_compress--open)
+(#768).
 
 ## P4-197. A Cropping Region Whose Left Boundary Exceeds the Scaled Width Decodes to Zero Columns and Trips a False `debug_assert!` — **CLOSED 2026-10-07**
 
@@ -18607,3 +18660,53 @@ the stale P4-139 state.
 1. One bullet each for P4-139 and P4-141, each matching its phase-file
    section.
 2. Nothing else in the Stage 0 list is duplicated or older than its section.
+
+## P4-321. The `memmgr` Unit Tests' `CinfoMock` Is Smaller Than the Mirror the `sarray` Precision Probe Reads on 32-Bit Targets — **OPEN**
+
+**GitHub:** [#767](https://github.com/developer0hye/libjpeg-turbo-rs/issues/767) — filed 2026-12-05 by the code review of the [P4-196](#p4-196-jpeg_abort--jpeg_destroy-and-the-memory-managers-precision-probe-hardcode-is_decompressor-at-byte-32-which-is-an-lp64-only-offset--closed-2026-12-05) fix (#616), which does not cause it.
+
+**Motivation.** `crates/libjpeg-turbo-rs-capi/src/memmgr.rs`'s `#[cfg(test)]`
+mock is `err` + `mem` + `[usize; 14]`: 128 bytes on a 64-bit target and
+64 bytes on a 32-bit one. Its tests (`mm3_sarray_read_write` and the two
+`realize_virt_arrays` tests) reach `sarray_sample_size`, which finds
+`is_decompressor == 0` in the mock and reads `JpegCompressPublic::data_precision`.
+That field is at byte 88 on LP64, inside the mock, and at byte 72 on armhf,
+past its end. `armv7.yml` runs the C-ABI `--lib` tests under `qemu-arm`, so
+the 4-byte out-of-bounds stack read already executes there, silently. With
+P4-196's old literal offset the flag read also fell inside the mock's tail
+and was 0, so the read was the same before the fix. Test-only: the mock never
+reaches the library. Found by reading, not reproduced.
+
+**Acceptance criteria.**
+
+1. The mock is at least as large, and at least as aligned, as the mirror
+   the probe reads, at every pointer width. A tail sized from
+   `size_of::<JpegCompressPublic>()` is not enough on its own: on armhf the
+   pointer-and-`usize` mock is 4-byte aligned and the mirror, which holds
+   the `f64` `input_gamma`, is 8-byte aligned. A zeroed `JpegCompressPublic`
+   as the mock meets both.
+2. A `const` assertion fails if the mock is smaller or less aligned than
+   that mirror again.
+
+## P4-322. `jpeg_abort_compress` Rewinds `next_scanline`, Which Stock Leaves for `jpeg_start_compress` — **OPEN**
+
+**GitHub:** [#768](https://github.com/developer0hye/libjpeg-turbo-rs/issues/768) — filed 2026-12-05 by `codex review` of the [P4-196](#p4-196-jpeg_abort--jpeg_destroy-and-the-memory-managers-precision-probe-hardcode-is_decompressor-at-byte-32-which-is-an-lp64-only-offset--closed-2026-12-05) fix (#616).
+
+**Motivation.** The shim's `jpeg_abort_compress` ends with
+`c.next_scanline = 0`. Upstream's is just `jpeg_abort`
+(`jcapimin.c:133-136`), which resets `global_state` and frees the image pools
+(`jcomapi.c:35-61`) but leaves `next_scanline`. The next
+`jpeg_start_compress` rewinds it (`jcapistd.c:62`). So a compressor aborted
+after 24 of 48 rows reports `next_scanline == 24` under stock and 0 under the
+shim, through `jpeg_abort_compress` and the generic `jpeg_abort` alike. This
+is by reading the upstream source, not measured against a stock build. The
+P4-196 suite first asserted the shim's value and was changed to assert only
+the state, so it pins neither behaviour. Impact is small: a caller rarely
+reads the counter between an abort and the next start.
+
+**Acceptance criteria.**
+
+1. After `jpeg_abort_compress` / `jpeg_abort`, `next_scanline` keeps its
+   value, and `jpeg_start_compress` still rewinds it.
+2. `capi_classic_lifecycle_state`'s abort case records `next_scanline` after
+   the abort and compares it with stock.
