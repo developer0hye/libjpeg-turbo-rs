@@ -23,7 +23,8 @@
 #
 # Stop it gracefully with `touch target/issue-loop-logs/STOP` (or the absolute STOP
 # path the loop prints at startup; finishes the current issue first). Ctrl+C, SIGTERM
-# or a hangup stops it at once, with the agent and everything the agent started.
+# or a hangup stops it at once, with the agent's process group (not a process the
+# agent started in a session or group of its own).
 # Per-run reports land in target/issue-loop-logs/, which must be writable by its
 # owner alone (the loop creates it 0700). Agents record vulnerabilities they
 # must not publish under its security/ subdirectory; the loop reports each new file
@@ -33,7 +34,9 @@
 #
 # Guarantees, which the tests in scripts/tests/test_issue_loop_driver.py hold it to:
 #   1. A stop by signal (INT, TERM, HUP) ends the agent's whole process group
-#      (SIGTERM, then SIGKILL after 10 s) before the driver exits.
+#      (SIGTERM, then SIGKILL: to the group 10 s later if the agent is still
+#      running, else to what is left of it 3 s after the agent exits) before
+#      the driver exits.
 #   2. Private findings and run logs are never readable by, or replaceable
 #      by, another local user: the log dir and security/ must be real
 #      directories owned by this user, writable by nobody else and carrying no
@@ -44,16 +47,17 @@
 #   3. A claude that cannot be started is not an attempt: the loop stops
 #      without counting it or writing to the issue.
 #   4. Every stop, every new private finding and every SECURITY-FIX line
-#      raises a notification.
+#      raises a notification, when the notifier is installed.
 #
 # Requirements: `git`, `claude` (logged in), `gh` (authenticated with push access),
-# and `python3` (it reads each run's final message, and the --queue-file queue).
+# and `python3` (it checks the log dir, creates run logs, starts every agent and
+# sleep, and reads each run's final message and the --queue-file queue).
 # macOS or Linux: elsewhere the ACL check of guarantee 2
 # (scripts/issue_loop_private_dir.py) refuses every log dir. Keep the log dir on
 # a local disk; the loop does not check the mount type. The check trusts the ACL
 # the file system reports, so a network mount that reports none is judged by its
-# mode bits alone, and an NFSv4 mount, which reports one for every file, is
-# refused.
+# mode bits alone, and on Linux an NFSv4 mount, which reports one for every
+# file, is refused.
 set -u
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -99,9 +103,10 @@ on_exit() {
   local status=$?
   notify "loop stopped" "$stop_reason (exit $status)"
 }
-# Stops the child's whole process group (an agent's builds and gh calls, not
-# only the agent), so nothing it started is still running when the stop is
-# reported. Before the launcher's setsid() there is no group yet, so the pid
+# Stops the child's whole process group (what the agent started in it, not
+# only the agent), so none of that is still running when the stop is
+# reported. A descendant that moved to a session or group of its own is not
+# signalled. Before the launcher's setsid() there is no group yet, so the pid
 # itself is signalled then. The agent gets 10 s to exit (a zombie has exited:
 # it waits for this shell to reap it), then SIGKILL; once it is reaped, any
 # stragglers in its group get 3 s, then SIGKILL. No timer runs in the
@@ -175,15 +180,17 @@ interruptible() {
   local program
   program="$(command -v "$1")" || { echo "$LAUNCH_FAILED_MARK $1: not found" >&2; return "$LAUNCH_FAILED"; }
   shift
-  # In its own session, so its process group is exactly what it started; the
-  # driver's own group would include the driver. (macOS has no setsid(1).)
+  # In its own session, so its process group is the program and what it starts
+  # there (a descendant can still leave for a group of its own); the driver's
+  # own group would include the driver. (macOS has no setsid(1).)
   launching=1
   printf '%s\0' "$program" "$@" | python3 -I -c '
 import os, sys
 argv = sys.stdin.buffer.read().split(b"\0")[:-1]
 os.setsid()
 try:
-    # The program gets the stdin the driver gave this call, /dev/null.
+    # stdin carried the arguments; the program gets /dev/null, as the driver
+    # gives the agent.
     null = os.open(os.devnull, os.O_RDONLY)
     os.dup2(null, 0)
     os.close(null)
@@ -266,7 +273,8 @@ fi
 LOG_DIR="$(cd "$LOG_DIR" && pwd -P)"
 STOP_FILE="$LOG_DIR/STOP"
 # Vulnerabilities an agent finds but must not publish (the repository's
-# instructions decide which). Under the log dir, so outside every git tree.
+# instructions decide which). Under the log dir, kept out of commits by git
+# ignoring it: the default one is in target/, and a --log-dir is not checked.
 SECURITY_DIR="$LOG_DIR/security"
 # Identities (checksum and name) of the findings already announced, so a report
 # written just before an interrupted exit is still announced at the next start,
@@ -332,8 +340,8 @@ fi
 # Agent-only prerequisites, checked after --show-queue so the queue can be
 # inspected on a machine that cannot run agents (or with any cargo setup).
 command -v claude >/dev/null || die 1 "missing required tool: claude"
-# Reads each run's final message for SECURITY-FIX lines; without it they would
-# be dropped silently.
+# Checks the log dir, creates run logs, starts every agent, and reads each
+# run's final message for SECURITY-FIX lines.
 command -v python3 >/dev/null || die 1 "missing required tool: python3"
 # Prints why $2 cannot hold private files, or nothing if it can: `owner`,
 # `private` or `tree` (the directory and everything above it), as

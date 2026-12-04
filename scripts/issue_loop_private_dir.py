@@ -11,7 +11,9 @@ Prints the reason, or nothing if the directory is fit; exits 0 either way
 - tree:    also no directory above it is owned by anyone but this user or
            root, writable by anyone but its owner (a sticky one, like /tmp,
            aside), or carrying an ACL entry that allows anything (macOS gives
-           home folders deny-only entries).
+           home folders deny-only entries). The walk follows the physical
+           path above the directory (symlinks resolved), which is what
+           another user would have to change.
 
 ACLs are asked of the OS, not of `ls`: Apple's `ls` shows an ACL it cannot
 read as none. The ACL checks (`private`, `tree`) run on macOS and Linux only;
@@ -122,8 +124,9 @@ def problem(kind, target, acl_entries=platform_acl_entries):
         return f"cannot be inspected (its ACL: {error.strerror})"
     if kind != "tree":
         return None
-    # The walk needs an absolute path: dirname("logs") is "".
-    path = os.path.dirname(os.path.abspath(target))
+    # The directories that hold it, symlinks resolved: a symlinked ancestor
+    # judged as the link would hide the directory it points to.
+    path = os.path.realpath(os.path.dirname(os.path.abspath(target)))
     while True:
         try:
             above = os.lstat(path)

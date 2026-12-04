@@ -1,5 +1,6 @@
-"""Offline tests for `scripts/issue_loop.sh` itself, with stub `gh`, `claude`, `df`, `cat`
-and `terminal-notifier`.
+"""Offline tests for `scripts/issue_loop.sh` itself, with stub `gh`, `claude`, `df`, `cat`,
+`date`, `sleep`, `ps` and `terminal-notifier`, and for its directory check,
+`scripts/issue_loop_private_dir.py`.
 
 The queue helper's own tests cannot see what the driver does with its answer:
 the first version of the ranked queue had a helper that failed correctly and a
@@ -12,7 +13,10 @@ the disk floor or that cannot be measured, a build dir is exported only when
 it is absolute and the directory it requires exists, and what the agent is
 told (the ranking note, the absolute halt command, the repository rules)
 arrives, a private security finding or SECURITY-FIX line is reported and
-not lost, and every stop raises a notification with its reason.
+not lost, every stop raises a notification with its reason, a signal stops
+the agent's process group, a log dir another user could write, replace or
+reach through an ACL is refused, and a `claude` that cannot be executed is
+not an attempt.
 """
 
 import errno
@@ -272,6 +276,19 @@ class PrivateDirCheckTest(unittest.TestCase):
                 self.module.platform_acl_entries(str(self.dir))
             for kind in ("private", "tree"):
                 self.assertIn("cannot be inspected", self.module.problem(kind, str(self.dir)))
+
+    def test_an_ancestor_reached_through_a_symlink_is_judged_where_it_is(self):
+        shared = self.dir.parent / "shared"
+        (shared / "logs").mkdir(parents=True)
+        (shared / "logs").chmod(0o700)
+        shared.chmod(0o777)  # not sticky
+        link = self.dir.parent / "link"
+        link.symlink_to(shared)
+        try:
+            reason = self.module.problem("tree", str(link / "logs"), acl_entries=lambda path: (0, 0))
+            self.assertIn("which other users can write", reason or "")
+        finally:
+            shared.chmod(0o700)
 
     def test_a_relative_path_is_walked_from_where_it_is(self):
         previous = os.getcwd()
@@ -619,7 +636,8 @@ class DriverTest(unittest.TestCase):
 
     def test_a_prompt_too_large_to_launch_is_not_an_attempt(self):
         # The agent's argument list is too long to exec (E2BIG). The launcher
-        # gets it on fd 3, so the launcher starts and reports the failure.
+        # gets it through a pipe on its stdin, so the launcher starts and
+        # reports the failure.
         prompt = self.root / "huge-prompt.md"
         prompt.write_text("x" * (3 * 1024 * 1024))
         result = self.run_driver("--max-issues", "1", "--prompt-file", str(prompt))
