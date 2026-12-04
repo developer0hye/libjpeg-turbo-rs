@@ -6639,8 +6639,10 @@ pub unsafe extern "C" fn jpeg16_read_scanlines(
 // pre-downsampled component planes per call, bypassing colour
 // conversion and chroma upsampling.  The caller allocates a JSAMPIMAGE
 // (pointer-to-pointer-to-pointer) with one entry per component; each
-// component entry is an array of row pointers sized to hold
-// `comp_v_samp_factor * DCTSIZE` rows of `plane_width` samples.
+// component entry is an array of `v_samp_factor * DCTSIZE` row pointers,
+// and each row holds `width_in_blocks * DCTSIZE` samples — what
+// `libjpeg.txt:2976-2981` tells the caller to allocate (see
+// `raw_copy_extents`).
 //
 // Upstream contract (jdapistd.c `_jpeg_read_raw_data`):
 //   - Returns `max_v_samp_factor * DCTSIZE` rows on success.
@@ -6649,27 +6651,79 @@ pub unsafe extern "C" fn jpeg16_read_scanlines(
 //   - Errors: JERR_BUFFER_SIZE if max_lines is too small.
 //
 // Implementation — lazy materialisation:
-//   On the first call, `decompress_raw` is invoked once on the stored
-//   source bytes and the result is cached in `raw_image_cache`. Each
-//   subsequent call copies the next block of rows from the cache into
-//   the caller's row-pointer array and advances `output_scanline`.
+//   On the first call, `decompress_raw` (`decompress_raw_12` for
+//   `jpeg12_read_raw_data`) is invoked once on the stored source bytes and
+//   the result is cached. Each call copies the next iMCU row of the cached
+//   planes into the caller's row-pointer array and advances
+//   `output_scanline`.
 //
-// Scope limitations (8-bit baseline/progressive only):
-//   - 12-bit raw-data is not implemented; `jpeg12_read_raw_data`
-//     returns an error. Callers that only resolve the symbol at load
-//     time (e.g. Pillow's libtiff dependency) are unaffected.
+// Scope limitations:
+//   - 8-bit baseline/progressive through `jpeg_read_raw_data`, 12-bit
+//     through `jpeg12_read_raw_data`; each refuses the other precision.
 //   - Lossless (SOF3/SOF11) is not implemented; those streams do not
 //     use iMCU rows in the DCT sense. Bail out with an error.
 // ---------------------------------------------------------------------------
 
 const DCTSIZE: usize = 8;
 
+/// Per component, the `(samples, rows)` of the cached plane that the raw-data
+/// reads may copy: `width_in_blocks * DCTSIZE` by `height_in_blocks *
+/// DCTSIZE`, the buffer `libjpeg.txt:2976-2981` tells the caller to allocate.
+/// Entirely dummy blocks past it "are not processed so you need not allocate
+/// space for them", and upstream writes none of them: `jdcoefct.c` bounds the
+/// columns by `last_MCU_col[ci]` (`:350`, from `width_in_blocks`,
+/// `jdinput.c:129`) and the last iMCU row's block rows by `height_in_blocks`
+/// (`:339-340`); the single-pass path's `useful_width` / `last_row_height`
+/// (`:150-158`) stop at the same blocks. P4-195 (#615): the copy used the
+/// MCU-aligned plane extent and wrote 112 samples into each 104-sample Y row
+/// of the manual's own 101x101 4:2:0 example, and the eight dummy Y rows
+/// below it.
+///
+/// `jdinput.c:119-124` computes `width_in_blocks` as
+/// `jdiv_round_up(image_width * h_samp_factor, max_h_samp_factor * DCTSIZE)`.
+/// The cached planes are MCU-aligned (`MCUs * samp_factor * DCTSIZE`,
+/// `RawImage::plane_widths`), so a plane's share of the widest plane is
+/// exactly `samp_factor / max_samp_factor`. Taking the ratio from the planes
+/// the copy reads, rather than from the caller-writable `comp_info`, keeps the
+/// bound tied to the source and leaves no case without one. The `min` is
+/// defensive: the block extent never exceeds the MCU extent.
+fn raw_copy_extents(
+    image_width: usize,
+    image_height: usize,
+    plane_widths: &[usize],
+    plane_heights: &[usize],
+) -> Vec<(usize, usize)> {
+    let block_extent = |image_extent: usize, plane_extent: usize, widest: usize| -> usize {
+        if widest == 0 {
+            return 0;
+        }
+        let blocks: u64 =
+            (image_extent as u64 * plane_extent as u64).div_ceil(widest as u64 * DCTSIZE as u64);
+        (blocks * DCTSIZE as u64).min(plane_extent as u64) as usize
+    };
+    let widest: usize = plane_widths.iter().copied().max().unwrap_or(0);
+    let tallest: usize = plane_heights.iter().copied().max().unwrap_or(0);
+    plane_widths
+        .iter()
+        .zip(plane_heights)
+        .map(|(&plane_width, &plane_height)| {
+            (
+                block_extent(image_width, plane_width, widest),
+                block_extent(image_height, plane_height, tallest),
+            )
+        })
+        .collect()
+}
+
 /// `jpeg_read_raw_data(cinfo, data, max_lines) -> JDIMENSION`.
 ///
 /// Delivers one iMCU row of raw component-plane data per call.
 /// Supports 8-bit baseline and progressive JPEGs only. Returns 0 and
-/// sets `last_error` for 12-bit streams, lossless streams, or when
-/// `max_lines` is too small for one full iMCU row.
+/// sets `last_error` for 12-bit streams, a missing source or data pointer,
+/// or a decode failure. It has no lossless check of its own, where upstream
+/// raises `JERR_NOTIMPL` (`jdapistd.c:698-699`, P4-102). A `max_lines` too
+/// small for one full iMCU row also goes to `error_exit` with
+/// `JERR_BUFFER_SIZE`.
 ///
 /// # Safety
 ///
@@ -6725,8 +6779,9 @@ pub unsafe extern "C" fn jpeg_read_raw_data(
             return 0;
         }
 
-        // `max_v_samp_factor` and per-component `v_samp_factor` are set by
-        // `jpeg_read_header` / `jpeg_calc_output_dimensions`.
+        // `max_v_samp_factor` is published by `jpeg_calc_output_dimensions`
+        // only; `jpeg_read_header` and the 8-bit start leave it 0 (P4-162).
+        // Per-component `v_samp_factor` comes from `comp_info` below.
         let max_vsf: usize = c.max_v_samp_factor as usize;
         // For typical DCT-based streams, DCTSIZE = 8.  The public struct
         // exposes `min_DCT_v_scaled_size` (set to 8 in jpeg_calc_output_dimensions);
@@ -6781,6 +6836,8 @@ pub unsafe extern "C" fn jpeg_read_raw_data(
         // Build a local snapshot of plane sizes before the mutable borrow.
         let plane_widths: Vec<usize> = raw.plane_widths.clone();
         let plane_heights: Vec<usize> = raw.plane_heights.clone();
+        let copy_extents: Vec<(usize, usize)> =
+            raw_copy_extents(raw.width, raw.height, &plane_widths, &plane_heights);
 
         // Number of `v_samp_factor` values comes from the public `comp_info` array
         // populated by `jpeg_read_header`.
@@ -6794,7 +6851,8 @@ pub unsafe extern "C" fn jpeg_read_raw_data(
             };
 
         // For each component, copy `comp_v_samp_factor * dct_size` rows of
-        // `plane_width` samples into the caller's row pointers.
+        // `copy_width` samples into the caller's row pointers, stopping at the
+        // block-aligned extent the caller sized them to (P4-195).
         for comp_idx in 0..num_components {
             // Derive v_samp_factor for this component.
             let vsf: usize = if comp_idx < comp_info_slice.len() {
@@ -6809,7 +6867,8 @@ pub unsafe extern "C" fn jpeg_read_raw_data(
             };
             let rows_this_call: usize = vsf * dct_size;
             let plane_width: usize = plane_widths.get(comp_idx).copied().unwrap_or(0);
-            let plane_height: usize = plane_heights.get(comp_idx).copied().unwrap_or(0);
+            let (copy_width, copy_height): (usize, usize) =
+                copy_extents.get(comp_idx).copied().unwrap_or((0, 0));
             let rows_already: usize = priv_state
                 .raw_rows_consumed
                 .get(comp_idx)
@@ -6824,7 +6883,9 @@ pub unsafe extern "C" fn jpeg_read_raw_data(
 
             for row_in_imcu in 0..rows_this_call {
                 let src_row: usize = rows_already + row_in_imcu;
-                if src_row >= plane_height {
+                // Before the row pointer is read: the caller need not
+                // provide storage for rows of entirely dummy blocks.
+                if src_row >= copy_height {
                     break;
                 }
                 let dst_row_ptr: *mut u8 = unsafe { *comp_outer_ptr.add(row_in_imcu) };
@@ -6833,9 +6894,12 @@ pub unsafe extern "C" fn jpeg_read_raw_data(
                 }
                 let src_plane: &[u8] = &raw.planes[comp_idx];
                 let src_offset: usize = src_row * plane_width;
-                let src_slice: &[u8] = &src_plane[src_offset..src_offset + plane_width];
+                let src_slice: &[u8] = &src_plane[src_offset..src_offset + copy_width];
+                // SAFETY: the source is a checked slice of `copy_width`
+                // samples; the caller sized each row to `width_in_blocks *
+                // DCTSIZE` samples, which `copy_width` is (P4-195).
                 unsafe {
-                    std::ptr::copy_nonoverlapping(src_slice.as_ptr(), dst_row_ptr, plane_width);
+                    std::ptr::copy_nonoverlapping(src_slice.as_ptr(), dst_row_ptr, copy_width);
                 }
             }
 
@@ -6862,7 +6926,9 @@ pub unsafe extern "C" fn jpeg_read_raw_data(
 ///
 /// Returns 0 (and populates `priv_state.last_error`) on precondition
 /// failures: wrong precision, missing data pointer, `max_lines`
-/// smaller than one iMCU row, or a Rust-side decode error. Returns
+/// smaller than one iMCU row, or a Rust-side decode error. A wrong
+/// precision and a too-small `max_lines` also go to `error_exit`
+/// (`JERR_BAD_PRECISION`, `JERR_BUFFER_SIZE`). Returns
 /// `max_v_samp_factor * DCT_v_scaled_size` rows on success.
 ///
 /// # Safety
@@ -6965,6 +7031,8 @@ pub unsafe extern "C" fn jpeg12_read_raw_data(
 
         let plane_widths: Vec<usize> = raw.plane_widths.clone();
         let plane_heights: Vec<usize> = raw.plane_heights.clone();
+        let copy_extents: Vec<(usize, usize)> =
+            raw_copy_extents(raw.width, raw.height, &plane_widths, &plane_heights);
 
         let comp_info_slice: &[JpegComponentInfoPublic] =
             if c.comp_info.is_null() || c.num_components as usize != num_components {
@@ -6983,7 +7051,8 @@ pub unsafe extern "C" fn jpeg12_read_raw_data(
             };
             let rows_this_call: usize = vsf * dct_size;
             let plane_width: usize = plane_widths.get(comp_idx).copied().unwrap_or(0);
-            let plane_height: usize = plane_heights.get(comp_idx).copied().unwrap_or(0);
+            let (copy_width, copy_height): (usize, usize) =
+                copy_extents.get(comp_idx).copied().unwrap_or((0, 0));
             let rows_already: usize = priv_state
                 .raw_rows_consumed
                 .get(comp_idx)
@@ -6997,7 +7066,9 @@ pub unsafe extern "C" fn jpeg12_read_raw_data(
 
             for row_in_imcu in 0..rows_this_call {
                 let src_row: usize = rows_already + row_in_imcu;
-                if src_row >= plane_height {
+                // Before the row pointer is read, as in the 8-bit read
+                // (P4-195).
+                if src_row >= copy_height {
                     break;
                 }
                 let dst_row_ptr: *mut i16 = unsafe { *comp_outer_ptr.add(row_in_imcu) };
@@ -7006,11 +7077,13 @@ pub unsafe extern "C" fn jpeg12_read_raw_data(
                 }
                 let src_plane: &[i16] = &raw.planes[comp_idx];
                 let src_offset: usize = src_row * plane_width;
-                let src_slice: &[i16] = &src_plane[src_offset..src_offset + plane_width];
-                // SAFETY: src/dst point to `plane_width` valid i16
-                // samples each; copy_nonoverlapping count is in *items*.
+                let src_slice: &[i16] = &src_plane[src_offset..src_offset + copy_width];
+                // SAFETY: the source is a checked slice of `copy_width` i16
+                // samples; the caller sized each row to `width_in_blocks *
+                // DCTSIZE` items, which `copy_width` is (P4-195). The count
+                // is in *items*, so the byte span is twice it.
                 unsafe {
-                    std::ptr::copy_nonoverlapping(src_slice.as_ptr(), dst_row_ptr, plane_width);
+                    std::ptr::copy_nonoverlapping(src_slice.as_ptr(), dst_row_ptr, copy_width);
                 }
             }
 
@@ -13444,5 +13517,50 @@ mod common_prefix_tests {
     fn common_err_offset_is_zero_in_both() {
         assert_eq!(std::mem::offset_of!(JpegDecompressPublic, err), 0);
         assert_eq!(std::mem::offset_of!(JpegCompressPublic, err), 0);
+    }
+}
+
+#[cfg(test)]
+mod raw_copy_extent_tests {
+    use super::raw_copy_extents;
+
+    /// P4-195 (#615): the manual's 101x101 4:2:0 example. The cached planes
+    /// are MCU-aligned (112 / 56); `libjpeg.txt` sizes Y to 13 blocks (104)
+    /// and Cb/Cr to 7 (56).
+    #[test]
+    fn manual_example_4_2_0_is_block_aligned_not_mcu_aligned() {
+        assert_eq!(
+            raw_copy_extents(101, 101, &[112, 56, 56], &[112, 56, 56]),
+            vec![(104, 104), (56, 56), (56, 56)]
+        );
+    }
+
+    /// A luma ratio of 4 (4:1:1): 13 of 16 Y blocks across, all 4 chroma
+    /// blocks real, and no vertical padding at all.
+    #[test]
+    fn four_to_one_horizontal_ratio() {
+        assert_eq!(
+            raw_copy_extents(101, 101, &[128, 32, 32], &[104, 104, 104]),
+            vec![(104, 104), (32, 104), (32, 104)]
+        );
+    }
+
+    /// `testorig.jpg`'s geometry (227x149 4:2:0): the axes pad differently,
+    /// 232 of 240 Y columns and 152 of 160 Y rows.
+    #[test]
+    fn unequal_axes_round_independently() {
+        assert_eq!(
+            raw_copy_extents(227, 149, &[240, 120, 120], &[160, 80, 80]),
+            vec![(232, 152), (120, 80), (120, 80)]
+        );
+    }
+
+    #[test]
+    fn grayscale_and_empty() {
+        assert_eq!(raw_copy_extents(101, 101, &[104], &[104]), vec![(104, 104)]);
+        assert_eq!(
+            raw_copy_extents(0, 0, &[], &[]),
+            Vec::<(usize, usize)>::new()
+        );
     }
 }

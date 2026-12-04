@@ -493,7 +493,7 @@ jobs:
       # The C-ABI crate's OWN unit tests, on the stable toolchain.
       #
       # `cargo test --lib` in the Unit Tests job selects the default workspace
-      # member only — the root crate — so these 24 tests do not run there.
+      # member only — the root crate — so these 33 tests do not run there.
       # They are not uncovered: `sanitizers.yml` runs `cargo test --workspace
       # --lib` under ASan and UBSan on every PR. What this adds is a stable,
       # *uninstrumented* run, so a failure here is not confounded with

@@ -594,7 +594,7 @@ So the partial-coverage story is "v2 / v3 / numbered-variant TJ surface wired; v
 | `capi_libvips_compat` | `crates/libjpeg-turbo-rs-capi/tests/capi_libvips_compat.rs` | Symlinks cdylib as `libjpeg.so.62`/`.62.dylib` + `LD_PRELOAD`, runs `vips copy input.ppm out.jpg[Q=75]` and the reverse. libvips uses `setjmp`-based classic libjpeg error path. | **T3 test.** Catches gaps the ImageMagick/Pillow harnesses miss because of the `setjmp` error-path difference. |
 | `capi_sdl_image_compat` | `crates/libjpeg-turbo-rs-capi/tests/capi_sdl_image_compat.rs` | **Decode-only** — SDL_image routes only `IMG_LoadJPG_RW` through libjpeg; encode goes through stb_image_write (not our shim). The Rust test encodes a fixture in-process via `libjpeg_turbo_rs::Encoder`, then has SDL_image decode the bytes via our staged cdylib. | **T3 decode test.** No encode coverage; no TJ coverage. |
 | `tjunittest_compat` | `tests/tjunittest_compat.rs` | Top-of-file comment: `/// Synthetic pattern encode/decode matrix tests.` Imports `libjpeg_turbo_rs::{compress, compress_arithmetic, ...}` — the **Rust crate API**. Generates synthetic RGB / grayscale patterns via local `gen_rgb` / `gen_gray` helpers and cross-validates against `djpeg`. The "tjunittest" in the filename refers to the tjunittest-style coverage matrix, not to upstream `tjunittest.c` or its reference images. | **T1 test (Rust crate API), not T2 or T3.** Does not touch our cdylib at all. Irrelevant to P4-18 evidence. |
-| `libtiff_integration` | `crates/libjpeg-turbo-rs-capi/tests/libtiff_integration.rs` | C harness opens a TIFF with `COMPRESSION_JPEG`, writes/reads strips via `TIFFWriteEncodedStrip` / `TIFFReadEncodedStrip`. libtiff's COMPRESSION_JPEG path calls `jpeg_read_header` + `jpeg_*_raw_data`. | **T3 test** — exercises the raw-data path specifically (relevant to P3-2 closure but not P4-18). |
+| `libtiff_integration` | `crates/libjpeg-turbo-rs-capi/tests/libtiff_integration.rs` | C harness opens a TIFF with `COMPRESSION_JPEG`, writes/reads strips via `TIFFWriteEncodedStrip` / `TIFFReadEncodedStrip`. The harness writes `PHOTOMETRIC_RGB`, for which libtiff uses the scanline calls; it reaches `jpeg_*_raw_data` only for subsampled YCbCr. | **T3 test** — classic scanline path; it does **not** exercise the raw-data path (corrected 2026-12-04; libtiff's raw read is P4-303 criterion 4). Not P4-18 evidence. |
 
 **Honest framing for the P4-18 closure decision:** the in-repo evidence base does **not yet contain a test that would fail if any of the 18 missing legacy TJ aliases is needed by a real downstream consumer.** `tjunittest_link.rs` is close but exercises upstream tjunittest, which uses TJ3+numbered legacy variants we already have. Closing P4-18 Option A (implement) should add a targeted `tests/capi_legacy_tj_aliases.rs` that `dlsym`s each of the 18 symbols and exercises a minimal happy path; closing Option B (deprecate-with-rationale) should at minimum add a `dlsym`-fails-cleanly negative test so a future contributor sees the missing-symbol failure as policy rather than oversight. Other `*compat*.rs` files in `tests/` (`reference_image_compat.rs`, `cross_encoder_compat.rs`, `crop_c_compat.rs`) are unrelated to T2/T3 SONAME shimming and are not part of the P4-18 evidence base.
 
@@ -2519,6 +2519,13 @@ suspending-body drain check.
 applicable scaled-IDCT/DCT choices, state and `raw_data_out` validation,
 suspension/resume, both precisions, and reuse. Invalid calls use the classic
 error manager, not zero as an ambiguous soft result.
+
+**Noted 2026-12-04 by the P4-195 (#615) docs audit, by reading, not run.**
+Upstream `jpeg_read_raw_data` raises `JERR_NOTIMPL` for a lossless frame
+(`jdapistd.c:698-699`). The 12-bit read refuses lossless itself; the 8-bit
+read has no such check and depends on `decompress_raw` failing. The
+acceptance above includes an 8-bit lossless frame reaching `error_exit` with
+`JERR_NOTIMPL`.
 
 ## P4-103. `jpeg_crop_scanline` Does Not Implement iMCU-Aligned C Semantics — **OPEN**
 
@@ -8601,8 +8608,8 @@ the harness first would only pin current behaviour.
   sixty-nine on 2026-09-09).
   **Two defects**, both found by writing an *Invariant* cell and neither
   tracked anywhere before:
-  [P4-195](#p4-195-jpeg_read_raw_data-copies-mcu-aligned-plane-widths-into-caller-buffers-libjpegtxt-sizes-to-dct-blocks--open)
-  (#615), where `jpeg_read_raw_data` copies an MCU-aligned plane width into
+  [P4-195](#p4-195-jpeg_read_raw_data-copies-mcu-aligned-plane-widths-into-caller-buffers-libjpegtxt-sizes-to-dct-blocks--closed-2026-12-04)
+  (#615, closed 2026-12-04), where `jpeg_read_raw_data` copied an MCU-aligned plane width into
   a buffer `libjpeg.txt` sizes to DCT blocks — eight bytes past every row of
   the manual's own 101x101 4:2:0 example, sixteen in the 12-bit twin — and
   [P4-196](#p4-196-jpeg_abort--jpeg_destroy-and-the-memory-managers-precision-probe-hardcode-is_decompressor-at-byte-32-which-is-an-lp64-only-offset--open)
@@ -11888,14 +11895,14 @@ manager two stock tools allocate through, and wants its own differential run
 against the stock-tool link gate.
 
 
-## P4-195. `jpeg_read_raw_data` Copies MCU-Aligned Plane Widths Into Caller Buffers `libjpeg.txt` Sizes to DCT Blocks — **OPEN**
+## P4-195. `jpeg_read_raw_data` Copies MCU-Aligned Plane Widths Into Caller Buffers `libjpeg.txt` Sizes to DCT Blocks — **CLOSED 2026-12-04**
 
 **GitHub:** [#615](https://github.com/developer0hye/libjpeg-turbo-rs/issues/615) — found 2026-09-09 by the P4-141 criterion-4 `jpeglib.rs` inventory; under the [#481](https://github.com/developer0hye/libjpeg-turbo-rs/issues/481) umbrella.
 
 **What it is.** `jpeg_read_raw_data` and `jpeg12_read_raw_data`
 (`crates/libjpeg-turbo-rs-capi/src/jpeglib.rs`) copy `plane_width` samples
 into each caller row pointer. `plane_width` is **MCU-aligned** —
-`mcus_x * h_samp * block_size`, `src/decode/pipeline_impl/raw.rs:101` — but
+`mcus_x * h_samp * block_size`, `src/decode/pipeline_impl/raw.rs:240` — but
 the contract the caller sized its buffer against is **DCT-block-aligned**.
 `references/libjpeg-turbo/doc/libjpeg.txt:2977-2981`:
 
@@ -11918,7 +11925,7 @@ ordinary rather than exotic: any 4:2:0 width whose `ceil(w / 8)` is odd.
 Rows are affected the same way — the loop breaks on `src_row >=
 plane_height`, and `plane_height` is MCU-aligned too.
 
-**Why no test sees it.** `capi_jpeg_read_raw_data.rs:257` allocates
+**Why no test sees it.** `capi_jpeg_read_raw_data.rs:236` allocates
 `output_width + 16` per row, which absorbs the overrun, and TurboJPEG's own
 consumer pads to 32 (`turbojpeg.c:2639`). No sanitizer runs this file at all
 (see P4-141 criterion 4's `jpeglib.rs` chunk), so nothing else would notice.
@@ -11942,6 +11949,51 @@ consumer pads to 32 (`turbojpeg.c:2639`). No sanitizer runs this file at all
 **Why deferred.** Filed rather than fixed inside the P4-141 criterion-4 pull
 request, which is a documentation-and-gate change: this narrows a write in
 the decode path and needs its own C cross-validation run.
+
+**Fix (2026-12-04).** Both reads take each component's `(samples, rows)` from
+`raw_copy_extents` (`crates/libjpeg-turbo-rs-capi/src/jpeglib.rs`):
+`jdinput.c:119-124`'s `width_in_blocks` / `height_in_blocks` times `DCTSIZE`,
+with the sampling ratio read from the cached MCU-aligned planes rather than
+from the caller-writable `comp_info`. The column copy is that width; the row
+loop stops at that height *before* it reads the row pointer, so rows of
+entirely dummy block rows are neither written nor dereferenced, as in
+`jdcoefct.c:339-350`. Pixels inside the extent are unchanged.
+
+**Status (2026-12-04): closed.** `cargo test --locked -p
+libjpeg-turbo-rs-capi --test capi_p4_195_raw_data_block_extent` — 101x101
+frames at 8-bit 4:2:0, 4:2:2, 4:4:0, 4:1:1, 4:4:4 and grayscale and 12-bit
+4:2:0 and 4:2:2. Every row is exactly `width_in_blocks * 8` samples plus a
+32-sample guard strip in one test-owned slab, refilled with a
+position-dependent canary before each call (negative at 12 bits, outside
+0..=4095). The guards and the rows of dummy block rows must keep it
+(criterion 2), and every sample inside the extent must equal the native
+decode the read copies from, which catches an under-copy without the C half.
+A C oracle, `examples/raw_data_extent_oracle.c` built against
+stock libjpeg by `build_classic_oracle` (mandatory under
+`LIBJPEG_TURBO_PREFIX`), runs the same procedure and measures that stock
+leaves both untouched, publishes the same block counts, and matches every
+sample inside the extent byte for byte (criterion 3). All four tests failed on
+the unfixed code by the guard assertion. Two mutations were checked: reverting
+only the row bound fails 8- and 12-bit 4:2:0 and 4:4:0 on the dummy-row
+assertion, and narrowing the extent by one sample fails all four, first on
+the native comparison and, with that check removed, on the stock one.
+`capi_jpeg_read_raw_data.rs`'s
+`raw_data_decode_4_2_0_matches_upstream` used to compare the MCU padding as
+contract. It now compares `testorig.jpg`'s documented extent (227x149: 232 of
+240 Y columns, 152 of 160 rows) and asserts nothing past its width was written, and
+it too fails on the unfixed code. `raw_copy_extent_tests` pin the formula
+under `--lib`. `docs/UNSAFE_INVENTORY_CAPI.md`'s two rows state the corrected
+bound (criterion 4).
+
+Not covered here, and tracked: the shim publishes `comp_info[].width_in_blocks`
+/ `height_in_blocks` as 0 on the decompress side. A caller that sizes rows from
+them, as `libjpeg.txt` says to and as libtiff does, still allocates zero
+samples. That is [P4-303](#p4-303-classic-decompress-publishes-comp_info-width_in_blocks--height_in_blocks-as-0-so-a-libjpegtxt-raw-data-caller-sizes-its-rows-to-zero--open)
+(#736). The 8-bit `jpeg_start_decompress` still leaves `max_v_samp_factor` at 0,
+so the 8-bit read reports a zero-line iMCU row unless the caller calls
+`jpeg_calc_output_dimensions` first, as the regression test does
+([P4-162](#p4-162-max_h_samp_factor--max_v_samp_factor-stay-0-after-jpeg_read_header--open)).
+The raw reads still ignore scaling and block smoothing (P4-102, P4-249).
 
 ## P4-196. `jpeg_abort` / `jpeg_destroy` and the Memory Manager's Precision Probe Hardcode `is_decompressor` at Byte 32, Which Is an LP64-Only Offset — **OPEN**
 
@@ -15631,9 +15683,9 @@ literal fraction (P4-98; the fraction is P4-99's 2026-10-07 note). Neither
 writes past a row.
 
 Other members of the class: the raw-data copy (`jpeg_read_raw_data` /
-`jpeg12_read_raw_data` write MCU-aligned plane widths) is
-[P4-195](#p4-195-jpeg_read_raw_data-copies-mcu-aligned-plane-widths-into-caller-buffers-libjpegtxt-sizes-to-dct-blocks--open)
-(#615); 8-bit rows sized from `jpeg_calc_output_dimensions` before start
+`jpeg12_read_raw_data` wrote MCU-aligned plane widths) is
+[P4-195](#p4-195-jpeg_read_raw_data-copies-mcu-aligned-plane-widths-into-caller-buffers-libjpegtxt-sizes-to-dct-blocks--closed-2026-12-04)
+(#615, closed 2026-12-04); 8-bit rows sized from `jpeg_calc_output_dimensions` before start
 are P4-99's acceptance (2) and (6), which also covers `JCS_RGB565`
 (`out_color_components` publishes the frame's component count where
 upstream publishes 3, and the 8-bit start decodes it as 3-byte RGB). The
@@ -15759,8 +15811,8 @@ still accept one (P4-269).
    multi-pass `jdcoefct.c` controller does, which would also be the place
    to honor block smoothing (P4-249).
 2. The C ABI still uses the three-copy path: `tj3DecompressToYUVPlanes8` /
-   `tj3DecompressToYUV8` and classic `jpeg_read_raw_data` (P4-195, P4-102)
-   should read strips. That needs the reader to accept the handle's scaling
+   `tj3DecompressToYUV8` and classic `jpeg_read_raw_data` (P4-102; its
+   copy bound was P4-195, closed 2026-12-04) should read strips. That needs the reader to accept the handle's scaling
    factor (TurboJPEG's uniform scaled block size, P4-234); the public reader
    refuses scales other than 1/1 today.
 3. Arithmetic-coded sequential streams could stream like Huffman ones.
@@ -17362,3 +17414,65 @@ Acceptance:
 2. A Miri test fails before the fix and passes after: its `error_exit`
    destroys the decompressor before returning, reached through at least one
    `raise_classic_error` site and one `raise_native_error` site.
+
+
+## P4-303. Classic Decompress Publishes `comp_info` `width_in_blocks` / `height_in_blocks` as 0, So a `libjpeg.txt` Raw-Data Caller Sizes Its Rows to Zero — **OPEN**
+
+**GitHub:** #736 — found 2026-12-04 while fixing
+[P4-195](#p4-195-jpeg_read_raw_data-copies-mcu-aligned-plane-widths-into-caller-buffers-libjpegtxt-sizes-to-dct-blocks--closed-2026-12-04)
+(#615).
+
+**What it is.** `libjpeg.txt:2924-2927` and `:2976-2981` tell a raw-data
+caller to size each component's rows from `comp_info[i].width_in_blocks *
+DCTSIZE` samples and `height_in_blocks * DCTSIZE` rows. Stock sets both
+during `jpeg_read_header` (`jdinput.c:119-124`, `initial_setup`). The shim
+never sets them on the decompress side: the header path pushes
+`width_in_blocks: 0, height_in_blocks: 0` into `comp_info_storage`, and
+`calc_output_dimensions` leaves them alone. Measured 2026-12-04 on a 101x101
+4:2:0 frame after `jpeg_calc_output_dimensions` and `jpeg_start_decompress`,
+at 8 and 12 bits: 0/0 for every component, where stock publishes 13/13 for Y
+and 7/7 for chroma (`examples/raw_data_extent_oracle.c`).
+`downsampled_width` / `downsampled_height` are published block-aligned (104
+and 56) where `jdinput.c` gives `ceil(image_width * h / max_h)` (101 and 51);
+`calc_output_dimensions`' comment says the wrppm/wrbmp path relies on that.
+
+**Who it hits.** libtiff's default `JPEGCOLORMODE_RAW` reads a contiguous
+subsampled YCbCr JPEG-in-TIFF with `raw_data_out = TRUE` and allocates rows
+with `alloc_sarray(width_in_blocks * DCTSIZE, v_samp_factor * DCTSIZE)`
+(`tif_jpeg.c` `alloc_downsampled_buffers`; `:781-794`, `:1466-1488`, `:2989`
+on the libtiff master mirror). Through the shim that is 0 samples. The shim's
+`alloc_sarray` returns NULL for a zero width, and libtiff fails
+`JPEGPreDecode`, so these files do not decode through the shim. That is a
+functional failure, not an overflow. A caller that allocates its own rows
+from the published fields instead gets zero-byte rows, and
+`jpeg_read_raw_data` writes `width_in_blocks * 8` samples into each one, a
+heap overflow on documented-correct use. P4-195 bounded the write to the
+documented extent, but the published extent is wrong.
+
+**Relation to P4-162.** Same root, one level up: `max_h_samp_factor` /
+`max_v_samp_factor` are also `initial_setup` outputs the shim publishes late
+([P4-162](#p4-162-max_h_samp_factor--max_v_samp_factor-stay-0-after-jpeg_read_header--open)),
+and libtiff's `n = max_v_samp_factor * DCTSIZE` lines per call reads the
+8-bit start's 0. A fix that runs `initial_setup`'s arithmetic at header time
+likely closes both.
+
+**Acceptance criteria.**
+
+1. After `jpeg_read_header`, every component's `width_in_blocks`,
+   `height_in_blocks`, `downsampled_width` and `downsampled_height` equal
+   stock's, oracle-compared, for 4:2:0, 4:2:2, 4:4:0, 4:1:1, 4:4:4,
+   grayscale and 4-component frames at 8 and 12 bits, and still do after
+   `jpeg_calc_output_dimensions` and `jpeg_start_decompress`.
+2. `capi_p4_195_raw_data_block_extent.rs` sizes its rows from the published
+   fields instead of computing them, and stays green.
+3. Every reader of the decompress-side fields is accounted for before they
+   change, because today's zeros make some paths no-ops: transupp's
+   `dequant_comp` / `requant_comp` (jpegtran `-drop`) loop on `srcinfo`'s
+   block counts; the shim's own transform and coefficient paths; the
+   wrppm/wrbmp path the `downsampled_width` comment names. Each is compared
+   against stock after the change.
+4. A libtiff-shaped raw read (`alloc_sarray` from the published fields,
+   `max_v_samp_factor * DCTSIZE` lines per call) decodes a subsampled frame
+   through the shim and matches stock's samples. The existing
+   `libtiff_integration` harness does not count: it writes
+   `PHOTOMETRIC_RGB`, which libtiff reads through the scanline calls.

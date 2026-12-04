@@ -10,6 +10,16 @@ and `git log` between tags.
 
 ### Fixed
 
+- The classic C ABI's `jpeg_read_raw_data` and `jpeg12_read_raw_data` wrote
+  past the rows `libjpeg.txt` tells a raw-data caller to allocate. They copied
+  the MCU-aligned plane width into rows sized to `width_in_blocks * DCTSIZE`,
+  and filled the rows of entirely dummy block rows that the caller need not
+  provide. For the manual's own 101x101 4:2:0 example that was 8 bytes past
+  every Y row (16 at 12 bits) and eight extra Y rows. Both reads now write
+  exactly the block-aligned extent, as libjpeg does, and the samples inside it
+  are unchanged. The shim still publishes `comp_info[].width_in_blocks` and
+  `height_in_blocks` as 0 on the decompress side, which is tracked as #736
+  (P4-303) (#615, P4-195).
 - `ProgressiveDecoder::output()` panicked (index out of bounds) on a
   four-component frame with a component sampled below the frame maximum,
   including stock-shaped CMYK with 2x2 luma. It now returns `Unsupported`.
