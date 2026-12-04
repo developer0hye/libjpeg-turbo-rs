@@ -2341,11 +2341,16 @@ included, cross-checked against `djpeg -scale`) and is the piece to reuse here.
 **Note (2026-12-04, from P4-267).** Two more places the header guesses
 reach. (a) `jpeg_read_header` labels every 3-component frame `JCS_YCbCr` and
 every 4-component frame `JCS_CMYK`, whatever its Adobe transform and
-component IDs, so P4-267's 16-bit checks cannot tell an RGB-coded lossless
-frame from a YCbCr-coded one. They refuse a `JCS_YCbCr` request rather than
-return RGB samples for it; by reading, a YCbCr- or YCCK-coded lossless
-frame's default request still returns its stored samples, where upstream
-refuses it (`jdcolor.c`). (b) `JCS_RGB565`: `out_color_components` publishes
+component IDs. P4-267's 16-bit checks therefore record the frame's own
+classification beside the label (`DecompressPrivate::frame_color_space`)
+and compare with it, so `JCS_YCbCr` from an RGB-coded lossless frame is
+refused, and `JCS_YCbCr` from a YCbCr-coded one or `JCS_YCCK` from a
+YCCK-coded one returns the stored samples, as stock 3.2.0 does. The
+published label is unchanged. Measured with a stock probe on Adobe
+transform-1 and transform-2 twins of P4-267's fixtures: the default request
+on such a frame still returns its stored samples, labelled RGB or CMYK,
+where upstream refuses it with `JERR_CONVERSION_NOTIMPL` (`jdcolor.c`); that
+is P4-64's open keep-or-align decision. (b) `JCS_RGB565`: `out_color_components` publishes
 the frame's component count where upstream publishes 3, and the 8-bit start
 decodes it as 3-byte RGB; acceptance (2) and (6) cover it.
 
@@ -15489,10 +15494,21 @@ they read as EOF.
    The colour check refuses a same-size request too, such as `JCS_YCbCr`
    from 12-bit YCbCr, which would otherwise be ignored. `JCS_EXT_RGB` (the
    RGB layout) is accepted, and on the 16-bit stored-sample decode so is a
-   null conversion (`out_color_space == jpeg_color_space`) other than
-   YCbCr: the header labels every 3-component frame YCbCr (P4-99), so for
-   an RGB-coded lossless frame that would return RGB samples where upstream
-   refuses. Lossless output is no longer scaled, as upstream hardwires.
+   null conversion: `out_color_space` equal to the frame's colour space as
+   upstream classifies it (`jdapimin.c` `default_decompress_parms`), which
+   `jpeg_read_header` now records beside the label it publishes, or to the
+   caller's `jpeg_color_space` if they changed it. The label alone would not
+   do: it calls every 3-component frame YCbCr and every 4-component frame
+   CMYK (P4-99), so it would pass `JCS_YCbCr` from an RGB-coded frame, which
+   upstream refuses, and refuse `JCS_YCbCr` from a YCbCr-coded frame or
+   `JCS_YCCK` from a YCCK-coded one, which upstream serves. The first
+   revision of this fix excluded YCbCr outright and so refused the
+   YCbCr-coded case, which `main` and stock both serve; codex's review
+   caught it. Lossless output is no longer scaled, as upstream hardwires.
+   One exception to "start refuses what the reads cannot deliver": a
+   lossless frame below 16 bits starts, but no read can decode it yet, and
+   the read returns 0 without `error_exit`, as on `main`
+   ([P4-300](#p4-300-classic-1216-bit-scanline-reads-cannot-decode-a-lossless-frame-below-16-bits-and-return-0-without-error_exit--open), #733).
 2. `jpeg12_read_scanlines` and `jpeg16_read_scanlines` run upstream's read
    guards in its order: data of the other precision is
    `JERR_BAD_PRECISION` (lossless may be up to three bits narrower), and a
@@ -15519,38 +15535,58 @@ they read as EOF.
 
 Proof:
 `cargo test -p libjpeg-turbo-rs-capi --test capi_p4_267_high_precision_row_bounds`
-(33 tests; each row is a guard-page row on 64-bit macOS and on 64-bit
+(36 tests; each row is a guard-page row on 64-bit macOS and on 64-bit
 Linux x86_64/aarch64/riscv64, and a canary-bounded row elsewhere, asserted
-untouched when refused). On `main` de67ac69, 28 of them fail, four by a
-guard-page `SIGBUS`; the five that pass are default-request and
-buffered-image controls. Measured 2026-12-04 by disabling one mechanism at
-a time: the start refusal fails 10 tests, the read guards 9, the copy
-bound 2 (both by `SIGBUS`), the crop window in the reads 3, the crop's
-state and width checks 2 each, and the `DSTATE_READY` gate, the lossless
-reset and the YCbCr exclusion 1 each. The reuse tests fail only with both
+untouched when refused). On `main` de67ac69, 29 of them fail, four by a
+guard-page `SIGBUS`. The seven that pass are five default-request and
+buffered-image controls, and the YCbCr- and YCCK-coded stored-sample
+requests, which `main` served and the first revision of this fix refused.
+Measured 2026-12-04 by disabling one mechanism at a time: the start refusal
+fails 10 tests, the read guards 9, the copy bound 2 (both by `SIGBUS`), the
+crop window in the reads 3, the crop's state and width checks 2 each, and
+the `DSTATE_READY` gate and the lossless reset 1 each. For the colour
+clause, comparing with the header's label fails 2 tests (the RGB-coded
+`JCS_YCbCr` refusal and the YCCK-coded request), the first revision's YCbCr
+exclusion 2 (both stored-sample requests), and accepting every 16-bit
+request 2 (both refusals). The reuse tests fail only with both
 the header reset and the finish/abort release removed; either alone covers
 them. The default-request controls are pixel-identical to stock djpeg
 3.2.0 (12-bit `monkey12.jpg` as `JCS_RGB` and `JCS_EXT_RGB`; 16-bit
 default, `-scale 1/2` and the `raw_data_out` request), and two 16-bit
-refusals match djpeg's own messages (`-grayscale`, `-colors 16`); the
-16-bit `JCS_YCbCr` refusal follows `jdcolor.c`, and stock 3.2.0 refused the
-same request on this fixture in the review's C probe. The 12-bit refusals
+refusals match djpeg's own messages (`-grayscale`, `-colors 16`). djpeg has
+no option for the other colour requests, so a statically linked stock 3.2.0
+probe checked them: it refuses `JCS_YCbCr` from the RGB-coded fixture and
+`JCS_YCCK` from the CMYK-coded one with `JERR_CONVERSION_NOTIMPL`, and serves
+`JCS_YCbCr` from the RGB fixture's Adobe transform-1 twin and `JCS_YCCK`
+from the CMYK fixture's transform-2 twin, returning the stored samples. The
+tests compare those with `djpeg -pnm` of the RGB fixture and with the
+gradient stock encoded losslessly into the CMYK fixture. The 12-bit refusals
 are divergences, not parity: stock honours `-grayscale`, `-scale 1/2` and
 `-colors` on 12-bit lossy, and implementing them stays with P4-98, whose
 tests flip these. So does the 12-bit crop: its interior columns match
 `djpeg -crop`, but stock widens the window to an iMCU boundary and treats
 its edges as the image's for fancy upsampling, so the first and last
 columns differ (1,250 of 21,792 samples, at most 53 apart, on
-`monkey12.jpg` `32x227+16+0`, asserted at those bounds). The test in
+`monkey12.jpg` `32x227+16+0`, asserted at those bounds). Both crop tests
+therefore locate the window by its interior columns alone, so that cutting
+the edges as stock does will not fail them. The test in
 `capi_classic_decode_ext.rs` that read 12-bit rows straight after the
 header now starts first, and it crops before its first read instead of
-after the last (upstream refuses the latter); the 16-bit one starts first.
+after the last (upstream refuses the latter), to the iMCU-aligned window
+`(8, 8)`, which stock returns unchanged; it widens the old `(4, 8)` to
+`(0, 12)`. The 16-bit one starts first.
 
-Not covered: no fixture has a YCbCr- or YCCK-coded lossless frame. By
-reading, the shim still returns such a frame's stored samples for the
-default request, where upstream refuses it (`jdcolor.c`), because the
-header cannot tell it from an RGB- or CMYK-coded one (P4-99). The 16-bit
-reads still refuse the RGB layouts other than `JCS_RGB`/`JCS_EXT_RGB`
+Not covered: the default request on a YCbCr- or YCCK-coded lossless frame
+still returns the stored samples, labelled RGB or CMYK, where stock refuses
+it with `JERR_CONVERSION_NOTIMPL` (measured with the probe on both twins);
+whether the shim should refuse it too is P4-64's open keep-or-align
+decision. A caller who writes the header's label back into
+`jpeg_color_space` cannot be told from one who left it alone, so on an
+RGB-coded frame a caller-declared `JCS_YCbCr` still means RGB to the 16-bit
+rule, where upstream takes the caller at their word. Only Adobe-classified
+frames are tested here; the JFIF and component-ID cases come from
+`ColorSpace::classify_source`, which the 12-bit decode shares (#694). The
+16-bit reads still refuse the RGB layouts other than `JCS_RGB`/`JCS_EXT_RGB`
 that upstream reorders into, and a scale such as 15/16, which libjpeg maps
 to the 8/8 IDCT and full size, is refused because the shim publishes the
 literal fraction (P4-98; the fraction is P4-99's 2026-10-07 note). Neither
@@ -15567,8 +15603,10 @@ reviews also found that `jpeg_read_header` does not restore the per-image
 request defaults on a reused handle, so a scale or quantization request
 outlives its image
 ([P4-299](#p4-299-jpeg_read_header-keeps-the-previous-images-decompression-parameters--open)),
-and that `jpeg_start_decompress` has no entry state check
-([P4-298](#p4-298-jpeg_start_decompress-accepts-a-call-in-any-state-where-libjpeg-raises-jerr_bad_state--open)).
+that `jpeg_start_decompress` has no entry state check
+([P4-298](#p4-298-jpeg_start_decompress-accepts-a-call-in-any-state-where-libjpeg-raises-jerr_bad_state--open)),
+and that a 9-15-bit lossless frame starts but can never be read
+([P4-300](#p4-300-classic-1216-bit-scanline-reads-cannot-decode-a-lossless-frame-below-16-bits-and-return-0-without-error_exit--open)).
 
 **Status (2026-12-04): closed.** Every read now copies at most the
 published `output_width × output_components`, a request the shim cannot
@@ -17156,3 +17194,46 @@ through a C harness for at least: before the header, after a
 `require_image = FALSE` header on a tables-only stream, mid-scan, after
 `jpeg_finish_decompress`, and in buffered-image mode after
 `jpeg_start_output`. The suspension retry keeps working.
+
+## P4-300. Classic 12/16-Bit Scanline Reads Cannot Decode a Lossless Frame Below 16 Bits, and Return 0 Without `error_exit` — **OPEN**
+
+**GitHub:** #733.
+
+Found 2026-12-04 by codex's review of the P4-267 fix (#732). Measured on
+`main` de67ac69 and on that branch with 24x16 lossless grayscale frames
+written by stock libjpeg-turbo 3.2.0 `cjpeg -precision N -lossless 1` and an
+`error_exit` that records `msg_code`: at 10, 12 and 15 bits,
+`jpeg_start_decompress` returns TRUE, and the first `jpeg12_read_scanlines`
+(10 and 12 bits) or `jpeg16_read_scanlines` (15 bits) returns 0 without
+calling `error_exit`. Stock returns the first row: upstream reads lossless
+data of `bits-3..=bits` through the `bits`-sample entry point (`jdapistd.c`
+`_jpeg_read_scanlines`), and `djpeg -pnm` decodes all three files. A caller
+that treats a 0 return as suspension, as the classic contract allows,
+retries forever.
+
+Cause: the reads decode through `precision::decompress_12bit`, which refuses
+every lossless frame, and `precision::decompress_16bit`, which requires
+exactly 16 bits; `precision::decompress_lossless_arbitrary` decodes 2-16
+bits, but no classic read uses it. The decode error lands only in the
+private `last_error`, one of P4-100's private-string-only sites. P4-267 made
+the reads accept 9-12 and 13-16-bit lossless data as upstream does and
+switched `raw_data_out` off for lossless frames as `jdmaster.c` does, so a
+`raw_data_out` request on such a frame now reaches this read too; before
+P4-267 it took the raw-data path, whose behaviour on these frames was not
+measured. P4-267's start refusal does not catch it, because the published
+row and the decode's are both the frame's own.
+
+Acceptance: (1) a 9-15-bit lossless frame read through the matching classic
+entry point returns rows pixel-identical to `djpeg -pnm`, with fixtures for
+at least 10, 12 and 15 bits, grayscale and 3-component, from stock
+`cjpeg -precision N -lossless 1`; (2) a request the reads cannot serve is
+refused through `error_exit` at start or at the first read, never a bare 0;
+(3) the new path's rows are guard-page rows (P4-267's suite helpers); (4) a
+`raw_data_out` request on these frames serves scanlines, as
+`sixteen_bit_lossless_raw_data_request_still_serves_scanlines_like_libjpeg`
+does at 16 bits. Suggested fix: decode lossless frames through
+`decompress_lossless_arbitrary` in `hp_take_or_init_12` /
+`hp_take_or_init_16` (its samples fit `i16` up to 12 bits), and apply the
+16-bit lossless colour rule (the null-conversion clause in
+`high_precision_decode_delivers`, keyed on `data_precision == 16` today) to
+every lossless frame.

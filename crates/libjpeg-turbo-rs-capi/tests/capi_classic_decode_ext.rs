@@ -592,15 +592,18 @@ fn jpeg12_scanlines_and_skip_roundtrip() {
 
         // Crop between start and the first read, the only window libjpeg
         // allows (`jdapistd.c` raises `JERR_BAD_STATE` after a read; P4-267).
+        // The window is iMCU-aligned (8 columns for this 1x1 grayscale frame),
+        // so stock returns it unchanged; an unaligned one, such as (4, 8),
+        // stock widens to (0, 12), which the shim does not yet do (P4-98).
         let jpeg12_crop_scanline: libloading::Symbol<
             unsafe extern "C" fn(*mut c_void, *mut u32, *mut u32),
         > = lib
             .get(b"jpeg12_crop_scanline")
             .expect("jpeg12_crop_scanline");
-        let mut xoff: u32 = 4;
+        let mut xoff: u32 = 8;
         let mut cwidth: u32 = 8;
         jpeg12_crop_scanline(cinfo_ptr, &mut xoff, &mut cwidth);
-        assert_eq!(xoff, 4);
+        assert_eq!(xoff, 8);
         assert_eq!(cwidth, 8);
 
         let jpeg12_read_scanlines: libloading::Symbol<
@@ -616,7 +619,7 @@ fn jpeg12_scanlines_and_skip_roundtrip() {
         let mut ptrs: Vec<*mut i16> = rowbufs.iter_mut().map(|v| v.as_mut_ptr()).collect();
         let got: u32 = jpeg12_read_scanlines(cinfo_ptr, ptrs.as_mut_ptr(), 2);
         assert_eq!(got, 2, "12-bit read returns the requested line count");
-        // The window should be close to `samples[4..12]` modulo DCT
+        // The window should be close to `samples[8..16]` modulo DCT
         // quantization; just assert it's non-zero and bounded.
         assert!(
             rowbufs[0].iter().any(|&v| v > 0),

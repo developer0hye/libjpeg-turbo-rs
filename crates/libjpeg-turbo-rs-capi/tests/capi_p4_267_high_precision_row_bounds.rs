@@ -44,6 +44,14 @@
 //! - `p4_267_rgb16_lossless_24x16.jpg`: 16-bit lossless RGB (Adobe transform
 //!   0, component IDs `R`, `G`, `B`), `cjpeg -precision 16 -lossless 1` from
 //!   a 16-bit gradient PPM.
+//! - `p4_267_cmyk16_lossless_20x10.jpg`: 16-bit lossless CMYK (Adobe transform
+//!   0), written through `jpeg16_write_scanlines` after
+//!   `jpeg_set_colorspace(JCS_CMYK)` and `jpeg_enable_lossless(1, 0)` from
+//!   [`cmyk16_gradient`]; `cjpeg` reads no four-component input.
+//!
+//! The YCbCr and YCCK frames are these two with another Adobe transform byte
+//! ([`with_adobe_transform`]): the same stored samples, which libjpeg
+//! classifies as another colour space.
 
 use std::cell::{Cell, RefCell};
 use std::ffi::{c_int, c_long, c_ulong, c_void};
@@ -68,6 +76,7 @@ const JCS_GRAYSCALE: c_int = 1;
 const JCS_RGB: c_int = 2;
 const JCS_YCBCR: c_int = 3;
 const JCS_CMYK: c_int = 4;
+const JCS_YCCK: c_int = 5;
 const JCS_EXT_RGB: c_int = 6;
 /// `jpegint.h`: found SOS, ready for `jpeg_start_decompress`.
 const DSTATE_READY: c_int = 202;
@@ -95,6 +104,7 @@ static MONKEY12: &[u8] =
     include_bytes!("../../../references/libjpeg-turbo/testimages/monkey12.jpg");
 static CMYK12: &[u8] = include_bytes!("fixtures/p4_267_cmyk12_21x13.jpg");
 static RGB16: &[u8] = include_bytes!("fixtures/p4_267_rgb16_lossless_24x16.jpg");
+static CMYK16: &[u8] = include_bytes!("fixtures/p4_267_cmyk16_lossless_20x10.jpg");
 /// libjpeg-turbo's own 8-bit test image.
 static TESTORIG: &[u8] =
     include_bytes!("../../../references/libjpeg-turbo/testimages/testorig.jpg");
@@ -695,36 +705,64 @@ fn twelve_bit_crop_before_the_first_read_bounds_every_row() {
     // (not yet widened to an iMCU boundary as upstream does: P4-98).
     assert_eq!((xoffset, width), (16, 32), "the honoured window");
     assert_eq!(dec.cinfo.output_width, 32, "the published row");
-    let full: libjpeg_turbo_rs::precision::Image12 =
-        libjpeg_turbo_rs::precision::decompress_12bit(MONKEY12).expect("native 12-bit decode");
     let components: usize = dec.cinfo.output_components as usize;
-    assert_eq!(components, full.num_components);
     let mut cropped: Vec<i16> = Vec::new();
     for y in 0..dec.cinfo.output_height as usize {
         let mut row: GuardedRow<i16> = GuardedRow::new(width as usize * components, SENTINEL_12);
         assert_eq!(dec.read12(&mut row), 1, "row {y}");
         assert_eq!(take_error(), None, "row {y}");
         row.assert_surroundings_intact("12-bit crop");
-        let start: usize = (y * full.width + xoffset as usize) * components;
-        assert_eq!(
-            row.samples(),
-            full.data[start..start + width as usize * components],
-            "row {y} is the reported window of the full decode"
-        );
         cropped.extend(row.samples());
     }
-    // Stock crops the same window. It treats the window's edges as the
-    // image's for fancy upsampling, so its first and last columns differ from
-    // the full decode's (measured with djpeg 3.2.0: 1,250 of 21,792 samples,
-    // all in those two columns, at most 53 apart); matching them is P4-98's.
-    // Every column between them must be identical.
-    let Some(out) = djpeg_with(&["-pnm", "-crop", "32x227+16+0"], MONKEY12, "monkey12") else {
+    assert_interior_is_the_window_of_the_full_decode(&cropped, 16);
+    // Measured with djpeg 3.2.0: 1,250 of the 21,792 samples, at most 53 apart.
+    assert_matches_djpeg_crop_of_monkey12(&cropped, 1250, 53);
+}
+
+/// The window both crop tests select on `monkey12.jpg`, as djpeg's `-crop`
+/// spells it.
+const MONKEY12_CROP: &str = "32x227+16+0";
+
+/// Checks that every column of `cropped` but the first and last — whole rows
+/// of a 32-column window of `monkey12.jpg` — is the full decode's at column
+/// `xoffset`. The two edge columns are left to
+/// [`assert_matches_djpeg_crop_of_monkey12`], because stock does not cut them
+/// from the full decode.
+fn assert_interior_is_the_window_of_the_full_decode(cropped: &[i16], xoffset: usize) {
+    let full: libjpeg_turbo_rs::precision::Image12 =
+        libjpeg_turbo_rs::precision::decompress_12bit(MONKEY12).expect("native 12-bit decode");
+    let (width, components): (usize, usize) = (32, full.num_components);
+    assert_eq!(cropped.len() % (width * components), 0, "whole rows");
+    for (y, row) in cropped.chunks_exact(width * components).enumerate() {
+        let start: usize = (y * full.width + xoffset + 1) * components;
+        assert_eq!(
+            row[components..(width - 1) * components],
+            full.data[start..start + (width - 2) * components],
+            "row {y}: the interior is the full decode's from column {xoffset}"
+        );
+    }
+}
+
+/// Checks the first rows of the `MONKEY12_CROP` window, `cropped`, against
+/// `djpeg -crop`. Stock treats the window's edges as the image's for fancy
+/// upsampling, so its first and last columns differ from the full decode's,
+/// which the shim cuts the window from; matching them is P4-98's. Every
+/// column between them must be identical, and the edge columns may differ in
+/// at most `max_edge_diffs` samples, each at most `max_edge_gap` apart.
+fn assert_matches_djpeg_crop_of_monkey12(
+    cropped: &[i16],
+    max_edge_diffs: usize,
+    max_edge_gap: u16,
+) {
+    let Some(out) = djpeg_with(&["-pnm", "-crop", MONKEY12_CROP], MONKEY12, "monkey12") else {
         return;
     };
     assert!(out.status.success(), "djpeg -crop");
     let (crop_width, crop_height, channels, expected) = parse_wide_pnm(&out.stdout);
     assert_eq!((crop_width, crop_height, channels), (32, 227, 3));
-    let interior_differing: usize = (0..crop_height)
+    let rows: usize = cropped.len() / (crop_width * channels);
+    assert_eq!(cropped.len(), rows * crop_width * channels, "whole rows");
+    let interior_differing: usize = (0..rows)
         .flat_map(|y| (1..crop_width - 1).map(move |x| (y, x)))
         .flat_map(|(y, x)| (0..channels).map(move |k| (y * crop_width + x) * channels + k))
         .filter(|&i| cropped[i] as u16 != expected[i])
@@ -733,7 +771,7 @@ fn twelve_bit_crop_before_the_first_read_bounds_every_row() {
         interior_differing, 0,
         "interior samples differing from djpeg -crop"
     );
-    let edge_diffs: Vec<u16> = (0..crop_height)
+    let edge_diffs: Vec<u16> = (0..rows)
         .flat_map(|y| [0, crop_width - 1].map(move |x| (y, x)))
         .flat_map(|(y, x)| (0..channels).map(move |k| (y * crop_width + x) * channels + k))
         .map(|i| (cropped[i] as u16).abs_diff(expected[i]))
@@ -741,8 +779,8 @@ fn twelve_bit_crop_before_the_first_read_bounds_every_row() {
         .collect();
     let edge_max: u16 = edge_diffs.iter().copied().max().unwrap_or(0);
     assert!(
-        edge_diffs.len() <= 1250 && edge_max <= 53,
-        "edge samples differing from djpeg -crop: {} (measured 1,250), at most {edge_max} apart (measured 53)",
+        edge_diffs.len() <= max_edge_diffs && edge_max <= max_edge_gap,
+        "edge samples differing from djpeg -crop: {} (measured {max_edge_diffs}), at most {edge_max} apart (measured {max_edge_gap})",
         edge_diffs.len()
     );
 }
@@ -852,8 +890,6 @@ fn twelve_bit_crop_outside_the_row_or_without_out_parameters_is_refused() {
 /// `(0, 32)` keeps the window at column 16 and `(32, 32)` overflows.
 #[test]
 fn twelve_bit_second_crop_is_checked_against_the_first() {
-    let full: libjpeg_turbo_rs::precision::Image12 =
-        libjpeg_turbo_rs::precision::decompress_12bit(MONKEY12).expect("native 12-bit decode");
     let mut dec: Decompressor = Decompressor::new(MONKEY12);
     assert_eq!(dec.start(), 1);
     assert_eq!(take_error(), None);
@@ -877,12 +913,11 @@ fn twelve_bit_second_crop_is_checked_against_the_first() {
     assert_eq!(dec.read12(&mut row), 1);
     assert_eq!(take_error(), None);
     row.assert_surroundings_intact("12-bit row after a second crop");
-    let start: usize = 16 * full.num_components;
-    assert_eq!(
-        row.samples(),
-        full.data[start..start + 32 * full.num_components],
-        "the window still starts at column 16"
-    );
+    // The window still starts at column 16: its interior is the full
+    // decode's from there, and the row matches `djpeg -crop`'s first row
+    // (measured with djpeg 3.2.0: 6 edge samples differ, at most 14 apart).
+    assert_interior_is_the_window_of_the_full_decode(&row.samples(), 16);
+    assert_matches_djpeg_crop_of_monkey12(&row.samples(), 6, 14);
 }
 
 /// Each read entry point refuses data of the other precision first, with
@@ -1551,4 +1586,107 @@ fn sixteen_bit_lossless_raw_data_request_still_serves_scanlines_like_libjpeg() {
     let (width, height, channels, expected) = parse_wide_pnm(&out.stdout);
     assert_eq!((width, height, channels), (24, 16, 3));
     assert_eq!(image, expected, "pixel-identical to djpeg");
+}
+
+/// The samples `p4_267_cmyk16_lossless_20x10.jpg` was encoded from. The frame
+/// is lossless, so a decode of its stored samples must return exactly these.
+fn cmyk16_gradient() -> Vec<u16> {
+    let (width, height): (usize, usize) = (20, 10);
+    let mut samples: Vec<u16> = Vec::with_capacity(width * height * 4);
+    for y in 0..height {
+        for x in 0..width {
+            for c in 0..4 {
+                samples.push(((x * 3001 + y * 7919 + c * 12345) & 0xFFFF) as u16);
+            }
+        }
+    }
+    samples
+}
+
+/// `jpeg` with the transform byte of the Adobe APP14 marker right after SOI
+/// set to `transform`: the same stored samples, which libjpeg classifies as
+/// another colour space (`jdapimin.c` `default_decompress_parms`: 1 is YCbCr
+/// for three components, 2 is YCCK for four).
+fn with_adobe_transform(jpeg: &[u8], transform: u8) -> &'static [u8] {
+    assert_eq!(
+        jpeg[2..4],
+        [0xFF, 0xEE],
+        "an Adobe APP14 marker follows SOI"
+    );
+    assert_eq!(&jpeg[6..11], b"Adobe");
+    let length: usize = u16::from_be_bytes([jpeg[4], jpeg[5]]) as usize;
+    let transform_at: usize = 4 + length - 1;
+    assert_eq!(jpeg[transform_at], 0, "the fixture stores transform 0");
+    let mut twin: Vec<u8> = jpeg.to_vec();
+    twin[transform_at] = transform;
+    twin.leak()
+}
+
+/// Every row of the started request, each read into its own guarded row.
+fn read_all_16(dec: &mut Decompressor, what: &str) -> Vec<u16> {
+    let mut image: Vec<u16> = Vec::new();
+    for y in 0..dec.cinfo.output_height {
+        let mut row: GuardedRow<u16> = GuardedRow::new(dec.published_row_samples(), SENTINEL_16);
+        assert_eq!(dec.read16(&mut row), 1, "{what}: row {y}");
+        assert_eq!(take_error(), None, "{what}: row {y}");
+        row.assert_surroundings_intact(what);
+        image.extend(row.samples());
+    }
+    image
+}
+
+/// A YCbCr-coded lossless frame asked for `JCS_YCbCr` is upstream's null
+/// conversion (`jdcolor.c`), and stock libjpeg-turbo 3.2.0 serves its stored
+/// samples (checked with a statically linked stock probe). The first P4-267
+/// fix refused it with `JERR_CONVERSION_NOTIMPL`, which `main` did not: the
+/// header labels every 3-component frame YCbCr (P4-99), so it could not tell
+/// this frame from the RGB-coded one, which must be refused. The shim now
+/// compares against the frame's classified colour space instead (codex review).
+#[test]
+fn sixteen_bit_lossless_ycbcr_frame_serves_its_stored_samples_like_libjpeg() {
+    let mut dec: Decompressor = Decompressor::new(with_adobe_transform(RGB16, 1));
+    dec.cinfo.out_color_space = JCS_YCBCR;
+    assert_eq!(dec.start(), 1);
+    assert_eq!(take_error(), None);
+    assert_eq!(dec.cinfo.output_components, 3);
+    let image: Vec<u16> = read_all_16(&mut dec, "16-bit JCS_YCbCr from a YCbCr frame");
+    // The frame differs from RGB16 only in the transform byte, so its stored
+    // samples are RGB16's, which djpeg writes for RGB16's default request.
+    let Some(out) = djpeg_with(&["-pnm"], RGB16, "rgb16") else {
+        return;
+    };
+    assert!(out.status.success(), "djpeg rgb16");
+    let (width, height, channels, expected) = parse_wide_pnm(&out.stdout);
+    assert_eq!((width, height, channels), (24, 16, 3));
+    assert_eq!(image, expected, "the stored samples");
+}
+
+/// The 4-component member of the same class: the header labels every
+/// 4-component frame CMYK, and stock serves a YCCK-coded lossless frame's
+/// stored samples for `JCS_YCCK`. djpeg writes no four-component output, so the
+/// oracle is the gradient stock libjpeg-turbo encoded losslessly; the stock
+/// probe returned exactly it for this request.
+#[test]
+fn sixteen_bit_lossless_ycck_frame_serves_its_stored_samples_like_libjpeg() {
+    let mut dec: Decompressor = Decompressor::new(with_adobe_transform(CMYK16, 2));
+    dec.cinfo.out_color_space = JCS_YCCK;
+    assert_eq!(dec.start(), 1);
+    assert_eq!(take_error(), None);
+    assert_eq!(dec.cinfo.output_components, 4);
+    let image: Vec<u16> = read_all_16(&mut dec, "16-bit JCS_YCCK from a YCCK frame");
+    assert_eq!(image, cmyk16_gradient(), "the stored samples");
+}
+
+/// The 4-component mirror of the RGB-frame refusal: lossless output allows no
+/// colour conversion, and stock refuses `JCS_YCCK` from a CMYK-coded frame.
+#[test]
+fn sixteen_bit_lossless_ycck_from_a_cmyk_frame_is_refused() {
+    let mut dec: Decompressor = Decompressor::new(CMYK16);
+    dec.cinfo.out_color_space = JCS_YCCK;
+    assert_refused_16(
+        &mut dec,
+        JERR_CONVERSION_NOTIMPL,
+        "Unsupported color conversion request",
+        "16-bit JCS_YCCK from CMYK",
+    );
 }

@@ -686,6 +686,15 @@ struct DecompressPrivate {
     /// SOF11). Lossless output is never scaled (`jdmaster.c`
     /// `jpeg_core_output_dimensions`), so output dimensions depend on it.
     is_lossless: bool,
+    /// The frame's colour space as upstream's `default_decompress_parms`
+    /// classifies it (`jdapimin.c`: JFIF, then the Adobe transform, then the
+    /// component IDs), recorded at `jpeg_read_header`.
+    frame_color_space: c_int,
+    /// The label `jpeg_read_header` published in `jpeg_color_space` instead.
+    /// It differs from `frame_color_space` for an RGB-coded 3-component frame
+    /// and a YCCK-coded 4-component one, because the header labels every
+    /// 3-component frame YCbCr and every 4-component frame CMYK (P4-99).
+    header_color_space: c_int,
     /// Which family installed `source_mgr` (P4-109, #469): upstream keys
     /// the reuse check on `init_source` identity, but Rust fn-pointer
     /// comparison is not ICF-safe, so the shim records the family
@@ -834,6 +843,8 @@ impl Default for DecompressPrivate {
             crop_active: false,
             has_multiple_scans: false,
             is_lossless: false,
+            frame_color_space: JCS_UNKNOWN,
+            header_color_space: JCS_UNKNOWN,
             source_mgr_kind: ShimSourceKind::Mem,
             stdio_file: std::ptr::null_mut(),
             stdio_start_of_file: true,
@@ -3604,6 +3615,14 @@ pub unsafe extern "C" fn jpeg_read_header(cinfo: *mut c_void, require_image: CBo
             4 => JCS_CMYK,
             _ => JCS_UNKNOWN,
         };
+        // The colour space upstream would publish, kept for the rules that
+        // must not trust the label above (P4-267). `jpeg_color_space()` calls
+        // every other component count YCbCr, where upstream says unknown.
+        priv_state.header_color_space = c.jpeg_color_space;
+        priv_state.frame_color_space = match frame.components.len() {
+            1 | 3 | 4 => colorspace_to_jcs(decoder.jpeg_color_space()),
+            _ => JCS_UNKNOWN,
+        };
         // Default out_color_space: matches libjpeg's defaults in jdmaster.
         c.out_color_space = match c.jpeg_color_space {
             JCS_GRAYSCALE => JCS_GRAYSCALE,
@@ -3900,8 +3919,9 @@ pub unsafe extern "C" fn jpeg_start_decompress(cinfo: *mut c_void) -> CBoolean {
             priv_state.high_precision.crop12 = None;
             if c.raw_data_out == 0 {
                 let header_row: ProducedRow = ProducedRow::of_frame(c);
+                let source: c_int = source_color_space(c, priv_state);
                 if let Some(refusal) =
-                    high_precision_row_refusal(c, priv_state.is_lossless, header_row)
+                    high_precision_row_refusal(c, priv_state.is_lossless, source, header_row)
                 {
                     raise_classic_error(
                         cinfo,
@@ -4616,9 +4636,11 @@ impl ProducedRow {
 /// YCCK, the stored samples otherwise); neither honours another request
 /// (P4-98). `decompress_16bit` returns the stored samples, so this is right
 /// for RGB- and CMYK-coded lossless frames only: a YCbCr- or YCCK-coded one
-/// comes back unconverted, which upstream refuses for lossless output
-/// (`jdcolor.c`). The header cannot tell them apart yet, because it labels
-/// every 3-component frame YCbCr and every 4-component frame CMYK (P4-99).
+/// comes back unconverted for the default request, which upstream refuses for
+/// lossless output (`jdcolor.c`). Whether the shim should refuse it too is
+/// P4-64's open keep-or-align decision; the frame's own colour space is known
+/// here ([`source_color_space`]), although the header still labels every
+/// 3-component frame YCbCr and every 4-component frame CMYK (P4-99).
 fn native_high_precision_color_space(components: usize) -> c_int {
     match components {
         1 => JCS_GRAYSCALE,
@@ -4628,28 +4650,47 @@ fn native_high_precision_color_space(components: usize) -> c_int {
     }
 }
 
-/// Whether the native decode of a frame of `components` components is the
-/// request's `out_color_space`, sample for sample.
+/// The colour space upstream would convert from (`jdcolor.c` reads
+/// `jpeg_color_space`): the caller's value if they changed it after
+/// `jpeg_read_header`, as upstream honours, and otherwise the frame's
+/// classification rather than the header's label, which calls every
+/// 3-component frame YCbCr and every 4-component frame CMYK (P4-99).
+///
+/// A caller who writes the label itself back cannot be told from one who left
+/// it alone, so on an RGB-coded frame a caller-declared `JCS_YCbCr` still
+/// means RGB here, where upstream would take the caller at their word.
+fn source_color_space(c: &JpegDecompressPublic, priv_state: &DecompressPrivate) -> c_int {
+    if c.jpeg_color_space == priv_state.header_color_space {
+        priv_state.frame_color_space
+    } else {
+        c.jpeg_color_space
+    }
+}
+
+/// Whether the native decode of a frame of `components` components, coded in
+/// `source` ([`source_color_space`]), is the request's `out_color_space`,
+/// sample for sample.
 ///
 /// Besides the native colour space itself: `JCS_EXT_RGB` is `JCS_RGB`'s
 /// layout under another name, and a 16-bit (lossless) decode returns the
 /// stored samples, which is upstream's null conversion (`out_color_space ==
-/// jpeg_color_space`, `jdcolor.c`'s default arm) — for instance after a
-/// caller declares both `JCS_UNKNOWN`. Except a `JCS_YCbCr` one: the header
-/// labels every 3-component frame YCbCr (P4-99), so for the usual RGB-coded
-/// lossless frame that "null conversion" would hand back RGB samples where
-/// upstream refuses the request.
+/// jpeg_color_space`, `jdcolor.c`'s default arm): `JCS_YCbCr` from a
+/// YCbCr-coded frame, `JCS_YCCK` from a YCCK-coded one, or both declared
+/// `JCS_UNKNOWN` by the caller. `JCS_YCbCr` from an RGB-coded frame is not
+/// one, and upstream refuses it.
 ///
 /// The other RGB layouts (`JCS_EXT_BGR`, `JCS_EXT_RGBX`, ...) are refused
 /// here although upstream reorders RGB samples into them; honouring them is
 /// P4-98.
-fn high_precision_decode_delivers(c: &JpegDecompressPublic, components: usize) -> bool {
+fn high_precision_decode_delivers(
+    c: &JpegDecompressPublic,
+    source: c_int,
+    components: usize,
+) -> bool {
     let native: c_int = native_high_precision_color_space(components);
     c.out_color_space == native
         || (native == JCS_RGB && c.out_color_space == JCS_EXT_RGB)
-        || (c.data_precision == 16
-            && c.out_color_space == c.jpeg_color_space
-            && c.jpeg_color_space != JCS_YCBCR)
+        || (c.data_precision == 16 && c.out_color_space == source)
 }
 
 /// Why a 12/16-bit scanline read cannot deliver the request, with the
@@ -4679,6 +4720,7 @@ struct RowRefusal {
 fn high_precision_row_refusal(
     c: &JpegDecompressPublic,
     lossless: bool,
+    source: c_int,
     produced: ProducedRow,
 ) -> Option<RowRefusal> {
     if c.quantize_colors != 0 {
@@ -4697,7 +4739,7 @@ fn high_precision_row_refusal(
         });
     }
     let published_components: c_int = out_color_components(c.out_color_space, c.num_components);
-    if !high_precision_decode_delivers(c, produced.components)
+    if !high_precision_decode_delivers(c, source, produced.components)
         || published_components.max(0) as usize != produced.components
     {
         return Some(RowRefusal {
@@ -6101,7 +6143,8 @@ fn hp_take_or_init_16(
 /// refused with `JERR_BAD_PRECISION` and a read before a successful start with
 /// `JERR_BAD_STATE`, and no read copies more than the published row: a decode
 /// wider than it is refused with `JERR_BUFFER_SIZE` before any row is written
-/// (P4-267).
+/// (P4-267). A 9-12-bit lossless frame starts but is not decoded yet: the
+/// read returns 0 without `error_exit` (P4-300).
 ///
 /// # Safety
 ///
@@ -6467,10 +6510,12 @@ fn crop12_refusal(
 /// `output_width * output_components`, with the same refusals as
 /// `jpeg12_read_scanlines` (P4-267). For lossless frames, upstream's own
 /// refusals of grayscale output from colour and of quantization above 12
-/// bits are matched, and the output is never scaled, as upstream; the RGB
-/// layouts other than `JCS_RGB`/`JCS_EXT_RGB`, which upstream reorders into,
-/// are refused (P4-98), and the colour-space labels the checks rely on are
-/// P4-99's (see `high_precision_decode_delivers`).
+/// bits are matched, and the output is never scaled, as upstream. A colour
+/// space other than the frame's own, as upstream classifies it, is refused
+/// and the frame's own is served (see `high_precision_decode_delivers`); the
+/// RGB layouts other than `JCS_RGB`/`JCS_EXT_RGB`, which upstream reorders
+/// into, are refused (P4-98). A 13-15-bit lossless frame starts but is not
+/// decoded yet: the read returns 0 without `error_exit` (P4-300).
 ///
 /// # Safety
 ///

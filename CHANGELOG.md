@@ -26,8 +26,11 @@ and `git log` between tags.
   before start or before the first read, and a reused handle served the
   previous image's rows.
   - `jpeg_start_decompress` now refuses a request it cannot deliver through
-    `error_exit`. The 16-bit lossless refusals of grayscale, YCbCr and
-    quantization are the ones libjpeg makes; the RGB layouts other than
+    `error_exit`. The 16-bit lossless refusals of grayscale, quantization
+    and a colour space other than the frame's own (YCbCr from an RGB-coded
+    frame, YCCK from a CMYK-coded one) are the ones libjpeg makes, and a
+    YCbCr- or YCCK-coded frame's stored samples are served for that colour
+    space, as libjpeg serves them. The RGB layouts other than
     `JCS_RGB`/`JCS_EXT_RGB`, which libjpeg reorders lossless RGB into, are
     refused too (P4-98).
   - A lossless start switches `raw_data_out` and scaling off, as libjpeg
@@ -43,6 +46,8 @@ and `git log` between tags.
     the other precision.
 
   Honouring the refused requests is tracked as P4-98 (#717, P4-267).
+  Lossless frames below 16 bits still start and then return no rows, without
+  `error_exit` (#733, P4-300).
 
 ## [0.10.0] - 2026-11-30
 
