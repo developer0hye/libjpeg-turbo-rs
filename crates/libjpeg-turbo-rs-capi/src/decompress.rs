@@ -22,6 +22,7 @@
 
 use std::ffi::{c_int, c_void};
 
+use libjpeg_turbo_rs::common::layout::ImageLayout;
 use libjpeg_turbo_rs::PixelFormat;
 
 use crate::convert::pixel_format_from_tj;
@@ -129,24 +130,48 @@ pub unsafe extern "C" fn tj3Decompress8(
                 return -1;
             }
 
-            // Pixel format adaptation. We implement the format pairs common in
-            // real-world C clients (Pillow, ImageMagick): request any RGB/BGR
-            // variant and receive RGB/Gray from the decoder. The repack loop
-            // rearranges channels row-by-row directly into `dst_buf`.
-            //
-            // SAFETY: `dst_buf` is guaranteed by the caller to be at least
-            // `effective_pitch * h` bytes; we never write beyond that.
-            // `saturating_mul` yielded usize::MAX on overflow -- precisely the
-            // wrong value here, since it becomes the length of a raw slice and
-            // claims the entire address space (P4-139).
-            let dst_total: usize = match effective_pitch.checked_mul(h) {
-                Some(v) => v,
-                None => {
+            // The destination span is `pitch * (h - 1) + w * bpp`: every row
+            // but the last is a full pitch, and the last needs only its own
+            // pixels. That is all upstream addresses — `row_pointer[i] =
+            // &dstBuf[i * pitch]` with `output_width * ps` samples written
+            // through each (`turbojpeg-mp.c:242-246`) — so a caller may
+            // allocate exactly that much, even though `turbojpeg.h` says the
+            // buffer "should normally be `pitch * destinationHeight`". Sizing
+            // the slice at `pitch * h`, as this site did, formed a reference
+            // over the last row's padding, which such a caller never
+            // allocated (P4-193, #612). `ImageLayout::strided` owns the rule,
+            // as it does for `tj3Compress8`'s source and the 12-/16-bit
+            // destinations, and proves the total fits `isize::MAX` — so an
+            // error here can only be the overflow; the short pitch was
+            // refused above with its own message.
+            let dst_layout: ImageLayout = match ImageLayout::strided(
+                w,
+                h,
+                dst_bpp,
+                effective_pitch,
+                "tj3Decompress8 destination",
+            ) {
+                Ok(layout) => layout,
+                Err(_) => {
                     inst.set_error("tj3Decompress8: pitch * height overflows", TJERR_FATAL);
                     return -1;
                 }
             };
-            let dst: &mut [u8] = unsafe { std::slice::from_raw_parts_mut(dst_buf, dst_total) };
+
+            // Pixel format adaptation. We implement the format pairs common in
+            // real-world C clients (Pillow, ImageMagick): request any RGB/BGR
+            // variant and receive RGB/Gray from the decoder. The repack loop
+            // rearranges channels row-by-row directly into `dst_buf`, writing
+            // `w * bpp` bytes at each row's offset, so every write lands inside
+            // `dst_layout`'s extent — and the slice's bounds checks would turn
+            // one that did not into an error rather than a stray write.
+            //
+            // SAFETY: the caller guarantees `dst_buf` is valid for the pitched
+            // extent above (`turbojpeg.h`'s `dstBuf` contract), which
+            // `ImageLayout` proved fits `isize::MAX` — `from_raw_parts_mut`'s
+            // own precondition.
+            let dst: &mut [u8] =
+                unsafe { std::slice::from_raw_parts_mut(dst_buf, dst_layout.total_bytes()) };
 
             if let Err(e) =
                 repack_into_pitched(&img.data, out_format, w, h, pf, dst, effective_pitch)

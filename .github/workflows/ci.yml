@@ -351,6 +351,15 @@ jobs:
       # need the SIMD encoder or a spawned `djpeg` carry
       # `cfg_attr(miri, ignore)`.
       #
+      # P4-193 (#612): `capi_layout_adoption` pins the TurboJPEG pitched
+      # destinations at exactly `pitch * (h - 1) + row_bytes`, the extent
+      # upstream touches. Sizing the `&mut` slice at `pitch * h` writes
+      # nothing out of bounds, so only Miri sees it — as "constructing invalid
+      # value of type &mut [u8]: encountered a dangling reference". The whole
+      # file interprets on this x86_64 runner (its SSE2 kernels are ones Miri
+      # implements; on aarch64 the NEON IDCT is not); it writes temp files,
+      # hence isolation off.
+      #
       # Its own `env`/`timeout-minutes`: a step's settings belong to the step
       # above them in YAML, so appending a bare `run` here would have silently
       # taken both from the library run.
@@ -358,6 +367,7 @@ jobs:
           cargo miri test --locked -p libjpeg-turbo-rs-capi
           --test capi_create_abi_guards
           --test capi_thread_affinity
+          --test capi_layout_adoption
         env:
           MIRIFLAGS: -Zmiri-disable-isolation
         timeout-minutes: 25

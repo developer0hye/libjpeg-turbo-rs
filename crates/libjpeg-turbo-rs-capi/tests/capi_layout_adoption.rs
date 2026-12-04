@@ -30,19 +30,25 @@
 //! because on a 32-bit target the same call is refused one step earlier, by
 //! the `usize` wrap, which proves a different arm.
 //!
-//! `tj3_decompress12_writes_only_the_pitched_extent` pins the span
-//! *narrowing* rather than a bound, and its coverage is weaker than the
-//! others': its assertions (rows match a dense decode, inter-row padding
-//! untouched) hold under any runner, but the undefined behaviour it guards
-//! against — a `from_raw_parts_mut` reaching past the caller's allocation —
-//! is only *detected* under Miri or ASAN, and **no CI leg runs this file
-//! under either today**. `sanitizers.yml` excludes integration tests and the
-//! capi Miri step names `capi_create_abi_guards` alone. Adding a leg is not a
-//! one-liner: the test performs a real encode and decode, so Miri stops on
-//! the first SIMD intrinsic the dispatcher selects (measured: NEON
-//! `llvm.aarch64.neon.ushl.v8i16`), which is why the library's own Miri run
-//! passes `--skip simd::`. Getting a scalar-only capi build under Miri
-//! belongs to P4-141 (#480), the soundness-verification program.
+//! `tj3_decompress12_writes_only_the_pitched_extent` and its 8-bit twin
+//! `tj3_decompress8_writes_only_the_pitched_extent` (P4-193, #612) pin the
+//! span *narrowing* rather than a bound. Their assertions (rows match a dense
+//! decode, inter-row padding untouched) hold under any runner, but the
+//! undefined behaviour they guard against — a `from_raw_parts_mut` reaching
+//! past the caller's allocation — performs no out-of-bounds access, so ASan
+//! cannot see it either: only an interpreter does. **The CI Miri job runs
+//! this whole file** (`.github/workflows/ci.yml`, the capi step, on x86_64),
+//! and `tests/miri_coverage_gate.rs` fails if that selection is dropped or the
+//! two tests are ignored. Measured 2026-12-04 with
+//! `cargo +nightly miri test --target x86_64-unknown-linux-gnu -p
+//! libjpeg-turbo-rs-capi --test capi_layout_adoption`: on the pre-P4-193
+//! `tj3Decompress8`, Miri stops at the slice with "constructing invalid value
+//! of type &mut [u8]: encountered a dangling reference (going beyond the
+//! bounds of its allocation)"; after it, all eleven tests pass in about 40
+//! seconds. That target matters: the dispatcher picks SSE2 kernels there,
+//! which Miri implements, while on an aarch64 host it stops at the first NEON
+//! intrinsic (measured: `llvm.aarch64.neon.rshrn.v4i16` in the IDCT) before
+//! the slice is formed.
 //!
 //! No oracle process links stock TurboJPEG for `tj3LoadImage8` /
 //! `tj3SaveImage8` (see `examples/` — the oracles cover compress, YUV and the
@@ -688,4 +694,176 @@ fn tj3_decompress12_writes_only_the_pitched_extent() {
     unsafe { tj3Destroy(encoder) };
     // SAFETY: as above.
     unsafe { tj3Destroy(decoder) };
+}
+
+/// Issue #612 (P4-193): the 8-bit twin of
+/// `tj3_decompress12_writes_only_the_pitched_extent`. Upstream writes
+/// `output_width * ps` samples through `row_pointer[i] = &dstBuf[i * pitch]`
+/// (`turbojpeg-mp.c:242-246`), so the last row's padding is never addressed
+/// and a destination of `(height - 1) * pitch + width * ps` bytes is enough.
+/// `tj3Decompress8` sized its `from_raw_parts_mut` at `pitch * height`, so with
+/// a destination allocated at exactly that tighter extent the slice reached
+/// `pitch - width * ps` bytes past the allocation before a single byte was
+/// written — undefined behaviour that Miri reports at the slice, and that no
+/// write ever touched, so nothing else sees it.
+///
+/// The fixture is a stream C `cjpeg` wrote, 3x5 at 4:4:4: tiny, so six
+/// interpreted decodes stay quick, and every row differs, so a row written at
+/// the wrong offset cannot match. The destinations are boxed slices so the
+/// allocation is exactly the length, not a `Vec` capacity that might round up.
+/// The bottom-up case maps image row 0 to the last row in memory, which is the
+/// row whose padding is missing. A 3- and a 4-byte pixel format are both
+/// covered, so the extent's `width * ps` term is not pinned at one value.
+///
+/// Pixels are compared exactly against a dense decode of the same stream
+/// (pitch may not change a single value) and that dense decode against C
+/// `djpeg -rgb` — the oracle half is skipped under Miri, which cannot spawn a
+/// process, and when `djpeg` is not installed.
+#[test]
+fn tj3_decompress8_writes_only_the_pitched_extent() {
+    use libjpeg_turbo_rs_capi::tj3Decompress8;
+
+    const TJPARAM_BOTTOMUP: c_int = 1;
+    const TJPF_BGRX: c_int = 3;
+    const WIDTH: usize = 3;
+    const HEIGHT: usize = 5;
+    const PADDING_SENTINEL: u8 = 0xA5;
+    let jpeg: &[u8] = include_bytes!("../../../tests/fixtures/cjpeg_3x5_portrait_444.jpg");
+
+    let decoder: *mut c_void = tj3Init(TJINIT_DECOMPRESS);
+    assert!(!decoder.is_null(), "tj3Init");
+
+    // (pixel format, bytes per pixel, bottom-up, label)
+    let cases: [(c_int, usize, c_int, &str); 3] = [
+        (TJPF_RGB, 3, 0, "RGB top-down"),
+        (TJPF_BGRX, 4, 0, "BGRX top-down"),
+        (TJPF_RGB, 3, 1, "RGB bottom-up"),
+    ];
+    let mut dense_rgb_top_down: Option<Vec<u8>> = None;
+    for (pixel_format, bytes_per_pixel, bottom_up, label) in cases {
+        // SAFETY: `decoder` is a live instance from `tj3Init`.
+        assert_eq!(
+            unsafe { tj3Set(decoder, TJPARAM_BOTTOMUP, bottom_up) },
+            0,
+            "{label}: set TJPARAM_BOTTOMUP"
+        );
+        let row_bytes: usize = WIDTH * bytes_per_pixel;
+
+        // Reference: the same stream, same parameters, decoded with no pitch.
+        let mut dense: Box<[u8]> = vec![0u8; row_bytes * HEIGHT].into_boxed_slice();
+        // SAFETY: `jpeg` is the whole fixture; `dense` holds the
+        // `width * height * ps` bytes a pitch of 0 declares.
+        let rc: c_int = unsafe {
+            tj3Decompress8(
+                decoder,
+                jpeg.as_ptr(),
+                jpeg.len(),
+                dense.as_mut_ptr(),
+                0,
+                pixel_format,
+            )
+        };
+        assert_eq!(
+            rc,
+            0,
+            "{label}: dense decompress: {}",
+            error_string(decoder)
+        );
+
+        let pitch: usize = row_bytes + 7;
+        let extent: usize = (HEIGHT - 1) * pitch + row_bytes;
+        let mut padded: Box<[u8]> = vec![PADDING_SENTINEL; extent].into_boxed_slice();
+        // SAFETY: `padded` is allocated at exactly the pitched extent upstream
+        // touches — the point of the test.
+        let rc: c_int = unsafe {
+            tj3Decompress8(
+                decoder,
+                jpeg.as_ptr(),
+                jpeg.len(),
+                padded.as_mut_ptr(),
+                pitch as c_int,
+                pixel_format,
+            )
+        };
+        assert_eq!(
+            rc,
+            0,
+            "{label}: padded decompress: {}",
+            error_string(decoder)
+        );
+
+        for y in 0..HEIGHT {
+            assert_eq!(
+                &padded[y * pitch..y * pitch + row_bytes],
+                &dense[y * row_bytes..(y + 1) * row_bytes],
+                "{label}: row {y} must hold the bytes the dense decode produced"
+            );
+            // The padding between rows belongs to the caller. The last row
+            // has none, which is the whole point.
+            if y + 1 < HEIGHT {
+                assert!(
+                    padded[y * pitch + row_bytes..(y + 1) * pitch]
+                        .iter()
+                        .all(|&byte| byte == PADDING_SENTINEL),
+                    "{label}: row {y}'s padding must be left alone"
+                );
+            }
+        }
+        if pixel_format == TJPF_RGB && bottom_up == 0 {
+            dense_rgb_top_down = Some(dense.into_vec());
+        }
+    }
+
+    // SAFETY: `decoder` came from `tj3Init` and is destroyed exactly once.
+    unsafe { tj3Destroy(decoder) };
+
+    let dense_rgb: Vec<u8> = dense_rgb_top_down.expect("the RGB top-down case ran");
+    if cfg!(miri) {
+        eprintln!("SKIP: C oracle comparison (Miri cannot spawn djpeg)");
+        return;
+    }
+    let djpeg: PathBuf = match find_c_tool("djpeg") {
+        Some(path) => path,
+        None => {
+            eprintln!("SKIP: C oracle `djpeg` not found");
+            return;
+        }
+    };
+    let tmp: tempfile::TempDir = tempfile::tempdir().expect("tempdir");
+    let input: PathBuf = tmp.path().join("fixture.jpg");
+    std::fs::write(&input, jpeg).expect("write the oracle input");
+    let output: std::process::Output = std::process::Command::new(&djpeg)
+        .args(["-rgb", "-pnm"])
+        .arg(&input)
+        .output()
+        .expect("run djpeg");
+    assert!(
+        output.status.success(),
+        "djpeg failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let header: Vec<u8> = format!("P6\n{WIDTH} {HEIGHT}\n255\n").into_bytes();
+    assert!(
+        output.stdout.starts_with(&header),
+        "djpeg must emit a {WIDTH}x{HEIGHT} binary PPM"
+    );
+    assert_eq!(
+        &output.stdout[header.len()..],
+        &dense_rgb[..],
+        "tj3Decompress8 must match C djpeg byte for byte"
+    );
+}
+
+/// A stock C tool (`djpeg`): Homebrew's prefix first, then `PATH`, per the
+/// repository's cross-validation rule.
+fn find_c_tool(name: &str) -> Option<PathBuf> {
+    let homebrew: PathBuf = Path::new("/opt/homebrew/bin").join(name);
+    if homebrew.is_file() {
+        return Some(homebrew);
+    }
+    std::env::var_os("PATH").and_then(|path| {
+        std::env::split_paths(&path)
+            .map(|directory: PathBuf| directory.join(name))
+            .find(|candidate: &PathBuf| candidate.is_file())
+    })
 }
