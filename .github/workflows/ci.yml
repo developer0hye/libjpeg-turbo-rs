@@ -380,6 +380,15 @@ jobs:
       # replaced it is upstream's `errStr`. One test opens a missing file for a
       # long load error, so isolation stays off.
       #
+      # P4-302 (#735): `capi_error_exit_destroys` installs an `error_exit` that
+      # calls `jpeg_destroy` and returns, as upstream's default handler does
+      # before `exit`. The shim used to raise with a reference argument into
+      # the private state that destroy frees, which is undefined behaviour
+      # though nothing reads the memory afterwards — native legs pass either
+      # way, and Miri reports the deallocation under a protector. Its flush
+      # case runs a real 1x1 encode: SSE2 interprets on this runner, while
+      # aarch64 Miri stops at a NEON intrinsic.
+      #
       # Its own `env`/`timeout-minutes`: a step's settings belong to the step
       # above them in YAML, so appending a bare `run` here would have silently
       # taken both from the library run.
@@ -389,6 +398,7 @@ jobs:
           --test capi_thread_affinity
           --test capi_layout_adoption
           --test capi_no_handle_error_str
+          --test capi_error_exit_destroys
         env:
           MIRIFLAGS: -Zmiri-disable-isolation
         timeout-minutes: 25

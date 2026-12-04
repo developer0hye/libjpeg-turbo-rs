@@ -14,21 +14,29 @@
 //! private `last_error: &mut CString` as an argument and call `error_exit`
 //! with it still protected; `dest_mgr_is_reusable`, `finish_dest_flush` and
 //! the `run_*_and_flush` helpers raised with `&`/`&mut` arguments into the
-//! compressor's private state. Native code shows nothing — no byte is read
-//! after the free — so these tests matter under Miri, which reports the
-//! deallocation itself. They run natively too, where they pin the observable
-//! half: one `error_exit` call with upstream's code and parameter, the
-//! private state released, and the entry point returning without touching
-//! the destroyed object.
+//! compressor's private state or `cinfo`. Today the message is recorded by
+//! `record_classic_error` / `record_native_error`, which return first, and
+//! `ClassicRaise::raise` is called with `cinfo` alone from the `extern "C"`
+//! frame. Native code shows nothing — no byte is read after the free — so
+//! these tests matter under Miri, which reports the destroy's access to the
+//! protected memory (Stacked and Tree Borrows alike). They run natively too,
+//! where they pin the observable half: one `error_exit` call with the
+//! expected code, the private state released, and the entry point returning
+//! without touching the destroyed object.
+//!
+//! The two 256 MiB buffering caps (`drain_caller_source_mgr`,
+//! `finish_body_drain`) raise the same way but are not driven here: reaching
+//! them means feeding a quarter gigabyte through an interpreter.
 //!
 //! A Rust handler cannot `longjmp` or `exit` here, so it returns after the
 //! destroy, as upstream's would if `exit` were a no-op. The shim's contract
 //! for a returning handler is that the raising entry point stops touching the
 //! object; that is what lets the same test run unchanged under Miri.
 //!
-//! Every case stays off the SIMD kernels Miri cannot interpret: the decode
-//! cases fail before any sample is produced and the compress cases before
-//! any encode.
+//! The decode cases fail before any sample is produced and three of the
+//! compress cases before any encode, so they interpret on any target. The
+//! flush case needs a real 1x1 encode: its SSE2 kernels interpret on the
+//! x86_64 Miri job, while aarch64 Miri stops at a NEON intrinsic.
 
 use std::ffi::{c_int, c_void};
 use std::os::raw::c_ulong;
@@ -36,10 +44,10 @@ use std::sync::{Mutex, MutexGuard};
 
 use libjpeg_turbo_rs_capi::jpeglib::{
     jpeg_CreateCompress, jpeg_CreateDecompress, jpeg_destroy, jpeg_finish_compress, jpeg_mem_dest,
-    jpeg_mem_src, jpeg_read_header, jpeg_set_defaults, jpeg_start_decompress, jpeg_std_error,
-    jpeg_stdio_dest, live_compress_private_count_for_tests,
+    jpeg_mem_src, jpeg_read_header, jpeg_set_defaults, jpeg_start_compress, jpeg_start_decompress,
+    jpeg_std_error, jpeg_stdio_dest, jpeg_write_scanlines, live_compress_private_count_for_tests,
     live_decompress_private_count_for_tests, JpegCompressPublic, JpegDecompressPublic,
-    JpegErrorMgr,
+    JpegDestinationMgr, JpegErrorMgr,
 };
 
 extern "C" {
@@ -50,14 +58,16 @@ extern "C" {
 const JPEG_LIB_VERSION: c_int = 80;
 const JPEG_SUSPENDED: c_int = 0;
 const JPEG_HEADER_OK: c_int = 1;
+const JCS_GRAYSCALE: c_int = 1;
 const JCS_RGB: c_int = 2;
 
 /// `jerror.h` codes and the state values upstream passes with them.
 /// What the shim's native-error translator reports for `CorruptData`; only
-/// `raise_native_error` produces it from an 8-bit `jpeg_start_decompress`.
+/// `record_native_error` produces it from an 8-bit `jpeg_start_decompress`.
 const JERR_BAD_DCT_COEF: c_int = 6;
 const JERR_BAD_STATE: c_int = 21;
 const JERR_BUFFER_SIZE: c_int = 24;
+const JERR_CANT_SUSPEND: c_int = 25;
 const DSTATE_READY: c_int = 202;
 const CSTATE_START: c_int = 100;
 
@@ -165,7 +175,7 @@ fn recorded(err: &DestroyingErrorMgr) -> (c_int, c_int, c_int) {
     (err.calls, err.msg_code, err.first_parm)
 }
 
-/// A `raise_classic_error` site: a second `jpeg_read_header` from
+/// A `record_classic_error` site: a second `jpeg_read_header` from
 /// `DSTATE_READY` is `JERR_BAD_STATE` with the state as the parameter
 /// (`jdapimin.c:278-281`). The handler destroys the decompressor, freeing
 /// the private state whose `last_error` the shim had just written.
@@ -194,13 +204,13 @@ fn bad_state_raise_survives_an_error_exit_that_destroys_the_decompressor() {
     assert_eq!(live_decompress_private_count_for_tests(), live_before);
 }
 
-/// The `raise_native_error` site: `jpeg_start_decompress` on a stream whose
+/// The `record_native_error` site: `jpeg_start_decompress` on a stream whose
 /// scan names Huffman table 2, which no DHT defines. The header is valid, so
 /// `jpeg_read_header` accepts it, and the native decoder refuses the scan.
 /// Stock refuses the same stream (`JERR_NO_HUFF_TABLE`, `jdhuff.c`); the shim
 /// reports its translator's `CorruptData` code instead. Which code is right is
 /// not this test's question: the code pins that the failure came through
-/// `raise_native_error`, and the count that it left through `error_exit` once.
+/// `record_native_error`, and the count that it left through `error_exit` once.
 #[test]
 fn native_decode_raise_survives_an_error_exit_that_destroys_the_decompressor() {
     let _guard: MutexGuard<'static, ()> = serial();
@@ -238,7 +248,7 @@ fn native_decode_raise_survives_an_error_exit_that_destroys_the_decompressor() {
     assert_eq!(live_decompress_private_count_for_tests(), live_before);
 }
 
-/// A compress-side `raise_classic_error` site: `jpeg_finish_compress` with no
+/// A compress-side `record_classic_error` site: `jpeg_finish_compress` with no
 /// `jpeg_start_compress` is `JERR_BAD_STATE` with `CSTATE_START`
 /// (`jcapimin.c:184-190`). The handler frees the compressor's private state.
 #[test]
@@ -301,5 +311,81 @@ fn destination_refusal_survives_an_error_exit_that_destroys_the_compressor() {
         }
     }
     assert_eq!(recorded(&err), (1, JERR_BUFFER_SIZE, 0));
+    assert_eq!(live_compress_private_count_for_tests(), live_before);
+}
+
+/// An application destination manager with a 16-byte buffer whose
+/// `empty_output_buffer` asks for suspension, which the deferred-encode shim
+/// cannot honour.
+#[repr(C)]
+struct SuspendingDestination {
+    pub_mgr: JpegDestinationMgr,
+    buffer: [u8; 16],
+}
+
+unsafe extern "C" fn suspending_init_destination(cinfo: *mut c_void) {
+    unsafe {
+        let dest: *mut SuspendingDestination =
+            (*(cinfo as *mut JpegCompressPublic)).dest as *mut SuspendingDestination;
+        (*dest).pub_mgr.next_output_byte = std::ptr::addr_of_mut!((*dest).buffer).cast::<u8>();
+        (*dest).pub_mgr.free_in_buffer = 16;
+    }
+}
+
+unsafe extern "C" fn suspending_empty_output_buffer(_cinfo: *mut c_void) -> c_int {
+    0
+}
+
+unsafe extern "C" fn quiet_term_destination(_cinfo: *mut c_void) {}
+
+/// The flush path: a destination that suspends is `JERR_CANT_SUSPEND` from
+/// `jpeg_finish_compress`. The failure is detected below the entry point, in
+/// the helper that encodes and flushes, which used to raise it with `&mut`
+/// arguments into the compressor's private state. A 1x1 grayscale encode
+/// writes more than 16 bytes, so the first refill already suspends.
+#[test]
+fn suspending_destination_raise_survives_an_error_exit_that_destroys_the_compressor() {
+    let _guard: MutexGuard<'static, ()> = serial();
+    let live_before: usize = live_compress_private_count_for_tests();
+    let mut err: Box<DestroyingErrorMgr> = DestroyingErrorMgr::boxed();
+    let mut cinfo: Box<JpegCompressPublic> = Box::new(unsafe { std::mem::zeroed() });
+    let cinfo_ptr: *mut JpegCompressPublic = &mut *cinfo;
+    let cv: *mut c_void = cinfo_ptr as *mut c_void;
+    let mut dest: Box<SuspendingDestination> = Box::new(SuspendingDestination {
+        pub_mgr: JpegDestinationMgr {
+            next_output_byte: std::ptr::null_mut(),
+            free_in_buffer: 0,
+            init_destination: Some(suspending_init_destination),
+            empty_output_buffer: Some(suspending_empty_output_buffer),
+            term_destination: Some(quiet_term_destination),
+        },
+        buffer: [0u8; 16],
+    });
+    let mut row: [u8; 1] = [0x80];
+    unsafe {
+        create_compress(cinfo_ptr, &mut *err);
+        (*cinfo_ptr).image_width = 1;
+        (*cinfo_ptr).image_height = 1;
+        (*cinfo_ptr).input_components = 1;
+        (*cinfo_ptr).in_color_space = JCS_GRAYSCALE;
+        jpeg_set_defaults(cv);
+        (*cinfo_ptr).dest = (&mut *dest as *mut SuspendingDestination).cast::<JpegDestinationMgr>();
+        jpeg_start_compress(cv, 1);
+        let mut row_ptr: *mut u8 = row.as_mut_ptr();
+        assert_eq!(jpeg_write_scanlines(cv, &mut row_ptr, 1), 1);
+        assert_eq!(
+            recorded(&err),
+            (0, 0, 0),
+            "the encode raised before the flush"
+        );
+
+        jpeg_finish_compress(cv);
+        assert!(
+            (*cinfo_ptr).mem.is_null(),
+            "the handler's destroy did not run"
+        );
+    }
+    assert_eq!(recorded(&err).0, 1, "one suspension, one error_exit");
+    assert_eq!(recorded(&err).1, JERR_CANT_SUSPEND);
     assert_eq!(live_compress_private_count_for_tests(), live_before);
 }
