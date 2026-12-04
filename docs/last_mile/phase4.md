@@ -17672,8 +17672,9 @@ Acceptance:
    destroys the decompressor before returning, reached through at least one
    `raise_classic_error` site and one `raise_native_error` site.
 
-**Status (2026-12-05): closed.** Every `error_exit` the shim raises itself
-now runs with no Rust reference into `cinfo` or the private state live. No
+**Status (2026-12-05): closed** by PR #763. Every `error_exit` the shim
+raises itself now runs with no Rust reference into `cinfo` or the private
+state live. No
 reference argument holds one, and no local borrow is used after the call.
 Recording and raising are split. `record_classic_error` /
 `record_native_error` store the message and end their borrow, returning a
