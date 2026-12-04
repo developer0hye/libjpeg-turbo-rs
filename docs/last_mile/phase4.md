@@ -17614,12 +17614,14 @@ on a UTF-8 boundary, and always terminated (`crates/libjpeg-turbo-rs-capi/src/bu
    itself was never reproduced on demand, so this is not a measured fix of
    it. 20 consecutive runs of the binary passed after the fix.
 
-`tjGetErrorStr2(NULL)` returns the same buffer, and three unit tests in
-`bufsize.rs` pin the UTF-8 cut, the capacity boundary and the interior-NUL
+`tjGetErrorStr2(NULL)` returns the same buffer and its pointer survives a
+later error too. Four unit tests in `bufsize.rs` pin the UTF-8 cut, the
+capacity boundary, the terminator after a longer message and the interior-NUL
 replacement. The review found
 [P4-315](#p4-315-handle-errors-null-handle-rejections-and-tj3init-failures-never-reach-tj3geterrorstrnull--open)
-(#757): upstream writes the same per-thread string on every handle error,
-NULL-handle rejection and `tj3Init` failure, and the shim still does not.
+(#757): upstream writes the same per-thread string on every `THROW`-raised
+handle error, NULL-handle rejection and `tj3Init` failure, and the shim still
+does not.
 
 ## P4-302. `raise_classic_error` / `raise_native_error` Hold a Protected `&mut` Into the Decompressor While `error_exit` Runs — **OPEN**
 
@@ -17884,11 +17886,18 @@ their *Tool coverage*. (This does not move
 [P4-191](#p4-191-sixty-nine-inventoried-unsafe-items-have-no-regression-test--partial-criteria-4-and-5-delivered)'s
 counts, which are of `**none**` in the *Regression test* column.)
 
+P4-301 (#734) added `capi_no_handle_error_str` to the same Miri step on
+2026-12-04 and re-read five rows against it (`set_no_handle_error`,
+`copy_handle_error_to_no_handle_slot`, `tjLoadImage`, `tjGetErrorStr2`,
+`tj3GetErrorStr`). It also reaches `cstr_to_path`, `tj3LoadImage8` and
+`tj3Destroy`, whose rows still say "not Miri".
+
 **Acceptance criteria.**
 
 1. Which `unsafe` sites the Miri selection reaches is **measured**, not read
    from call graphs: for example, llvm-cov of the same
-   `--test capi_layout_adoption` selection run natively on x86_64.
+   `--test capi_layout_adoption --test capi_no_handle_error_str` selection
+   run natively on x86_64.
 2. Each reached row's *Tool coverage* cell credits Miri for exactly the sites
    it reaches, and the inventory's Miri note drops its "only six rows"
    caveat.
@@ -18098,17 +18107,21 @@ Found 2026-12-04 while fixing P4-301 (#734), by reading
 `crates/libjpeg-turbo-rs-capi/src/tj3.rs`. Not run against stock.
 
 Upstream has one per-thread error string (`errStr`, `turbojpeg.c:63`), and
-every failure writes it, not only the handle-less calls:
+the failures below write it, not only the handle-less calls. An error libjpeg
+raises on a handle writes only the instance's message (`my_output_message`,
+`:148-158`; `tjHandle` is set at `:1202` and `:1848`).
 
-- `THROW`, `THROWI` and `THROW_UNIX` (`turbojpeg.c:259-290`) write the
+- `THROW`, `THROWI` and `THROW_UNIX` (`turbojpeg.c:259-291`) write the
   instance's message and the thread's (`THROWG`, `:254-257`).
 - `GET_TJINSTANCE` and its siblings (`:300-345`) write
   `"<function>(): Invalid handle"` to the thread's string for a NULL handle.
+  `tj3Destroy(NULL)` returns before writing anything (`:640`).
 - `tj3InitVersion` writes `"tj3Init(): Invalid argument"` (or
   `"Memory allocation failure"`) there (`:589-594`).
 - `tj3GetErrorStr(handle)` returns the instance message only while
-  `isInstanceError` is set, and clears the flag. Every entry point also clears
-  it on entry (`:345`). Otherwise it returns the thread's string (`:678-687`),
+  `isInstanceError` is set, and clears the flag. Every entry point that checks
+  its handle through those macros also clears it on entry (`:311`, `:323`,
+  `:335`, `:345`). Otherwise it returns the thread's string (`:678-687`),
   so a second call, or one after a success, reads the thread's latest error.
 
 The shim writes the thread's string only from the handle-less sizing calls
@@ -18123,9 +18136,12 @@ Acceptance:
 
 1. `tj3Init` / `tj3InitVersion` argument and allocation failures fill the
    thread's no-handle error string.
-2. A NULL handle passed to a handle entry point fills it with that function's
-   invalid-handle message.
-3. Every handle error also fills it.
+2. A NULL handle passed to an entry point that upstream checks through
+   `GET_TJINSTANCE` or its siblings fills it with that function's
+   invalid-handle message. `tj3Destroy(NULL)` leaves it unchanged, as
+   upstream.
+3. Every handle error raised through `THROW`, `THROWI` or `THROW_UNIX` also
+   fills it; one libjpeg raises does not, as upstream.
 4. `tj3GetErrorStr(handle)` follows `isInstanceError`: the instance message
    once after an error, the thread's string otherwise.
 5. A differential test against stock libturbojpeg (for example a
@@ -18154,4 +18170,31 @@ Acceptance:
    or the "neither tagged nor published" sentence.
 2. Note 13 says the same.
 3. If a private advisory for P4-164 exists, its affected range matches.
+
+## P4-317. `tjLoadImage` Creates a `TJINIT_TRANSFORM` Handle Labelled DECOMPRESS; Upstream Uses `TJINIT_COMPRESS` — **OPEN**
+
+**GitHub:** #759.
+
+Found 2026-12-04 by the docs-drift review of the P4-301 (#734) pull request.
+In `crates/libjpeg-turbo-rs-capi/src/legacy.rs`, `tjLoadImage` calls
+`tj3Init(2)` under a comment that calls 2 `TJINIT_DECOMPRESS`, and its
+failure message names `TJINIT_DECOMPRESS`. 2 is `TJINIT_TRANSFORM`, and
+upstream's `tjLoadImage` creates a `TJINIT_COMPRESS` handle
+(`turbojpeg.c:3174`). Its doc comment says "We mirror that exactly".
+`tjSaveImage` calls `tj3Init(1)`, which is `TJINIT_DECOMPRESS` as upstream
+(`:3195`), but its comment and message say `TJINIT_COMPRESS`.
+
+No run-time effect today, by reading: `TjInstance::init_type` is never read,
+and upstream's `tj3LoadImage8` / `tj3SaveImage8` check the handle with
+`GET_TJINSTANCE` only (`turbojpeg-mp.c:455`, `:513`). The failure messages
+are reachable only if allocating the handle fails. The handle type becomes
+observable if anything starts reading `init_type`
+([P4-220](#p4-220-tj3-entry-points-never-check-the-handles-instance-type--open)).
+
+Acceptance:
+
+1. `tjLoadImage` creates a `TJINIT_COMPRESS` (0) handle, as upstream.
+2. The comments and failure messages in both wrappers name the init type each
+   one passes.
+3. Named constants replace the bare integers.
 

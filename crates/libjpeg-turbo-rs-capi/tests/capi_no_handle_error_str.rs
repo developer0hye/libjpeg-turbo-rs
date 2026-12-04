@@ -16,9 +16,10 @@
 //!
 //! The API is called through the rlib, not `dlopen`, so the whole file runs
 //! under Miri. The capi Miri step in `.github/workflows/ci.yml` names it. That
-//! is what reports a read of freed memory as such. On a normal build a freed
-//! allocation may still hold the old bytes, so the pointer-equality assertion
-//! is what fails there.
+//! is what reports a read of freed memory as such. On a normal build the read
+//! is not reported: before the fix it returned reused bytes and failed the
+//! UTF-8 check, and a freed allocation that still holds the old bytes fails the
+//! pointer-equality assertion instead.
 
 use std::ffi::{c_char, c_int, c_void, CStr};
 use std::sync::{Arc, Barrier};
@@ -88,8 +89,8 @@ fn held_pointer_survives_a_second_no_handle_error() {
     fail_plane_height();
 
     // Read through the pointer held across the second error. Before the fix
-    // the second error freed the string `held` points into, so Miri (and ASan)
-    // report this read.
+    // the second error freed the string `held` points into, and Miri reports
+    // this read.
     // SAFETY: this is the property under test: upstream's pointer stays valid
     // for the thread's lifetime.
     let through_held: String = unsafe { CStr::from_ptr(held) }
@@ -110,18 +111,30 @@ fn held_pointer_survives_a_second_no_handle_error() {
 }
 
 /// `tjGetErrorStr2(NULL)` is upstream's `tj3GetErrorStr(NULL)` under another
-/// name (`turbojpeg.c:690-693`), so both return the same buffer.
+/// name (`turbojpeg.c:690-693`): the same per-thread buffer, so a pointer from
+/// the legacy name also survives a later no-handle error and reads it.
 #[test]
 fn tj_get_error_str2_null_returns_the_same_buffer() {
     fail_plane_width();
-    // SAFETY: NULL handles, the documented no-handle query.
-    let (legacy, current) = unsafe {
-        (
-            tjGetErrorStr2(std::ptr::null_mut()),
-            tj3GetErrorStr(std::ptr::null_mut()),
-        )
-    };
-    assert_eq!(legacy, current);
+    // SAFETY: NULL handle, the documented no-handle query.
+    let legacy_held: *const c_char = unsafe { tjGetErrorStr2(std::ptr::null_mut()) };
+    assert!(!legacy_held.is_null());
+
+    fail_plane_height();
+
+    // SAFETY: the pointer is this thread's buffer, valid until it exits.
+    let through_legacy: String = unsafe { CStr::from_ptr(legacy_held) }
+        .to_str()
+        .expect("UTF-8")
+        .to_owned();
+    // SAFETY: NULL handle, as above.
+    let current: *const c_char = unsafe { tj3GetErrorStr(std::ptr::null_mut()) };
+    assert_eq!(legacy_held, current);
+    assert_eq!(through_legacy, no_handle_message());
+    assert!(
+        through_legacy.contains("tj3YUVPlaneHeight"),
+        "the legacy pointer should read the later error, got {through_legacy:?}"
+    );
 }
 
 /// One thread's no-handle error never shows in another thread's
@@ -129,28 +142,34 @@ fn tj_get_error_str2_null_returns_the_same_buffer() {
 /// upstream's initial `errStr`. The barrier orders the two failures, so the
 /// result does not depend on scheduling: thread A fails first, then thread B
 /// fails, then both read.
+///
+/// The workers assert nothing. Each returns its call's result with its
+/// message, and the checks run after both joins: a worker that panicked
+/// before its second `wait` would leave the other blocked forever.
 #[test]
 fn no_handle_errors_stay_on_the_thread_that_raised_them() {
     let barrier: Arc<Barrier> = Arc::new(Barrier::new(2));
 
     let barrier_a: Arc<Barrier> = Arc::clone(&barrier);
-    let thread_a = thread::spawn(move || -> String {
-        fail_plane_width();
+    let thread_a = thread::spawn(move || -> (c_int, String) {
+        let result: c_int = tj3YUVPlaneWidth(5, 64, TJSAMP_420);
         barrier_a.wait(); // A has failed.
         barrier_a.wait(); // B has failed.
-        no_handle_message()
+        (result, no_handle_message())
     });
 
     let barrier_b: Arc<Barrier> = Arc::clone(&barrier);
-    let thread_b = thread::spawn(move || -> String {
+    let thread_b = thread::spawn(move || -> (c_int, String) {
         barrier_b.wait(); // A has failed.
-        fail_plane_height();
+        let result: c_int = tj3YUVPlaneHeight(0, 0, TJSAMP_420);
         barrier_b.wait(); // B has failed.
-        no_handle_message()
+        (result, no_handle_message())
     });
 
-    let message_a: String = thread_a.join().expect("thread A");
-    let message_b: String = thread_b.join().expect("thread B");
+    let (result_a, message_a): (c_int, String) = thread_a.join().expect("thread A");
+    let (result_b, message_b): (c_int, String) = thread_b.join().expect("thread B");
+    assert_eq!(result_a, 0, "thread A's call must fail");
+    assert_eq!(result_b, 0, "thread B's call must fail");
     assert!(
         message_a.contains("tj3YUVPlaneWidth"),
         "thread A must read its own error, not thread B's; got {message_a:?}"
@@ -167,16 +186,18 @@ fn no_handle_errors_stay_on_the_thread_that_raised_them() {
     assert_eq!(fresh, "No error");
 }
 
-/// A message longer than upstream's buffer is cut to `JMSG_LENGTH_MAX - 1`
-/// bytes, as `SNPRINTF(errStr, JMSG_LENGTH_MAX, ...)` cuts it, and a shorter
-/// message written afterwards is terminated rather than followed by the tail
-/// of the long one.
+/// `tjLoadImage` has no handle to report through, so it copies its temporary
+/// handle's error into the calling thread's no-handle string before destroying
+/// the handle. The copy holds at most `JMSG_LENGTH_MAX - 1` bytes, as
+/// upstream's `SNPRINTF(errStr, JMSG_LENGTH_MAX, ...)` does, and is a prefix of
+/// the handle's own message; a shorter message written afterwards ends at its
+/// own terminator rather than running into the tail of the long one.
 ///
-/// The long message comes from the legacy handle-less `tjLoadImage`, which
-/// copies its temporary handle's error into the no-handle string. The shim's
-/// load error names the path, so a long missing path makes a long message. The
-/// handle-based `tj3LoadImage8` with the same path gives the full text to
-/// compare against.
+/// The shim's load error names the path, so the long missing path below makes
+/// a message longer than the buffer, and this test sees the cut. Upstream's
+/// message does not name the path, and the assertions hold for that wording
+/// too; the exact cut rules are pinned by the unit tests in `bufsize.rs`, where
+/// the input is controlled.
 #[test]
 fn long_message_is_cut_to_the_buffer_and_a_shorter_one_is_terminated() {
     let mut missing_path: String = String::from("/nonexistent-p4-301");
@@ -186,7 +207,7 @@ fn long_message_is_cut_to_the_buffer_and_a_shorter_one_is_terminated() {
     }
     missing_path.push_str("/missing.ppm");
     let missing_path_c: std::ffi::CString =
-        std::ffi::CString::new(missing_path.clone()).expect("no NUL in path");
+        std::ffi::CString::new(missing_path).expect("no NUL in path");
 
     let mut width: c_int = 0;
     let mut height: c_int = 0;
@@ -215,12 +236,6 @@ fn long_message_is_cut_to_the_buffer_and_a_shorter_one_is_terminated() {
         .to_owned();
     // SAFETY: `handle` came from `tj3Init` and is destroyed once.
     unsafe { tj3Destroy(handle) };
-    assert!(
-        full.len() >= JMSG_LENGTH_MAX && full.contains(&missing_path),
-        "the handle's message must name the whole path and not fit the buffer, \
-         got {} bytes: {full:?}",
-        full.len()
-    );
 
     // The same failure through the handle-less legacy call.
     pixel_format = TJPF_UNKNOWN;
@@ -237,13 +252,37 @@ fn long_message_is_cut_to_the_buffer_and_a_shorter_one_is_terminated() {
     };
     assert!(loaded.is_null(), "a missing file must not load");
     let cut: String = no_handle_message();
-    assert_eq!(cut.len(), JMSG_LENGTH_MAX - 1);
-    assert_eq!(cut, full[..JMSG_LENGTH_MAX - 1]);
+    assert!(
+        cut.len() < JMSG_LENGTH_MAX,
+        "the no-handle string must fit upstream's buffer, got {} bytes",
+        cut.len()
+    );
+    assert!(
+        full.starts_with(&cut),
+        "the no-handle string must be the handle's message, cut; \
+         got {cut:?} from {full:?}"
+    );
+    if full.is_ascii() {
+        assert_eq!(cut.len(), full.len().min(JMSG_LENGTH_MAX - 1));
+    }
+
+    // The exact text `tj3YUVPlaneWidth` records, read on a thread whose buffer
+    // held only "No error" before.
+    let expected_short: String = thread::spawn(|| {
+        let result: c_int = tj3YUVPlaneWidth(5, 64, TJSAMP_420);
+        (result, no_handle_message())
+    })
+    .join()
+    .map(|(result, message): (c_int, String)| {
+        assert_eq!(result, 0);
+        message
+    })
+    .expect("reference thread");
 
     fail_plane_width();
-    let short: String = no_handle_message();
-    assert!(
-        short.starts_with("tj3YUVPlaneWidth") && !short.contains("nonexistent-p4-301"),
-        "the shorter message must end at its own terminator, got {short:?}"
+    assert_eq!(
+        no_handle_message(),
+        expected_short,
+        "the shorter message must end at its own terminator"
     );
 }

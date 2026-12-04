@@ -194,9 +194,9 @@ const CAPI_LAYOUT_ADOPTION_SELECTION: &str = "--test capi_layout_adoption";
 
 /// The no-handle error string (P4-301, #734): a pointer `tj3GetErrorStr(NULL)`
 /// returned is read after a second no-handle error on the same thread. The
-/// native legs see the pointer move; an interpreter reports the read of freed
-/// memory itself, which is the defect's own shape, so the selection is pinned
-/// like the pitched destinations above.
+/// native legs see reused bytes or the pointer move; an interpreter reports
+/// the read of freed memory itself, which is the defect's own shape, so the
+/// selection is pinned like the pitched destinations above.
 const NO_HANDLE_ERROR_STRING: Surface = Surface {
     named: "C-ABI no-handle error string outlives the next error (P4-301)",
     suite: CAPI_NO_HANDLE_ERROR_STR,
@@ -1170,6 +1170,39 @@ fn the_rules_reject_each_way_the_job_can_go_stale() {
             .iter()
             .any(|problem| problem.contains("--test capi_layout_adoption")),
         "dropping the pitched-destination suite from the job must be reported"
+    );
+
+    // The no-handle error-string suite moved to a step of its own: clean
+    // without a filter, reported with one. In the real job it shares a step
+    // with `capi_layout_adoption`, which hides whether its own entry in
+    // `UNFILTERED_SELECTIONS` works.
+    let doc_step: &str =
+        r#"      - run: "cargo miri test --no-default-features --features std --doc""#;
+    let own_step = |selection_args: &str| -> String {
+        healthy_job()
+            .replace("\n          --test capi_no_handle_error_str", "")
+            .replace(
+                doc_step,
+                &format!(
+                    "      - run: \"cargo miri test -p libjpeg-turbo-rs-capi {selection_args}\"\n        \
+                     env:\n          MIRIFLAGS: -Zmiri-disable-isolation\n{doc_step}"
+                ),
+            )
+    };
+    assert_eq!(
+        selection_problems(&own_step("--test capi_no_handle_error_str"), &surfaces),
+        Vec::<String>::new(),
+        "the suite in a step of its own, unfiltered, satisfies every rule"
+    );
+    assert!(
+        selection_problems(
+            &own_step("--test capi_no_handle_error_str -- --skip held"),
+            &surfaces
+        )
+        .iter()
+        .any(|problem| problem.contains("--skip")),
+        "narrowing the no-handle error-string step with a libtest filter must \
+         be reported"
     );
 
     // A dropped doctest step.

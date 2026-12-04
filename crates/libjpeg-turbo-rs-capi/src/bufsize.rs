@@ -97,10 +97,12 @@ std::thread_local! {
     /// freed the string a returned pointer pointed into at the next no-handle
     /// error on any thread, and showed one thread's error to another.
     ///
-    /// No `Drop` and a `const` initializer: the slot has no destructor, so
-    /// `with` never fails during thread teardown. It is written only through
-    /// the raw pointer `UnsafeCell::get` returns. A `&mut` to the array would
-    /// claim it exclusively and could invalidate the pointer a caller holds.
+    /// No `Drop` and a `const` initializer: on targets with native thread
+    /// locals (every target this crate ships for), the slot has no
+    /// destructor, so `with` never fails during thread teardown. It is
+    /// written only through the raw pointer `UnsafeCell::get` returns. A
+    /// `&mut` to the array would claim it exclusively and could invalidate
+    /// the pointer a caller holds.
     static NO_HANDLE_ERROR: UnsafeCell<[u8; NO_HANDLE_ERROR_CAPACITY]> =
         const { UnsafeCell::new(initial_no_handle_error()) };
 }
@@ -122,10 +124,14 @@ pub(crate) fn set_no_handle_error(msg: &str) {
         for (index, &byte) in msg.as_bytes()[..length].iter().enumerate() {
             let byte: u8 = if byte == 0 { b'?' } else { byte };
             // SAFETY: `index < length < NO_HANDLE_ERROR_CAPACITY`, so the write
-            // is inside this thread's array. Only this thread can name the
-            // array, and no Rust reference to it exists: the crate writes it
-            // only here and hands out raw pointers only. A C caller on this
-            // thread is inside this call, so it is not reading.
+            // is inside this thread's array. The crate never forms a `&mut` to
+            // the array, and no shared reference to its bytes outlives the call
+            // that formed it: this function writes through the raw pointer, and
+            // `no_handle_error_ptr` hands out a raw pointer. A caller on this
+            // thread is inside this call, so it is not reading. A caller that
+            // passed the pointer to another thread must not read it there while
+            // this thread records an error; that is the caller's obligation,
+            // stated on `tj3GetErrorStr`, as it is upstream's.
             unsafe { buffer.add(index).write(byte) };
         }
         // SAFETY: `length <= NO_HANDLE_ERROR_CAPACITY - 1`; as above.
@@ -527,11 +533,11 @@ mod no_handle_error_tests {
         let stored: String = current();
         assert_eq!(stored.len(), 198);
         assert_eq!(stored, "é".repeat(99));
-        assert!(stored.len() < NO_HANDLE_ERROR_CAPACITY);
     }
 
     /// P4-301 (#734): an interior NUL would end the C string early, so it is
-    /// stored as `?`, and the rest of the message survives.
+    /// stored as `?`, and the rest of the message survives. The old global
+    /// slot did the same; this pins that the new buffer kept it.
     #[test]
     fn interior_nul_is_replaced_rather_than_ending_the_message() {
         set_no_handle_error("before\0after");
@@ -549,5 +555,14 @@ mod no_handle_error_tests {
         let too_long: String = "b".repeat(NO_HANDLE_ERROR_CAPACITY);
         set_no_handle_error(&too_long);
         assert_eq!(current(), "b".repeat(NO_HANDLE_ERROR_CAPACITY - 1));
+    }
+
+    /// P4-301 (#734): a shorter message written over a longer one ends at its
+    /// own terminator, so no byte of the longer one is read after it.
+    #[test]
+    fn shorter_message_after_a_longer_one_is_terminated() {
+        set_no_handle_error(&"x".repeat(NO_HANDLE_ERROR_CAPACITY + 50));
+        set_no_handle_error("short");
+        assert_eq!(current(), "short");
     }
 }

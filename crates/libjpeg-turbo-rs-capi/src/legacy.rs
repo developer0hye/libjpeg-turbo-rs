@@ -946,7 +946,7 @@ pub extern "C" fn tjPlaneHeight(component_id: c_int, height: c_int, subsamp: c_i
 /// diagnostic after the temp handle is destroyed. Upstream
 /// `turbojpeg.c::tjLoadImage` / `tjSaveImage` surface the inner error the
 /// same way: every `THROW` in `tj3LoadImage8` / `tj3SaveImage8` also
-/// writes the thread-local `errStr` (`turbojpeg.c:254-290`).
+/// writes the thread-local `errStr` (`turbojpeg.c:254-291`).
 fn copy_handle_error_to_no_handle_slot(handle: *mut c_void) {
     if handle.is_null() {
         return;

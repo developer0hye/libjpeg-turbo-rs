@@ -586,8 +586,8 @@ fn parameter_applicability_matrix_is_complete() {
 
 /// Every entry point taking a handle rejects NULL with its documented error
 /// value rather than dereferencing it (`GET_TJINSTANCE` and friends,
-/// `turbojpeg.c:300-345`), and `tj3GetErrorStr(NULL)` falls back to the global
-/// string (`:678-687`).
+/// `turbojpeg.c:300-345`), and `tj3GetErrorStr(NULL)` falls back to the calling
+/// thread's no-handle error string (`:678-687`).
 #[test]
 fn null_handles_are_rejected() {
     let outcome = run_ours("null_handle");
