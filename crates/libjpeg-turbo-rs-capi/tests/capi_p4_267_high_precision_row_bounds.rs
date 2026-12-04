@@ -38,9 +38,14 @@
 //! lossless RGB into the other RGB layouts (`JCS_EXT_BGR`, ...), which the
 //! shim refuses (P4-98).
 //!
-//! Fixtures, all three made by stock libjpeg-turbo 3.2.0:
+//! Fixtures, all made by stock libjpeg-turbo 3.2.0:
 //! - `p4_267_cmyk12_21x13.jpg`: 12-bit CMYK (Adobe transform 0), encoded by
 //!   `examples/cmyk12_c_oracle.c encode 21 13 90 cmyk` from a gradient.
+//! - `p4_267_cmyk12_21x13.stock-cmyk.i16le`: stock's rows for that file at
+//!   its default `JCS_CMYK` request, 21 × 13 × 4 little-endian `i16`:
+//!   `cmyk12_c_oracle decode` linked statically against Homebrew's
+//!   `libjpeg.a` (3.2.0), with the client's `21 13 4` header line removed.
+//!   djpeg writes no four-component format, so this is the C reference.
 //! - `p4_267_rgb16_lossless_24x16.jpg`: 16-bit lossless RGB (Adobe transform
 //!   0, component IDs `R`, `G`, `B`), `cjpeg -precision 16 -lossless 1` from
 //!   a 16-bit gradient PPM.
@@ -103,6 +108,15 @@ const JMSG_LENGTH_MAX: usize = 200;
 static MONKEY12: &[u8] =
     include_bytes!("../../../references/libjpeg-turbo/testimages/monkey12.jpg");
 static CMYK12: &[u8] = include_bytes!("fixtures/p4_267_cmyk12_21x13.jpg");
+static CMYK12_STOCK_ROWS: &[u8] = include_bytes!("fixtures/p4_267_cmyk12_21x13.stock-cmyk.i16le");
+
+/// Stock libjpeg-turbo 3.2.0's `JCS_CMYK` rows for [`CMYK12`].
+fn cmyk12_stock_rows() -> Vec<i16> {
+    CMYK12_STOCK_ROWS
+        .chunks_exact(2)
+        .map(|pair| i16::from_le_bytes([pair[0], pair[1]]))
+        .collect()
+}
 static RGB16: &[u8] = include_bytes!("fixtures/p4_267_rgb16_lossless_24x16.jpg");
 static CMYK16: &[u8] = include_bytes!("fixtures/p4_267_cmyk16_lossless_20x10.jpg");
 /// libjpeg-turbo's own 8-bit test image.
@@ -1381,10 +1395,9 @@ fn twelve_bit_default_request_matches_djpeg_flush_against_the_guard() {
     assert_eq!(differing, 0, "samples differing from djpeg");
 }
 
-/// A four-component default request (CMYK) still decodes. djpeg writes no
-/// four-component format, so the values are compared with the native decode,
-/// which `tests/regression_issue_694_12bit_source_colorspace.rs` holds to
-/// libjpeg's own CMYK output.
+/// A four-component default request (CMYK) still decodes, with stock's rows.
+/// djpeg writes no four-component format, so the reference is the stock
+/// library's own output for this file ([`cmyk12_stock_rows`]).
 #[test]
 fn twelve_bit_cmyk_default_request_decodes_flush_against_the_guard() {
     let mut dec: Decompressor = Decompressor::new(CMYK12);
@@ -1395,9 +1408,7 @@ fn twelve_bit_cmyk_default_request_decodes_flush_against_the_guard() {
         (JCS_CMYK, 4)
     );
     let image: Vec<i16> = read_all_12(&mut dec);
-    let native: libjpeg_turbo_rs::precision::Image12 =
-        libjpeg_turbo_rs::precision::decompress_12bit(CMYK12).expect("native 12-bit decode");
-    assert_eq!(image, native.data);
+    assert_eq!(image, cmyk12_stock_rows());
 }
 
 /// `JCS_EXT_RGB` is `JCS_RGB`'s layout under another name: the native decode is
@@ -1693,4 +1704,31 @@ fn sixteen_bit_lossless_ycck_from_a_cmyk_frame_is_refused() {
         "Unsupported color conversion request",
         "16-bit JCS_YCCK from CMYK",
     );
+}
+
+/// Issue #751 (P4-312): a caller-declared null conversion on lossy 12-bit
+/// data. With `jpeg_color_space` and `out_color_space` both `JCS_UNKNOWN`,
+/// stock takes `jdcolor.c`'s default arm, `null_convert`: the stored samples.
+/// For CMYK-coded data its `JCS_CMYK` request is the same `null_convert`, so
+/// stock returns the same rows for both, which [`cmyk12_stock_rows`] records.
+/// capi 0.3.0 served this request; P4-267's refusal now rejects it at start.
+#[test]
+#[ignore = "#751 (P4-312): 12-bit start refuses a declared null conversion that capi 0.3.0 served"]
+fn twelve_bit_null_conversion_on_a_cmyk_frame_serves_the_stored_samples() {
+    let mut dec: Decompressor = Decompressor::new(CMYK12);
+    dec.cinfo.jpeg_color_space = JCS_UNKNOWN;
+    dec.cinfo.out_color_space = JCS_UNKNOWN;
+    assert_eq!(dec.start(), 1);
+    assert_eq!(
+        take_error(),
+        None,
+        "stock honours a declared null conversion"
+    );
+    assert_eq!(
+        (dec.cinfo.out_color_space, dec.cinfo.output_components),
+        (JCS_UNKNOWN, 4)
+    );
+    // Every row into its own guarded row, with the canaries checked.
+    let image: Vec<i16> = read_all_12(&mut dec);
+    assert_eq!(image, cmyk12_stock_rows());
 }
