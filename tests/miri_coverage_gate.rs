@@ -20,10 +20,13 @@
 //!   one runnable (neither may be ignored), and their step carries no libtest
 //!   filter — the one fact about them only an interpreter observes is a slice
 //!   formed past the caller's allocation, which no write touches;
-//! * every surface's named test sits at the top level of its file with no `cfg`
-//!   of its own, and the file carries no crate-level `cfg` or `cfg_attr` but the
-//!   wasm32 exclusion — any of those can compile the test out of the x86_64
-//!   Miri build while its name stays in the file and libtest reports green;
+//! * every surface's named test sits at the top level of its file with no
+//!   `#[cfg(...)]` of its own, and the file carries no inner `cfg` or `cfg_attr`
+//!   (`#![...]` at any indent, a helper `mod`'s included) but the wasm32
+//!   exclusion — any of those can compile the test out of the x86_64 Miri build
+//!   while its name stays in the file and libtest reports green. A per-test
+//!   `cfg_attr` that expands to a `cfg` is not matched, nor are spellings the
+//!   line scan does not read (P4-305, #740);
 //! * the doctests are selected, which `--lib` does not build;
 //! * the pre-existing selections are still there — the `--lib` run with
 //!   `--skip simd::` and the two C-ABI suites — so this gate covers the whole
@@ -604,8 +607,10 @@ fn selection_problems(workflow: &str, surfaces: &[&Surface]) -> Vec<String> {
     problems
 }
 
-/// Problems with a suite's own source: a missing test, or an `#[ignore]` that
-/// cites nothing.
+/// Problems with a suite's own source: an inner `cfg`/`cfg_attr` other than the
+/// wasm32 exclusion, at any indent; a named test that is missing, not at the
+/// top level, behind its own `#[cfg(...)]`, not a `#[test]`, or ignored without
+/// citing an issue; and a surface left with no runnable named test.
 fn suite_problems(source: &str, surface: &Surface) -> Vec<String> {
     let mut problems: Vec<String> = Vec::new();
     let mut runnable: usize = 0;
@@ -666,7 +671,8 @@ fn suite_problems(source: &str, surface: &Surface) -> Vec<String> {
                 // then runs everything else and reports green. `cfg_attr` is not
                 // matched here; the `miri` forms of it are `miri_cfg_problems`'
                 // business (codex review, 2026-12-04, which compiled the 8-bit
-                // P4-193 test out with `cfg(target_pointer_width = "32")`).
+                // P4-193 test out with `cfg(target_pointer_width = "32")`), and
+                // a non-`miri` one that expands to a `cfg` passes both (P4-305).
                 let target_gate: Option<&String> = attributes
                     .iter()
                     .find(|line| compact(line).starts_with("#[cfg("));

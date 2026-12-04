@@ -11875,7 +11875,12 @@ fix, then fixed, criterion by criterion:
    that selection with one named surface per pitched-destination test, so
    each must exist and run under Miri — neither may be ignored — and the step
    may carry no libtest filter (both rules tightened after `codex review`
-   showed a shared surface and a `-- --skip` each left the gate green). That also resolves P4-139's "Chunk 1 gap" for the 12-bit twin.
+   showed a shared surface and a `-- --skip` each left the gate green).
+   Later rounds added that each sits at the top level with no `#[cfg(...)]`
+   of its own, in a file with no inner `cfg`/`cfg_attr` but the wasm32
+   exclusion; the spellings that still pass those text rules are
+   [P4-305](#p4-305-the-miri-coverage-gate-reads-suite-source-not-the-runners-test-list--open)
+   (#740). That also resolves P4-139's "Chunk 1 gap" for the 12-bit twin.
 3. The crate's other caller-pitched destinations were audited by reading
    them: `tj3Decompress12` / `tj3Decompress16` were already tight
    (`SampleGrid` wraps `ImageLayout::strided`); `tj3DecodeYUV8`,
@@ -17571,17 +17576,23 @@ resolves a pinned oracle as `prefix.join("bin").join(name)` and checks
 exclusive by design, so nothing falls back. Each caller then applies its own
 missing-tool rule: some SKIP, and `capi_layout_adoption`'s 8-bit
 pitched-extent test and `capi_p4_267` fail on a pinned prefix with no tool,
-which here would be a false failure.
+which here would be a false failure. Two suites carry their own copy of the
+same lookup, with the same gap: `capi_classic_lifecycle_pathological.rs`
+(`find_c_tool_under`) and `capi_thread_affinity.rs` (`find_c_tool`), both
+`prefix.join("bin").join(name)` with `is_file()`.
 
-**Why deferred.** Not reached today: CI builds the Windows test targets with
-`--no-run` only, and no Windows leg sets `LIBJPEG_TURBO_PREFIX`. It bites the
+**Why deferred.** Not reached today: CI's Windows legs build the test targets
+`--no-run` and run only lib unit tests and suites selected by name, none of
+which resolves a C tool through this lookup, and no Windows leg sets
+`LIBJPEG_TURBO_PREFIX`. It bites the
 first leg or developer that runs oracle tests against a pinned Windows
 install.
 
 **Acceptance criteria.**
 
 1. `c_tool_path_under` looks for `<prefix>/bin/<name>` plus
-   `std::env::consts::EXE_SUFFIX` and stays exclusive to the prefix.
+   `std::env::consts::EXE_SUFFIX` and stays exclusive to the prefix, and the
+   two private copies either do the same or call the shared helper.
 2. A unit test pins it with a temp prefix holding that file, on every
    platform.
 3. The no-prefix branch is checked the same way: `/opt/homebrew/bin` is
@@ -17595,16 +17606,34 @@ install.
 
 **What it is.** `tests/miri_coverage_gate.rs` proves a surface runs by
 reading the suite's text. The named test must exist, carry `#[test]`, and sit
-at the top level with no `cfg` of its own. It must not be ignored without an
-issue. The file may carry no crate-level `cfg`/`cfg_attr` but the wasm32
-exclusion. Five rounds of codex review on #738 each found another spelling
-that compiles the test out of the x86_64 Miri build while the text rules
-stay green, and #738 closed each one. Two remain, checked 2026-12-04:
-`# ![cfg(any())]` (whitespace between `#` and `!`), and `/* note */
-#![cfg(any())]` on one line. Both build a test binary that lists `0 tests`,
-and the line scan misses both. `cargo fmt --check` blocks them today, because
-rustfmt rewrites each into the form the gate catches, so the gate's soundness
-rests on formatting rather than on the mechanism.
+at the top level with no `#[cfg(...)]` of its own. It must not be ignored
+without an issue. The file may carry no inner `cfg`/`cfg_attr` (`#![...]`, at
+any indent) but the wasm32 exclusion. Rounds two to five of codex review on
+#738 each found another spelling that compiles the test out of the x86_64
+Miri build while the text rules stay green, and #738 closed each one. Three
+remain, checked 2026-12-04 (rustc `--test`, `--list`): `# ![cfg(any())]` (whitespace between `#` and
+`!`), `/* note */ #![cfg(any())]` on one line, and a per-test
+`#[cfg_attr(target_pointer_width = "64", cfg(any()))]` (the per-test rule
+matches only `#[cfg(`). The first two build a test binary that lists
+`0 tests`, the third one without the named test, and the gate reports none
+of them. `cargo fmt --check` blocks the first two today, because rustfmt
+rewrites each into the form the gate catches; it leaves the third as
+written, and CI's `clippy --all-targets -- -D warnings` passes it too, so
+nothing blocks it. The gate's soundness rests on formatting
+rather than on the mechanism, and for the third on neither.
+
+Round six (codex, on #738's `c8b7de6b`, not re-run here) found two more:
+
+- The top-level rule can be satisfied by text libtest never sees. A
+  `#[cfg(windows)] mod nested` holding `#[test] fn alpha()`, followed by a
+  top-level `#[test] fn alpha()` inside a `/* ... */` block comment, lists
+  0 tests off Windows, and the gate reports nothing, because
+  `test_attributes` prefers the column-0 declaration and reads comments as
+  code.
+- The inner-attribute scan reads comments too, in the other direction: an
+  indented `#![cfg(unix)]` example inside a `/*! ... */` doc comment fails
+  the gate on a suite whose named tests all run. That one is loud, not
+  silent.
 
 **Acceptance criteria.**
 
@@ -17630,9 +17659,9 @@ it: `tj3Decompress8`, `tj3Decompress12`, `with_handle`, `libc_malloc`,
 still says "not Miri" as written on 2026-09-08. That includes the other `tj3*`
 entry points it calls and helpers such as `deliver_compressed_output` and
 `cstr_to_path`, and the inventory's Miri note says so. Those rows understate
-their tool coverage, so
+their *Tool coverage*. (This does not move
 [P4-191](#p4-191-sixty-nine-inventoried-unsafe-items-have-no-regression-test--partial-criteria-4-and-5-delivered)'s
-count of C-ABI rows with no tool coverage is high by an unmeasured amount.
+counts, which are of `**none**` in the *Regression test* column.)
 
 **Acceptance criteria.**
 
@@ -17642,5 +17671,3 @@ count of C-ABI rows with no tool coverage is high by an unmeasured amount.
 2. Each reached row's *Tool coverage* cell credits Miri for exactly the sites
    it reaches, and the inventory's Miri note drops its "only six rows"
    caveat.
-3. P4-191's count of C-ABI rows with no tool coverage is recounted from the
-   corrected cells.

@@ -39,7 +39,9 @@
 //! cannot see it either: only an interpreter does. **The CI Miri job runs
 //! this whole file** (`.github/workflows/ci.yml`, the capi step, on x86_64),
 //! and `tests/miri_coverage_gate.rs` fails if that selection is dropped, if
-//! either of the two tests is ignored, or if the step gains a libtest filter. Measured 2026-12-04 with
+//! either of the two tests is ignored, leaves the top level or gains a
+//! `#[cfg(...)]`, if this file gains an inner `cfg`/`cfg_attr` other than the
+//! wasm32 exclusion, or if the step gains a libtest filter. Measured 2026-12-04 with
 //! `cargo +nightly miri test --target x86_64-unknown-linux-gnu -p
 //! libjpeg-turbo-rs-capi --test capi_layout_adoption`: on the pre-P4-193
 //! `tj3Decompress8`, Miri stops at the slice with "constructing invalid value
