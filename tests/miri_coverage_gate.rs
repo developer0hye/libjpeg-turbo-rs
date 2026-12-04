@@ -25,9 +25,10 @@
 //!   `tj3GetErrorStr(NULL)` returned after a second error, and only an
 //!   interpreter reports a read of freed memory as one;
 //! * the C-ABI destroying-`error_exit` tests (P4-302, #735) are selected, each
-//!   one runnable, and their step carries no libtest filter — the defect is a
-//!   free under a protected reference argument that nothing reads afterwards,
-//!   so the native legs pass either way and only an interpreter reports it;
+//!   one runnable, and their step carries no libtest filter — in four of the
+//!   six the defect is a free under a protected reference argument that
+//!   nothing reads afterwards, so the native legs pass either way and only an
+//!   interpreter reports it;
 //! * every surface's named test sits at the top level of its file with no
 //!   `#[cfg(...)]` of its own, and the file carries no inner `cfg` or `cfg_attr`
 //!   (`#![...]` at any indent, a helper `mod`'s included) but the wasm32
@@ -217,9 +218,13 @@ const CAPI_NO_HANDLE_ERROR_STR_SELECTION: &str = "--test capi_no_handle_error_st
 /// upstream's default handler calls `jpeg_destroy`, which frees the shim's
 /// private state while the raising shim frames are still on the stack. A
 /// reference argument into that state is protected for its whole call, so the
-/// free is undefined behaviour though nothing reads the memory afterwards; the
-/// native legs cannot tell the fixed code from the broken code, and an
-/// interpreter reports the deallocation itself.
+/// free is undefined behaviour even when nothing reads the memory afterwards.
+/// In four of the six tests nothing does: the native legs cannot tell the
+/// fixed code from the broken code, and an interpreter reports the
+/// deallocation itself. The encode-and-flush and budget tests also read the
+/// freed state once the handler returned (the budget test through a borrowed
+/// local, not an argument, which Miri reports as a use-after-free), and on
+/// aarch64 macOS the old code fails them natively too.
 ///
 /// One surface per test, as with the pitched destinations: each test reaches a
 /// different raising frame (the classic and native decompress helpers, the

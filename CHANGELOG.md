@@ -57,9 +57,15 @@ and `git log` between tags.
   object's private state. If `error_exit` destroys the object before it
   leaves, as libjpeg's default `jerror.c` handler does before `exit`, that
   memory was freed under the live reference. This is undefined behaviour
-  under Rust's aliasing rules, although nothing read or wrote the memory
-  afterwards. capi 0.1.1 and 0.1.2 have only the suspending-destination
-  path. Every such raise now runs with no reference live. The error codes,
+  under Rust's aliasing rules. A handler that leaves by `longjmp` or `exit`,
+  as libjpeg.txt requires, never let the shim touch the memory again. A
+  handler that destroys the object and *returns* also made capi 0.2.0-0.3.1
+  read the freed state in two places: in `jpeg_finish_compress` after a
+  failed flush, and in `jpeg_read_coefficients` after `max_memory_to_use`
+  refused the coefficient arrays. capi 0.1.1 and 0.1.2 have only the
+  suspending-destination path, with no read afterwards. Every such raise
+  now runs with no reference live, and the entry point returns without
+  touching the object. For a handler that does not return, the error codes,
   parameters and messages are unchanged.
 
 ## [0.10.1] - 2026-12-04

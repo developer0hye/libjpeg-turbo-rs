@@ -2446,6 +2446,12 @@ guarantee across the layers: the encode helpers raise destination-manager and
 suspension failures themselves, so finish must be able to tell "already
 reported" from "failed silently".
 
+*Since 2026-12-05 (P4-302):* the two helpers are `record_classic_error` /
+`record_native_error`, which record the message and return a `ClassicRaise`
+for the `extern "C"` entry point to raise. `error_reported` is gone: the
+`run_*_and_flush` helpers return their failure as
+`Result<(), ClassicRaise>`, and `jpeg_finish_compress` raises it once.
+
 `tests/capi_classic_error_codes.rs` asks the C compiler for every `JERR_*` the
 shim defines — value *and* message text — and fails if the shim adds one the
 table does not cover. That is worth its own test: `jerror.h`'s enum is
@@ -17685,9 +17691,10 @@ issue did not list:
   before it allocates the message.
 - `dest_mgr_is_reusable` (`JERR_BUFFER_SIZE` from `jpeg_stdio_dest` /
   `jpeg_mem_dest`) is now a predicate.
-- `raise_cant_suspend`, and the destination-error raise of the four
-  `run_*_and_flush` helpers and `jpeg_write_tables`, became
-  `finish_dest_flush`, which returns `Result<(), ClassicRaise>`.
+- `raise_cant_suspend` was folded into `finish_dest_flush`, the
+  destination-error raise of the four `run_*_and_flush` helpers and
+  `jpeg_write_tables`, which now returns `Result<(), ClassicRaise>` instead
+  of raising.
 - `jpeg_read_coefficients` calls `cinfo->mem->realize_virt_arrays`, whose
   shim implementation raises `JERR_NO_BACKING_STORE` / `JERR_OUT_OF_MEMORY`
   (P4-14). The entry point used to read its borrowed coefficients after
@@ -17706,11 +17713,17 @@ does before `exit`. It drives six paths:
 - `jpeg_finish_compress` before `jpeg_start_compress`;
 - `jpeg_stdio_dest` after `jpeg_mem_dest`;
 - a suspending destination during a lossless `jpeg_finish_compress`;
-- `jpeg_read_coefficients` over a 1-byte `max_memory_to_use`.
+- `jpeg_read_coefficients` over a 1-byte `max_memory_to_use`, on a 1x100
+  frame that stock libjpeg-turbo refuses at that budget too (Homebrew
+  `libjpeg.8.dylib`, `JERR_NO_BACKING_STORE`). Stock accepts the 1x1
+  fixture there, so that frame would lean on the shim's stricter budget.
 
 Each test checks the code and parameter `error_exit` received, and that
-the private state was freed. The flush case encodes lossless, so it reaches
-no SIMD kernel and every case interprets on any Miri target. Proof:
+the private state was freed. Where the error carries no parameter, the
+test seeds `msg_parm` with a sentinel and checks that it survived, as
+stock's `ERREXIT` leaves it. The flush case encodes lossless, so it reaches
+no SIMD kernel, and all six interpret on x86_64 and aarch64 Miri (no
+other target was tried). Proof:
 `cargo +nightly miri test --locked -p libjpeg-turbo-rs-capi --test capi_error_exit_destroys`
 (the capi Miri step in `.github/workflows/ci.yml`; pinned by
 `tests/miri_coverage_gate.rs`).
@@ -17719,10 +17732,16 @@ Results by Borrows model and commit:
 
 | Model | Commit | Result |
 |---|---|---|
-| Stacked | red test `92a5622b` | the first five fail at the protected argument: `raise_classic_error`'s and `raise_native_error`'s `last_error`, `dest_mgr_is_reusable`'s `c`, `raise_cant_suspend`'s `priv_state`; the budget case fails with a use-after-free |
-| Tree | red test `92a5622b` | same failures as Stacked |
+| Stacked | pre-fix source `31f53991` | the first five fail at the protected argument: `raise_classic_error`'s and `raise_native_error`'s `last_error`, `dest_mgr_is_reusable`'s `c`, `raise_cant_suspend`'s `priv_state`; the budget case fails with a use-after-free |
+| Tree | pre-fix source `31f53991` | same failures as Stacked |
 | Stacked | fix | all six pass, on aarch64 and x86_64 |
 | Tree | fix | all six pass, on aarch64 and x86_64 |
+
+Natively on `31f53991` (aarch64 macOS, debug), four cases pass, because
+nothing reads the memory after the free. The other two read freed state
+once the handler returns. The suspending case crashes with SIGSEGV: the old
+`jpeg_finish_compress` read `error_reported` after the helper had raised.
+The budget case returns a non-NULL array.
 
 A mutant that raises inside `run_encoder_and_flush` again fails only the
 suspending test. That run was on x86_64 with the DCT encode the test used
@@ -17968,6 +17987,17 @@ P4-301 (#734) added `capi_no_handle_error_str` to the same Miri step on
 `copy_handle_error_to_no_handle_slot`, `tjLoadImage`, `tjGetErrorStr2`,
 `tj3GetErrorStr`). It also reaches `cstr_to_path`, `tj3LoadImage8` and
 `tj3Destroy`, whose rows still say "not Miri".
+
+P4-302 (#735) added `capi_error_exit_destroys` to the same step on
+2026-12-05 and re-read three rows (`invoke_error_exit`,
+`jpeg_start_decompress`, `jpeg_read_coefficients`). By reading, not
+measured: its coefficient-budget test calls `jpeg_read_coefficients`, which
+allocates through the memory manager (`alloc_small`, `request_virt_barray`,
+then `realize_virt_arrays`'s budget check) before the handler destroys the
+object. So `memmgr.rs` rows that say "Not Miri" (`pool_from_cinfo`,
+`alloc_small_impl`, `request_virt_barray_impl`, `realize_virt_arrays_impl`)
+may understate, and `free_pool`'s "Miri reaches the function and not this
+site", which rests on "no `jpeg_read_coefficients`", may now be false.
 
 **Acceptance criteria.**
 
@@ -18363,9 +18393,10 @@ destructor on the frames it leaves. A stack-owned `Vec` is out of
 input-sized allocation per stream rejected at either site. This is the
 hazard the [P4-104](#p4-104-classic-decompressor-state-constants-transitions-and-finish-lifecycle-diverge--closed-2026-08-14)
 section states for the 256 MiB header-drain cap: "Any raise site with a
-live local allocation has this problem". The 12/16-bit start path scopes its
-copy for this reason, and since P4-302 `jpeg_read_coefficients` drops its
-copy before `realize_virt_arrays` can raise. By reading; not measured.
+live local allocation has this problem". The 12/16-bit start path raises its
+refusal before the copy is made, and since P4-302
+`jpeg_read_coefficients` drops its copy before `realize_virt_arrays` can
+raise. By reading; not measured.
 
 **Acceptance criteria.**
 

@@ -17,12 +17,16 @@
 //! compressor's private state or `cinfo`. Today the message is recorded by
 //! `record_classic_error` / `record_native_error`, which return first, and
 //! `ClassicRaise::raise` is called with `cinfo` alone from the `extern "C"`
-//! frame. Native code shows nothing — no byte is read after the free — so
-//! these tests matter under Miri, which reports the destroy's access to the
-//! protected memory (Stacked and Tree Borrows alike). They run natively too,
-//! where they pin the observable half: one `error_exit` call with the
-//! expected code, the private state released, and the entry point returning
-//! without touching the destroyed object.
+//! frame. In four of the six cases native code shows nothing — no byte is
+//! read after the free — so they matter under Miri, which reports the
+//! destroy's access to the protected memory (Stacked and Tree Borrows
+//! alike). The suspending-destination and coefficient-budget cases also
+//! read the freed private state once the handler returned, and the old code
+//! failed them natively too (on `31f53991`, aarch64 macOS: a SIGSEGV, and a
+//! non-NULL array). All six run natively, where they pin the observable
+//! half: one `error_exit` call with the expected code, the private state
+//! released, and the entry point returning without touching the destroyed
+//! object.
 //!
 //! The two 256 MiB buffering caps (`drain_caller_source_mgr`,
 //! `finish_body_drain`) raise the same way but are not driven here: reaching
@@ -33,10 +37,11 @@
 //! for a returning handler is that the raising entry point stops touching the
 //! object; that is what lets the same test run unchanged under Miri.
 //!
-//! The decode cases fail before any sample is produced and three of the
+//! The decode cases fail before any sample is produced and two of the
 //! compress cases before any encode. The flush case needs a real 1x1 encode,
 //! and encodes lossless, which reaches no SIMD kernel (aarch64 Miri cannot
-//! interpret the NEON DCT). So every case interprets on any target.
+//! interpret the NEON DCT). All six interpret on x86_64 (the CI Miri job) and
+//! on aarch64; no other Miri target has been tried.
 
 use std::ffi::{c_int, c_void};
 use std::os::raw::c_ulong;
@@ -79,6 +84,19 @@ const CSTATE_START: c_int = 100;
 /// A 1x1 4:2:2 baseline stream from stock `cjpeg`; its decode stays off the
 /// SIMD kernels.
 const ONE_BY_ONE: &[u8] = include_bytes!("../../../tests/fixtures/cjpeg_1x1_422.jpg");
+
+/// A 1x100 4:2:2 baseline stream from stock `cjpeg`. Under a 1-byte
+/// `max_memory_to_use`, stock libjpeg-turbo's `jpeg_read_coefficients` raises
+/// `JERR_NO_BACKING_STORE` for it (measured against Homebrew's
+/// `libjpeg.8.dylib`), while it accepts `ONE_BY_ONE`, whose rows all fit in
+/// one access window. So the budget case does not lean on the shim's stricter
+/// budget (P4-14).
+const ONE_BY_HUNDRED: &[u8] = include_bytes!("../../../tests/fixtures/cjpeg_1x100_strip_422.jpg");
+
+/// Written into `msg_parm` just before a call whose error carries no
+/// parameter: stock's `ERREXIT` leaves the slot alone, so the handler must see
+/// this value, not a zero the shim wrote.
+const PARM_SENTINEL: c_int = 0x5A5A;
 
 /// Offset of the first component's table-selector byte in `ONE_BY_ONE`'s SOS
 /// (`FF DA` at 609, then length, `Ns`, `Cs1`, then `Td1:Ta1`).
@@ -175,6 +193,17 @@ unsafe fn create_compress(cinfo: *mut JpegCompressPublic, err: *mut DestroyingEr
     }
 }
 
+/// Seed the first `msg_parm` slot with `PARM_SENTINEL` through
+/// `cinfo->err`, the pointer the shim and the handler use. A fresh `&mut`
+/// from the test's `Box` would retag the manager under Miri and invalidate it.
+unsafe fn seed_parm_sentinel(cinfo: *mut c_void) {
+    unsafe {
+        let err: *mut JpegErrorMgr = (cinfo as *const *mut JpegErrorMgr).read();
+        let parm: *mut u8 = std::ptr::addr_of_mut!((*err).msg_parm) as *mut u8;
+        (parm as *mut c_int).write_unaligned(PARM_SENTINEL);
+    }
+}
+
 /// What the handler recorded, read after the raising call has returned.
 fn recorded(err: &DestroyingErrorMgr) -> (c_int, c_int, c_int) {
     (err.calls, err.msg_code, err.first_parm)
@@ -238,6 +267,7 @@ fn native_decode_raise_survives_an_error_exit_that_destroys_the_decompressor() {
         assert_eq!(jpeg_read_header(cv, 1), JPEG_HEADER_OK);
         assert_eq!(recorded(&err), (0, 0, 0), "the header raised");
 
+        seed_parm_sentinel(cv);
         assert_eq!(jpeg_start_decompress(cv), 0);
         assert!(
             (*cinfo_ptr).mem.is_null(),
@@ -250,7 +280,10 @@ fn native_decode_raise_survives_an_error_exit_that_destroys_the_decompressor() {
         msg_code, JERR_BAD_DCT_COEF,
         "not the native translator's code"
     );
-    assert_eq!(parm, 0, "the native translator sets no parameter");
+    assert_eq!(
+        parm, PARM_SENTINEL,
+        "the native translator wrote a parameter stock's ERREXIT leaves alone"
+    );
     assert_eq!(live_decompress_private_count_for_tests(), live_before);
 }
 
@@ -388,13 +421,14 @@ fn suspending_destination_raise_survives_an_error_exit_that_destroys_the_compres
             "the encode raised before the flush"
         );
 
+        seed_parm_sentinel(cv);
         jpeg_finish_compress(cv);
         assert!(
             (*cinfo_ptr).mem.is_null(),
             "the handler's destroy did not run"
         );
     }
-    assert_eq!(recorded(&err), (1, JERR_CANT_SUSPEND, 0));
+    assert_eq!(recorded(&err), (1, JERR_CANT_SUSPEND, PARM_SENTINEL));
     assert_eq!(live_compress_private_count_for_tests(), live_before);
 }
 
@@ -405,7 +439,8 @@ fn suspending_destination_raise_survives_an_error_exit_that_destroys_the_compres
 /// entry point used to keep borrows of its private state — the parsed
 /// coefficients among them — across that call and read them afterwards, so a
 /// handler that destroyed the decompressor and returned left the copy loop
-/// reading freed memory. A 1-byte budget refuses the 1x1 frame's arrays.
+/// reading freed memory. A 1-byte budget refuses the 1x100 frame's arrays,
+/// in stock as in the shim.
 #[test]
 fn coefficient_budget_raise_survives_an_error_exit_that_destroys_the_decompressor() {
     let _guard: MutexGuard<'static, ()> = serial();
@@ -416,17 +451,18 @@ fn coefficient_budget_raise_survives_an_error_exit_that_destroys_the_decompresso
     let cv: *mut c_void = cinfo_ptr as *mut c_void;
     unsafe {
         create_decompress(cinfo_ptr, &mut *err);
-        jpeg_mem_src(cv, ONE_BY_ONE.as_ptr(), ONE_BY_ONE.len() as c_ulong);
+        jpeg_mem_src(cv, ONE_BY_HUNDRED.as_ptr(), ONE_BY_HUNDRED.len() as c_ulong);
         assert_eq!(jpeg_read_header(cv, 1), JPEG_HEADER_OK);
         assert_eq!(recorded(&err), (0, 0, 0), "the header raised");
         (*((*cinfo_ptr).mem as *mut JpegMemoryMgr)).max_memory_to_use = 1;
 
+        seed_parm_sentinel(cv);
         assert!(jpeg_read_coefficients(cv).is_null());
         assert!(
             (*cinfo_ptr).mem.is_null(),
             "the handler's destroy did not run"
         );
     }
-    assert_eq!(recorded(&err), (1, JERR_NO_BACKING_STORE, 0));
+    assert_eq!(recorded(&err), (1, JERR_NO_BACKING_STORE, PARM_SENTINEL));
     assert_eq!(live_decompress_private_count_for_tests(), live_before);
 }
