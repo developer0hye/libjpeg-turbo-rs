@@ -77,6 +77,7 @@ CLAUDE_STUB = textwrap.dedent(
     # A run that records a private finding, as the prompt tells an agent to.
     [[ -n "${STUB_CLAUDE_FINDING:-}" ]] && echo "${STUB_CLAUDE_FINDING_TEXT:-finding}" > "$STUB_CLAUDE_FINDING"
     printf '{"is_error":false,"result":"%s"}\\n' "${STUB_CLAUDE_RESULT:-stub}"
+    exit "${STUB_CLAUDE_EXIT:-0}"
     """
 )
 
@@ -470,9 +471,22 @@ class DriverTest(unittest.TestCase):
         stops = [n for n in self.notifications() if "loop stopped" in n]
         self.assertTrue(any("cannot start claude" in n for n in stops), self.notifications())
 
+    def test_an_agent_that_exits_126_is_an_attempt(self):
+        # It ran: its result is read (a SECURITY-FIX line is reported) and the
+        # loop goes on as after any failed run, not as after a launch failure.
+        result = self.run_driver(
+            "--max-issues", "1",
+            STUB_CLAUDE_EXIT="126", STUB_CLAUDE_RESULT="half done.\\nSECURITY-FIX: #716 P4-291",
+        )
+        self.assertEqual(len(self.invocations()), 1)
+        self.assertIn("issue #716: SECURITY-FIX: #716 P4-291", result.stdout)
+        self.assertFalse(
+            any("cannot start claude" in n for n in self.notifications()), self.notifications()
+        )
+
     def test_a_prompt_too_large_to_launch_is_not_an_attempt(self):
-        # Bash cannot start the launcher (E2BIG) and exits 126 itself, with no
-        # marker line from the launcher.
+        # The agent's argument list is too long to exec (E2BIG). The launcher
+        # gets it on fd 3, so the launcher starts and reports the failure.
         prompt = self.root / "huge-prompt.md"
         prompt.write_text("x" * (3 * 1024 * 1024))
         result = self.run_driver("--max-issues", "1", "--prompt-file", str(prompt))
@@ -490,11 +504,19 @@ class DriverTest(unittest.TestCase):
         if sys.platform == "darwin":
             grant = ["/bin/chmod", "+a", "everyone allow add_file,delete_child", str(self.log_dir)]
         elif shutil.which("setfacl"):
-            grant = ["setfacl", "-m", "u:nobody:rwx", str(self.log_dir)]
+            # r-x keeps the ACL mask, which `ls` shows as the group bits, from
+            # making the mode itself group-writable: the ACL check must fire.
+            grant = ["setfacl", "-m", "u:nobody:r-x", str(self.log_dir)]
         else:
             self.skipTest("no tool to set an ACL here")
         if subprocess.run(grant, capture_output=True).returncode != 0:
             self.skipTest("this file system does not take ACLs")
+        if sys.platform == "darwin":
+            # An extended attribute turns `ls -ld`'s `+` into `@`.
+            subprocess.run(
+                ["/usr/bin/xattr", "-w", "com.example.issue-loop-test", "1", str(self.log_dir)],
+                check=True,
+            )
         result = self.run_driver("--once", mode="closed")
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(self.invocations(), [])

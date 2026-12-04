@@ -31,6 +31,20 @@
 # every stop, including startup failures and signals (terminal-notifier, or
 # $ISSUE_LOOP_NOTIFIER; skipped when absent).
 #
+# Guarantees, which the tests in scripts/tests/test_issue_loop_driver.py hold it to:
+#   1. A stop by signal (INT, TERM, HUP) ends the agent's whole process group
+#      (SIGTERM, then SIGKILL after 10 s) before the driver exits.
+#   2. Private findings and run logs are never readable by, or replaceable
+#      by, another local user: the log dir and security/ must be real
+#      directories owned by this user, writable by nobody else and carrying no
+#      ACL; run logs are new files, created 0600. A directory that fails these
+#      checks is refused, not repaired (one inheriting a parent's default ACL
+#      included).
+#   3. A claude that cannot be started is not an attempt: the loop stops
+#      without counting it or writing to the issue.
+#   4. Every stop, every new private finding and every SECURITY-FIX line
+#      raises a notification.
+#
 # Requirements: `git`, `claude` (logged in), `gh` (authenticated with push access),
 # and `python3` (it reads each run's final message, and the --queue-file queue).
 set -u
@@ -138,11 +152,12 @@ die() {
 # Runs a long wait (an agent, a sleep) in the background and waits for it, so
 # a signal sent to the driver alone is handled at once rather than when the
 # child finishes, and the child is stopped with it.
-# A program that cannot be started at all exits with LAUNCH_FAILED (126), with
-# a `LAUNCH_FAILED_MARK` line on stderr when the launcher itself ran. Bash
-# also exits 126 when it cannot start the launcher (an argument list too long,
-# say). Either way the loop can tell a broken local setup from an agent's
-# failed attempt at an issue.
+# A program that cannot be started at all exits with LAUNCH_FAILED (126) and
+# ends its output with a `LAUNCH_FAILED_MARK` line, which the launcher prints
+# when it cannot exec the program (an argument list too long included: the
+# arguments reach the launcher on fd 3, so its own command line stays short).
+# An agent that ran and exited 126 prints no such line, so it counts as an
+# attempt like any other failure.
 LAUNCH_FAILED=126
 LAUNCH_FAILED_MARK="issue_loop: cannot execute"
 interruptible() {
@@ -157,14 +172,16 @@ interruptible() {
   launching=1
   python3 -I -c '
 import os, sys
+with os.fdopen(3, "rb") as arguments:
+    argv = arguments.read().split(b"\0")[:-1]
 os.setsid()
 try:
-    os.execv(sys.argv[3], sys.argv[3:])
+    os.execv(argv[0], argv)
 except OSError as error:
-    sys.stderr.write(f"{sys.argv[2]} {sys.argv[3]}: {error.strerror}\n")
+    sys.stderr.write(f"{sys.argv[2]} {os.fsdecode(argv[0])}: {error.strerror}\n")
     sys.stderr.flush()
     os._exit(int(sys.argv[1]))
-' "$LAUNCH_FAILED" "$LAUNCH_FAILED_MARK" "$program" "$@" &
+' "$LAUNCH_FAILED" "$LAUNCH_FAILED_MARK" 3< <(printf '%s\0' "$program" "$@") &
   child_pid=$!
   launching=0
   if [[ -n "$pending_signal" ]]; then
@@ -332,7 +349,16 @@ elif sys.argv[1] == "private" and info.st_mode & 0o022:
     print("is writable by other users")
 ' "$kind" "$dir")" || problem="cannot be inspected (python3 failed)"
   if [[ -z "$problem" && "$kind" == private ]]; then
-    if ! listing="$(LC_ALL=C ls -ld "$dir" 2>/dev/null)"; then
+    # macOS `ls -ld` marks an ACL with `+` only when there is no extended
+    # attribute (then it shows `@`), so read the ACL entries `ls -lde` lists.
+    # GNU ls marks an ACL with `+` and has no `-e`.
+    if [[ "$(uname)" == Darwin ]]; then
+      if ! listing="$(LC_ALL=C /bin/ls -lde "$dir" 2>/dev/null)"; then
+        problem="cannot be inspected (ls failed)"
+      elif [[ "$(printf '%s\n' "$listing" | sed -n '2,$p' | grep -c '^ *[0-9][0-9]*: ')" != 0 ]]; then
+        problem="has an ACL, which can grant other users access"
+      fi
+    elif ! listing="$(LC_ALL=C ls -ld "$dir" 2>/dev/null)"; then
       problem="cannot be inspected (ls failed)"
     elif [[ "${listing%% *}" == *+* ]]; then
       problem="has an ACL, which can grant other users access"
@@ -709,7 +735,7 @@ while true; do
   rc=$?
   # Nothing ran: a broken local install is not an attempt at the issue, so
   # stop before touching the counters or the issue's labels.
-  if (( rc == LAUNCH_FAILED )); then
+  if (( rc == LAUNCH_FAILED )) && [[ "$(tail -n 1 "$log")" == "$LAUNCH_FAILED_MARK "* ]]; then
     stop_reason="cannot start claude — $(tail -n 1 "$log" | cut -c1-300)"
     echo "$stop_reason" >&2
     exit_status=1
