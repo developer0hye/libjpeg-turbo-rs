@@ -8,6 +8,15 @@ and `git log` between tags.
 
 ## [Unreleased]
 
+### Added
+- Every GitHub Actions step runs an action pinned to a full commit SHA,
+  with a `# vX.Y.Z` comment naming the release (`# master` for
+  `dtolnay/rust-toolchain`, which pins its toolchain explicitly). A tag or
+  branch can be moved to other code; a SHA cannot. The
+  `workflow_action_pins` test fails CI on any unpinned `uses:`, and on any
+  workflow line written outside the YAML subset its reader follows.
+  `release.yml` defaults to read-only `permissions`.
+
 ## [0.10.1] - 2026-12-04
 
 A security release of the C API crate, `libjpeg-turbo-rs-capi` 0.3.1: three
