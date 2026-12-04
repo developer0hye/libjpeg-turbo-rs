@@ -10912,19 +10912,19 @@ can repoint, and nothing checks what arrived:
 
 - **twelve** deb downloads —
   `curl -fL .../releases/download/${VERSION}/libjpeg-turbo-official_${VERSION}_${ARCH}.deb`,
-  installed with no digest: `ci.yml:64,330,655,1134`,
-  `cross-arch.yml:48,88,131,169,214,256`, `fuzz-smoke.yml:95`,
-  `full-c-parity.yml:99`. (`fuzz-smoke.yml:206` prints the same command as
+  installed with no digest: `ci.yml:70,460,794,1325`,
+  `cross-arch.yml:50,92,137,177,224,268`, `fuzz-smoke.yml:103`,
+  `full-c-parity.yml:103`. (`fuzz-smoke.yml:217` prints the same command as
   reproduction instructions and does not fetch.) Three of the `cross-arch.yml`
   sites arrived on 2026-08-18 with P4-130's `-current-oracle` twins, which is
   the point: every leg this repository pairs adds a fetch, so the inventory
   grows with the coverage rather than with this gap.
-- **seven** source clones — `full-c-parity.yml:58,152` and `ci.yml:954,1070`
-  at `--branch 3.1.4.1`, and `full-c-parity.yml:191` and `ci.yml:1026,743` at
+- **seven** source clones — `full-c-parity.yml:60,158` and `ci.yml:1140,1261`
+  at `--branch 3.1.4.1`, and `full-c-parity.yml:199` and `ci.yml:1215,885` at
   `--branch 3.2.0`, the last of them for the `trace-current` v8-ABI oracle.
-  `ci.yml:954` is `test-cross-encode`, which became a source clone on
+  `ci.yml:1140` is `test-cross-encode`, which became a source clone on
   2026-08-18 when P4-130 replaced its `brew install jpeg-turbo`, and
-  `ci.yml:1026` is its `-current-oracle` twin, added 2026-09-07;
+  `ci.yml:1215` is its `-current-oracle` twin, added 2026-09-07;
 - `references/libjpeg-turbo` is the exception. A submodule is pinned by commit,
   which is why it is not part of this gap.
 
@@ -11093,7 +11093,7 @@ out.
 **It is not the oracle steps — it is `apt`.** The PR filing this entry (#577,
 documentation only) stalled twice more while it waited for CI, and one of them
 installs no oracle at all: `Test (linux-armv7 scalar, emulated)` sat 29 minutes
-in `Install armhf cross toolchain + qemu-user` (`armv7.yml:66`), whose first
+in `Install armhf cross toolchain + qemu-user` (`armv7.yml:70`), whose first
 line is the same unbounded `sudo apt-get update -qq`. `Test (linux-x86_64
 AVX2)` stalled beside it for 25 minutes on the oracle install. Six stalls in
 one evening, across two workflows and two step kinds, share exactly one

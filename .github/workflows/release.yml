@@ -41,8 +41,9 @@ on:
 
 # Read-only by default. A job that needs more asks for it itself:
 # `native-artifacts` for attestations, `github-release` for the Release.
-# Without this block every job took the repository default, so a settings
-# change would have widened the token in the jobs that hold publish secrets.
+# Without this block every other job took the repository default, so a
+# settings change would have widened the token in the jobs that hold publish
+# secrets.
 permissions:
   contents: read
 
@@ -314,7 +315,7 @@ jobs:
       - name: Build wasm-pack (bundler target)
         run: cd crates/libjpeg-turbo-rs-wasm && wasm-pack build --target bundler --out-dir pkg
 
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: '20'
           registry-url: 'https://registry.npmjs.org'

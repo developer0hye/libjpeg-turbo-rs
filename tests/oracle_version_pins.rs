@@ -95,7 +95,9 @@ const PROVISIONED_ROLES: [(&str, SiteShape); 3] = [
 /// action versions (`1.87`, `1.88`, `1.90`, `24.04`, `0.36.5`, …), none of
 /// which collide. A future `3.x` of something else would have to be excluded
 /// here explicitly — which is the right failure, since it would otherwise be
-/// read as an undeclared oracle pin.
+/// read as an undeclared oracle pin. Action references are excluded already:
+/// each `uses:` line carries its pinned release as a `# vX.Y.Z` comment that
+/// Dependabot rewrites, and an action reaching major 3 is not an oracle.
 const ORACLE_MAJOR: &str = "3";
 
 /// The workflow carrying both tool legs.
@@ -233,7 +235,7 @@ enum SiteFilter {
 impl SiteFilter {
     fn accepts(self, line: &str) -> bool {
         match self {
-            SiteFilter::AnyMention => true,
+            SiteFilter::AnyMention => !is_action_reference(line),
             SiteFilter::Provisioning => is_provisioning_line(line),
             SiteFilter::SourceClone => is_source_clone_line(line),
         }
@@ -266,6 +268,13 @@ fn version_sites_in_workflows(filter: SiteFilter) -> BTreeMap<String, Vec<String
         }
     }
     pins
+}
+
+/// A step's `uses:` line. Its version is the action's own release, pinned by
+/// SHA with the release as a comment, never a libjpeg-turbo version.
+fn is_action_reference(line: &str) -> bool {
+    let trimmed: &str = line.trim_start();
+    trimmed.starts_with("uses:") || trimmed.starts_with("- uses:")
 }
 
 /// Does this line *install or build* an oracle, as opposed to merely naming a
@@ -4562,4 +4571,19 @@ fn a_step_that_may_not_run_or_may_not_fail_contributes_no_run() {
              elsewhere — none of which is the baseline's measurement"
         );
     }
+}
+
+/// An action pinned to a 3.x release names that action's version, not an
+/// oracle's, so the any-mention scan must not read it as an undeclared pin.
+/// A comment that merely names a libjpeg-turbo version still counts.
+#[test]
+fn an_action_version_comment_is_not_an_oracle_mention() {
+    let action: &str =
+        "      - uses: example/action@0123456789abcdef0123456789abcdef01234567 # v3.0.0";
+    let named: &str =
+        "      uses: example/action@0123456789abcdef0123456789abcdef01234567 # v3.1.0";
+    assert!(!SiteFilter::AnyMention.accepts(action));
+    assert!(!SiteFilter::AnyMention.accepts(named));
+    assert!(SiteFilter::AnyMention.accepts("      # Oracle: libjpeg-turbo 3.2.0"));
+    assert!(SiteFilter::AnyMention.accepts("          echo 'uses: 3.2.0'"));
 }
