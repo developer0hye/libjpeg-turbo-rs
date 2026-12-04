@@ -617,7 +617,22 @@ fn suite_problems(source: &str, surface: &Surface) -> Vec<String> {
                     .iter()
                     .any(|line| line.starts_with("#[test]") || line.contains("test]"));
                 let ignored: bool = attributes.iter().any(|line| line.contains("ignore"));
-                if !registered {
+                // A `cfg` on the test itself can compile it out of the Miri
+                // runner's build while its name stays in the file, and libtest
+                // then runs everything else and reports green. `cfg_attr` is not
+                // matched here; the `miri` forms of it are `miri_cfg_problems`'
+                // business (codex review, 2026-12-04, which compiled the 8-bit
+                // P4-193 test out with `cfg(target_pointer_width = "32")`).
+                let target_gate: Option<&String> = attributes
+                    .iter()
+                    .find(|line| compact(line).starts_with("#[cfg("));
+                if let Some(gate) = target_gate {
+                    problems.push(format!(
+                        "{}::{test} carries {gate}, which can compile it out of \
+                         the Miri runner's build while the name stays in the file",
+                        surface.suite
+                    ));
+                } else if !registered {
                     // libtest runs what carries `#[test]`. Without the attribute
                     // the function is dead code the compiler may not even warn
                     // about in a test binary, and the suite executes nothing
@@ -1337,6 +1352,16 @@ fn the_suite_rules_reject_a_missing_or_silently_ignored_test() {
             .iter()
             .any(|problem| problem.contains("without citing an issue")),
         "an ignore with no issue must be reported"
+    );
+
+    let target_gated: &str =
+        "#[test]\n#[cfg(target_pointer_width = \"32\")]\nfn alpha() {}\n\n#[test]\nfn beta() {}\n";
+    assert!(
+        suite_problems(target_gated, &surface)
+            .iter()
+            .any(|problem| problem.contains("compile it out")),
+        "a named test behind a target cfg must be reported, since the Miri \
+         runner may never build it"
     );
 
     let unregistered: &str = "fn alpha() {}\n\n#[test]\nfn beta() {}\n";

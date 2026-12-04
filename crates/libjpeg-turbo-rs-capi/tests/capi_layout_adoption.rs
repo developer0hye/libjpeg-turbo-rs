@@ -721,18 +721,21 @@ fn tj3_decompress12_writes_only_the_pitched_extent() {
 /// Every padded decode must equal a dense decode of the same stream with the
 /// same parameters (pitch may not change a single value), and every dense
 /// decode must equal the RGB top-down one rearranged as upstream arranges it:
-/// rows reversed for bottom-up (`turbojpeg-mp.c:243-244`), channels in BGRX
-/// order with `_MAXJSAMPLE` in the fourth byte (`jdcolext.c:68`). The RGB
+/// rows reversed for bottom-up (`turbojpeg-mp.c:243-244`), channels in BGRA
+/// order with `_MAXJSAMPLE` in the alpha byte (`jdcolext.c:68`). BGRA rather
+/// than BGRX because `turbojpeg.h` leaves the X byte undefined on decode, and
+/// a test may only pin what the contract defines. The RGB
 /// top-down decode is in turn compared with C `djpeg -rgb` byte for byte —
 /// skipped under Miri, which cannot spawn a process, and when no oracle is
-/// installed; the oracle comes from `LIBJPEG_TURBO_PREFIX` when that is set,
-/// as for every differential suite here.
+/// installed. With `LIBJPEG_TURBO_PREFIX` set the oracle is provisioned and
+/// taken from that prefix alone, as for every differential suite here, so a
+/// missing `djpeg` there is a failure, not a skip.
 #[test]
 fn tj3_decompress8_writes_only_the_pitched_extent() {
     use libjpeg_turbo_rs_capi::tj3Decompress8;
 
     const TJPARAM_BOTTOMUP: c_int = 1;
-    const TJPF_BGRX: c_int = 3;
+    const TJPF_BGRA: c_int = 8;
     const WIDTH: usize = 3;
     const HEIGHT: usize = 5;
     const PADDING_SENTINEL: u8 = 0xA5;
@@ -776,7 +779,7 @@ fn tj3_decompress8_writes_only_the_pitched_extent() {
     // (pixel format, bytes per pixel, bottom-up, label)
     let cases: [(c_int, usize, c_int, &str); 3] = [
         (TJPF_RGB, 3, 0, "RGB top-down"),
-        (TJPF_BGRX, 4, 0, "BGRX top-down"),
+        (TJPF_BGRA, 4, 0, "BGRA top-down"),
         (TJPF_RGB, 3, 1, "RGB bottom-up"),
     ];
     for (pixel_format, bytes_per_pixel, bottom_up, label) in cases {
@@ -788,7 +791,7 @@ fn tj3_decompress8_writes_only_the_pitched_extent() {
             let source_row: usize = if bottom_up != 0 { HEIGHT - 1 - y } else { y };
             for x in 0..WIDTH {
                 let [red, green, blue] = reference_pixel(x, source_row);
-                let expected: Vec<u8> = if pixel_format == TJPF_BGRX {
+                let expected: Vec<u8> = if pixel_format == TJPF_BGRA {
                     vec![blue, green, red, 0xFF]
                 } else {
                     vec![red, green, blue]
@@ -834,7 +837,12 @@ fn tj3_decompress8_writes_only_the_pitched_extent() {
         eprintln!("SKIP: C oracle comparison (Miri cannot spawn djpeg)");
         return;
     }
+    let oracle_is_provisioned: bool = std::env::var_os("LIBJPEG_TURBO_PREFIX").is_some();
     let Some(djpeg) = oracle_prefix::c_tool_path("djpeg") else {
+        assert!(
+            !oracle_is_provisioned,
+            "LIBJPEG_TURBO_PREFIX is set but has no djpeg"
+        );
         eprintln!("SKIP: C oracle `djpeg` not found");
         return;
     };

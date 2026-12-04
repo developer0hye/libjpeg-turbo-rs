@@ -11852,10 +11852,13 @@ fix, then fixed, criterion by criterion:
 2. `tj3_decompress8_writes_only_the_pitched_extent`
    (`crates/libjpeg-turbo-rs-capi/tests/capi_layout_adoption.rs`) decodes a
    C-`cjpeg` 3x5 4:4:4 fixture into boxed slices of exactly that extent at
-   pitch `w * bpp + 7` — RGB, BGRX, and RGB bottom-up — and asserts every row
-   equals a dense decode, the inter-row padding is untouched, and the dense
-   RGB decode equals C `djpeg -rgb` byte for byte (skipped under Miri, which
-   cannot spawn it). Natively it passes on both the old and the new code,
+   pitch `w * bpp + 7` — RGB, BGRA, and RGB bottom-up — and asserts every row
+   equals a dense decode, the inter-row padding is untouched, every dense
+   decode equals the RGB top-down one rearranged as upstream arranges it
+   (channel order, alpha `0xFF`, reversed rows), and that one equals C
+   `djpeg -rgb` byte for byte (skipped under Miri, which cannot spawn it; a
+   failure, not a skip, when `LIBJPEG_TURBO_PREFIX` names an install without
+   `djpeg`). Natively it passes on both the old and the new code,
    since no write ever left the extent. Under `cargo +nightly miri test
    --locked --target x86_64-unknown-linux-gnu -p libjpeg-turbo-rs-capi --test
    capi_layout_adoption` it **failed on the old code** at `decompress.rs:149`
