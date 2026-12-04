@@ -358,8 +358,9 @@ fn oracle() -> Option<PathBuf> {
     oracle
 }
 
-/// The oracle's exit status for "12-bit libtiff read asked of a libjpeg
-/// without the 12-bit API" (before libjpeg-turbo 3.0).
+/// The oracle's exit status for "this libjpeg predates libjpeg-turbo 3.0 and
+/// cannot run the case": it refused a 12-bit or lossless header, or has no
+/// 12-bit API for a 12-bit libtiff read.
 const ORACLE_NO_12BIT_API: i32 = 3;
 
 /// Run `mode` on `jpeg` through stock libjpeg, or `None` where no stock
@@ -376,8 +377,9 @@ fn run_stock(oracle: Option<&Path>, jpeg: &[u8], mode: Mode) -> Option<Report> {
         .unwrap_or_else(|e| panic!("failed to run {}: {e}", oracle.display()));
     if output.status.code() == Some(ORACLE_NO_12BIT_API) && !helpers::oracle_is_required() {
         eprintln!(
-            "SKIP (C half of a 12-bit libtiff case): the stock libjpeg found predates the \
-             12-bit API; set LIBJPEG_TURBO_PREFIX to a 3.x install to make this a hard failure."
+            "SKIP (C half of a 12-bit or lossless case): the stock libjpeg found predates \
+             libjpeg-turbo 3.0; set LIBJPEG_TURBO_PREFIX to a 3.x install to make this a hard \
+             failure."
         );
         return None;
     }
@@ -612,15 +614,37 @@ fn header_geometry_matches_stock_lossless() {
             .unwrap_or_else(|e| panic!("encode lossless RGB: {e}")),
         ),
     ];
-    for (label, jpeg) in &cases {
+    for ((label, jpeg), components) in cases.iter().zip([1usize, 3]) {
         check_against_stock(label, jpeg, Mode::ScanNoCalc, oracle.as_deref());
         let report: Report = check_against_stock(label, jpeg, Mode::Scan, oracle.as_deref());
-        // The block count is the sample count: no `* 8` anywhere.
-        assert!(
-            report.text.contains(" 101 101 101 101 1 1\n"),
-            "{label}: lossless component geometry\n{}",
+        // The block count is the sample count and every DCT size is 1, at
+        // each of the three steps: no `* 8` anywhere.
+        let comp_lines: Vec<&str> = report
+            .text
+            .lines()
+            .filter(|line| line.starts_with("COMP "))
+            .collect();
+        assert_eq!(
+            comp_lines.len(),
+            3 * components,
+            "{label}: one COMP line per component per step\n{}",
             report.text
         );
+        for line in &comp_lines {
+            assert!(
+                line.ends_with(" 1 1 101 101 101 101 1 1"),
+                "{label}: lossless component geometry `{line}`\n{}",
+                report.text
+            );
+        }
+        for line in report.text.lines().filter(|line| line.starts_with("GEOM ")) {
+            let fields: Vec<&str> = line.split(' ').collect();
+            assert_eq!(
+                fields[5..9],
+                ["1", "1", "1", "1"],
+                "{label}: max_v, block_size and min_DCT sizes in `{line}`"
+            );
+        }
     }
     // 16-bit lossless decodes through the high-precision start, which runs
     // `jpeg_calc_output_dimensions` itself.

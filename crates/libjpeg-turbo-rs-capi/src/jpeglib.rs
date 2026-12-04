@@ -4039,9 +4039,10 @@ pub unsafe extern "C" fn jpeg_start_decompress(cinfo: *mut c_void) -> CBoolean {
         // invoked the optional `jpeg_calc_output_dimensions` helper. The
         // standard libjpeg sequence — `jpeg_read_header`; tweak params;
         // `jpeg_start_decompress`; `jpeg12_read_raw_data` — would otherwise
-        // leave `output_width / output_height / max_v_samp_factor /
-        // min_DCT_v_scaled_size` at zero, which would short-circuit the EOF
-        // check at the top of `jpeg12_read_raw_data` (codex review of f0dc137).
+        // leave `output_width / output_height` at zero, which would
+        // short-circuit the EOF check at the top of `jpeg12_read_raw_data`
+        // (codex review of f0dc137). `max_v_samp_factor` and
+        // `min_DCT_v_scaled_size` are `jpeg_read_header`'s since P4-303.
         if c.data_precision > 8 {
             c.output_scanline = 0;
             c.global_state = started_decompress_state(c);
@@ -4485,9 +4486,11 @@ pub unsafe extern "C" fn jpeg_read_scanlines(
 /// `jpeg_calc_output_dimensions(cinfo)`.
 ///
 /// Mirrors `jdmaster.c`'s same-name routine: derives output width/height,
-/// `out_color_components`, `output_components`, `rec_outbuf_height`, and
-/// per-component downsampled / scaled-DCT sizes from the header values
-/// already filled by `jpeg_read_header`.
+/// `out_color_components`, `output_components`, `rec_outbuf_height`, and,
+/// for a lossy frame, `min_DCT_*_scaled_size` and the per-component
+/// downsampled / scaled-DCT sizes from the header values already filled by
+/// `jpeg_read_header`. A lossless frame keeps the sizes `jpeg_read_header`
+/// published, as upstream's does.
 ///
 /// Stock `wrppm.c`/`wrbmp.c`/`wrtarga.c` call this from
 /// `jinit_write_*` *before* `jpeg_start_decompress`, so the output buffer
@@ -6878,13 +6881,13 @@ pub unsafe extern "C" fn jpeg_read_raw_data(
             return 0;
         }
 
-        // `max_v_samp_factor` is published by `jpeg_calc_output_dimensions`
-        // only; `jpeg_read_header` and the 8-bit start leave it 0 (P4-162).
-        // Per-component `v_samp_factor` comes from `comp_info` below.
+        // `jpeg_read_header` publishes `max_v_samp_factor` and
+        // `min_DCT_v_scaled_size` (P4-303), so the read sizes the iMCU row as
+        // upstream's `lines_per_iMCU_row` does without the optional calc
+        // call. Per-component `v_samp_factor` comes from `comp_info` below.
         let max_vsf: usize = c.max_v_samp_factor as usize;
-        // For typical DCT-based streams, DCTSIZE = 8.  The public struct
-        // exposes `min_DCT_v_scaled_size` (set to 8 in jpeg_calc_output_dimensions);
-        // use it when positive, fall back to DCTSIZE otherwise.
+        // DCTSIZE stands in only before any header has been read, where
+        // the public field is still 0.
         let dct_size: usize = if c.min_DCT_v_scaled_size > 0 {
             c.min_DCT_v_scaled_size as usize
         } else {

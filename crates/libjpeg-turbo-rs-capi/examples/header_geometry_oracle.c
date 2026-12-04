@@ -47,8 +47,9 @@
  *   samples the reads delivered, row by row: one byte each at 8-bit, two
  *   bytes little-endian each at 12-bit.
  *
- * Exit 3 means a 12-bit libtiff read was asked of a libjpeg without the
- * 12-bit API, which libjpeg-turbo added in 3.0.
+ * Exit 3 means the libjpeg found predates libjpeg-turbo 3.0 and could not
+ * run the case: it refused the header (a 12-bit or lossless frame), or a
+ * 12-bit libtiff read was asked of it without the 12-bit API.
  */
 #include <setjmp.h>
 #include <stdio.h>
@@ -61,10 +62,17 @@
 
 #include "jpeglib.h"
 
+/* `LIBJPEG_TURBO_VERSION_NUMBER` comes from jconfig.h; an install without it
+ * (or before 3.0) has no `J12SAMPLE` and no `jpeg12_read_raw_data`. The
+ * stand-in types only let the 8-bit path compile there. */
 #if defined(LIBJPEG_TURBO_VERSION_NUMBER) && LIBJPEG_TURBO_VERSION_NUMBER >= 3000000
 #define HAVE_12BIT_API 1
 #else
 #define HAVE_12BIT_API 0
+typedef short J12SAMPLE;
+typedef J12SAMPLE *J12SAMPROW;
+typedef J12SAMPROW *J12SAMPARRAY;
+typedef J12SAMPARRAY *J12SAMPIMAGE;
 #endif
 
 /* An error manager whose error_exit records the code and longjmps back. */
@@ -73,9 +81,14 @@ struct recording_error_mgr {
   jmp_buf setjmp_buffer;
 };
 
+/* Kept outside `main`'s frame, so the value read after `longjmp` is the one
+ * stored before it. */
+static volatile int recorded_msg_code = -1;
+
 static void recording_error_exit(j_common_ptr cinfo)
 {
   struct recording_error_mgr *err = (struct recording_error_mgr *)cinfo->err;
+  recorded_msg_code = err->pub.msg_code;
   longjmp(err->setjmp_buffer, 1);
 }
 
@@ -181,6 +194,7 @@ int main(int argc, char **argv)
   struct recording_error_mgr jerr;
   FILE *in;
   const char *mode;
+  void (*default_error_exit)(j_common_ptr);
   int status = 0;
 
   if (argc != 3 ||
@@ -205,9 +219,22 @@ int main(int argc, char **argv)
   _setmode(_fileno(stdout), _O_BINARY);
 #endif
   cinfo.err = jpeg_std_error(&jerr.pub);
+  default_error_exit = jerr.pub.error_exit;
   jpeg_create_decompress(&cinfo);
   jpeg_stdio_src(&cinfo, in);
+#if !HAVE_12BIT_API
+  /* Before 3.0, libjpeg-turbo refuses 12-bit and lossless frames in
+   * jpeg_read_header; report that as "cannot run" rather than a failure. */
+  jerr.pub.error_exit = recording_error_exit;
+  if (setjmp(jerr.setjmp_buffer)) {
+    fprintf(stderr,
+            "this libjpeg (before libjpeg-turbo 3.0) refused the header: msg %d\n",
+            recorded_msg_code);
+    return 3;
+  }
+#endif
   jpeg_read_header(&cinfo, TRUE);
+  jerr.pub.error_exit = default_error_exit;
   if (strcmp(mode, "libtiff") == 0 && cinfo.data_precision != 8 &&
       !HAVE_12BIT_API) {
     fprintf(stderr, "this libjpeg has no 12-bit API (libjpeg-turbo >= 3.0)\n");
@@ -220,7 +247,7 @@ int main(int argc, char **argv)
      * still exits through the default one. */
     jerr.pub.error_exit = recording_error_exit;
     if (setjmp(jerr.setjmp_buffer)) {
-      printf("COEFS ERROR %d\n", jerr.pub.msg_code);
+      printf("COEFS ERROR %d\n", recorded_msg_code);
     } else {
       jvirt_barray_ptr *coefs = jpeg_read_coefficients(&cinfo);
       printf(coefs != NULL ? "COEFS OK\n" : "COEFS NULL\n");
