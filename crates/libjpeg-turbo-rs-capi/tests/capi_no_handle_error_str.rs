@@ -228,12 +228,14 @@ fn no_handle_errors_stay_on_the_thread_that_raised_them() {
 /// afterwards ends at its own terminator rather than running into the tail of
 /// the long one.
 ///
-/// The shim's load error names the path, so the long missing path below makes
-/// a message longer than the buffer. The test requires that, so it cannot pass
-/// without seeing the cut; upstream's message does not name the path, and a
-/// shim that stopped naming it would need another way to make a long message.
-/// The cut lands in the ASCII path, so the character-boundary rule is pinned
-/// only by the unit tests in `bufsize.rs`, where the input is controlled.
+/// The shim's load error names the path, so today the long missing path below
+/// makes a handle message longer than the buffer, and this test sees the cut
+/// through the public API. It does not require that: upstream's handle message
+/// is itself at most `JMSG_LENGTH_MAX - 1` bytes (`turbojpeg.c:109`), so for a
+/// handle that matches stock the copy is whole. The cut rules are pinned by the
+/// unit tests in `bufsize.rs` (`message_at_the_capacity_boundary`,
+/// `long_message_is_cut_on_a_character_boundary`), which supply long input
+/// directly.
 #[test]
 fn long_message_is_cut_to_the_buffer_and_a_shorter_one_is_terminated() {
     let mut missing_path: String = String::from("/nonexistent-p4-301");
@@ -272,12 +274,6 @@ fn long_message_is_cut_to_the_buffer_and_a_shorter_one_is_terminated() {
         .to_owned();
     // SAFETY: `handle` came from `tj3Init` and is destroyed once.
     unsafe { tj3Destroy(handle) };
-    assert!(
-        full.len() >= JMSG_LENGTH_MAX,
-        "the load error must be longer than the buffer for this test to see \
-         the cut; got {} bytes: {full:?}",
-        full.len()
-    );
 
     // The same failure through the handle-less legacy call.
     pixel_format = TJPF_UNKNOWN;
