@@ -256,13 +256,15 @@ three things.
 > stock libjpeg program actually links against. Two facts about its coverage
 > belong here rather than repeated on 147 rows:
 >
-> 1. **One sanitizer step reaches this file, through one test.** `sanitizers.yml`
->    runs `cargo test --workspace --lib`, and this file's six `#[cfg(test)]`
->    modules parse `jpegint.h`, walk marker bytes, compare struct offsets,
->    check the raw-data copy bound's arithmetic and (`stdio_window_tests`,
->    2026-12-04) run two stdio-window helpers on a synthetic window, which
->    reaches `unconsumed_stdio_window`'s site — none of them calls an entry
->    point. The C-boundary ASan harness resolves five `tj3*` symbols and no
+> 1. **One sanitizer step drives this file's entry points, through one test.** `sanitizers.yml`
+>    runs `cargo test --workspace --lib` under ASan and again under
+>    ub-checks, and this file's six `#[cfg(test)]` modules parse `jpegint.h`,
+>    walk marker bytes, compare struct offsets, check the raw-data copy
+>    bound's arithmetic and (`stdio_window_tests`, 2026-12-04) run two
+>    stdio-window helpers on a synthetic window, which reaches
+>    `unconsumed_stdio_window`'s site — none of them calls an entry point.
+>    So both `--lib` steps reach a few helpers here, and only the step below
+>    drives the classic entry points. The C-boundary ASan harness resolves five `tj3*` symbols and no
 >    `jpeg_*` symbol at all. Since 2026-12-04 (P4-164, #742) the ASan job also
 >    runs `consumer_idiom_reads_only_live_source_bytes`
 >    (`tests/capi_p4_164_source_window.rs`), which drives whole stdio decode

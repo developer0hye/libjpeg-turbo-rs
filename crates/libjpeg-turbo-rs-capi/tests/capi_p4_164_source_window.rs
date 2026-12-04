@@ -609,7 +609,8 @@ fn consumer_idiom_reads_only_live_source_bytes() {
     // published it. What the fill serves depends on the reader (here the 64
     // bytes the drain read past the EOI; stock, reading lazily, serves the
     // file's next chunk: P4-164 gap 4, #752), so the window is checked
-    // against its own snapshot and against the file, not against a size.
+    // against its own snapshot and against the file's tail, not against a
+    // size.
     // The finish case is shim-only: stock's decode would go on to read the
     // filled bytes as entropy data.
     let trailer64_file: Vec<u8> = [FIRST, &fx.trailer64_bytes[..]].concat();
@@ -617,6 +618,7 @@ fn consumer_idiom_reads_only_live_source_bytes() {
         let mut c: Case = Case::open(&fx.trailer64);
         assert_eq!(c.header(true), JPEG_HEADER_OK, "{stage}: header");
         let p: *mut c_void = c.ptr();
+        WARNED.with(|w| w.set(false));
         // SAFETY: an ABI-level fill, then the decode or abort, on a live
         // object.
         unsafe {
@@ -624,13 +626,17 @@ fn consumer_idiom_reads_only_live_source_bytes() {
             assert_eq!(fill(p), 1, "{stage}: fill");
         }
         assert!(!fired(), "{stage}: fill failed");
+        // A dry fill would warn and serve a fake EOI, which a finish or an
+        // abort leaves alone just as well; the fill must serve real bytes,
+        // the file's last ones, all of the trailer among them.
+        assert!(
+            !WARNED.with(|w| w.get()),
+            "{stage}: the fill found the stream dry"
+        );
         let filled: Vec<u8> = c.window();
         assert!(
-            !filled.is_empty()
-                && trailer64_file
-                    .windows(filled.len())
-                    .any(|bytes| bytes == filled.as_slice()),
-            "{stage}: the fill served {} bytes that are not a run of the file",
+            filled.len() >= fx.trailer64_bytes.len() && trailer64_file.ends_with(&filled),
+            "{stage}: the fill served {} bytes that do not end the file with its trailer",
             filled.len()
         );
         if stage.ends_with("finish") {
