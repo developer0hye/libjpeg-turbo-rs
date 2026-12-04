@@ -15899,7 +15899,7 @@ that `jpeg_start_decompress` has no entry state check
 ([P4-298](#p4-298-jpeg_start_decompress-accepts-a-call-in-any-state-where-libjpeg-raises-jerr_bad_state--open)),
 that `tjGetErrorStr2(NULL)` returns a pointer the next no-handle error
 frees
-([P4-301](#p4-301-tjgeterrorstr2null--tj3geterrorstrnull-return-a-pointer-into-a-process-global-string-the-next-no-handle-error-frees--open),
+([P4-301](#p4-301-tjgeterrorstr2null--tj3geterrorstrnull-return-a-pointer-into-a-process-global-string-the-next-no-handle-error-frees--closed-2026-12-04),
 #734), that `raise_classic_error` keeps a protected reference into the
 decompressor while `error_exit` runs
 ([P4-302](#p4-302-raise_classic_error--raise_native_error-hold-a-protected-mut-into-the-decompressor-while-error_exit-runs--open),
@@ -17546,7 +17546,7 @@ does at 16 bits. Suggested fix: decode lossless frames through
 `high_precision_decode_delivers`, keyed on `data_precision == 16` today) to
 every lossless frame.
 
-## P4-301. `tjGetErrorStr2(NULL)` / `tj3GetErrorStr(NULL)` Return a Pointer Into a Process-Global String the Next No-Handle Error Frees — **OPEN**
+## P4-301. `tjGetErrorStr2(NULL)` / `tj3GetErrorStr(NULL)` Return a Pointer Into a Process-Global String the Next No-Handle Error Frees — **CLOSED 2026-12-04**
 
 **GitHub:** #734.
 
@@ -17582,6 +17582,44 @@ Acceptance:
 3. A two-thread test shows that one thread's no-handle error never appears in
    the other's `tj3GetErrorStr(NULL)`.
 4. `legacy_aliases` no longer races.
+
+**Status (2026-12-04): closed.** Reproduced before the fix, on `main`
+`d3fc9442`, with `crates/libjpeg-turbo-rs-capi/tests/capi_no_handle_error_str.rs`:
+
+- Under Miri, `held_pointer_survives_a_second_no_handle_error` stopped with
+  "memory access failed: alloc… has been freed, so this pointer is dangling".
+  The allocation was the `CString` built at `bufsize.rs:81` and freed at
+  `:83` by the second error.
+- On a native build the same read returned reused bytes (`Utf8Error` at byte
+  0).
+- In the two-thread test, thread A read thread B's message.
+- A long load error came back at 342 bytes.
+
+The message now lives in a `thread_local!` `UnsafeCell<[u8; 200]>`
+(`JMSG_LENGTH_MAX`), which starts as "No error" as upstream's `errStr` does
+(`turbojpeg.c:63`). It is written only through raw pointers, cut to 199 bytes
+on a UTF-8 boundary, and always terminated (`crates/libjpeg-turbo-rs-capi/src/bufsize.rs`).
+`tj3GetErrorStr(NULL)` returns its address.
+
+1. The held pointer reads the second message from the same address.
+2. The read passes under Miri with Stacked and Tree Borrows. The capi Miri
+   step in `.github/workflows/ci.yml` selects the file, and
+   `tests/miri_coverage_gate.rs` names `held_pointer_survives_a_second_no_handle_error`
+   as a surface, so dropping, ignoring or filtering it fails a pull request.
+3. `no_handle_errors_stay_on_the_thread_that_raised_them` orders two threads'
+   failures with a barrier and requires each to read its own message, and a
+   fresh thread to read "No error".
+4. By mechanism: `legacy_aliases` reads the message on the thread that
+   raised it, and no other thread can write that thread's buffer. The flake
+   itself was never reproduced on demand, so this is not a measured fix of
+   it. 20 consecutive runs of the binary passed after the fix.
+
+`tjGetErrorStr2(NULL)` returns the same buffer, and three unit tests in
+`bufsize.rs` pin the UTF-8 cut, the capacity boundary and the interior-NUL
+replacement. The review found
+[P4-315](#p4-315-handle-errors-null-handle-rejections-and-tj3init-failures-never-reach-tj3geterrorstrnull--open)
+(#757): upstream writes the same per-thread string on every handle error,
+NULL-handle rejection and `tj3Init` failure, and the shim still does not.
 
 ## P4-302. `raise_classic_error` / `raise_native_error` Hold a Protected `&mut` Into the Decompressor While `error_exit` Runs — **OPEN**
 
@@ -18050,4 +18088,70 @@ it is a regression in a patch release.
    stock serves both requests through the same `null_convert`); a libjpeg
    client that sets both fields to `JCS_UNKNOWN` and compares directly is
    part of the fix.
+
+## P4-315. Handle Errors, NULL-Handle Rejections and `tj3Init` Failures Never Reach `tj3GetErrorStr(NULL)` — **OPEN**
+
+**GitHub:** #757.
+
+Found 2026-12-04 while fixing P4-301 (#734), by reading
+`references/libjpeg-turbo/src/turbojpeg.c` and the shim's
+`crates/libjpeg-turbo-rs-capi/src/tj3.rs`. Not run against stock.
+
+Upstream has one per-thread error string (`errStr`, `turbojpeg.c:63`), and
+every failure writes it, not only the handle-less calls:
+
+- `THROW`, `THROWI` and `THROW_UNIX` (`turbojpeg.c:259-290`) write the
+  instance's message and the thread's (`THROWG`, `:254-257`).
+- `GET_TJINSTANCE` and its siblings (`:300-345`) write
+  `"<function>(): Invalid handle"` to the thread's string for a NULL handle.
+- `tj3InitVersion` writes `"tj3Init(): Invalid argument"` (or
+  `"Memory allocation failure"`) there (`:589-594`).
+- `tj3GetErrorStr(handle)` returns the instance message only while
+  `isInstanceError` is set, and clears the flag. Every entry point also clears
+  it on entry (`:345`). Otherwise it returns the thread's string (`:678-687`),
+  so a second call, or one after a success, reads the thread's latest error.
+
+The shim writes the thread's string only from the handle-less sizing calls
+and from `tjLoadImage` / `tjSaveImage`. `tj3Init(-1)` returns NULL and leaves
+it unchanged, `with_handle` returns `None` for a NULL handle without writing
+it, and `tj3GetErrorStr(h)` always returns the handle's own message. A caller
+that diagnoses a failed `tj3Init` through `tj3GetErrorStr(NULL)` gets
+"No error". Upstream's own tools do that: `tjbench.c:199-200` (`THROW_TJG`,
+`:60-63`) and `tjunittest.c:432-433` (`THROW_TJ(NULL)`).
+
+Acceptance:
+
+1. `tj3Init` / `tj3InitVersion` argument and allocation failures fill the
+   thread's no-handle error string.
+2. A NULL handle passed to a handle entry point fills it with that function's
+   invalid-handle message.
+3. Every handle error also fills it.
+4. `tj3GetErrorStr(handle)` follows `isInstanceError`: the instance message
+   once after an error, the thread's string otherwise.
+5. A differential test against stock libturbojpeg (for example a
+   `cabi_misuse_harness` case) compares, call by call, whether each string
+   changed and which function it names. Message wording is not part of this
+   item.
+
+## P4-316. `AFFECTED_VERSIONS.md` Still Calls capi 0.3.1 Conditional for P4-164 Gap 1 — **OPEN**
+
+**GitHub:** #758.
+
+Found 2026-12-04 while adding the P4-301 row to
+`docs/security/AFFECTED_VERSIONS.md` table 2b. The P4-164 gap 1 row (#742)
+says `3b674a92`, the 0.10.1 / capi 0.3.1 release-prep commit, "was neither
+tagged nor published on 2026-12-04", and lists capi 0.3.1 as affected only
+"if `v0.10.1` is tagged at `3b674a92`". Note 13 repeats the condition.
+
+The condition holds. `git rev-parse v0.10.1^{commit}` is `3b674a92`, the
+tag object's tagger date is 2026-12-04T13:33:29Z, and crates.io lists capi
+0.3.1, created 2026-12-04T13:42:55Z. #754, which wrote the conditional,
+merged at 14:02:27Z, after both. Tarballs not diffed.
+
+Acceptance:
+
+1. The P4-164 gap 1 row names capi 0.3.1 as affected, without the condition
+   or the "neither tagged nor published" sentence.
+2. Note 13 says the same.
+3. If a private advisory for P4-164 exists, its affected range matches.
 

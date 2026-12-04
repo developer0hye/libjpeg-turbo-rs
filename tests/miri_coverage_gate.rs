@@ -20,6 +20,10 @@
 //!   one runnable (neither may be ignored), and their step carries no libtest
 //!   filter — the one fact about them only an interpreter observes is a slice
 //!   formed past the caller's allocation, which no write touches;
+//! * the C-ABI no-handle error-string test (P4-301, #734) is selected and
+//!   runnable, and its step carries no libtest filter — it reads a pointer
+//!   `tj3GetErrorStr(NULL)` returned after a second error, and only an
+//!   interpreter reports a read of freed memory as one;
 //! * every surface's named test sits at the top level of its file with no
 //!   `#[cfg(...)]` of its own, and the file carries no inner `cfg` or `cfg_attr`
 //!   (`#![...]` at any indent, a helper `mod`'s included) but the wasm32
@@ -45,8 +49,8 @@
 //! * no interpreting step is *forgiven*: `continue-on-error:` on the step or on
 //!   the job lets it run, fail and report green — the same withdrawal from the
 //!   other side, and one line either way;
-//! * no step selecting a `miri_*` suite or `capi_layout_adoption` passes a
-//!   libtest filter after `--`,
+//! * no step selecting a `miri_*` suite, `capi_layout_adoption` or
+//!   `capi_no_handle_error_str` passes a libtest filter after `--`,
 //!   which would narrow the suite to a subset while every selection above still
 //!   sees its name (the `--lib` step's `--skip simd::` is required, so filters
 //!   are judged per step);
@@ -188,12 +192,32 @@ const PITCHED_DESTINATIONS: [Surface; 2] = [
 const CAPI_LAYOUT_ADOPTION: &str = "crates/libjpeg-turbo-rs-capi/tests/capi_layout_adoption.rs";
 const CAPI_LAYOUT_ADOPTION_SELECTION: &str = "--test capi_layout_adoption";
 
+/// The no-handle error string (P4-301, #734): a pointer `tj3GetErrorStr(NULL)`
+/// returned is read after a second no-handle error on the same thread. The
+/// native legs see the pointer move; an interpreter reports the read of freed
+/// memory itself, which is the defect's own shape, so the selection is pinned
+/// like the pitched destinations above.
+const NO_HANDLE_ERROR_STRING: Surface = Surface {
+    named: "C-ABI no-handle error string outlives the next error (P4-301)",
+    suite: CAPI_NO_HANDLE_ERROR_STR,
+    selection: CAPI_NO_HANDLE_ERROR_STR_SELECTION,
+    tests: &["held_pointer_survives_a_second_no_handle_error"],
+};
+
+const CAPI_NO_HANDLE_ERROR_STR: &str =
+    "crates/libjpeg-turbo-rs-capi/tests/capi_no_handle_error_str.rs";
+const CAPI_NO_HANDLE_ERROR_STR_SELECTION: &str = "--test capi_no_handle_error_str";
+
 /// Selections whose step may carry no libtest filter: the `miri_*` suites, and
-/// `capi_layout_adoption`, whose discriminating test a `-- --skip` would
-/// remove while the selection check above still saw the suite's name (codex
-/// review, 2026-12-04). The `--lib` run is not here: its `--skip simd::` is a
-/// filter this job requires.
-const UNFILTERED_SELECTIONS: [&str; 2] = ["--test miri_", CAPI_LAYOUT_ADOPTION_SELECTION];
+/// `capi_layout_adoption` and `capi_no_handle_error_str`, whose discriminating
+/// tests a `-- --skip` would remove while the selection check above still saw
+/// the suite's name (codex review, 2026-12-04). The `--lib` run is not here:
+/// its `--skip simd::` is a filter this job requires.
+const UNFILTERED_SELECTIONS: [&str; 3] = [
+    "--test miri_",
+    CAPI_LAYOUT_ADOPTION_SELECTION,
+    CAPI_NO_HANDLE_ERROR_STR_SELECTION,
+];
 
 const MANY_SEEDS: &str = "-Zmiri-many-seeds";
 
@@ -216,14 +240,16 @@ const DOCTESTS: &str = "--doc";
 
 /// Selections whose suites read files, and therefore need Miri's isolation off.
 /// The root `--lib` run stats fixtures; two C-ABI suites read a JPEG from disk,
-/// and `capi_layout_adoption` writes and reloads PPM files in a temporary
-/// directory. The three `miri_*` suites synthesise every byte they use, so they
-/// do not appear here — and are not required to disable isolation.
-const NEEDS_ISOLATION_OFF: [&str; 4] = [
+/// `capi_layout_adoption` writes and reloads PPM files in a temporary
+/// directory, and `capi_no_handle_error_str` opens a missing file to get a long
+/// load error. The three `miri_*` suites synthesise every byte they use, so
+/// they do not appear here — and are not required to disable isolation.
+const NEEDS_ISOLATION_OFF: [&str; 5] = [
     "--lib",
     "--test capi_create_abi_guards",
     "--test capi_thread_affinity",
     CAPI_LAYOUT_ADOPTION_SELECTION,
+    CAPI_NO_HANDLE_ERROR_STR_SELECTION,
 ];
 
 // ---------------------------------------------------------------------------
@@ -413,8 +439,8 @@ const OPTIONS_TAKING_A_VALUE: [&str; 12] = [
     "-j",
 ];
 
-/// Arguments that narrow what a step *runs* on a step selecting a `miri_*`
-/// suite or `capi_layout_adoption`: everything after a bare `--`, and any bare
+/// Arguments that narrow what a step *runs* on a step selecting one of
+/// [`UNFILTERED_SELECTIONS`]: everything after a bare `--`, and any bare
 /// positional word before it.
 ///
 /// Both forms reach libtest. `cargo miri test --test miri_once_init racing`
@@ -990,6 +1016,7 @@ fn the_miri_job_selects_every_surface_criterion_1_names() {
         .iter()
         .chain([&CONCURRENCY])
         .chain(PITCHED_DESTINATIONS.iter())
+        .chain([&NO_HANDLE_ERROR_STRING])
         .collect();
     let problems: Vec<String> = selection_problems(&workflow, &surfaces);
     assert!(
@@ -1013,6 +1040,7 @@ fn every_named_test_exists_and_at_least_one_runs_per_surface() {
         .iter()
         .chain([&CONCURRENCY])
         .chain(PITCHED_DESTINATIONS.iter())
+        .chain([&NO_HANDLE_ERROR_STRING])
     {
         let source: String = suite_text(surface.suite);
         problems.extend(suite_problems(&source, surface));
@@ -1086,6 +1114,7 @@ fn healthy_job() -> String {
           --test capi_create_abi_guards
           --test capi_thread_affinity
           --test capi_layout_adoption
+          --test capi_no_handle_error_str
         env:
           MIRIFLAGS: -Zmiri-disable-isolation
       - run: |
@@ -1114,6 +1143,7 @@ fn the_rules_reject_each_way_the_job_can_go_stale() {
         .iter()
         .chain([&CONCURRENCY])
         .chain(PITCHED_DESTINATIONS.iter())
+        .chain([&NO_HANDLE_ERROR_STRING])
         .collect();
     assert_eq!(
         selection_problems(&healthy_job(), &surfaces),
@@ -1308,6 +1338,7 @@ fn dropping_a_selection_from_the_real_workflow_is_reported() {
         .iter()
         .chain([&CONCURRENCY])
         .chain(PITCHED_DESTINATIONS.iter())
+        .chain([&NO_HANDLE_ERROR_STRING])
         .collect();
     let real: String = workflow_text();
     assert_eq!(
@@ -1616,6 +1647,7 @@ fn the_cfg_rule_rejects_every_way_a_suite_can_leave_the_interpreter() {
         .iter()
         .chain([&CONCURRENCY])
         .chain(PITCHED_DESTINATIONS.iter())
+        .chain([&NO_HANDLE_ERROR_STRING])
     {
         if audited.insert(surface.suite) {
             let source: String = suite_text(surface.suite);

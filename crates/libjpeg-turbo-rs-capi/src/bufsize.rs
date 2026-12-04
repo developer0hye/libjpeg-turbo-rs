@@ -13,13 +13,12 @@
 //! tjscalingfactor *tj3GetScalingFactors(int *numScalingFactors);
 //! ```
 //!
-//! The functions return 0 / -1 on invalid input and populate the
-//! process-global error string (matching C reference behavior where a
-//! no-handle call can still report the last error via
-//! `tj3GetErrorStr(NULL)`).
+//! The functions return 0 / -1 on invalid input and record the message in
+//! the calling thread's no-handle error string, which `tj3GetErrorStr(NULL)`
+//! returns, as upstream's `THROWG` does.
 
-use std::ffi::{c_int, c_void};
-use std::sync::Mutex;
+use std::cell::UnsafeCell;
+use std::ffi::{c_char, c_int, c_void};
 
 use libjpeg_turbo_rs::tj3::TjHandle;
 
@@ -67,36 +66,83 @@ fn pad_up(value: usize, alignment: usize) -> usize {
 }
 
 // ---------------------------------------------------------------------------
-// Process-global last-error state for no-handle calls.
-//
-// The C API documents that `tj3GetErrorStr(NULL)` returns the message from
-// the most recent no-handle TJ3 call. We back that with a single Mutex so
-// the state survives across parameter-probing calls like those in
-// `bufSizeTest()`.
+// Per-thread error string for no-handle calls (P4-301, #734).
 // ---------------------------------------------------------------------------
-static LAST_NO_HANDLE_ERROR: Mutex<Option<std::ffi::CString>> = Mutex::new(None);
 
-pub(crate) fn set_no_handle_error(msg: &str) {
-    let sanitized: String = msg.replace('\0', "?");
-    if let Ok(cs) = std::ffi::CString::new(sanitized) {
-        if let Ok(mut guard) = LAST_NO_HANDLE_ERROR.lock() {
-            *guard = Some(cs);
-        }
+/// `JMSG_LENGTH_MAX` (`jpeglib.h:792`): the size of upstream's `errStr`.
+const NO_HANDLE_ERROR_CAPACITY: usize = 200;
+
+/// Upstream's initial `errStr`, which a thread that has not failed reads.
+const NO_ERROR: &[u8] = b"No error";
+
+const fn initial_no_handle_error() -> [u8; NO_HANDLE_ERROR_CAPACITY] {
+    let mut buffer: [u8; NO_HANDLE_ERROR_CAPACITY] = [0; NO_HANDLE_ERROR_CAPACITY];
+    let mut index: usize = 0;
+    while index < NO_ERROR.len() {
+        buffer[index] = NO_ERROR[index];
+        index += 1;
     }
+    buffer
 }
 
-/// Look up the global no-handle error string. Returns NULL if none has
-/// been recorded yet (callers must then fall back to the default "No
-/// error" message).
-pub(crate) fn no_handle_error_ptr() -> *const std::ffi::c_char {
-    let guard = match LAST_NO_HANDLE_ERROR.lock() {
-        Ok(g) => g,
-        Err(_) => return std::ptr::null(),
-    };
-    match guard.as_ref() {
-        Some(cs) => cs.as_ptr(),
-        None => std::ptr::null(),
+std::thread_local! {
+    /// Upstream's `static THREAD_LOCAL char errStr[JMSG_LENGTH_MAX] =
+    /// "No error"` (`turbojpeg.c:63`).
+    ///
+    /// `tj3GetErrorStr(NULL)` returns this array's address, so it has to
+    /// stay put. A per-thread array lives at one address until its thread
+    /// exits, and an error only rewrites its bytes, so a pointer the caller
+    /// holds never dangles while the thread runs. Each thread sees only its
+    /// own errors. The old store, one process-global `Mutex<Option<CString>>`,
+    /// freed the string a returned pointer pointed into at the next no-handle
+    /// error on any thread, and showed one thread's error to another.
+    ///
+    /// No `Drop` and a `const` initializer: the slot has no destructor, so
+    /// `with` never fails during thread teardown. It is written only through
+    /// the raw pointer `UnsafeCell::get` returns. A `&mut` to the array would
+    /// claim it exclusively and could invalidate the pointer a caller holds.
+    static NO_HANDLE_ERROR: UnsafeCell<[u8; NO_HANDLE_ERROR_CAPACITY]> =
+        const { UnsafeCell::new(initial_no_handle_error()) };
+}
+
+/// Record `msg` as the calling thread's no-handle error.
+///
+/// Like upstream's `SNPRINTF(errStr, JMSG_LENGTH_MAX, ...)`, the message is cut
+/// to `JMSG_LENGTH_MAX - 1` bytes and always terminated. The cut falls on a
+/// UTF-8 character boundary, so the string stays valid UTF-8; upstream cuts at
+/// the byte. An interior NUL becomes `?`, so the message is not cut short
+/// there.
+pub(crate) fn set_no_handle_error(msg: &str) {
+    let mut length: usize = msg.len().min(NO_HANDLE_ERROR_CAPACITY - 1);
+    while !msg.is_char_boundary(length) {
+        length -= 1;
     }
+    NO_HANDLE_ERROR.with(|cell: &UnsafeCell<[u8; NO_HANDLE_ERROR_CAPACITY]>| {
+        let buffer: *mut u8 = cell.get().cast::<u8>();
+        for (index, &byte) in msg.as_bytes()[..length].iter().enumerate() {
+            let byte: u8 = if byte == 0 { b'?' } else { byte };
+            // SAFETY: `index < length < NO_HANDLE_ERROR_CAPACITY`, so the write
+            // is inside this thread's array. Only this thread can name the
+            // array, and no Rust reference to it exists: the crate writes it
+            // only here and hands out raw pointers only. A C caller on this
+            // thread is inside this call, so it is not reading.
+            unsafe { buffer.add(index).write(byte) };
+        }
+        // SAFETY: `length <= NO_HANDLE_ERROR_CAPACITY - 1`; as above.
+        unsafe { buffer.add(length).write(0) };
+    });
+}
+
+/// The calling thread's no-handle error string: a NUL-terminated string that
+/// reads "No error" until a no-handle call on this thread fails.
+///
+/// The address is the same on every call from one thread, and it is valid
+/// until that thread exits, as upstream's `errStr` is. A later error on the
+/// same thread changes what it reads.
+pub(crate) fn no_handle_error_ptr() -> *const c_char {
+    NO_HANDLE_ERROR.with(|cell: &UnsafeCell<[u8; NO_HANDLE_ERROR_CAPACITY]>| {
+        cell.get().cast::<c_char>().cast_const()
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -455,3 +501,53 @@ pub unsafe extern "C" fn tj3GetScalingFactors(
 // glob-imported in lib.rs).
 #[allow(dead_code)]
 const _VOID_MARKER: *const c_void = std::ptr::null();
+
+#[cfg(test)]
+mod no_handle_error_tests {
+    use super::{no_handle_error_ptr, set_no_handle_error, NO_HANDLE_ERROR_CAPACITY};
+    use std::ffi::CStr;
+
+    /// The calling thread's no-handle error, copied out.
+    fn current() -> String {
+        // SAFETY: `no_handle_error_ptr` returns this thread's NUL-terminated
+        // buffer, and nothing writes it while this copy runs.
+        unsafe { CStr::from_ptr(no_handle_error_ptr()) }
+            .to_str()
+            .expect("the stored message is UTF-8")
+            .to_owned()
+    }
+
+    /// P4-301 (#734): a message cut to the buffer ends on a character
+    /// boundary. "é" is two bytes, so 150 of them (300 bytes) put byte 199 in
+    /// the middle of the hundredth; the cut keeps 99 whole characters.
+    #[test]
+    fn long_message_is_cut_on_a_character_boundary() {
+        let message: String = "é".repeat(150);
+        set_no_handle_error(&message);
+        let stored: String = current();
+        assert_eq!(stored.len(), 198);
+        assert_eq!(stored, "é".repeat(99));
+        assert!(stored.len() < NO_HANDLE_ERROR_CAPACITY);
+    }
+
+    /// P4-301 (#734): an interior NUL would end the C string early, so it is
+    /// stored as `?`, and the rest of the message survives.
+    #[test]
+    fn interior_nul_is_replaced_rather_than_ending_the_message() {
+        set_no_handle_error("before\0after");
+        assert_eq!(current(), "before?after");
+    }
+
+    /// P4-301 (#734): a message of exactly `JMSG_LENGTH_MAX - 1` bytes fits
+    /// whole, and one byte more loses its last byte.
+    #[test]
+    fn message_at_the_capacity_boundary() {
+        let fits: String = "a".repeat(NO_HANDLE_ERROR_CAPACITY - 1);
+        set_no_handle_error(&fits);
+        assert_eq!(current(), fits);
+
+        let too_long: String = "b".repeat(NO_HANDLE_ERROR_CAPACITY);
+        set_no_handle_error(&too_long);
+        assert_eq!(current(), "b".repeat(NO_HANDLE_ERROR_CAPACITY - 1));
+    }
+}
