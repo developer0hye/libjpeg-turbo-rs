@@ -362,6 +362,13 @@ jobs:
       # implements; on aarch64 the NEON IDCT is not); it writes temp files,
       # hence isolation off.
       #
+      # P4-301 (#734): `capi_no_handle_error_str` holds the pointer
+      # `tj3GetErrorStr(NULL)` returns across a second no-handle error and
+      # then reads it. The shim used to free that string at the next error, a
+      # read Miri reports as "pointer is dangling"; the per-thread buffer that
+      # replaced it is upstream's `errStr`. One test opens a missing file for a
+      # long load error, so isolation stays off.
+      #
       # Its own `env`/`timeout-minutes`: a step's settings belong to the step
       # above them in YAML, so appending a bare `run` here would have silently
       # taken both from the library run.
@@ -370,6 +377,7 @@ jobs:
           --test capi_create_abi_guards
           --test capi_thread_affinity
           --test capi_layout_adoption
+          --test capi_no_handle_error_str
         env:
           MIRIFLAGS: -Zmiri-disable-isolation
         timeout-minutes: 25

@@ -387,11 +387,25 @@ pub unsafe extern "C" fn tj3Get(handle: *mut c_void, param: c_int) -> c_int {
 
 /// `tj3GetErrorStr(handle)` — return the last error message.
 ///
-/// For NULL handles we first check the process-global no-handle error
-/// slot (populated by `tj3JPEGBufSize`, `tj3YUVBufSize`, etc.), falling
-/// back to a canonical "No error" string. That matches the
-/// libjpeg-turbo reference so that `tjunittest`'s
-/// `bufSizeTest()` can call `tj3GetErrorStr(NULL)` after a sizing call.
+/// A NULL handle returns the calling thread's no-handle error string, which
+/// `tj3JPEGBufSize`, `tj3YUVBufSize` and the other handle-less calls fill
+/// when they fail, and which reads "No error" on a thread that has not
+/// failed. As upstream's `errStr` (`turbojpeg.c:63`, `:678-687`), it is one
+/// fixed array per thread, so the returned pointer stays valid until the
+/// thread exits and reads the thread's latest no-handle error (P4-301, #734).
+/// `tjunittest`'s `overflowTest()` calls `tj3GetErrorStr(NULL)` after a
+/// sizing call (`tjunittest.c:763-776`).
+///
+/// The bytes behind that pointer change in place whenever the thread's
+/// no-handle string is rewritten, and a failing handle-less call is not the
+/// only writer: handle calls that size a buffer through `tj3JPEGBufSize`
+/// (`tjCompress2` under `TJFLAG_NOREALLOC`, for one) record its failure
+/// there, and upstream's `tjDestroy` resets it to "No error"
+/// (`turbojpeg.c:668`). A caller that reads the string on another thread must
+/// copy it on the owning thread first, or keep the owning thread out of the
+/// library until the read is done; upstream's `errStr` has the same rule. A
+/// Rust caller must not hold a `&CStr` over it across any call into the
+/// library on the owning thread.
 ///
 /// # Safety
 ///
@@ -406,11 +420,7 @@ pub unsafe extern "C" fn tj3GetErrorStr(handle: *mut c_void) -> *const c_char {
     static GLOBAL_NO_ERROR: &[u8] = b"No error\0";
     crate::unwind_guard!(GLOBAL_NO_ERROR.as_ptr() as *const c_char, {
         if handle.is_null() {
-            let p: *const c_char = crate::bufsize::no_handle_error_ptr();
-            if !p.is_null() {
-                return p;
-            }
-            return GLOBAL_NO_ERROR.as_ptr() as *const c_char;
+            return crate::bufsize::no_handle_error_ptr();
         }
         let inst: &mut TjInstance = unsafe { &mut *(handle as *mut TjInstance) };
         inst.last_error.as_ptr()

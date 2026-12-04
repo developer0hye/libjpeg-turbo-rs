@@ -28,8 +28,8 @@
 //!   `turbojpeg.h` legacy 2.x ABI). Allocate a temporary `tjhandle`,
 //!   set `TJPARAM_BOTTOMUP` from `flags & TJFLAG_BOTTOMUP`, delegate
 //!   to `tj3LoadImage8` / `tj3SaveImage8`, and copy the temp
-//!   handle's last error into the global no-handle slot before
-//!   destroying it (so `tjGetErrorStr2(NULL)` works).
+//!   handle's last error into the calling thread's no-handle error
+//!   string before destroying it (so `tjGetErrorStr2(NULL)` works).
 //! - `tjGetErrorStr2`
 
 use std::ffi::{c_char, c_int, c_void};
@@ -150,8 +150,8 @@ pub unsafe extern "C" fn tjCompress2(
         if jpeg_size.is_null() {
             // Report it *on the handle*. A bare `-1` leaves
             // `tjGetErrorStr2(handle)` saying "No error", where upstream says
-            // `tjCompress2(): Invalid argument`; writing only the process-global
-            // slot is just as wrong, since a caller with a handle reads the
+            // `tjCompress2(): Invalid argument`; writing only the no-handle error
+            // string is just as wrong, since a caller with a handle reads the
             // handle's message.
             // SAFETY: `with_handle` NULL-checks the handle itself.
             let _ = unsafe {
@@ -940,13 +940,13 @@ pub extern "C" fn tjPlaneHeight(component_id: c_int, height: c_int, subsamp: c_i
 // Load / Save — handle-less legacy ABI delegating to tj3LoadImage8 / tj3SaveImage8
 // ---------------------------------------------------------------------------
 
-/// Snapshot the temporary handle's last-error message into the
-/// process-global no-handle error slot, so that
-/// `tj3GetErrorStr(NULL)` / `tjGetErrorStr2(NULL)` return a
-/// meaningful diagnostic after the temp handle is destroyed. Mirrors
-/// upstream `turbojpeg.c::tjLoadImage` / `tjSaveImage`, which surface
-/// the inner error through the global slot for the legacy
-/// handle-less ABI.
+/// Snapshot the temporary handle's last-error message into the calling
+/// thread's no-handle error string, so that `tj3GetErrorStr(NULL)` /
+/// `tjGetErrorStr2(NULL)` on the same thread return a meaningful
+/// diagnostic after the temp handle is destroyed. Upstream
+/// `turbojpeg.c::tjLoadImage` / `tjSaveImage` surface the inner error the
+/// same way: every `THROW` in `tj3LoadImage8` / `tj3SaveImage8` also
+/// writes the thread-local `errStr` (`turbojpeg.c:254-291`).
 fn copy_handle_error_to_no_handle_slot(handle: *mut c_void) {
     if handle.is_null() {
         return;
@@ -964,8 +964,8 @@ fn copy_handle_error_to_no_handle_slot(handle: *mut c_void) {
 /// allocates a temporary `tjhandle`, sets `TJPARAM_BOTTOMUP` from
 /// `flags & TJFLAG_BOTTOMUP`, calls `tj3LoadImage8`, then frees the
 /// handle. We mirror that exactly, including snapshotting the
-/// temp handle's last-error into the no-handle global slot before
-/// destroying so callers can recover the diagnostic via
+/// temp handle's last-error into the calling thread's no-handle error
+/// string before destroying so callers can recover the diagnostic via
 /// `tjGetErrorStr2(NULL)`.
 ///
 /// # Safety
