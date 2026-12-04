@@ -8,11 +8,13 @@
 //! what decides a line's meaning: where a quoted scalar starts and ends
 //! (across lines too), where a comment starts, and whether a line is inside
 //! a flow collection. In block style a mapping key can only start a line, so
-//! the reader decodes exactly that key. Inside a flow collection it reads
-//! nothing: any line there that mentions `uses` is reported as unreadable,
-//! as is a key it cannot decode, and the pin gate fails on both rather than
-//! skipping them. So does a file the lexer leaves inside a quote or a flow
-//! collection, since every line after the mistake would be misread.
+//! the reader decodes exactly that key. A step is a mapping, so a flow-style
+//! step is a flow mapping: every flow mapping (`{ … }`) is reported, whatever
+//! its keys spell, and the pin gate fails on it. Flow sequences
+//! (`branches: [main]`) hold only scalars here and are read as such. A key
+//! the reader cannot decode on a line naming `uses` fails too, as does a
+//! file the lexer leaves inside a quote or a flow collection, since every
+//! line after the mistake would be misread.
 
 #![allow(dead_code)]
 
@@ -30,6 +32,8 @@ pub struct WorkflowLine<'a> {
     /// Starts inside a flow collection (`{ … }` or `[ … ]`) opened on an
     /// earlier line, or opens one itself.
     pub is_in_flow: bool,
+    /// Opens a flow mapping (`{`).
+    pub opens_flow_mapping: bool,
     /// Starts inside a quoted scalar opened on an earlier line.
     pub starts_in_quote: bool,
 }
@@ -39,8 +43,9 @@ pub struct WorkflowLine<'a> {
 pub enum ActionReference {
     /// A block-style `uses:` key, with its value unquoted.
     Block(String),
-    /// A `uses` this reader does not parse: inside a flow collection, or a
-    /// key or value it cannot decode. The pin gate fails on it.
+    /// What this reader does not parse: a flow mapping (any `{ … }`, which a
+    /// flow-style step must be), or a `uses` key or value it cannot decode.
+    /// The pin gate fails on it.
     Flow,
 }
 
@@ -68,6 +73,7 @@ struct Lexed {
     comment_at: Option<usize>,
     end: LexState,
     opened_flow: bool,
+    opened_flow_mapping: bool,
 }
 
 /// Reads one line from the state the lines before it left.
@@ -90,6 +96,7 @@ fn lex(line: &str, start: LexState) -> Lexed {
     let mut in_property: bool = false;
     let mut previous_is_space: bool = true;
     let mut opened_flow: bool = false;
+    let mut opened_flow_mapping: bool = false;
     let mut characters = line.char_indices().peekable();
     while let Some((index, character)) = characters.next() {
         match quote {
@@ -135,11 +142,17 @@ fn lex(line: &str, start: LexState) -> Lexed {
                     quote: None,
                 },
                 opened_flow,
+                opened_flow_mapping,
             };
         }
         previous_is_space = false;
         if in_property {
-            continue;
+            // An anchor or tag on an empty node ends at a flow delimiter,
+            // which is then read as one.
+            if !(flow_depth > 0 && matches!(character, ',' | ']' | '}')) {
+                continue;
+            }
+            in_property = false;
         }
         pending_start = false;
         let was_scalar_start: bool = at_scalar_start;
@@ -150,6 +163,7 @@ fn lex(line: &str, start: LexState) -> Lexed {
             '{' | '[' if was_scalar_start => {
                 flow_depth += 1;
                 opened_flow = true;
+                opened_flow_mapping |= character == '{';
                 at_scalar_start = true;
             }
             ',' if flow_depth > 0 => at_scalar_start = true,
@@ -167,6 +181,7 @@ fn lex(line: &str, start: LexState) -> Lexed {
         comment_at: None,
         end: LexState { flow_depth, quote },
         opened_flow,
+        opened_flow_mapping,
     }
 }
 
@@ -210,8 +225,28 @@ fn opens_block_scalar(code: &str) -> bool {
 fn read(text: &str) -> (Vec<WorkflowLine<'_>>, LexState) {
     let mut result: Vec<WorkflowLine<'_>> = Vec::new();
     let mut block_key_column: Option<usize> = None;
+    // After a plain scalar value, a more indented line continues it.
+    let mut plain_value_column: Option<usize> = None;
     let mut state: LexState = LexState::default();
     for (index, raw) in text.lines().enumerate() {
+        if let Some(column) = plain_value_column {
+            if !trim_yaml_space(raw).is_empty() && indentation(raw) > column {
+                result.push(WorkflowLine {
+                    number: index + 1,
+                    raw,
+                    code: "",
+                    comment: plain_comment(raw),
+                    is_block_scalar_content: true,
+                    is_in_flow: false,
+                    opens_flow_mapping: false,
+                    starts_in_quote: false,
+                });
+                continue;
+            }
+            if !trim_yaml_space(raw).is_empty() {
+                plain_value_column = None;
+            }
+        }
         if let Some(column) = block_key_column {
             if trim_yaml_space(raw).is_empty() || indentation(raw) > column {
                 result.push(WorkflowLine {
@@ -221,6 +256,7 @@ fn read(text: &str) -> (Vec<WorkflowLine<'_>>, LexState) {
                     comment: None,
                     is_block_scalar_content: true,
                     is_in_flow: false,
+                    opens_flow_mapping: false,
                     starts_in_quote: false,
                 });
                 continue;
@@ -234,12 +270,14 @@ fn read(text: &str) -> (Vec<WorkflowLine<'_>>, LexState) {
             None => (raw, None),
         };
         state = lexed.end;
-        // A block scalar opens only from a block-style line that ends clean.
-        if started == LexState::default()
-            && state == LexState::default()
-            && opens_block_scalar(code)
-        {
+        // A block scalar opens only from a block-style line that ends clean,
+        // and so does a plain value another line may continue.
+        let is_clean_block_line: bool =
+            started == LexState::default() && state == LexState::default();
+        if is_clean_block_line && opens_block_scalar(code) {
             block_key_column = Some(key_column(raw));
+        } else if is_clean_block_line && ends_with_plain_value(code) {
+            plain_value_column = Some(key_column(raw));
         }
         result.push(WorkflowLine {
             number: index + 1,
@@ -248,10 +286,38 @@ fn read(text: &str) -> (Vec<WorkflowLine<'_>>, LexState) {
             comment,
             is_block_scalar_content: false,
             is_in_flow: started.flow_depth > 0 || lexed.opened_flow,
+            opens_flow_mapping: lexed.opened_flow_mapping,
             starts_in_quote: started.quote.is_some(),
         });
     }
     (result, state)
+}
+
+/// The comment of a plain scalar's continuation line: a `#` after a space or
+/// tab (quotes mean nothing inside a plain scalar).
+fn plain_comment(raw: &str) -> Option<&str> {
+    raw.char_indices()
+        .find(|&(at, c)| c == '#' && raw[..at].ends_with(is_yaml_space))
+        .map(|(at, _)| &raw[at + 1..])
+}
+
+/// Does this block line end with a plain scalar value (`key: some text`, or a
+/// `- some text` entry), which a more indented next line would continue?
+fn ends_with_plain_value(code: &str) -> bool {
+    let value: &str = match block_key(code) {
+        Ok(Some((_, value))) => value,
+        Ok(None) => {
+            let entry: &str = code.trim_start_matches(is_yaml_space);
+            match entry.strip_prefix('-') {
+                Some(after) if after.starts_with(is_yaml_space) => after,
+                _ => return false,
+            }
+        }
+        Err(()) => return false,
+    };
+    let value: &str = trim_yaml_space(value);
+    !value.is_empty()
+        && !value.starts_with(['"', '\'', '|', '>', '[', '{', '&', '!', '*', '-', '?', '#'])
 }
 
 /// Every line of a workflow, with comments split off, block scalar contents
@@ -346,11 +412,35 @@ fn decode_single_quoted(body: &str) -> Option<(String, &str)> {
 enum Scalar<'a> {
     Quoted(String, &'a str),
     Plain(&'a str, &'a str),
+    /// A quoted scalar that does not close on this line.
+    Multiline,
     Undecodable,
+}
+
+/// Does a quoted scalar's body close on this line?
+fn closes_on_line(body: &str, quote: char) -> bool {
+    let mut characters = body.chars().peekable();
+    while let Some(character) = characters.next() {
+        if quote == '"' && character == '\\' {
+            characters.next();
+        } else if character == quote {
+            if quote == '\'' && characters.peek() == Some(&'\'') {
+                characters.next();
+            } else {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn leading_scalar(text: &str) -> Scalar<'_> {
     let decoded: Option<(String, &str)> = match text.chars().next() {
+        // Unclosed on this line: a scalar over several lines, which an
+        // implicit key cannot be.
+        Some(quote @ ('"' | '\'')) if !closes_on_line(&text[1..], quote) => {
+            return Scalar::Multiline
+        }
         Some('"') => decode_double_quoted(&text[1..]),
         Some('\'') => decode_single_quoted(&text[1..]),
         _ => {
@@ -391,6 +481,7 @@ fn block_key(code: &str) -> Result<Option<(String, &str)>, ()> {
     let (key, after_key): (String, &str) = match leading_scalar(rest) {
         Scalar::Quoted(key, after) => (key, after),
         Scalar::Plain(key, after) => (key.to_string(), after),
+        Scalar::Multiline => return Ok(None),
         Scalar::Undecodable => return Err(()),
     };
     match after_key
@@ -408,9 +499,14 @@ pub fn action_reference(line: &WorkflowLine<'_>) -> Option<ActionReference> {
     if line.is_block_scalar_content {
         return None;
     }
-    // Nothing inside a flow collection is read: a `uses` there may be a key.
+    // A flow-style step is a flow mapping, whatever its keys spell.
+    if line.opens_flow_mapping {
+        return Some(ActionReference::Flow);
+    }
+    // Inside a flow sequence (or a mapping already reported where it opens):
+    // scalars, not steps.
     if line.is_in_flow {
-        return line.raw.contains("uses").then_some(ActionReference::Flow);
+        return None;
     }
     // The continuation of a quoted block scalar is its content.
     if line.starts_in_quote {
