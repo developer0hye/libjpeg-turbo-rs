@@ -524,7 +524,9 @@ class DriverTest(unittest.TestCase):
         log_dir = parent / "logs"
         try:
             # What macOS gives every home folder: deny-only entries.
-            subprocess.run(["/bin/chmod", "+a", "everyone deny delete", str(parent)], check=True)
+            deny = ["/bin/chmod", "+a", "everyone deny delete", str(parent)]
+            if subprocess.run(deny, capture_output=True).returncode != 0:
+                self.skipTest("this file system does not take ACLs")
             result = self.run_driver("--once", "--log-dir", str(log_dir), mode="closed")
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             subprocess.run(

@@ -336,24 +336,56 @@ command -v python3 >/dev/null || die 1 "missing required tool: python3"
 # requires that no directory above it can be written by anyone but its owner
 # (a sticky one, like /tmp, aside), is owned by anyone but this user or root,
 # or has an ACL entry that allows anything (macOS gives home folders
-# deny-only entries). ACLs are read from `ls -lde` on macOS, whose `ls -ld`
-# shows `@` instead of `+` when there is also an extended attribute, and from
-# GNU `ls -ld`'s `+` elsewhere. Anything that cannot be inspected is a reason.
+# deny-only entries). ACLs are asked of the OS, not of `ls`: macOS `ls`
+# shows an ACL it cannot read as none. Anything that cannot be inspected is
+# a reason.
 private_dir_problem() {
   python3 -I -c '
-import os, re, stat, subprocess, sys
+import ctypes, errno, os, stat, sys
 
 kind, target = sys.argv[1], sys.argv[2]
-environment = {"LC_ALL": "C", "PATH": "/usr/bin:/bin"}
 
 def acl_entries(path):
+    """(entries, entries that allow something) of the ACL on path, which
+    exists. Raises OSError when the ACL cannot be read."""
     if sys.platform == "darwin":
-        listing = subprocess.run(["/bin/ls", "-lde", path], capture_output=True,
-                                 text=True, env=environment, check=True).stdout
-        return [line for line in listing.splitlines()[1:] if re.match(r"\s*\d+: ", line)]
-    listing = subprocess.run(["ls", "-ld", path], capture_output=True,
-                             text=True, env=environment, check=True).stdout
-    return ["+"] if "+" in listing.split(" ", 1)[0] else []
+        libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
+        libc.acl_get_link_np.restype = ctypes.c_void_p
+        libc.acl_get_link_np.argtypes = [ctypes.c_char_p, ctypes.c_int]
+        libc.acl_get_entry.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.POINTER(ctypes.c_void_p)]
+        libc.acl_get_tag_type.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int)]
+        libc.acl_free.argtypes = [ctypes.c_void_p]
+        acl = libc.acl_get_link_np(os.fsencode(path), 0x100)  # ACL_TYPE_EXTENDED
+        if not acl:
+            error = ctypes.get_errno()
+            if error == errno.ENOENT:  # the path exists, so: no ACL
+                return 0, 0
+            raise OSError(error, os.strerror(error))
+        try:
+            entries = allows = 0
+            entry = ctypes.c_void_p()
+            which = 0  # ACL_FIRST_ENTRY, then ACL_NEXT_ENTRY
+            while libc.acl_get_entry(acl, which, ctypes.byref(entry)) == 0:
+                tag = ctypes.c_int()
+                if libc.acl_get_tag_type(entry, ctypes.byref(tag)) != 0:
+                    raise OSError(ctypes.get_errno(), "acl_get_tag_type failed")
+                entries += 1
+                allows += tag.value != 2  # anything but ACL_EXTENDED_DENY
+                which = -1
+            return entries, allows
+        finally:
+            libc.acl_free(acl)
+    # POSIX and NFSv4 ACLs live in these attributes; POSIX ones have no deny.
+    entries = 0
+    for name in ("system.posix_acl_access", "system.posix_acl_default", "system.nfs4_acl"):
+        try:
+            os.getxattr(path, name, follow_symlinks=False)
+        except OSError as error:
+            if error.errno in (errno.ENODATA, errno.ENOTSUP, errno.EOPNOTSUPP):
+                continue
+            raise
+        entries += 1
+    return entries, entries
 
 def problem():
     try:
@@ -371,20 +403,19 @@ def problem():
     if info.st_mode & 0o022:
         return "is writable by other users"
     try:
-        if acl_entries(target):
+        if acl_entries(target)[0]:
             return "has an ACL, which can grant other users access"
-    except (OSError, subprocess.SubprocessError):
-        return "cannot be inspected (ls failed)"
+    except OSError as error:
+        return f"cannot be inspected (its ACL: {error.strerror})"
     if kind != "tree":
         return None
     path = os.path.dirname(target)
     while True:
         try:
             above = os.lstat(path)
-            grants = [entry for entry in acl_entries(path)
-                      if sys.platform != "darwin" or " allow " in entry]
-        except (OSError, subprocess.SubprocessError):
-            return f"is under {path}, which cannot be inspected"
+            grants = acl_entries(path)[1]
+        except OSError as error:
+            return f"is under {path}, which cannot be inspected ({error.strerror})"
         if above.st_uid not in (0, os.getuid()):
             return f"is under {path}, which another user owns"
         if above.st_mode & 0o022 and not above.st_mode & stat.S_ISVTX:
@@ -396,7 +427,10 @@ def problem():
             return None
         path = parent
 
-print(problem() or "", end="")
+try:
+    print(problem() or "", end="")
+except Exception as error:  # ctypes and the like: refuse, never pass
+    print(f"cannot be inspected ({error})", end="")
 ' "$1" "$2" || printf '%s' "cannot be inspected (python3 failed)"
 }
 # Owner-only: its files are unpublished vulnerability reports. Another user
