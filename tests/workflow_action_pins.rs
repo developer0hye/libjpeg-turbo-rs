@@ -363,7 +363,8 @@ fn a_hidden_line_break_in_a_block_scalar_fails_the_gate() {
     let crlf: String = format!(
         "      - run: |\r\n          echo hi\r\n      - uses: actions/checkout@{sha} # v7.0.1\r\n"
     );
-    assert!(!gate_fails_on(&crlf), "{:?}", fragment_problems(&crlf));
+    // Exactly one action, read and accepted: not swallowed by the script.
+    assert_eq!(fragment_problems(&crlf), vec![None]);
 }
 
 /// A block scalar's content ends at the first non-blank line indented less
