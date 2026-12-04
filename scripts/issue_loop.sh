@@ -89,9 +89,13 @@ stop_child() {
   [[ -n "$child_pid" ]] || return 0
   local target="$child_pid" waited=0 state
   kill -TERM -- "-$target" 2>/dev/null || kill -TERM "$target" 2>/dev/null
-  while state="$(ps -o stat= -p "$target" 2>/dev/null)"; do
-    state="${state//[[:space:]]/}"
-    [[ -z "$state" || "$state" == Z* ]] && break
+  # The deadline holds whatever ps can see: where ps is missing or denied,
+  # `kill -0` (true for a zombie too) keeps the loop until SIGKILL.
+  while kill -0 "$target" 2>/dev/null; do
+    if state="$(ps -o stat= -p "$target" 2>/dev/null)"; then
+      state="${state//[[:space:]]/}"
+      [[ -z "$state" || "$state" == Z* ]] && break
+    fi
     if (( waited >= 100 )); then
       kill -KILL -- "-$target" 2>/dev/null || kill -KILL "$target" 2>/dev/null
       break
@@ -111,7 +115,15 @@ stop_child() {
   done
   return 0
 }
+# A signal that lands while a child is being started, before its pid is known,
+# is held until the pid is recorded, so the stop still reaches the child.
+launching=0
+pending_signal=""
 on_signal() {
+  if (( launching )); then
+    pending_signal="$1 $2"
+    return
+  fi
   stop_reason="interrupted by $1"
   stop_child
   exit "$2"
@@ -126,9 +138,11 @@ die() {
 # Runs a long wait (an agent, a sleep) in the background and waits for it, so
 # a signal sent to the driver alone is handled at once rather than when the
 # child finishes, and the child is stopped with it.
-# A program that cannot be started at all exits with LAUNCH_FAILED and a
-# `LAUNCH_FAILED_MARK` line on stderr, so the loop can tell a broken local
-# install from an agent's failed attempt at an issue.
+# A program that cannot be started at all exits with LAUNCH_FAILED (126), with
+# a `LAUNCH_FAILED_MARK` line on stderr when the launcher itself ran. Bash
+# also exits 126 when it cannot start the launcher (an argument list too long,
+# say). Either way the loop can tell a broken local setup from an agent's
+# failed attempt at an issue.
 LAUNCH_FAILED=126
 LAUNCH_FAILED_MARK="issue_loop: cannot execute"
 interruptible() {
@@ -140,6 +154,7 @@ interruptible() {
   shift
   # In its own session, so its process group is exactly what it started; the
   # driver's own group would include the driver. (macOS has no setsid(1).)
+  launching=1
   python3 -I -c '
 import os, sys
 os.setsid()
@@ -147,9 +162,15 @@ try:
     os.execv(sys.argv[3], sys.argv[3:])
 except OSError as error:
     sys.stderr.write(f"{sys.argv[2]} {sys.argv[3]}: {error.strerror}\n")
+    sys.stderr.flush()
     os._exit(int(sys.argv[1]))
 ' "$LAUNCH_FAILED" "$LAUNCH_FAILED_MARK" "$program" "$@" &
   child_pid=$!
+  launching=0
+  if [[ -n "$pending_signal" ]]; then
+    # shellcheck disable=SC2086 # "<name> <status>", split on purpose
+    on_signal $pending_signal
+  fi
   wait "$child_pid"
   local status=$?
   child_pid=""
@@ -210,7 +231,7 @@ if [[ -n "$QUEUE_FILE" ]]; then
 fi
 
 # Created owner-only: it will hold run logs and private findings.
-( umask 077; mkdir -p "$LOG_DIR" ) || die 1 "cannot create the log dir $LOG_DIR"
+( umask 077; mkdir -p -m 700 "$LOG_DIR" ) || die 1 "cannot create the log dir $LOG_DIR"
 # Absolute, because agents run the STOP command from their own worktrees, and
 # physical, so the checks below inspect the directory the files go into
 # rather than a symlink to it.
@@ -286,14 +307,18 @@ command -v claude >/dev/null || die 1 "missing required tool: claude"
 # Reads each run's final message for SECURITY-FIX lines; without it they would
 # be dropped silently.
 command -v python3 >/dev/null || die 1 "missing required tool: python3"
-# Prints why $1 cannot hold private files, or nothing if it can: it must be a
-# real directory (lstat, not a symlink), owned by this user, that nobody else
-# can write. Anything that cannot be inspected is a reason too.
+# Prints why $1 cannot hold private files, or nothing if it can. `owner`
+# checks only that it is a real directory (lstat, not a symlink) owned by this
+# user, which must hold before its mode is changed; `private` also requires
+# that nobody else can write it and that it has no ACL, which on macOS can
+# grant access the mode bits do not show (`ls -ld` marks one with `+`).
+# Anything that cannot be inspected is a reason too.
 private_dir_problem() {
-  python3 -I -c '
+  local kind="$1" dir="$2" problem listing
+  problem="$(python3 -I -c '
 import os, stat, sys
 try:
-    info = os.lstat(sys.argv[1])
+    info = os.lstat(sys.argv[2])
 except OSError as error:
     print(f"cannot be inspected ({error.strerror})")
     sys.exit(0)
@@ -303,20 +328,32 @@ elif not stat.S_ISDIR(info.st_mode):
     print("is not a directory")
 elif info.st_uid != os.getuid():
     print("is not owned by you")
-elif info.st_mode & 0o022:
+elif sys.argv[1] == "private" and info.st_mode & 0o022:
     print("is writable by other users")
-' "$1" || echo "cannot be inspected (python3 failed)"
+' "$kind" "$dir")" || problem="cannot be inspected (python3 failed)"
+  if [[ -z "$problem" && "$kind" == private ]]; then
+    if ! listing="$(LC_ALL=C ls -ld "$dir" 2>/dev/null)"; then
+      problem="cannot be inspected (ls failed)"
+    elif [[ "${listing%% *}" == *+* ]]; then
+      problem="has an ACL, which can grant other users access"
+    fi
+  fi
+  printf '%s' "$problem"
 }
 # Owner-only: its files are unpublished vulnerability reports. Another user
 # who can write the log dir could swap `security/` after these checks, so the
-# log dir must be writable by its owner alone. A symlinked `security/` would
-# send chmod to some other directory.
-problem="$(private_dir_problem "$LOG_DIR")"
+# log dir must be writable by its owner alone. `security/` is checked before
+# its mode is changed, so a directory someone else owns is left alone.
+problem="$(private_dir_problem private "$LOG_DIR")"
 [[ -z "$problem" ]] || die 1 "$LOG_DIR $problem — refusing to keep private findings under it."
-[[ -L "$SECURITY_DIR" ]] && die 1 "$SECURITY_DIR is a symlink — refusing to use it."
-( umask 077; mkdir -p "$SECURITY_DIR" ) || die 1 "cannot create $SECURITY_DIR"
+if [[ -e "$SECURITY_DIR" || -L "$SECURITY_DIR" ]]; then
+  problem="$(private_dir_problem owner "$SECURITY_DIR")"
+  [[ -z "$problem" ]] || die 1 "$SECURITY_DIR $problem — refusing to use it."
+else
+  ( umask 077; mkdir -m 700 "$SECURITY_DIR" ) || die 1 "cannot create $SECURITY_DIR"
+fi
 chmod 700 "$SECURITY_DIR" || die 1 "cannot make $SECURITY_DIR owner-only"
-problem="$(private_dir_problem "$SECURITY_DIR")"
+problem="$(private_dir_problem private "$SECURITY_DIR")"
 [[ -z "$problem" ]] || die 1 "$SECURITY_DIR $problem — refusing to use it."
 # Cargo resolves a relative target dir from each agent's worktree, which the
 # driver never sees, so neither the volume guard nor the disk floor could
@@ -672,8 +709,8 @@ while true; do
   rc=$?
   # Nothing ran: a broken local install is not an attempt at the issue, so
   # stop before touching the counters or the issue's labels.
-  if (( rc == LAUNCH_FAILED )) && tail -n 1 "$log" | grep -q "^$LAUNCH_FAILED_MARK "; then
-    stop_reason="cannot start claude — $(tail -n 1 "$log")"
+  if (( rc == LAUNCH_FAILED )); then
+    stop_reason="cannot start claude — $(tail -n 1 "$log" | cut -c1-300)"
     echo "$stop_reason" >&2
     exit_status=1
     break

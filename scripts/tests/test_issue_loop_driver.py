@@ -17,8 +17,10 @@ not lost, and every stop raises a notification with its reason.
 
 import os
 import signal
+import shutil
 import stat
 import subprocess
+import sys
 import tempfile
 import textwrap
 import time
@@ -118,6 +120,25 @@ DATE_STUB = textwrap.dedent(
     """
 )
 
+# sleep that marks a long (idle) sleep as started, so a test can signal the
+# driver while it is really idle.
+SLEEP_STUB = textwrap.dedent(
+    """\
+    #!/usr/bin/env bash
+    if [[ "${1%%.*}" -ge 60 ]]; then : > "$(dirname "$0")/idle.started"; fi
+    exec /bin/sleep "$@"
+    """
+)
+
+# ps that always fails, as in a sandbox that denies it, when STUB_PS_FAIL is set.
+PS_STUB = textwrap.dedent(
+    """\
+    #!/usr/bin/env bash
+    [[ -n "${STUB_PS_FAIL:-}" ]] && exit 1
+    exec /bin/ps "$@"
+    """
+)
+
 # cat that fails when it reads stdin (the heredoc parts of the prompt) and
 # behaves normally when given files, when STUB_CAT_FAIL_STDIN is set.
 CAT_STUB = textwrap.dedent(
@@ -139,6 +160,7 @@ class DriverTest(unittest.TestCase):
         for name, body in (
             ("gh", GH_STUB), ("claude", CLAUDE_STUB), ("df", DF_STUB), ("cat", CAT_STUB),
             ("terminal-notifier", NOTIFIER_STUB), ("date", DATE_STUB),
+            ("sleep", SLEEP_STUB), ("ps", PS_STUB),
         ):
             # A stub without a shebang is not run as a stub: a launcher that
             # gets ENOEXEC may go on to the next `claude` on PATH, a real
@@ -336,15 +358,23 @@ class DriverTest(unittest.TestCase):
         self.assert_stopped_by("SIGTERM")
 
     def assert_gone(self, pid: int, what: str):
-        # A zombie is not running: under an init that reaps orphans slowly the
+        # Gone, or a zombie: under an init that reaps orphans slowly the
         # stopped worker can linger as one, and `kill(pid, 0)` still succeeds.
+        # Only a successful ps lookup can tell a zombie from a live process.
         deadline = time.monotonic() + 5
         while time.monotonic() < deadline:
-            state = subprocess.run(
-                ["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True
-            ).stdout.strip()
-            if not state or state.startswith("Z"):
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
                 return
+            try:
+                lookup = subprocess.run(
+                    ["/bin/ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True
+                )
+                if lookup.returncode == 0 and lookup.stdout.strip().startswith("Z"):
+                    return
+            except OSError:
+                pass
             time.sleep(0.1)
         self.fail(f"{what} outlived the driver")
 
@@ -369,8 +399,12 @@ class DriverTest(unittest.TestCase):
         self.queue.write_text("# nothing ranked\n")
         driver = self.start_driver(capture=True)
         try:
-            time.sleep(2)
-            self.assertIsNone(driver.poll(), "the driver should be sleeping on the empty queue")
+            started_file = self.bin / "idle.started"
+            deadline = time.monotonic() + 30
+            while not started_file.exists() and time.monotonic() < deadline:
+                time.sleep(0.1)
+            self.assertTrue(started_file.exists(), "the driver never went idle")
+            time.sleep(0.3)  # from the stub's mark to its exec
             started = time.monotonic()
             os.kill(driver.pid, signal.SIGTERM)
             driver.communicate(timeout=8)
@@ -381,8 +415,11 @@ class DriverTest(unittest.TestCase):
                 os.killpg(driver.pid, signal.SIGKILL)
         self.assert_stopped_by("SIGTERM")
 
-    def test_an_agent_that_ignores_sigterm_is_killed(self):
-        driver = self.start_driver("--max-issues", "1", STUB_CLAUDE_IGNORE_TERM="1")
+    def test_an_agent_that_ignores_sigterm_is_killed_even_without_ps(self):
+        # Where ps is missing or denied, the 10 s deadline must still hold.
+        driver = self.start_driver(
+            "--max-issues", "1", STUB_CLAUDE_IGNORE_TERM="1", STUB_PS_FAIL="1"
+        )
         try:
             agent = self.wait_for_agent()
             os.kill(driver.pid, signal.SIGTERM)
@@ -432,6 +469,36 @@ class DriverTest(unittest.TestCase):
         self.assertNotIn("test reached past the claude stub", text)
         stops = [n for n in self.notifications() if "loop stopped" in n]
         self.assertTrue(any("cannot start claude" in n for n in stops), self.notifications())
+
+    def test_a_prompt_too_large_to_launch_is_not_an_attempt(self):
+        # Bash cannot start the launcher (E2BIG) and exits 126 itself, with no
+        # marker line from the launcher.
+        prompt = self.root / "huge-prompt.md"
+        prompt.write_text("x" * (3 * 1024 * 1024))
+        result = self.run_driver("--max-issues", "1", "--prompt-file", str(prompt))
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.invocations(), [])
+        writes_file = self.bin / "gh_writes"
+        writes = writes_file.read_text().splitlines() if writes_file.exists() else []
+        self.assertEqual([w for w in writes if not w.startswith("label create")], [])
+        stops = [n for n in self.notifications() if "loop stopped" in n]
+        self.assertTrue(any("cannot start claude" in n for n in stops), self.notifications())
+
+    def test_a_log_dir_with_an_acl_is_refused(self):
+        self.log_dir.mkdir(parents=True)
+        self.log_dir.chmod(0o700)
+        if sys.platform == "darwin":
+            grant = ["/bin/chmod", "+a", "everyone allow add_file,delete_child", str(self.log_dir)]
+        elif shutil.which("setfacl"):
+            grant = ["setfacl", "-m", "u:nobody:rwx", str(self.log_dir)]
+        else:
+            self.skipTest("no tool to set an ACL here")
+        if subprocess.run(grant, capture_output=True).returncode != 0:
+            self.skipTest("this file system does not take ACLs")
+        result = self.run_driver("--once", mode="closed")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.invocations(), [])
+        self.assertTrue(any("has an ACL" in n for n in self.notifications()), self.notifications())
 
     def test_a_symlinked_log_dir_is_checked_where_it_points(self):
         shared = self.root / "shared"
