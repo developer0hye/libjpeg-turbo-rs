@@ -17747,8 +17747,18 @@ A mutant that raises inside `run_encoder_and_flush` again fails only the
 suspending test. That run was on x86_64 with the DCT encode the test used
 before it switched to lossless; both encodes reach `run_encoder_and_flush`.
 
-Not covered by a test: the two 256 MiB caps (fixed by reading). One change
-is visible to a handler that returns, which libjpeg.txt does not allow:
+Covered by reading only, under a destroying handler: the other three
+`run_*_and_flush` helpers; `jpeg_write_tables`; the library-destination
+branch of `finish_dest_flush` (`JERR_FILE_WRITE` and the OOM cases); the two
+256 MiB caps; the `record_*` sites the six tests do not reach; and every
+direct `invoke_error_exit*` call. Those 32 direct calls (30 in
+`jpeglib.rs`, 2 in `memmgr.rs`) were audited on 2026-12-05. Each is
+followed by a `return`, or falls through to one, without touching `cinfo`'s
+private state. The two raw-pointer helpers that raise
+(`create_abi_guards_pass`, `write_scanlines_highprec`) hold no reference
+argument, and their callers return at once.
+
+One change is visible to a handler that returns, which libjpeg.txt does not allow:
 the header-drain cap now returns `JPEG_SUSPENDED` straight away. The old
 code went on to overwrite `last_error` with "no JPEG source attached" and
 set `DSTATE_INHEADER` first. The code, parameter and return value are
