@@ -19,7 +19,9 @@ use std::path::{Path, PathBuf};
 #[path = "helpers/workflow_yaml.rs"]
 mod workflow_yaml;
 
-use workflow_yaml::{action_reference, is_yaml_space, lines, ActionReference, WorkflowLine};
+use workflow_yaml::{
+    action_reference, ends_clean, is_yaml_space, lines, ActionReference, WorkflowLine,
+};
 
 const WORKFLOW_DIR: &str = ".github/workflows";
 
@@ -103,6 +105,12 @@ fn every_workflow_action_is_pinned_to_a_commit_sha() {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
+        if !ends_clean(&text) {
+            problems.push(format!(
+                "{name}: the reader ends inside a quoted scalar or flow collection, so \
+                 its lines after that point were not read reliably"
+            ));
+        }
         for line in lines(&text) {
             let Some(found) = action_reference(&line) else {
                 continue;
@@ -164,6 +172,10 @@ fn the_pin_check_accepts_every_block_spelling_of_a_pinned_step() {
         // A quoted key is the same key.
         format!("      - 'uses': actions/checkout@{sha} # v7.0.1"),
         format!("      -   uses: actions/checkout@{sha} # v7.0.1"),
+        // A quoted key may be followed by spaces before its `:`.
+        format!("      - \"uses\" : actions/checkout@{sha} # v7.0.1"),
+        // An anchor before the key.
+        format!("      - &checkout uses: actions/checkout@{sha} # v7.0.1"),
     ] {
         assert_eq!(fragment_problems(&line), vec![None], "rejected: {line}");
     }
@@ -193,6 +205,16 @@ fn the_pin_check_rejects_tags_branches_unnamed_shas_and_flow_steps() {
         // YAML does not separate a comment with a non-breaking space: the
         // value YAML reads is the SHA with the "comment" attached.
         format!("      - uses: actions/checkout@{sha}\u{a0}# v7.0.1"),
+        // An escape in a quoted key: it decodes to `uses`.
+        "      - \"u\\x73es\": actions/checkout@v7".to_string(),
+        // A quoted key this reader cannot decode, on a line naming `uses`.
+        "      - \"uses\\q\": actions/checkout@v7".to_string(),
+        // An anchored, quoted value in a flow mapping, and a nested mapping
+        // before a quoted key: nothing in a flow collection is read.
+        "      - { name: &label \"Build #2\", uses: actions/checkout@v7 }".to_string(),
+        format!("      - {{ with: {{ a: 1 }}, \"uses\": actions/checkout@{sha} }} # v7.0.1"),
+        // A quoted value with text after its closing quote.
+        format!("      - uses: \"actions/checkout@{sha}\" extra # v7.0.1"),
     ] {
         let problems: Vec<Option<String>> = fragment_problems(&line);
         assert_eq!(problems.len(), 1, "no reference found in: {line}");
@@ -239,6 +261,36 @@ fn a_sibling_after_a_block_scalar_is_read_at_the_real_key_column() {
     assert!(problems[0].is_some());
 }
 
+/// A quoted scalar may span lines; its continuation is content, so a `[` that
+/// starts one opens nothing and the next step is read as a block step.
+#[test]
+fn a_quoted_name_over_several_lines_is_content() {
+    let sha: &str = "0123456789abcdef0123456789abcdef01234567";
+    let workflow: String = format!(
+        "      - name: \"a long\n          [draft] uses: not-a-key@v1\"\n        uses: actions/checkout@{sha} # v7.0.1\n"
+    );
+    assert!(ends_clean(&workflow));
+    assert_eq!(fragment_problems(&workflow), vec![None]);
+    // The same after an anchor: the quote still opens the scalar.
+    let anchored: String = workflow.replace("name: \"a long", "name: &title \"a long");
+    assert!(ends_clean(&anchored));
+    assert_eq!(fragment_problems(&anchored), vec![None]);
+}
+
+/// A file the lexer leaves inside a quote fails the gate as a whole.
+#[test]
+fn a_file_left_inside_a_quote_is_not_clean() {
+    assert!(!ends_clean(
+        "      - name: \"never closed\n        uses: actions/checkout@v7\n"
+    ));
+    assert!(!ends_clean(
+        "      - { name: build,\n        uses: actions/checkout@v7\n"
+    ));
+    assert!(ends_clean(
+        "      - name: \"closed\"\n        uses: actions/checkout@v7\n"
+    ));
+}
+
 #[test]
 fn text_that_only_mentions_uses_is_not_a_reference() {
     let workflow: &str = concat!(
@@ -250,6 +302,8 @@ fn text_that_only_mentions_uses_is_not_a_reference() {
         "      - name: after the script\n",
         "      - name: Don't stop\n",
         "        run: echo ${{ matrix.os }} it's # uses: a-comment@v3\n",
+        "        run: sed 's,uses:,step:,g' workflow.yml\n",
+        "      - \"uses: a quoted entry, not a key\"\n",
     );
     assert!(fragment_problems(workflow).is_empty());
     // The block scalar ends where the indentation does: the next step's
