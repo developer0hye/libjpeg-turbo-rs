@@ -10238,6 +10238,8 @@ recomputation against the published fields.
 
 ## P4-164. Classic Source-Manager Residuals: Dangling Post-Decode Window, Pre-Parse Fill Continuity, Stream-Error Codes — **PARTIAL: gaps 1 and 2 closed 2026-12-04; gaps 3 and 4 open**
 
+**GitHub:** [#742](https://github.com/developer0hye/libjpeg-turbo-rs/issues/742) (gaps 1 and 2), [#753](https://github.com/developer0hye/libjpeg-turbo-rs/issues/753) (gap 3), [#752](https://github.com/developer0hye/libjpeg-turbo-rs/issues/752) (gap 4).
+
 **Motivation.** Filed 2026-08-14 from the P4-109 closure's adversarial
 review. The 10-case oracle closed P4-109's named criteria; the review's
 differential probes (C programs linked alternately against stock 3.1.4.1
@@ -10301,7 +10303,8 @@ reproduces through `jpeg_mem_src` too.
    fails the same way. Both reproduce through
    `jpeg_mem_src` as well, so this is error-translation work in the
    decode path (P4-100's theme), recorded here because the measurements
-   came from this path's probes.
+   came from this path's probes. Issue #753 (filed 2026-12-04; not
+   re-measured then).
 
 4. **Before finish the stdio drain is ahead of stock's reader.** Found
    2026-12-04 while closing gap 1. `jpeg_read_header` drains through the
@@ -10323,7 +10326,7 @@ reproduces through `jpeg_mem_src` too.
    chosen behaviour in `C_API_REFERENCE.md` with the oracle rows pinning
    it. Why deferred: structural (the decode path wants the whole datastream
    in one buffer), no consumer known to depend on the mid-image position,
-   and no memory-safety exposure.
+   and no memory-safety exposure. Issue #752.
 
 **Acceptance criteria.** Extend the P4-109 oracle (or a sibling) with
 rows that pin: post-finish/abort window contents against stock on
@@ -10343,13 +10346,14 @@ two images and a 64-byte and an 8 KiB trailer; `jpeg_abort_decompress` and
 image after it; a fill served before the first header. It passes against
 3.2.0 (Homebrew) locally (debug and `--release`) and runs on both oracle legs.
 `consumer_idiom_reads_only_live_source_bytes` drives the idiom after every
-drop site, including the mid-image aborts of gap 4, and checks the bytes
-against the file itself; the ASan job runs it, and with the finish-site call
+drop site, including the mid-image aborts of gap 4 and a window the caller
+filled after the header (which finish and abort must leave alone), and
+checks the bytes against the file itself; the ASan job runs it, and with the finish-site call
 removed ASan reports a 5770-byte `heap-use-after-free` READ there. The same
 oracle linked against the fixed cdylib under clang ASan is byte-identical to
 stock with no report. Verify:
 `cargo test --locked -p libjpeg-turbo-rs-capi --test capi_p4_164_source_window`.
-Gaps 3 and 4 remain.
+Gaps 3 (#753) and 4 (#752) remain.
 
 ## P4-165. Packed-YUV and Plane-Array Paths Size Three Planes for `TJSAMP_GRAY` — **CLOSED 2026-08-14**
 

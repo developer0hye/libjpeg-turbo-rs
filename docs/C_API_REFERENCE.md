@@ -183,7 +183,7 @@
 | C Function | Description | Rust | Status |
 |---|---|---|---|
 | `jpeg_stdio_dest(cinfo, file)` | Output to FILE* | Full classic contract: `OUTPUT_BUF_SIZE` staging, short-write/`fflush`/`ferror` → `JERR_FILE_WRITE`, foreign-manager reuse → `JERR_BUFFER_SIZE` (P4-108) | ✅ |
-| `jpeg_stdio_src(cinfo, file)` | Input from FILE* | Chunked C-ABI `fread` through the caller's `FILE *`, position/buffer/trailing-bytes and error semantics trace-compared vs stock (P4-109 closed 2026-08-14, `capi_classic_source_mgr`); the window after finish, abort and a tables-only header, and a fill served before the first header, trace-compared too (P4-164 gaps 1–2, 2026-12-04, `capi_p4_164_source_window`). Before finish the window is ahead of stock's (P4-164 gap 4) | ✅ |
+| `jpeg_stdio_src(cinfo, file)` | Input from FILE* | Chunked C-ABI `fread` through the caller's `FILE *`, position/buffer/trailing-bytes and error semantics trace-compared vs stock (P4-109 closed 2026-08-14, `capi_classic_source_mgr`); the window after finish, abort and a tables-only header, and a fill served before the first header, trace-compared too (P4-164 gaps 1–2, 2026-12-04, `capi_p4_164_source_window`). Before finish the window is ahead of stock's (P4-164 gap 4, #752) | ✅ |
 | `jpeg_mem_dest(cinfo, &outbuf, &outsize)` | Output to memory buffer | Full classic contract: `*outsize` is caller capacity, caller buffers are filled in place and never freed, growth doubles into library memory (P4-108) | ✅ |
 | `jpeg_mem_src(cinfo, inbuf, insize)` | Input from memory buffer | Null/empty `JERR_INPUT_EMPTY`, foreign-manager `JERR_BUFFER_SIZE`, reuse — trace-compared vs stock (P4-109 closed 2026-08-14) | ✅ |
 
