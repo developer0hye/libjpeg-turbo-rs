@@ -520,8 +520,11 @@ pub unsafe extern "C" fn tj3EncodeYUVPlanes8(
             let emitted: usize = current_plane_count(inst).min(planes.len());
 
             // SAFETY: caller guarantees `dst_planes[i]` / `strides[i]` are valid
-            // for `emitted` entries and each buffer is sized to hold
-            // `stride * plane_height` samples.
+            // for `emitted` entries and each plane holds `tj3YUVPlaneSize`'s
+            // `stride * (plane_height - 1) + plane_width` samples
+            // (`turbojpeg.c:1098`). Row `row` writes `pw` samples at
+            // `row * stride`, so the last row's padding is never touched
+            // (P4-193).
             unsafe {
                 for (i, plane) in planes[..emitted].iter().enumerate() {
                     let pw: usize = yuv_plane_width(i, w, ss);
@@ -1361,7 +1364,12 @@ pub unsafe extern "C" fn tj3DecodeYUV8(
                 return -1;
             }
             let bottom_up: bool = inst.bottom_up_flag();
-            // SAFETY: caller guarantees dst is `dst_stride * h` bytes.
+            // SAFETY: the caller guarantees `dst_buf` is valid for the pitched
+            // extent `(h - 1) * dst_stride + w * bpp`, the bytes upstream's
+            // row pointers address. Each row writes `w * bpp` bytes at
+            // `row_index * dst_stride` with `row_index < h`, so the highest
+            // byte touched is the extent's last, bottom-up or not, and no
+            // slice spanning the last row's padding is formed (P4-193).
             unsafe {
                 for row in 0..h {
                     let src_row = pixels[row * w * bpp..row * w * bpp + w * bpp].as_ptr();
@@ -1490,6 +1498,10 @@ pub unsafe extern "C" fn tj3DecodeYUVPlanes8(
                 return -1;
             }
             let bottom_up: bool = inst.bottom_up_flag();
+            // SAFETY: as `tj3DecodeYUV8`: the caller guarantees `dst_buf` is
+            // valid for `(h - 1) * dst_stride + w * bpp` bytes, and each row
+            // writes `w * bpp` bytes at `row_index * dst_stride` with
+            // `row_index < h` — never the last row's padding (P4-193).
             unsafe {
                 for row in 0..h {
                     let src_row = pixels[row * w * bpp..row * w * bpp + w * bpp].as_ptr();

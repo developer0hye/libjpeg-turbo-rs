@@ -115,14 +115,17 @@ jobs:
       #
       # What it does NOT execute: capi_layout_adoption's
       # `source_span_bounds` module is cfg(target_pointer_width = "64"), so
-      # 3 of that suite's 10 tests compile out here. That is by design —
+      # 3 of that suite's 11 tests compile out here. That is by design —
       # the TJ3 source-span guards' isize::MAX arm is 64-bit-reachable, and
       # on ILP32 the same call is refused one step earlier by the usize
-      # wrap, which proves a different arm. The other 7 run.
+      # wrap, which proves a different arm. The other 8 run.
       #
       # Selected by name because a blanket capi test build would drag in
       # suites that compile C against a real libjpeg install; neither suite
-      # named here links an oracle at all.
+      # named here links an oracle at all. One test,
+      # `tj3_decompress8_writes_only_the_pitched_extent` (P4-193), spawns a
+      # `djpeg` process if it finds one and prints SKIP for that comparison
+      # if not; its extent and row assertions run either way.
       - name: Run C-ABI crate under qemu-arm (P4-139, 32-bit spans)
         run: |
           set -euo pipefail

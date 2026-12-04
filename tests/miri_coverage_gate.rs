@@ -16,6 +16,17 @@
 //! * the concurrency suite's step passes `-Zmiri-many-seeds`, because a single
 //!   interleaving is not a search and the loser branch of a `compare_exchange`
 //!   is what that suite exists to reach;
+//! * the C-ABI pitched-destination tests (P4-193, #612) are selected, each
+//!   one runnable (neither may be ignored), and their step carries no libtest
+//!   filter — the one fact about them only an interpreter observes is a slice
+//!   formed past the caller's allocation, which no write touches;
+//! * every surface's named test sits at the top level of its file with no
+//!   `#[cfg(...)]` of its own, and the file carries no inner `cfg` or `cfg_attr`
+//!   (`#![...]` at any indent, a helper `mod`'s included) but the wasm32
+//!   exclusion — any of those can compile the test out of the x86_64 Miri build
+//!   while its name stays in the file and libtest reports green. A per-test
+//!   `cfg_attr` that expands to a `cfg` is not matched, nor are spellings the
+//!   line scan does not read (P4-305, #740);
 //! * the doctests are selected, which `--lib` does not build;
 //! * the pre-existing selections are still there — the `--lib` run with
 //!   `--skip simd::` and the two C-ABI suites — so this gate covers the whole
@@ -34,7 +45,8 @@
 //! * no interpreting step is *forgiven*: `continue-on-error:` on the step or on
 //!   the job lets it run, fail and report green — the same withdrawal from the
 //!   other side, and one line either way;
-//! * no step selecting a `miri_*` suite passes a libtest filter after `--`,
+//! * no step selecting a `miri_*` suite or `capi_layout_adoption` passes a
+//!   libtest filter after `--`,
 //!   which would narrow the suite to a subset while every selection above still
 //!   sees its name (the `--lib` step's `--skip simd::` is required, so filters
 //!   are judged per step);
@@ -46,7 +58,7 @@
 //!   hold that to citing an issue.
 //!
 //! Isolation is required only of the steps whose suites read files (the `--lib`
-//! run and the two C-ABI suites). Requiring it everywhere would report a step
+//! run and the three C-ABI suites). Requiring it everywhere would report a step
 //! that runs *with* isolation — a stronger configuration — as a problem.
 //!
 //! What it cannot check is that a selected suite *asserts* anything; that is a
@@ -146,6 +158,43 @@ const CONCURRENCY: Surface = Surface {
     tests: &["racing_initialisers_publish_exactly_one_set_of_standard_tables"],
 };
 
+/// The TurboJPEG pitched destinations (P4-193, #612): a destination allocated
+/// at exactly `pitch * (h - 1) + row_bytes`, the extent upstream touches. Not a
+/// criterion-1 surface, but the same shape of claim: sizing the `&mut` slice at
+/// `pitch * h` writes nothing out of bounds, so the native legs pass either way
+/// and only an interpreter tells the fixed code from the broken code. Stated
+/// here so that dropping the selection, ignoring either test, or narrowing the
+/// step with a libtest filter fails this gate rather than going unnoticed.
+///
+/// One surface per test, not one surface naming both: a surface needs only
+/// *one* runnable test, so a shared surface would let the 8-bit test — the
+/// only one that discriminates P4-193 — be ignored while the 12-bit one kept
+/// the gate green (codex review and rust-code-reviewer, 2026-12-04).
+const PITCHED_DESTINATIONS: [Surface; 2] = [
+    Surface {
+        named: "C-ABI 8-bit pitched destination extent (P4-193)",
+        suite: CAPI_LAYOUT_ADOPTION,
+        selection: CAPI_LAYOUT_ADOPTION_SELECTION,
+        tests: &["tj3_decompress8_writes_only_the_pitched_extent"],
+    },
+    Surface {
+        named: "C-ABI 12-bit pitched destination extent (P4-139, P4-193)",
+        suite: CAPI_LAYOUT_ADOPTION,
+        selection: CAPI_LAYOUT_ADOPTION_SELECTION,
+        tests: &["tj3_decompress12_writes_only_the_pitched_extent"],
+    },
+];
+
+const CAPI_LAYOUT_ADOPTION: &str = "crates/libjpeg-turbo-rs-capi/tests/capi_layout_adoption.rs";
+const CAPI_LAYOUT_ADOPTION_SELECTION: &str = "--test capi_layout_adoption";
+
+/// Selections whose step may carry no libtest filter: the `miri_*` suites, and
+/// `capi_layout_adoption`, whose discriminating test a `-- --skip` would
+/// remove while the selection check above still saw the suite's name (codex
+/// review, 2026-12-04). The `--lib` run is not here: its `--skip simd::` is a
+/// filter this job requires.
+const UNFILTERED_SELECTIONS: [&str; 2] = ["--test miri_", CAPI_LAYOUT_ADOPTION_SELECTION];
+
 const MANY_SEEDS: &str = "-Zmiri-many-seeds";
 
 /// Arguments that turn `cargo miri test` into a compile: the suite is built, no
@@ -166,13 +215,15 @@ const PRE_EXISTING: [&str; 4] = [
 const DOCTESTS: &str = "--doc";
 
 /// Selections whose suites read files, and therefore need Miri's isolation off.
-/// The root `--lib` run stats fixtures; the two C-ABI suites read a JPEG from
-/// disk. The three `miri_*` suites synthesise every byte they use, so they do
-/// not appear here — and are not required to disable isolation.
-const NEEDS_ISOLATION_OFF: [&str; 3] = [
+/// The root `--lib` run stats fixtures; two C-ABI suites read a JPEG from disk,
+/// and `capi_layout_adoption` writes and reloads PPM files in a temporary
+/// directory. The three `miri_*` suites synthesise every byte they use, so they
+/// do not appear here — and are not required to disable isolation.
+const NEEDS_ISOLATION_OFF: [&str; 4] = [
     "--lib",
     "--test capi_create_abi_guards",
     "--test capi_thread_affinity",
+    CAPI_LAYOUT_ADOPTION_SELECTION,
 ];
 
 // ---------------------------------------------------------------------------
@@ -363,7 +414,8 @@ const OPTIONS_TAKING_A_VALUE: [&str; 12] = [
 ];
 
 /// Arguments that narrow what a step *runs* on a step selecting a `miri_*`
-/// suite: everything after a bare `--`, and any bare positional word before it.
+/// suite or `capi_layout_adoption`: everything after a bare `--`, and any bare
+/// positional word before it.
 ///
 /// Both forms reach libtest. `cargo miri test --test miri_once_init racing`
 /// passes `racing` straight through as a name filter, so a step can be reduced
@@ -371,10 +423,13 @@ const OPTIONS_TAKING_A_VALUE: [&str; 12] = [
 /// selection check above still sees `--test miri_once_init` (codex review,
 /// 2026-09-09).
 ///
-/// Returns nothing for a step that selects no `miri_*` suite, because the
-/// `--lib` run's `--skip simd::` is a filter this job requires.
+/// Returns nothing for a step that selects none of [`UNFILTERED_SELECTIONS`],
+/// because the `--lib` run's `--skip simd::` is a filter this job requires.
 fn suite_filters(script: &str) -> Vec<String> {
-    if !script.contains("--test miri_") {
+    if !UNFILTERED_SELECTIONS
+        .iter()
+        .any(|selection| script.contains(selection))
+    {
         return Vec::new();
     }
     let mut filters: Vec<String> = Vec::new();
@@ -512,7 +567,7 @@ fn selection_problems(workflow: &str, surfaces: &[&Surface]) -> Vec<String> {
         for filter in suite_filters(&step.script) {
             problems.push(format!(
                 "step {:?} passes {filter:?} to libtest, which narrows a \
-                 miri_* suite to a subset of its tests",
+                 suite this job must run whole to a subset of its tests",
                 step.script
             ));
         }
@@ -552,11 +607,38 @@ fn selection_problems(workflow: &str, surfaces: &[&Surface]) -> Vec<String> {
     problems
 }
 
-/// Problems with a suite's own source: a missing test, or an `#[ignore]` that
-/// cites nothing.
+/// Problems with a suite's own source: an inner `cfg`/`cfg_attr` other than the
+/// wasm32 exclusion, at any indent; a named test that is missing, not at the
+/// top level, behind its own `#[cfg(...)]`, not a `#[test]`, or ignored without
+/// citing an issue; and a surface left with no runnable named test.
 fn suite_problems(source: &str, surface: &Surface) -> Vec<String> {
     let mut problems: Vec<String> = Vec::new();
     let mut runnable: usize = 0;
+
+    // The per-test rules below read only the attributes on the function. An
+    // inner `#![cfg(...)]`, or a `#![cfg_attr(..., cfg(...))]` that expands to
+    // one, compiles the whole file out instead, and libtest then lists zero
+    // tests and passes (codex review, 2026-12-04). The one file gate the Miri
+    // suites carry, the wasm32 exclusion, cannot fire on the x86_64 runner, so it
+    // is the only form allowed. Indentation is not read as scope, since a
+    // leading space keeps a crate attribute crate-wide (codex review): an inner
+    // `cfg` in a helper `mod` is reported too, and belongs on the `mod` line as
+    // an outer `#[cfg]` instead.
+    for line in source
+        .lines()
+        .filter(|line| line.trim_start().starts_with("#!["))
+    {
+        let code: &str = line.split("//").next().unwrap_or(line);
+        let gate: String = compact(code);
+        if gate.starts_with("#![cfg") && gate != FILE_GATE_ALLOWED {
+            problems.push(format!(
+                "{} carries {} at file level, which can compile every test in it \
+                 out of the Miri runner's build",
+                surface.suite,
+                line.trim()
+            ));
+        }
+    }
 
     for test in surface.tests {
         match test_attributes(source, test) {
@@ -564,12 +646,43 @@ fn suite_problems(source: &str, surface: &Surface) -> Vec<String> {
                 "{} does not define {test} — the {} surface names it",
                 surface.suite, surface.named
             )),
+            // Indented means nested in a `mod` or block, whose own `cfg` this
+            // gate does not read; the surfaces' tests all sit at the top level.
+            // `test_attributes` reads the top-level declaration when there is
+            // one, so a nested namesake neither hides nor stands in for it.
+            Some(_)
+                if !source
+                    .lines()
+                    .any(|line| line.starts_with(&format!("fn {test}("))) =>
+            {
+                problems.push(format!(
+                    "{}::{test} is not defined at the top level, so an enclosing \
+                     module's attributes could compile it out unseen",
+                    surface.suite
+                ))
+            }
             Some(attributes) => {
                 let registered: bool = attributes
                     .iter()
                     .any(|line| line.starts_with("#[test]") || line.contains("test]"));
                 let ignored: bool = attributes.iter().any(|line| line.contains("ignore"));
-                if !registered {
+                // A `cfg` on the test itself can compile it out of the Miri
+                // runner's build while its name stays in the file, and libtest
+                // then runs everything else and reports green. `cfg_attr` is not
+                // matched here; the `miri` forms of it are `miri_cfg_problems`'
+                // business (codex review, 2026-12-04, which compiled the 8-bit
+                // P4-193 test out with `cfg(target_pointer_width = "32")`), and
+                // a non-`miri` one that expands to a `cfg` passes both (P4-305).
+                let target_gate: Option<&String> = attributes
+                    .iter()
+                    .find(|line| compact(line).starts_with("#[cfg("));
+                if let Some(gate) = target_gate {
+                    problems.push(format!(
+                        "{}::{test} carries {gate}, which can compile it out of \
+                         the Miri runner's build while the name stays in the file",
+                        surface.suite
+                    ));
+                } else if !registered {
                     // libtest runs what carries `#[test]`. Without the attribute
                     // the function is dead code the compiler may not even warn
                     // about in a test binary, and the suite executes nothing
@@ -605,17 +718,29 @@ fn suite_problems(source: &str, surface: &Surface) -> Vec<String> {
     problems
 }
 
+/// The only inner `cfg` a surface's suite may carry, whitespace removed: it
+/// excludes wasm32, which the Miri job never targets.
+const FILE_GATE_ALLOWED: &str = "#![cfg(not(target_arch=\"wasm32\"))]";
+
 /// The attributes immediately above `fn <name>`, each joined onto one line, or
-/// `None` if the function is not defined at all.
+/// `None` if the function is not defined at all. The top-level declaration
+/// wins over an earlier nested namesake, since that is the one a surface
+/// names (codex review, 2026-12-04).
 ///
 /// Driven by [`attribute_spans`] rather than by a line heuristic, so a
 /// `rustfmt`-split attribute is one entry here instead of a `)]` fragment the
 /// walk stops at (rust-code-reviewer, 2026-09-09).
 fn test_attributes(source: &str, name: &str) -> Option<Vec<String>> {
     let lines: Vec<&str> = source.lines().collect();
+    let declaration: String = format!("fn {name}(");
     let at: usize = lines
         .iter()
-        .position(|line| line.trim_start().starts_with(&format!("fn {name}(")))?;
+        .position(|line| line.starts_with(&declaration))
+        .or_else(|| {
+            lines
+                .iter()
+                .position(|line| line.trim_start().starts_with(&declaration))
+        })?;
     let spans: Vec<(String, usize, usize)> = attribute_spans(source);
 
     let mut collected: Vec<String> = Vec::new();
@@ -861,7 +986,11 @@ fn the_miri_job_selects_every_surface_criterion_1_names() {
         return;
     }
     let workflow: String = workflow_text();
-    let surfaces: Vec<&Surface> = SURFACES.iter().chain([&CONCURRENCY]).collect();
+    let surfaces: Vec<&Surface> = SURFACES
+        .iter()
+        .chain([&CONCURRENCY])
+        .chain(PITCHED_DESTINATIONS.iter())
+        .collect();
     let problems: Vec<String> = selection_problems(&workflow, &surfaces);
     assert!(
         problems.is_empty(),
@@ -880,7 +1009,11 @@ fn every_named_test_exists_and_at_least_one_runs_per_surface() {
     }
     let mut problems: Vec<String> = Vec::new();
     let mut audited: BTreeSet<&str> = BTreeSet::new();
-    for surface in SURFACES.iter().chain([&CONCURRENCY]) {
+    for surface in SURFACES
+        .iter()
+        .chain([&CONCURRENCY])
+        .chain(PITCHED_DESTINATIONS.iter())
+    {
         let source: String = suite_text(surface.suite);
         problems.extend(suite_problems(&source, surface));
         if audited.insert(surface.suite) {
@@ -952,6 +1085,7 @@ fn healthy_job() -> String {
           cargo miri test -p libjpeg-turbo-rs-capi
           --test capi_create_abi_guards
           --test capi_thread_affinity
+          --test capi_layout_adoption
         env:
           MIRIFLAGS: -Zmiri-disable-isolation
       - run: |
@@ -976,7 +1110,11 @@ fn healthy_job() -> String {
 
 #[test]
 fn the_rules_reject_each_way_the_job_can_go_stale() {
-    let surfaces: Vec<&Surface> = SURFACES.iter().chain([&CONCURRENCY]).collect();
+    let surfaces: Vec<&Surface> = SURFACES
+        .iter()
+        .chain([&CONCURRENCY])
+        .chain(PITCHED_DESTINATIONS.iter())
+        .collect();
     assert_eq!(
         selection_problems(&healthy_job(), &surfaces),
         Vec::<String>::new(),
@@ -991,6 +1129,17 @@ fn the_rules_reject_each_way_the_job_can_go_stale() {
             .iter()
             .any(|problem| problem.contains("--test miri_public_api")),
         "dropping a suite from the job must be reported"
+    );
+
+    // A dropped C-ABI selection that is not a `miri_*` suite: only the
+    // surface list knows it is wanted.
+    let without_pitched: String =
+        healthy_job().replace("\n          --test capi_layout_adoption", "");
+    assert!(
+        selection_problems(&without_pitched, &surfaces)
+            .iter()
+            .any(|problem| problem.contains("--test capi_layout_adoption")),
+        "dropping the pitched-destination suite from the job must be reported"
     );
 
     // A dropped doctest step.
@@ -1155,7 +1304,11 @@ fn dropping_a_selection_from_the_real_workflow_is_reported() {
         eprintln!("{}", skip_reason());
         return;
     }
-    let surfaces: Vec<&Surface> = SURFACES.iter().chain([&CONCURRENCY]).collect();
+    let surfaces: Vec<&Surface> = SURFACES
+        .iter()
+        .chain([&CONCURRENCY])
+        .chain(PITCHED_DESTINATIONS.iter())
+        .collect();
     let real: String = workflow_text();
     assert_eq!(
         selection_problems(&real, &surfaces),
@@ -1197,6 +1350,18 @@ fn dropping_a_selection_from_the_real_workflow_is_reported() {
             .iter()
             .any(|problem| problem.contains("libtest")),
         "narrowing a real miri_* step with a libtest filter must be reported"
+    );
+
+    let capi_skip: String = real.replace(
+        "--test capi_layout_adoption",
+        "--test capi_layout_adoption -- --skip tj3_decompress8",
+    );
+    assert!(
+        selection_problems(&capi_skip, &surfaces)
+            .iter()
+            .any(|problem| problem.contains("--skip")),
+        "narrowing the real capi_layout_adoption step with a libtest filter \
+         must be reported"
     );
 
     let positional: String = real.replace(
@@ -1249,6 +1414,69 @@ fn the_suite_rules_reject_a_missing_or_silently_ignored_test() {
             .iter()
             .any(|problem| problem.contains("without citing an issue")),
         "an ignore with no issue must be reported"
+    );
+
+    let target_gated: &str =
+        "#[test]\n#[cfg(target_pointer_width = \"32\")]\nfn alpha() {}\n\n#[test]\nfn beta() {}\n";
+    assert!(
+        suite_problems(target_gated, &surface)
+            .iter()
+            .any(|problem| problem.contains("compile it out")),
+        "a named test behind a target cfg must be reported, since the Miri \
+         runner may never build it"
+    );
+
+    let wasm_excluded: String = format!("#![cfg(not(target_arch = \"wasm32\"))]\n{healthy}");
+    assert_eq!(
+        suite_problems(&wasm_excluded, &surface),
+        Vec::<String>::new(),
+        "the wasm32 exclusion the Miri suites carry is allowed"
+    );
+
+    let commented: String =
+        format!("#![cfg(not(target_arch = \"wasm32\"))] // no wasm32 Miri\n{healthy}");
+    assert_eq!(
+        suite_problems(&commented, &surface),
+        Vec::<String>::new(),
+        "a trailing comment does not change the allowed exclusion"
+    );
+
+    for file_gate in [
+        "#![cfg(target_pointer_width = \"32\")]",
+        " #![cfg(target_pointer_width = \"32\")]",
+        "#![cfg_attr(target_pointer_width = \"64\", cfg(any()))]",
+    ] {
+        let file_gated: String = format!("{file_gate}\n{healthy}");
+        assert!(
+            suite_problems(&file_gated, &surface)
+                .iter()
+                .any(|problem| problem.contains("at file level")),
+            "{file_gate} can compile the whole suite out and must be reported"
+        );
+    }
+
+    let shadowed: &str = "#[cfg(target_pointer_width = \"32\")]\nmod inner {\n    #[test]\n    fn alpha() {}\n}\n\nfn alpha() {}\n\n#[test]\nfn beta() {}\n";
+    assert!(
+        suite_problems(shadowed, &surface)
+            .iter()
+            .any(|problem| problem.contains("is not a `#[test]`")),
+        "a top-level namesake must not vouch for a nested test"
+    );
+
+    let nested_first: String =
+        format!("mod inner {{\n    #[test]\n    fn alpha() {{}}\n}}\n\n{healthy}");
+    assert_eq!(
+        suite_problems(&nested_first, &surface),
+        Vec::<String>::new(),
+        "an earlier nested namesake must not hide the top-level test"
+    );
+
+    let nested: &str = "#[cfg(target_pointer_width = \"32\")]\nmod inner {\n    #[test]\n    fn alpha() {}\n}\n\n#[test]\nfn beta() {}\n";
+    assert!(
+        suite_problems(nested, &surface)
+            .iter()
+            .any(|problem| problem.contains("not defined at the top level")),
+        "a named test inside a module the gate does not read must be reported"
     );
 
     let unregistered: &str = "fn alpha() {}\n\n#[test]\nfn beta() {}\n";
@@ -1384,7 +1612,11 @@ fn the_cfg_rule_rejects_every_way_a_suite_can_leave_the_interpreter() {
         return;
     }
     let mut audited: BTreeSet<&str> = BTreeSet::new();
-    for surface in SURFACES.iter().chain([&CONCURRENCY]) {
+    for surface in SURFACES
+        .iter()
+        .chain([&CONCURRENCY])
+        .chain(PITCHED_DESTINATIONS.iter())
+    {
         if audited.insert(surface.suite) {
             let source: String = suite_text(surface.suite);
             assert_eq!(

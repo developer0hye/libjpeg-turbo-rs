@@ -80,12 +80,17 @@ The legs, as configured on 2026-09-09 (`.github/workflows/`):
 
 - **Miri** — `ci.yml` *Miri (non-SIMD unit tests, public API, doctests)*: five
   `cargo miri test` steps — `--lib -- --skip simd::`; the two C-ABI suites
-  (`-p libjpeg-turbo-rs-capi`, see `UNSAFE_INVENTORY_CAPI.md`); `--test
+  (`-p libjpeg-turbo-rs-capi`, see `UNSAFE_INVENTORY_CAPI.md`), three since
+  `capi_layout_adoption` joined on 2026-12-04 (P4-193); `--test
   miri_public_api --test miri_alloc_failure`; `--test miri_once_init` under
   `-Zmiri-many-seeds=0..8`; and `--doc`, all seven doctests. Every root-crate
   step builds `--no-default-features --features std`, so the `simd` feature is
-  **off** — nothing under `src/simd/` and nothing behind
-  `#[cfg(feature = "simd")]` is ever interpreted. Since 2026-09-09 a non-SIMD
+  **off** there — those steps interpret nothing under `src/simd/` and nothing
+  behind `#[cfg(feature = "simd")]`. The C-ABI step builds the root crate with
+  its default features, `simd` included, and since 2026-12-04
+  `capi_layout_adoption` decodes through it on the x86_64 runner, where
+  `cpu_has!("sse2")` selects the SSE2 dispatch table; no row below credits
+  Miri for that yet. Since 2026-09-09 a non-SIMD
   site is covered if a lib unit test, one of the three `miri_*` integration
   suites or a doctest reaches it, and `tests/miri_coverage_gate.rs` fails if a
   step stops naming a suite (P4-141 criterion 1).
