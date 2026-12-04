@@ -21,9 +21,9 @@
 //!   filter — the one fact about them only an interpreter observes is a slice
 //!   formed past the caller's allocation, which no write touches;
 //! * every surface's named test sits at the top level of its file with no `cfg`
-//!   of its own, and the file carries no inner `cfg` but the wasm32 exclusion —
-//!   any of those can compile the test out of the x86_64 Miri build while its
-//!   name stays in the file and libtest reports green;
+//!   of its own, and the file carries no crate-level `cfg` or `cfg_attr` but the
+//!   wasm32 exclusion — any of those can compile the test out of the x86_64
+//!   Miri build while its name stays in the file and libtest reports green;
 //! * the doctests are selected, which `--lib` does not build;
 //! * the pre-existing selections are still there — the `--lib` run with
 //!   `--skip simd::` and the two C-ABI suites — so this gate covers the whole
@@ -611,13 +611,16 @@ fn suite_problems(source: &str, surface: &Surface) -> Vec<String> {
     let mut runnable: usize = 0;
 
     // The per-test rules below read only the attributes on the function. An
-    // inner `#![cfg(...)]` compiles the whole file out instead, and libtest then
-    // lists zero tests and passes (codex review, 2026-12-04). The one file gate
-    // the Miri suites carry, the wasm32 exclusion, cannot fire on the x86_64
-    // runner, so it is the only form allowed.
-    for line in source.lines() {
-        let gate: String = compact(line);
-        if gate.starts_with("#![cfg(") && gate != FILE_GATE_ALLOWED {
+    // inner `#![cfg(...)]`, or a `#![cfg_attr(..., cfg(...))]` that expands to
+    // one, compiles the whole file out instead, and libtest then lists zero
+    // tests and passes (codex review, 2026-12-04). The one file gate the Miri
+    // suites carry, the wasm32 exclusion, cannot fire on the x86_64 runner, so it
+    // is the only form allowed. Only column-0 lines are crate scope: an inner
+    // attribute inside a helper `mod` is indented and gates that module alone.
+    for line in source.lines().filter(|line| line.starts_with("#![")) {
+        let code: &str = line.split("//").next().unwrap_or(line);
+        let gate: String = compact(code);
+        if gate.starts_with("#![cfg") && gate != FILE_GATE_ALLOWED {
             problems.push(format!(
                 "{} carries {} at file level, which can compile every test in it \
                  out of the Miri runner's build",
@@ -635,10 +638,13 @@ fn suite_problems(source: &str, surface: &Surface) -> Vec<String> {
             )),
             // Indented means nested in a `mod` or block, whose own `cfg` this
             // gate does not read; the surfaces' tests all sit at the top level.
+            // Judged on the declaration `test_attributes` read, the first one,
+            // so a top-level namesake cannot vouch for a nested test.
             Some(_)
                 if !source
                     .lines()
-                    .any(|line| line.starts_with(&format!("fn {test}("))) =>
+                    .find(|line| line.trim_start().starts_with(&format!("fn {test}(")))
+                    .is_some_and(|line| line.starts_with(&format!("fn {test}("))) =>
             {
                 problems.push(format!(
                     "{}::{test} is not defined at the top level, so an enclosing \
@@ -1409,12 +1415,41 @@ fn the_suite_rules_reject_a_missing_or_silently_ignored_test() {
         "the wasm32 exclusion the Miri suites carry is allowed"
     );
 
-    let file_gated: String = format!("#![cfg(target_pointer_width = \"32\")]\n{healthy}");
+    let commented: String =
+        format!("#![cfg(not(target_arch = \"wasm32\"))] // no wasm32 Miri\n{healthy}");
+    assert_eq!(
+        suite_problems(&commented, &surface),
+        Vec::<String>::new(),
+        "a trailing comment does not change the allowed exclusion"
+    );
+
+    let helper_module: String =
+        format!("{healthy}\nmod helper {{\n    #![cfg(windows)]\n    pub fn tool() {{}}\n}}\n");
+    assert_eq!(
+        suite_problems(&helper_module, &surface),
+        Vec::<String>::new(),
+        "an inner cfg inside a helper module gates that module, not the suite"
+    );
+
+    for file_gate in [
+        "#![cfg(target_pointer_width = \"32\")]",
+        "#![cfg_attr(target_pointer_width = \"64\", cfg(any()))]",
+    ] {
+        let file_gated: String = format!("{file_gate}\n{healthy}");
+        assert!(
+            suite_problems(&file_gated, &surface)
+                .iter()
+                .any(|problem| problem.contains("at file level")),
+            "{file_gate} can compile the whole suite out and must be reported"
+        );
+    }
+
+    let shadowed: &str = "#[cfg(target_pointer_width = \"32\")]\nmod inner {\n    #[test]\n    fn alpha() {}\n}\n\nfn alpha() {}\n\n#[test]\nfn beta() {}\n";
     assert!(
-        suite_problems(&file_gated, &surface)
+        suite_problems(shadowed, &surface)
             .iter()
-            .any(|problem| problem.contains("at file level")),
-        "a file-level cfg that can compile the whole suite out must be reported"
+            .any(|problem| problem.contains("not defined at the top level")),
+        "a top-level namesake must not vouch for a nested test"
     );
 
     let nested: &str = "#[cfg(target_pointer_width = \"32\")]\nmod inner {\n    #[test]\n    fn alpha() {}\n}\n\n#[test]\nfn beta() {}\n";
