@@ -365,7 +365,7 @@ class DriverTest(unittest.TestCase):
         line = next(l for l in prompt.splitlines() if "report a vulnerability privately" in l)
         # The path is shell-quoted (the log dir has a space); check what it
         # names from another directory, not how it is spelled.
-        quoted = line.split("in the directory ", 1)[1].split(" (outside", 1)[0]
+        quoted = line.split("in the directory ", 1)[1].split(" (owner-only", 1)[0]
         named = subprocess.run(["bash", "-c", f"cd {quoted} && pwd -P"], cwd="/", capture_output=True, text=True)
         self.assertEqual(named.returncode, 0, named.stderr)
         self.assertEqual(named.stdout.strip(), str((self.log_dir / "security").resolve()))

@@ -17966,3 +17966,45 @@ it is a regression in a patch release.
    client that sets both fields to `JCS_UNKNOWN` and compares directly is
    part of the fix.
 
+## P4-313. Issue-Loop Signal Stop Misses Processes the Agent's Tools Start in Their Own Sessions — **OPEN**
+
+**Motivation.** `scripts/issue_loop.sh` guarantee 1 stops the agent's
+process group on INT, TERM or HUP (SIGTERM, then SIGKILL). Claude Code's
+Bash tool runs each command as a session leader of its own: in an
+interactive `claude` session the tool shell showed `Ss` with a PGID equal to
+its own PID, not `claude`'s (observed by the 2026-12-04 drift audit of the
+driver branch). A `cargo` build or `gh` call the agent started can then keep
+running after the driver reports the stop, unless `claude` ends its tool
+children on SIGTERM, which was not checked. The driver test's stub worker
+stays in the agent's group, so no test can see this.
+
+**Acceptance.**
+1. Measured under `claude -p`: an agent runs a long tool command (`sleep
+   600` through its Bash tool), the driver is signalled, and the tool
+   process is checked afterwards.
+2. If it outlives the stop, the driver stops every descendant of the agent,
+   not only its process group (for example by walking the process tree
+   before signalling, or by running the agent in a job it can end as a
+   whole), and the header's guarantee 1 says so.
+3. A driver test whose stub agent starts a worker with `setsid` asserts that
+   the worker is stopped.
+
+## P4-314. Issue Loop Counts a `claude` That Starts but Cannot Run as an Attempt — **OPEN**
+
+**Motivation.** Guarantee 3 of `scripts/issue_loop.sh` covers only a
+`claude` the launcher cannot exec: exit 126 with the launcher's marker line.
+A `claude` script whose interpreter is missing (an npm install's
+`#!/usr/bin/env node` with `node` off PATH) is exec'd, then exits 127. The
+loop counts that as a failed attempt; by reading the code, a second one
+labels the issue `autofix-blocked` and comments on it. Reproduced by the
+2026-12-04 drift audit with a stub `claude` starting `#!/usr/bin/env
+no-such-interpreter-xyz`: `issue #716: no progress (exit 127) — failure 1/2`.
+The `claude` installed on the maintainer's Mac is a native binary, so this
+does not occur there today.
+
+**Acceptance.**
+1. A run that produced no result (no final JSON message in its log) and
+   exited 126 or 127, or a startup probe that `claude --version` succeeds
+   before the first pick, stops the loop without counting an attempt.
+2. A driver test with the missing-interpreter stub asserts no attempt is
+   counted and nothing is written to the issue.

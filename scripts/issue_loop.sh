@@ -44,8 +44,11 @@
 #      it; run logs are new files, created 0600. A directory that fails these
 #      checks is refused, not repaired (one inheriting a parent's default ACL
 #      included).
-#   3. A claude that cannot be started is not an attempt: the loop stops
-#      without counting it or writing to the issue.
+#   3. A claude the launcher cannot exec (not found, not executable, an
+#      argument list too long) is not an attempt: the loop stops without
+#      counting it or writing to the issue. A claude that starts and then
+#      fails, a script whose interpreter is missing included, counts as an
+#      attempt (P4-314).
 #   4. Every stop, every new private finding and every SECURITY-FIX line
 #      raises a notification, when the notifier is installed.
 #
@@ -583,7 +586,7 @@ Hard rules: never commit or push to the default branch directly, and never force
 To halt the whole loop for the owner (after this run, before any further issue), run exactly: touch ${stop_command_path}
 Do that, comment the exact reason on issue #${n}, and end your turn whenever the repository-specific instructions below say to halt the loop.
 
-To report a vulnerability privately, whenever the repository-specific instructions below say a finding must not be made public: write it as a new Markdown file in the directory ${security_dir_path} (outside every git tree; never published), and do not name the file or the defect in your final message or anywhere else: the loop finds the file itself.
+To report a vulnerability privately, whenever the repository-specific instructions below say a finding must not be made public: write it as a new Markdown file in the directory ${security_dir_path} (owner-only; never commit, push or publish anything in it), and do not name the file or the defect in your final message or anywhere else: the loop finds the file itself.
 EOF
   printf '\nRepository-specific instructions:\n\n' || return 1
   cat "$PROMPT_FILE"
