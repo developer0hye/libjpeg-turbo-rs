@@ -4398,11 +4398,12 @@ const RELEASE_CLASSIC_TRACE_COMMAND: &str = "cargo test --locked --release --no-
 const RELEASE_STEP_INHERITABLE_ENV: [&str; 2] = ["CARGO_TERM_COLOR", "RUST_BACKTRACE"];
 
 /// The keys of every `env:` mapping whose header sits at exactly
-/// `header_indent` spaces (0 for the workflow's, 4 for a job's), unquoted.
-/// The header's own key is decoded too (`'env':` and `env :` are `env:` to
-/// Actions). Anything in or on the header that is not a readable `KEY: value`
-/// entry (`env: ${{ fromJSON(...) }}`, or that expression on the next line)
-/// cannot be read key by key, so it is reported as a key no allowlist holds.
+/// `header_indent` spaces (0 for the workflow's, 4 for a job's), decoded by
+/// `workflow_yaml::block_key` as Actions would read them, so `'env':`,
+/// `env :` and an escaped spelling are all the header. Anything in or on the
+/// header that is not a readable `KEY: value` entry (`env: ${{ fromJSON(...) }}`,
+/// that expression on the next line, a key the reader cannot decode) cannot
+/// be read key by key, so it is reported as a key no allowlist holds.
 fn env_keys_at(lines: &[workflow_yaml::WorkflowLine<'_>], header_indent: usize) -> Vec<String> {
     let mut keys: Vec<String> = Vec::new();
     let mut in_env: bool = false;
@@ -4415,22 +4416,22 @@ fn env_keys_at(lines: &[workflow_yaml::WorkflowLine<'_>], header_indent: usize) 
         if in_env && indent <= header_indent {
             in_env = false;
         }
-        let entry: Option<(&str, &str)> = code
-            .trim()
-            .split_once(':')
-            .map(|(key, value)| (key.trim().trim_matches(['"', '\'']), value.trim()));
+        let entry: Option<(String, String)> = match workflow_yaml::block_key(code) {
+            Ok(Some((key, value))) => Some((key, value.trim().to_string())),
+            Ok(None) | Err(()) => None,
+        };
         if in_env {
             keys.push(match entry {
-                Some((key, _)) => key.to_string(),
+                Some((key, _)) => key,
                 None => format!("<unreadable: {}>", code.trim()),
             });
             continue;
         }
         if indent == header_indent {
-            if let Some(("env", value)) = entry {
-                if value.is_empty() {
+            if let Some((key, value)) = entry {
+                if key == "env" && value.is_empty() {
                     in_env = true;
-                } else {
+                } else if key == "env" {
                     keys.push(format!("<unreadable: {}>", code.trim()));
                 }
             }
@@ -4498,9 +4499,32 @@ fn has_release_classic_trace_run(workflow: &str, job: &str, prefix: &str) -> boo
     // rather than parsed for what they might export. The pin reads YAML, not
     // shell: a script that computes the file's name, or writes Cargo
     // configuration, is beyond it, and is a reviewed change, not an accident.
-    let job_names_the_env_file: bool = job.to_ascii_uppercase().contains("GITHUB_ENV");
-    let job_has_an_expression: bool = job.contains("${{");
-    if !inherits_only_allowed_env || job_names_the_env_file || job_has_an_expression {
+    //
+    // What Actions executes is the decoded YAML, so the scan covers keys,
+    // values and block-scalar content but not comments, and a backslash in
+    // YAML code (outside a block scalar) is refused: in a double-quoted
+    // scalar, `\x24{{` decodes to `${{`, and an escape can spell any name.
+    let executable_text: String = job_lines
+        .iter()
+        .map(|line| {
+            if line.is_block_scalar_content {
+                line.raw
+            } else {
+                line.code
+            }
+        })
+        .collect::<Vec<&str>>()
+        .join("\n");
+    let job_names_the_env_file: bool = executable_text.to_ascii_uppercase().contains("GITHUB_ENV");
+    let job_has_an_expression: bool = executable_text.contains("${{");
+    let job_has_a_yaml_escape: bool = job_lines
+        .iter()
+        .any(|line| !line.is_block_scalar_content && line.code.contains('\\'));
+    if !inherits_only_allowed_env
+        || job_names_the_env_file
+        || job_has_an_expression
+        || job_has_a_yaml_escape
+    {
         return false;
     }
     if job.lines().any(|line| {
@@ -4684,12 +4708,28 @@ fn release_trace_pin_rejects_a_debug_build_and_a_deoptimised_one() {
         );
     }
     // The workflow's own env, from an expression on the line under its
-    // header: no job-level check sees it.
+    // header (the header's only content): no job-level check sees it.
+    assert!(!holds(&clean.replace(
+        "env:\n  CARGO_TERM_COLOR: always\n",
+        "env:\n  ${{ fromJSON(vars.WORKFLOW_ENV) }}\n"
+    )));
+    // An escaped header is still the header.
     assert!(!holds(&workflow(
-        "  ${{ fromJSON(vars.WORKFLOW_ENV) }}\n",
         "",
+        "    \"\\u0065nv\":\n      CARGO_PROFILE_RELEASE_OPT_LEVEL: '0'\n",
         RELEASE_CLASSIC_TRACE_COMMAND,
         ""
+    )));
+    // An escape in a double-quoted value spells the expression's `$`.
+    assert!(!holds(&clean.replace(
+        "      - name: traces\n",
+        "      - name: setup\n        run: \"echo CARGO_PROFILE_RELEASE_OPT_LEVEL=0 >> \\x24{{ github.env }}\"\n      - name: traces\n"
+    )));
+    // A YAML comment is never evaluated, so naming an expression in one is
+    // not a refusal.
+    assert!(holds(&clean.replace(
+        "      - name: traces\n",
+        "      # no ${{ github.env }} write here\n      - name: traces\n"
     )));
     // A comment indented less than the command is outside the folded
     // scalar, so the shell never sees it.
