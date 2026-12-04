@@ -2258,8 +2258,8 @@ helper returns libjpeg's *default* output colour space for the source (RGB for
 YCbCr, CMYK for CMYK/YCCK, the stored samples otherwise; since P4-264), never
 the caller's `out_color_space`. `capi_classic_decode_ext.rs` still asserts
 only grayscale or "some nonzero sample"; P4-267's suite compares the 12-bit
-RGB and `JCS_EXT_RGB` decodes and the 16-bit default, unscaled and
-`raw_data_out` decodes with djpeg. Because the row copy followed the decoded
+RGB and `JCS_EXT_RGB` decodes and the 16-bit declared-`JCS_UNKNOWN`,
+unscaled and `raw_data_out` decodes with djpeg. Because the row copy followed the decoded
 component count rather than `output_components`, a non-default request also
 overran the caller's rows; since P4-267 (closed 2026-12-04) such a request —
 another `out_color_space`, `quantize_colors`, IDCT scaling — is refused
@@ -2278,7 +2278,10 @@ through `error_exit` instead, and honouring it is what remains here:
   returns converted RGB without an error. Upstream treats that as a null
   conversion and returns the stored YCC samples. On 16-bit, an override
   whose component count differs from the frame's is refused with
-  `JERR_CONVERSION_NOTIMPL`, where upstream raises `JERR_BAD_J_COLORSPACE`.
+  `JERR_CONVERSION_NOTIMPL` when `out_color_space` is set to it too, and
+  served with the default `out_color_space`; upstream raises
+  `JERR_BAD_J_COLORSPACE` either way (`jdcolor.c`
+  `jinit_color_deconverter`).
   `JCS_EXT_RGB` or `JCS_RGB565` declared as both colour spaces is served,
   where upstream refuses it. None of these writes past a row. The shim now
   records the frame's classification (`DecompressPrivate::frame_color_space`),
@@ -2352,7 +2355,7 @@ root crate's `calc_output_dimensions` is now a tested port of
 `jpeg_core_output_dimensions`'s block-size choice (`unsigned int` wrap
 included, cross-checked against `djpeg -scale`) and is the piece to reuse here.
 
-**Note (2026-12-04, from P4-267).** Two more places the header guesses
+**Note (2026-12-04, from P4-267).** Four more places the header guesses
 reach. (a) `jpeg_read_header` labels every 3-component frame `JCS_YCbCr` and
 every 4-component frame `JCS_CMYK`, whatever its Adobe transform and
 component IDs. P4-267's 16-bit checks therefore record the frame's own
@@ -2364,14 +2367,24 @@ published label is unchanged. Measured with a stock probe on Adobe
 transform-1 and transform-2 twins of P4-267's fixtures: the default request
 on such a frame still returns its stored samples, labelled RGB or CMYK,
 where upstream refuses it with `JERR_CONVERSION_NOTIMPL` (`jdcolor.c`); that
-is P4-64's open keep-or-align decision. (c) By reading, in the P4-267
-review, not reproduced: a cached tables-only prefix may carry APPn markers
+is P4-64's open keep-or-align decision. (b) `JCS_RGB565`:
+`out_color_components` publishes the frame's component count where upstream
+publishes 3, and the 8-bit start decodes it as 3-byte RGB; acceptance (2)
+and (6) cover it. (c) A cached tables-only prefix may carry APPn markers
 (`detect_tables_only` admits `FF E0`..`FF EF`), and it is spliced ahead of
-the next image. An APP0 or APP14 there would then feed that image's JFIF or
-Adobe state, and so the classification above, whereas upstream's `get_soi`
-clears `saw_JFIF_marker` and `saw_Adobe_marker` at every SOI. (b) `JCS_RGB565`: `out_color_components` publishes
-the frame's component count where upstream publishes 3, and the 8-bit start
-decodes it as 3-byte RGB; acceptance (2) and (6) cover it.
+the next image. So an APP0 or APP14 there feeds that image's JFIF or Adobe
+state, and so the classification in (a), whereas upstream's `get_soi`
+clears `saw_JFIF_marker` and `saw_Adobe_marker` at every SOI. Codex's review
+of P4-267 (`4ab2be5d`) reported it against stock 3.2.0, not re-run here:
+after a tables-only stream carrying JFIF, stock classified the 16-bit RGB
+fixture read next on the same handle as RGB and refused `JCS_YCbCr`, while
+the shim served it. (d) The classification reads the native parser's marker
+state, not the state left after the caller's marker processors. Codex's
+same review reported, not re-run here: with an APP14 processor installed
+that consumes the marker without interpreting it, stock ignores the
+transform byte and classified the transform-1 RGB16 twin as RGB, refusing
+`JCS_YCbCr`, while the shim served it. Neither (c) nor (d) writes past a
+row, and `main` served both requests too.
 
 ## P4-100. Classic Codec Failures Are Reported as Suspension or Silent Success — **PARTIAL: translator + finish/start entry points landed; batch continues**
 
@@ -15560,8 +15573,9 @@ untouched when refused). On `main` de67ac69, 29 of them fail, four by a
 guard-page `SIGBUS`. The seven that pass are five default-request and
 buffered-image controls, and the YCbCr- and YCCK-coded stored-sample
 requests, which `main` served and the first revision of this fix refused.
-Measured 2026-12-04 by disabling one mechanism at a time: the start refusal
-fails 10 tests, the read guards 9, the copy bound 2 (both by `SIGBUS`), the
+Measured 2026-12-04 by disabling one mechanism at a time, each test in its
+own process: the start refusal fails 11 tests, the read guards 13 (both
+re-measured on the 36-test suite), the copy bound 2 (both by `SIGBUS`), the
 crop window in the reads 3, the crop's state and width checks 2 each, and
 the `DSTATE_READY` gate and the lossless reset 1 each. For the colour
 clause, comparing with the header's label fails 2 tests (the RGB-coded
@@ -15571,7 +15585,8 @@ request 2 (both refusals). The reuse tests fail only with both
 the header reset and the finish/abort release removed; either alone covers
 them. The default-request controls are pixel-identical to stock djpeg
 3.2.0 (12-bit `monkey12.jpg` as `JCS_RGB` and `JCS_EXT_RGB`; 16-bit
-default, `-scale 1/2` and the `raw_data_out` request), and two 16-bit
+with both colour spaces declared `JCS_UNKNOWN`, against djpeg's default
+output, and the `-scale 1/2` and `raw_data_out` requests), and two 16-bit
 refusals match djpeg's own messages (`-grayscale`, `-colors 16`). djpeg has
 no option for the other colour requests, so a statically linked stock 3.2.0
 probe checked them: it refuses `JCS_YCbCr` from the RGB-coded fixture and
@@ -15634,8 +15649,8 @@ frees
 #734), that `raise_classic_error` keeps a protected reference into the
 decompressor while `error_exit` runs
 ([P4-302](#p4-302-raise_classic_error--raise_native_error-hold-a-protected-mut-into-the-decompressor-while-error_exit-runs--open),
-#735; #732 adds 7 call sites to `main`'s 16), and that a 9-15-bit lossless
-frame starts but can never be read
+#735; #732 adds 7 call sites to the 16 the two helpers have on `main`),
+and that a 9-15-bit lossless frame starts but can never be read
 ([P4-300](#p4-300-classic-1216-bit-scanline-reads-cannot-decode-a-lossless-frame-below-16-bits-and-return-0-without-error_exit--open)).
 
 **Status (2026-12-04): closed.** Every read now copies at most the
@@ -17253,6 +17268,15 @@ P4-267 it took the raw-data path, whose behaviour on these frames was not
 measured. P4-267's start refusal does not catch it, because the published
 row and the decode's are both the frame's own.
 
+Not only precision. Codex's review of `4ab2be5d` reported the same silent 0,
+not re-run here, on two valid 16-bit lossless YCbCr frames that stock 3.2.0
+decodes (all eight rows, as `JCS_YCbCr`): one 4:2:2, one coded in three
+single-component scans. `decompress_16bit` refuses multi-scan frames, and
+subsampled lossless frames are the other half of [P4-247](#p4-247-lossless-decode-diverges-from-libjpeg-on-restart-intervals-subsampled-frames-and-multi-scan-frames--partial-restart-intervals-fixed-subsampled-and-multi-scan-frames-remain). The
+default request on such frames reaches the same read on `main` and on the
+branch. Acceptance (2) covers them: a frame the native decode refuses is
+refused through `error_exit`, never a bare 0.
+
 Acceptance: (1) a 9-15-bit lossless frame read through the matching classic
 entry point returns rows pixel-identical to `djpeg -pnm`, with fixtures for
 at least 10, 12 and 15 bits, grayscale and 3-component, from stock
@@ -17325,8 +17349,9 @@ so does a custom handler that calls `jpeg_destroy_decompress` before its
 `longjmp`. This is undefined behaviour that Miri reports, although no access
 follows the call today. It breaks the shim's own rule that no Rust reference
 lives across a C callback. The shim's built-in default `error_exit` aborts
-without destroying, so it does not trigger this. `raise_classic_error` has 16
-call sites on `main` de67ac69 and 23 after #732.
+without destroying, so it does not trigger this. The two helpers have 16
+call sites on `main` de67ac69 and 23 after #732 (`raise_classic_error` 15
+and 22, `raise_native_error` 1).
 
 Acceptance:
 

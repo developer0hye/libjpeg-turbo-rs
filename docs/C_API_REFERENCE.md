@@ -232,7 +232,7 @@
 
 | C Function | Description | Rust | Status |
 |---|---|---|---|
-| `jpeg_read_header(cinfo, require_image)` | Parse headers | Native parser works; entry guard and post-parse state match stock (P4-104 closed 2026-08-14); classic metadata/tables remain P4-99/P4-101 | 🔶 |
+| `jpeg_read_header(cinfo, require_image)` | Parse headers | Native parser works; entry guard and post-parse state match stock (P4-104 closed 2026-08-14); classic metadata/tables remain P4-99/P4-101, and a reused handle keeps the previous image's decompression parameters (P4-299) | 🔶 |
 | `jpeg_start_decompress(cinfo)` | Begin decompression | Basic `ScanlineDecoder` path works; classic option dispatch remains P4-96/P4-99 | 🔶 |
 | `jpeg_read_scanlines(cinfo, scanlines, max_lines)` | Read scanline rows | Basic rows work; classic quantization/options remain P4-96/P4-99 | 🔶 |
 | `jpeg12_read_scanlines(...)` | Read 12-bit scanlines | Native precision decode exists; `jpeg_start_decompress` refuses a request whose row differs from it (colour space, quantization, scaling), a read of other-precision data is `JERR_BAD_PRECISION` and one before a successful start `JERR_BAD_STATE`, and no copy exceeds the published `output_width × output_components` (P4-267); honouring those options and the rest of the classic lifecycle remain P4-98, and a 9-12-bit lossless frame starts but its reads return 0 without `error_exit` (P4-300) | 🔶 |

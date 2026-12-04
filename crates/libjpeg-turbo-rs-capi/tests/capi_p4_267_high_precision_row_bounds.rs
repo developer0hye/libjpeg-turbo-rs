@@ -38,7 +38,7 @@
 //! lossless RGB into the other RGB layouts (`JCS_EXT_BGR`, ...), which the
 //! shim refuses (P4-98).
 //!
-//! Fixtures, both made by stock libjpeg-turbo 3.2.0:
+//! Fixtures, all three made by stock libjpeg-turbo 3.2.0:
 //! - `p4_267_cmyk12_21x13.jpg`: 12-bit CMYK (Adobe transform 0), encoded by
 //!   `examples/cmyk12_c_oracle.c encode 21 13 90 cmyk` from a gradient.
 //! - `p4_267_rgb16_lossless_24x16.jpg`: 16-bit lossless RGB (Adobe transform
@@ -49,9 +49,9 @@
 //!   `jpeg_set_colorspace(JCS_CMYK)` and `jpeg_enable_lossless(1, 0)` from
 //!   [`cmyk16_gradient`]; `cjpeg` reads no four-component input.
 //!
-//! The YCbCr and YCCK frames are these two with another Adobe transform byte
-//! ([`with_adobe_transform`]): the same stored samples, which libjpeg
-//! classifies as another colour space.
+//! The YCbCr and YCCK frames are the two 16-bit fixtures with another Adobe
+//! transform byte ([`with_adobe_transform`]): the same stored samples, which
+//! libjpeg classifies as another colour space.
 
 use std::cell::{Cell, RefCell};
 use std::ffi::{c_int, c_long, c_ulong, c_void};
@@ -705,6 +705,9 @@ fn twelve_bit_crop_before_the_first_read_bounds_every_row() {
     // (not yet widened to an iMCU boundary as upstream does: P4-98).
     assert_eq!((xoffset, width), (16, 32), "the honoured window");
     assert_eq!(dec.cinfo.output_width, 32, "the published row");
+    // Every row of the window, so the comparisons below cover the whole
+    // image rather than whatever prefix a regression publishes.
+    assert_eq!(dec.cinfo.output_height, 227, "the published height");
     let components: usize = dec.cinfo.output_components as usize;
     let mut cropped: Vec<i16> = Vec::new();
     for y in 0..dec.cinfo.output_height as usize {
@@ -714,6 +717,7 @@ fn twelve_bit_crop_before_the_first_read_bounds_every_row() {
         row.assert_surroundings_intact("12-bit crop");
         cropped.extend(row.samples());
     }
+    assert_eq!(cropped.len(), 227 * 32 * components, "every row was read");
     assert_interior_is_the_window_of_the_full_decode(&cropped, 16);
     // Measured with djpeg 3.2.0: 1,250 of the 21,792 samples, at most 53 apart.
     assert_matches_djpeg_crop_of_monkey12(&cropped, 1250, 53);

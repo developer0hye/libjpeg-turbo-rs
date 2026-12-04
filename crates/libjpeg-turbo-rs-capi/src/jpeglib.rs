@@ -3606,9 +3606,9 @@ pub unsafe extern "C" fn jpeg_read_header(cinfo: *mut c_void, require_image: CBo
         //   1 component     -> JCS_GRAYSCALE
         //   3 components    -> JCS_YCbCr (or JCS_RGB if Adobe APP14 says so)
         //   4 components    -> JCS_CMYK (or JCS_YCCK if Adobe APP14 says so)
-        // We don't have an Adobe-marker getter in the thin header path, so
-        // conservatively pick the common case; out_color_space below is the
-        // effective one anyway.
+        // The label still picks the common case, although the frame's own
+        // classification is recorded below (publishing it is P4-99);
+        // out_color_space below is the effective one anyway.
         c.jpeg_color_space = match frame.components.len() {
             1 => JCS_GRAYSCALE,
             3 => JCS_YCBCR,
@@ -4748,7 +4748,7 @@ fn high_precision_row_refusal(
         return Some(RowRefusal {
             code: JERR_CONVERSION_NOTIMPL,
             parm: None,
-            context: "high-precision decode delivers only the default output colour space",
+            context: "high-precision decode cannot deliver this output colour space",
         });
     }
     let published_width: JDimension =
@@ -6515,10 +6515,13 @@ fn crop12_refusal(
 /// refusals of grayscale output from colour and of quantization above 12
 /// bits are matched, and the output is never scaled, as upstream. A colour
 /// space other than the frame's own, as upstream classifies it, is refused
-/// and the frame's own is served (see `high_precision_decode_delivers`); the
-/// RGB layouts other than `JCS_RGB`/`JCS_EXT_RGB`, which upstream reorders
-/// into, are refused (P4-98). A 13-15-bit lossless frame starts but is not
-/// decoded yet: the read returns 0 without `error_exit` (P4-300).
+/// and the frame's own is served (see `high_precision_decode_delivers`),
+/// except `JCS_RGB` or `JCS_EXT_RGB` from a YCbCr-coded frame and `JCS_CMYK`
+/// from a YCCK-coded one, which return the stored samples where upstream
+/// refuses them (P4-64); the RGB layouts other than `JCS_RGB`/`JCS_EXT_RGB`,
+/// which upstream reorders into, are refused (P4-98). A 13-15-bit lossless
+/// frame starts but is not decoded yet: the read returns 0 without
+/// `error_exit` (P4-300).
 ///
 /// # Safety
 ///
