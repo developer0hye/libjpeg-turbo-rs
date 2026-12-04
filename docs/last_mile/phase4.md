@@ -8647,8 +8647,8 @@ the harness first would only pin current behaviour.
   began running one stdio decode test through the file) — `sanitizers.yml` is `--workspace --lib`, this
   file's four `#[cfg(test)]` modules parse headers and marker bytes without
   calling an entry point, and the C-boundary harnesses resolve fifteen `tj3*`
-  symbols between them and no `jpeg_*` symbol. Miri is the only instrumented tool that
-  reaches it, through `capi_create_abi_guards` and `capi_thread_affinity`.
+  symbols between them and no `jpeg_*` symbol. Miri was the only instrumented tool that
+  reached it, through `capi_create_abi_guards` and `capi_thread_affinity`.
   That is criterion 2 and criterion 3 restated as measurement.
   **The review round is part of the finding.** The chunk's first draft
   answered "which CI legs execute this site" by reading call graphs, and got
@@ -10269,14 +10269,16 @@ reproduces through `jpeg_mem_src` too.
    `heap-use-after-free` READ of the window right after
    `jpeg_finish_decompress` (freed by `source = JpegSource::None`), and
    without ASan the post-finish window is the whole 5770-byte first image
-   where stock's is the 2422-byte chunk tail. Every site that drops or
-   replaces the drained buffer now calls `retire_window_over_owned_source`
+   where stock's is the 2422-byte chunk tail. Every decode step that drops
+   or replaces the drained buffer now calls `retire_window_over_owned_source`
    first — finish, `jpeg_abort_decompress` (so `jpeg_abort`), the
    tables-only return — and the table splice re-points the window over the
-   spliced buffer. Retiring serves up to one chunk of `stdio_remainder` into
-   the permanent `stdio_fill_backing` and publishes it, so the window is
-   stock's leftover and lives as long as the handle; a window elsewhere (a
-   finish already retired it, a caller filled) is left alone. The
+   spliced buffer (a `jpeg_stdio_src` re-install also drops it, but resets
+   the window to NULL/0 itself, as stock's does). Retiring serves up to one
+   chunk of `stdio_remainder` into the permanent `stdio_fill_backing` and
+   publishes it, so the window is stock's leftover and lives as long as the
+   handle; a window elsewhere (a finish already retired it, a caller
+   filled) is left alone. The
    remainder moves into the window rather than being copied, because the
    consumer idiom takes the window and then calls fill — a copy would hand
    the same bytes back twice.
@@ -10291,8 +10293,10 @@ reproduces through `jpeg_mem_src` too.
    **Closed 2026-12-04 (#742), by gap 1's fix.** Once the post-finish
    leftover lives in the window, the drain has to start from the window or
    a second image is lost, so `stdio_drain_to_eoi` now begins with
-   `unconsumed_stdio_window` (range-checked against the backing buffer)
-   followed by the remainder. Measured before: stock decodes 149 rows after
+   `take_unconsumed_stdio_input`: the window (`unconsumed_stdio_window`,
+   range-checked against the backing buffer), marked consumed so a header
+   retried after a failed drain cannot parse it twice, then the
+   remainder. Measured before: stock decodes 149 rows after
    a pre-header fill, the shim raised `JERR_BAD_LENGTH` (12).
 3. **Stream-error code and warning gaps.** A no-SOI stream raises
    `JERR_BAD_LENGTH` (12) where stock raises `JERR_NO_SOI` (55). A

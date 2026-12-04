@@ -604,11 +604,15 @@ fn consumer_idiom_reads_only_live_source_bytes() {
         );
     }
 
-    // A window the caller filled after the header lives in the stdio
-    // buffer, not over the drained copy the decode reads, so finish and
-    // abort must leave it. Not a stock comparison: stock's decode would read
-    // the filled bytes as entropy data. Here the fill serves the 64 bytes the
-    // drain read past the EOI.
+    // A window the caller filled after the header is not over the drained
+    // copy the decode reads, so finish and abort must leave it as the fill
+    // published it. What the fill serves depends on the reader (here the 64
+    // bytes the drain read past the EOI; stock, reading lazily, serves the
+    // file's next chunk: P4-164 gap 4, #752), so the window is checked
+    // against its own snapshot and against the file, not against a size.
+    // The finish case is shim-only: stock's decode would go on to read the
+    // filled bytes as entropy data.
+    let trailer64_file: Vec<u8> = [FIRST, &fx.trailer64_bytes[..]].concat();
     for stage in ["fill+finish", "fill+abort_decompress"] {
         let mut c: Case = Case::open(&fx.trailer64);
         assert_eq!(c.header(true), JPEG_HEADER_OK, "{stage}: header");
@@ -620,10 +624,14 @@ fn consumer_idiom_reads_only_live_source_bytes() {
             assert_eq!(fill(p), 1, "{stage}: fill");
         }
         assert!(!fired(), "{stage}: fill failed");
-        assert_bytes(
-            &c.window(),
-            &fx.trailer64_bytes,
-            &format!("{stage}: filled window"),
+        let filled: Vec<u8> = c.window();
+        assert!(
+            !filled.is_empty()
+                && trailer64_file
+                    .windows(filled.len())
+                    .any(|bytes| bytes == filled.as_slice()),
+            "{stage}: the fill served {} bytes that are not a run of the file",
+            filled.len()
         );
         if stage.ends_with("finish") {
             assert_eq!(c.decode(true), 149, "{stage}: rows");
@@ -633,9 +641,9 @@ fn consumer_idiom_reads_only_live_source_bytes() {
             unsafe { jpeg_abort_decompress(p) };
         }
         assert_bytes(
-            &c.rest(),
-            &fx.trailer64_bytes,
-            &format!("{stage}: bytes after the filled window"),
+            &c.window(),
+            &filled,
+            &format!("{stage}: the filled window after it"),
         );
     }
 

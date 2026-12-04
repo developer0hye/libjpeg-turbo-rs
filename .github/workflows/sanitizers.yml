@@ -198,10 +198,10 @@ jobs:
         timeout-minutes: 15
 
       - name: Confirm the kernel_bounds_tests ran under AddressSanitizer
-        # The step above already ran these; this re-run (same flags, so no
-        # rebuild) exists to fail if they stop being selected — renamed out
-        # of the `kernel_bounds_tests` modules, cfg'd away, or deleted — which
-        # the step above would not notice. `tests/sanitizer_coverage_gate.rs`
+        # The lib-test step above already ran these; this re-run (same flags,
+        # so no rebuild) exists to fail if they stop being selected — renamed
+        # out of the `kernel_bounds_tests` modules, cfg'd away, or deleted —
+        # which that step would not notice. `tests/sanitizer_coverage_gate.rs`
         # holds EXPECTED to the number of tests those modules declare.
         env:
           EXPECTED_KERNEL_BOUNDS_TESTS: "7"
@@ -277,11 +277,14 @@ jobs:
 
   # P4-11 C-boundary sanitizer harness.
   #
-  # The `asan` job above only exercises `--lib` tests — Rust code calling
+  # The `asan` job above exercises `--lib` tests — Rust code calling
   # Rust code, with the FFI surface deliberately excluded to avoid the
-  # documented un-instrumented-C false positives.  That leaves every
-  # `pub extern "C"` symbol in the capi crate (tj3*, jpeg_*) uncovered by
-  # sanitizer runs.
+  # documented un-instrumented-C false positives — plus two pure-Rust
+  # integration steps (P4-234's YUV overrun guards, P4-164's stdio
+  # source-window test) that call a few `pub extern "C"` symbols from
+  # Rust.  That leaves the rest of the capi crate's `pub extern "C"`
+  # symbols (tj3*, jpeg_*) uncovered by sanitizer runs, and all of them
+  # uncovered from a C caller.
   #
   # This job closes that gap with a tiny un-instrumented C driver that
   # `dlopen`s an ASan-instrumented Rust cdylib and decodes a corpus of real
