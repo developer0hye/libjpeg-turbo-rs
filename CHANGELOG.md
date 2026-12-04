@@ -16,11 +16,14 @@ published capi version (0.1.0-0.3.0) is affected. Root crate 0.10.1 fixes a
 panic, and `ProgressiveDecoder::new` now refuses precisions other than 8.
 The image adapter (0.3.0) and the npm package are unchanged, and so is the C
 ABI layout. Requests that are now refused are named in each entry. Most are
-refusals libjpeg makes; the 12-bit quantization, colour conversion and
-scaling refusals are not. Stock libjpeg-turbo honours those, and this port
-cannot yet deliver their rows (P4-98). Before, they returned the wrong
-samples, and most of them wrote past the caller's rows, so no caller could
-rely on them.
+refusals libjpeg makes too (for example 12-bit CMYK to RGB). The 12-bit
+quantization and scaling refusals, and the 12-bit colour conversions stock
+honours, are this port's own gaps (P4-98). Before, those returned the wrong
+samples, and most of them wrote past the caller's rows. One request that
+worked is refused now: a 12-bit read that declares a null conversion
+(`jpeg_color_space` and `out_color_space` both `JCS_UNKNOWN`) on a CMYK-,
+RGB- or grayscale-coded frame, which 0.3.0 served with the stored samples,
+as stock does (#751, P4-312).
 
 ### Security
 
@@ -64,9 +67,13 @@ rely on them.
     `jpeg12_crop_scanline` and `jpeg_crop_scanline` refuse a decompressor of
     the other precision.
 
-  The 12-bit refusals of quantization, colour conversion and scaling are
-  this port's own gaps, where stock libjpeg-turbo honours the request;
-  honouring them is tracked as P4-98.
+  At 12 bits the shim delivers only the native colour space (grayscale,
+  `JCS_RGB`/`JCS_EXT_RGB` or CMYK, by component count). Stock refuses some of
+  the other requests too, such as CMYK to RGB. It honours quantization,
+  scaling, grayscale from a YCbCr or RGB frame, RGB from a grayscale frame,
+  the other RGB layouts and null conversions, which this port refuses for now
+  (P4-98). The null conversion of a CMYK-, RGB- or grayscale-coded frame
+  worked in 0.3.0 and no longer does (#751, P4-312).
   Lossless frames below 16 bits still start and then return no rows, without
   `error_exit` (#733, P4-300).
 - **Zero-sized raw-data rows from the classic C ABI's published geometry**

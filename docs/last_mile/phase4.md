@@ -17919,3 +17919,39 @@ read); see `docs/security/AFFECTED_VERSIONS.md`.
    SOF.
 3. [P4-159](#p4-159-jpeg_read_coefficients-returns-null-on-multi-scan-sequential-streams--open)'s
    multi-scan-sequential NULL is fixed or raises instead of returning NULL.
+
+## P4-312. 12-bit Classic Decode Refuses a Caller-Declared Null Conversion That capi 0.3.0 Served — **OPEN**
+
+**GitHub:** #751. Found 2026-12-04 by codex review of the 0.10.1 release
+notes (#750).
+
+**What it is.** P4-267's fix (#732) makes `jpeg_start_decompress` refuse a
+12-bit request whose output colour space the native decode does not
+produce. `high_precision_decode_delivers` (`jpeglib.rs`) accepts a
+caller-declared null conversion (`out_color_space == jpeg_color_space`)
+only at 16 bits. At 12 bits, a caller that sets both to `JCS_UNKNOWN` gets
+`JERR_CONVERSION_NOTIMPL`. Stock takes `jdcolor.c`'s default arm and copies
+the stored samples (`null_convert`, `out_color_components =
+num_components`). On a CMYK-coded (Adobe transform 0), RGB-coded or
+grayscale frame the native 12-bit decode is exactly those samples, and capi
+0.3.0 served them without an overrun (`v0.10.0`'s `jpeg12_read_scanlines`
+copies `width * num_components`; by reading, not run). On YCbCr- and
+YCCK-coded frames 0.3.0 returned converted samples for the same request, so
+those never worked.
+
+Reproduced on the release branch:
+`twelve_bit_null_conversion_on_a_cmyk_frame_serves_the_stored_samples`
+(`capi_p4_267_high_precision_row_bounds.rs`, ignored with #751) fails at
+`jpeg_start_decompress`. A narrow sub-case of
+[P4-98](#p4-98-classic-1216-bit-decode-bypasses-lifecycle-and-public-output-options--open)'s 12-bit colour-conversion gap, filed on its own because
+it is a regression in a patch release.
+
+**Acceptance criteria.**
+
+1. A 12-bit declared null conversion is served on frames whose native decode
+   returns the stored samples, sample-identical to the native read.
+2. On YCbCr- and YCCK-coded frames it is refused, or honoured with the
+   stored samples; serving converted samples for it is not acceptable.
+3. The ignored test passes un-ignored, and a libjpeg client cross-checks the
+   rows against stock 3.2.
+

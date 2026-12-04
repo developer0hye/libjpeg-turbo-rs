@@ -28,9 +28,12 @@ v8, and a v8 result says nothing about v6b/v7.
 For the 0.10 release line, use core 0.10 and image adapter 0.3 together.
 The C API crate also uses version 0.3; use 0.3.1 or later, which fixes
 writes past caller rows in every earlier capi release
-([0.10.1](../CHANGELOG.md#0101---2026-12-04)), and refresh a locked
-deployment with `cargo update -p libjpeg-turbo-rs-capi`. Commit the resolved
-`Cargo.lock` for an application and build it with `--locked`. The
+([0.10.1](../CHANGELOG.md#0101---2026-12-04)). To move a locked deployment,
+first raise any requirement that excludes 0.3.1 (an `=0.3.0` pin, say), then
+run `cargo update -p libjpeg-turbo-rs-capi --precise 0.3.1`, which fails
+rather than leave the old version in place, and check that
+`cargo tree --locked -i libjpeg-turbo-rs-capi` shows 0.3.1. Commit the
+resolved `Cargo.lock` for an application and build it with `--locked`. The
 [versioned changelog](../CHANGELOG.md#0100---2026-11-30) lists the API changes.
 
 Check each distribution channel for the version you plan to deploy.

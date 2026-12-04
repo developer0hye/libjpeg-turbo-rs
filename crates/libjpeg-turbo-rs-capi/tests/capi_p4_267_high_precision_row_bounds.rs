@@ -1694,3 +1694,33 @@ fn sixteen_bit_lossless_ycck_from_a_cmyk_frame_is_refused() {
         "16-bit JCS_YCCK from CMYK",
     );
 }
+
+/// Issue #751 (P4-312): a caller-declared null conversion on 12-bit data. With
+/// `jpeg_color_space` and `out_color_space` both `JCS_UNKNOWN`, stock takes
+/// `jdcolor.c`'s default arm and copies the stored samples. On a CMYK-coded
+/// frame (Adobe transform 0) those are what the native decode returns for
+/// `JCS_CMYK`, which capi 0.3.0 served; P4-267's refusal now rejects it.
+#[test]
+#[ignore = "#751 (P4-312): 12-bit start refuses a declared null conversion that capi 0.3.0 served"]
+fn twelve_bit_null_conversion_on_a_cmyk_frame_serves_the_stored_samples() {
+    let mut native: Decompressor = Decompressor::new(CMYK12);
+    assert_eq!(native.start(), 1);
+    assert_eq!(take_error(), None, "the default CMYK start succeeds");
+    let mut native_row: GuardedRow<i16> =
+        GuardedRow::new(native.published_row_samples(), SENTINEL_12);
+    assert_eq!(native.read12(&mut native_row), 1);
+
+    let mut null: Decompressor = Decompressor::new(CMYK12);
+    null.cinfo.jpeg_color_space = JCS_UNKNOWN;
+    null.cinfo.out_color_space = JCS_UNKNOWN;
+    assert_eq!(null.start(), 1);
+    assert_eq!(
+        take_error(),
+        None,
+        "stock honours a declared null conversion"
+    );
+    assert_eq!(null.published_row_samples(), native_row.samples().len());
+    let mut null_row: GuardedRow<i16> = GuardedRow::new(null.published_row_samples(), SENTINEL_12);
+    assert_eq!(null.read12(&mut null_row), 1);
+    assert_eq!(null_row.samples(), native_row.samples());
+}
