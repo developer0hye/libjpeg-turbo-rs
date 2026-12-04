@@ -18111,11 +18111,19 @@ the failures below write it, not only the handle-less calls. An error libjpeg
 raises on a handle writes only the instance's message (`my_output_message`,
 `:148-158`; `tjHandle` is set at `:1202` and `:1848`).
 
-- `THROW`, `THROWI` and `THROW_UNIX` (`turbojpeg.c:259-291`) write the
-  instance's message and the thread's (`THROWG`, `:254-257`).
+- `THROWRV` (and `THROW`, which is `THROWRV(m, -1)`), `THROWI` and
+  `THROW_UNIX` (`turbojpeg.c:259-291`) write the instance's message and the
+  thread's (`THROWG`, `:254-257`). `tj3TransformBufSize` with a NULL
+  transform is one (`:2892-2893`).
 - `GET_TJINSTANCE` and its siblings (`:300-345`) write
   `"<function>(): Invalid handle"` to the thread's string for a NULL handle.
+  `tjDestroy(NULL)` writes `"tjDestroy(): Invalid handle"` and returns -1
+  through its own `THROWG` (`:666`); the shim returns 0 and writes nothing.
   `tj3Destroy(NULL)` returns before writing anything (`:640`).
+- `tjDestroy` on a live handle resets the thread's string to "No error"
+  before destroying it (`:668`).
+- The progressive scan-limit monitor writes the thread's string as well as
+  the instance's (`:174-181`).
 - `tj3InitVersion` writes `"tj3Init(): Invalid argument"` (or
   `"Memory allocation failure"`) there (`:589-594`).
 - `tj3GetErrorStr(handle)` returns the instance message only while
@@ -18134,20 +18142,27 @@ that diagnoses a failed `tj3Init` through `tj3GetErrorStr(NULL)` gets
 
 Acceptance:
 
+The criterion is upstream's writes, not this list: every
+`SNPRINTF(errStr, ...)` and `format_message(cinfo, errStr)` in
+`turbojpeg.c` (`grep -n "errStr" turbojpeg.c`, excluding `this->errStr`)
+is a write the shim must make under the same condition.
+
 1. `tj3Init` / `tj3InitVersion` argument and allocation failures fill the
    thread's no-handle error string.
 2. A NULL handle passed to an entry point that upstream checks through
    `GET_TJINSTANCE` or its siblings fills it with that function's
-   invalid-handle message. `tj3Destroy(NULL)` leaves it unchanged, as
-   upstream.
-3. Every handle error raised through `THROW`, `THROWI` or `THROW_UNIX` also
-   fills it; one libjpeg raises does not, as upstream.
-4. `tj3GetErrorStr(handle)` follows `isInstanceError`: the instance message
+   invalid-handle message. So does `tjDestroy(NULL)`, which also returns -1.
+3. Every handle error raised through `THROWRV`/`THROW`, `THROWI` or
+   `THROW_UNIX`, and the scan-limit failure, also fills it.
+4. `tjDestroy` on a live handle resets it to "No error".
+5. Controls that leave it unchanged, as upstream: `tj3Destroy(NULL)`, and an
+   error libjpeg raises on a handle.
+6. `tj3GetErrorStr(handle)` follows `isInstanceError`: the instance message
    once after an error, the thread's string otherwise.
-5. A differential test against stock libturbojpeg (for example a
+7. A differential test against stock libturbojpeg (for example a
    `cabi_misuse_harness` case) compares, call by call, whether each string
-   changed and which function it names. Message wording is not part of this
-   item.
+   changed and which function it names, for every writer and control above.
+   Message wording is not part of this item.
 
 ## P4-316. `AFFECTED_VERSIONS.md` Still Calls capi 0.3.1 Conditional for P4-164 Gap 1 — **OPEN**
 

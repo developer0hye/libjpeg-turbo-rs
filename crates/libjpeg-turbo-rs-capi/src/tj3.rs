@@ -396,11 +396,16 @@ pub unsafe extern "C" fn tj3Get(handle: *mut c_void, param: c_int) -> c_int {
 /// `tjunittest`'s `overflowTest()` calls `tj3GetErrorStr(NULL)` after a
 /// sizing call (`tjunittest.c:763-776`).
 ///
-/// The bytes behind that pointer change in place when the thread records
-/// another no-handle error. A caller that hands the pointer to another thread
-/// must copy the string, or otherwise keep the owning thread from failing a
-/// no-handle call, while it reads there; upstream's `errStr` has the same
-/// rule. A Rust caller must not hold a `&CStr` over it across such a call.
+/// The bytes behind that pointer change in place whenever the thread's
+/// no-handle string is rewritten, and a failing handle-less call is not the
+/// only writer: handle calls that size a buffer through `tj3JPEGBufSize`
+/// (`tjCompress2` under `TJFLAG_NOREALLOC`, for one) record its failure
+/// there, and upstream's `tjDestroy` resets it to "No error"
+/// (`turbojpeg.c:668`). A caller that reads the string on another thread must
+/// copy it on the owning thread first, or keep the owning thread out of the
+/// library until the read is done; upstream's `errStr` has the same rule. A
+/// Rust caller must not hold a `&CStr` over it across any call into the
+/// library on the owning thread.
 ///
 /// # Safety
 ///

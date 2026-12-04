@@ -16,10 +16,10 @@
 //!
 //! The API is called through the rlib, not `dlopen`, so the whole file runs
 //! under Miri. The capi Miri step in `.github/workflows/ci.yml` names it. That
-//! is what reports a read of freed memory as such. On a normal build the read
-//! is not reported: before the fix it returned reused bytes and failed the
-//! UTF-8 check, and a freed allocation that still holds the old bytes fails the
-//! pointer-equality assertion instead.
+//! is what reports a read of freed memory as such. A normal build cannot see
+//! that read, so there the held-pointer tests compare addresses before reading,
+//! and a regression fails the pointer-equality assertion without the test
+//! itself reading freed memory (`read_through_held`).
 
 use std::ffi::{c_char, c_int, c_void, CStr};
 use std::sync::{Arc, Barrier};
@@ -52,6 +52,38 @@ fn no_handle_message() -> String {
         .to_str()
         .expect("no-handle error string is UTF-8")
         .to_owned()
+}
+
+/// Read the message through `held`, a pointer an earlier
+/// `tj3GetErrorStr(NULL)` returned on this thread, and check that it is still
+/// the buffer the call returns now.
+///
+/// On regressed code `held` points at freed memory. Natively the address check
+/// comes first, so the test fails without reading it. Under Miri the read comes
+/// first: Miri interprets the read rather than executing it, and reports it as
+/// a read of freed memory, which names the defect better than an address
+/// mismatch does.
+fn read_through_held(held: *const c_char) -> String {
+    // SAFETY: NULL handle, as in `no_handle_message`.
+    let current: *const c_char = unsafe { tj3GetErrorStr(std::ptr::null_mut()) };
+    if !cfg!(miri) {
+        assert_eq!(
+            current, held,
+            "tj3GetErrorStr(NULL) must keep returning the same per-thread buffer"
+        );
+    }
+    // SAFETY: this is the property under test: upstream's pointer stays valid
+    // for the thread's lifetime. Natively the assertion above has shown that
+    // `held` is the live buffer.
+    let through_held: String = unsafe { CStr::from_ptr(held) }
+        .to_str()
+        .expect("UTF-8")
+        .to_owned();
+    assert_eq!(
+        current, held,
+        "tj3GetErrorStr(NULL) must keep returning the same per-thread buffer"
+    );
+    through_held
 }
 
 /// Fail a no-handle call with a componentID that no subsampling has.
@@ -89,20 +121,8 @@ fn held_pointer_survives_a_second_no_handle_error() {
     fail_plane_height();
 
     // Read through the pointer held across the second error. Before the fix
-    // the second error freed the string `held` points into, and Miri reports
-    // this read.
-    // SAFETY: this is the property under test: upstream's pointer stays valid
-    // for the thread's lifetime.
-    let through_held: String = unsafe { CStr::from_ptr(held) }
-        .to_str()
-        .expect("UTF-8")
-        .to_owned();
-    // SAFETY: NULL handle, as in `no_handle_message`.
-    let current: *const c_char = unsafe { tj3GetErrorStr(std::ptr::null_mut()) };
-    assert_eq!(
-        current, held,
-        "tj3GetErrorStr(NULL) must keep returning the same per-thread buffer"
-    );
+    // the second error freed the string `held` points into.
+    let through_held: String = read_through_held(held);
     assert_eq!(through_held, no_handle_message());
     assert!(
         through_held.contains("tj3YUVPlaneHeight"),
@@ -122,14 +142,7 @@ fn tj_get_error_str2_null_returns_the_same_buffer() {
 
     fail_plane_height();
 
-    // SAFETY: the pointer is this thread's buffer, valid until it exits.
-    let through_legacy: String = unsafe { CStr::from_ptr(legacy_held) }
-        .to_str()
-        .expect("UTF-8")
-        .to_owned();
-    // SAFETY: NULL handle, as above.
-    let current: *const c_char = unsafe { tj3GetErrorStr(std::ptr::null_mut()) };
-    assert_eq!(legacy_held, current);
+    let through_legacy: String = read_through_held(legacy_held);
     assert_eq!(through_legacy, no_handle_message());
     assert!(
         through_legacy.contains("tj3YUVPlaneHeight"),
@@ -257,14 +270,17 @@ fn long_message_is_cut_to_the_buffer_and_a_shorter_one_is_terminated() {
         "the no-handle string must fit upstream's buffer, got {} bytes",
         cut.len()
     );
-    assert!(
-        full.starts_with(&cut),
-        "the no-handle string must be the handle's message, cut; \
-         got {cut:?} from {full:?}"
-    );
-    if full.is_ascii() {
-        assert_eq!(cut.len(), full.len().min(JMSG_LENGTH_MAX - 1));
+    // The longest prefix of `full` that fits, ending on a character boundary
+    // so a multi-byte character is dropped whole rather than split.
+    let mut expected_length: usize = full.len().min(JMSG_LENGTH_MAX - 1);
+    while !full.is_char_boundary(expected_length) {
+        expected_length -= 1;
     }
+    assert_eq!(
+        cut,
+        &full[..expected_length],
+        "the no-handle string must be the handle's message, cut to the buffer"
+    );
 
     // The exact text `tj3YUVPlaneWidth` records, read on a thread whose buffer
     // held only "No error" before.
