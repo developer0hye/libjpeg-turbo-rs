@@ -17,6 +17,23 @@ and `git log` between tags.
   decoding it through the 8-bit pipeline: libjpeg refuses DCT precisions other
   than 8 and 12, and 12-bit frames came back `Ok` with wrong samples (#716,
   P4-291). Decoding the frames libjpeg accepts is tracked as #724.
+- The classic C ABI's 12- and 16-bit scanline reads could write past the
+  caller's rows. `jpeg12_read_scanlines` and `jpeg16_read_scanlines` copied
+  the native decode's row (full width, the frame's component count) into rows
+  callers size from `output_width × output_components`. That overran the rows
+  for a `JCS_GRAYSCALE` or other non-default `out_color_space`, for
+  `quantize_colors`, for IDCT scaling and for a `jpeg12_crop_scanline` made
+  before the first read, and a reused handle served the previous image's
+  rows.
+  - `jpeg_start_decompress` now refuses a request it cannot deliver through
+    `error_exit`. The 16-bit lossless refusals are the ones libjpeg makes.
+  - A read before a successful start is refused with `JERR_BAD_STATE`.
+  - No read copies more than the published row.
+  - The crop is honoured. `jpeg12_crop_scanline` and `jpeg_crop_scanline`
+    refuse a decompressor of the other precision.
+  - Lossless output is no longer scaled.
+
+  Honouring the refused 12-bit requests is tracked as P4-98 (#717, P4-267).
 
 ## [0.10.0] - 2026-11-30
 

@@ -61,6 +61,14 @@ const EXPECTED: &[(&str, i32, &str)] = &[
         "Buffer passed to JPEG library is too small",
     ),
     ("JERR_CANT_SUSPEND", 25, "Suspension not allowed here"),
+    // Added with P4-267: what the high-precision reads raise for an
+    // `out_color_space` the native decode does not deliver, as `jdcolor.c`
+    // does for a conversion it does not implement.
+    (
+        "JERR_CONVERSION_NOTIMPL",
+        28,
+        "Unsupported color conversion request",
+    ),
     ("JERR_FILE_READ", 37, "Input file read error"),
     (
         "JERR_FILE_WRITE",

@@ -2246,15 +2246,29 @@ call read-scanlines immediately after header parsing, certifying a lifecycle
 that stock libjpeg does not permit while missing configured output behavior.
 
 **Root cause.** `jpeg12_read_scanlines`/`jpeg16_read_scanlines` lazily invoke
-the native full-image precision decoders directly from source bytes without
-requiring `jpeg_start_decompress`. They bypass `out_color_space`, scaling,
+the native full-image precision decoders directly from source bytes (they
+also used not to require `jpeg_start_decompress`; since P4-267 a read
+before a successful start is refused with `JERR_BAD_STATE`, as upstream
+does, and the two tests that read straight after the header start first).
+They bypass `out_color_space`, scaling,
 DCT/upsampling controls, quantization and, on the 16-bit path, crop. The 12-bit
 helper returns libjpeg's *default* output colour space for the source (RGB for
 YCbCr, CMYK for CMYK/YCCK, the stored samples otherwise; since P4-264), never
 the caller's `out_color_space`; current assertions are only grayscale or
 “some nonzero sample.” Because the row copy follows the decoded component
-count rather than `output_components`, a non-default request also overruns
-the caller's rows (P4-267).
+count rather than `output_components`, a non-default request also overran
+the caller's rows; since P4-267 (closed 2026-12-04) such a request —
+another `out_color_space`, `quantize_colors`, IDCT scaling — is refused
+through `error_exit` instead, and honouring it is what remains here. P4-267
+also made a crop requested before the first 12-bit read take effect and
+cleared the high-precision state at `jpeg_read_header`, so a reused handle
+no longer serves the previous image. The crop is not yet widened to an
+iMCU boundary, and its window is cut from the full decode: the interior
+columns match `djpeg -crop`, but stock upsamples the window's edges as the
+image's, so its first and last columns differ (1,250 of 21,792 samples on
+`monkey12.jpg` `32x227+16+0`). A crop before start is dropped by the start
+and one after the first read is honoured from there; upstream refuses both
+with `JERR_BAD_STATE`.
 
 **Acceptance criteria.** Build real stock-C and Rust lifecycle matrices for
 12-bit lossy and 12/16-bit lossless inputs: read-header→start→batched
@@ -15382,7 +15396,9 @@ oracle, `examples/cmyk12_c_oracle.c` (neither `cjpeg` nor `djpeg` reads or
 writes four components), all diff=0; and that `decompress` refuses both
 four-component frames.
 
-## P4-267. Classic `jpeg12_read_scanlines` Writes More Samples a Row Than the Caller Sized — **OPEN**
+## P4-267. Classic `jpeg12_read_scanlines` Writes More Samples a Row Than the Caller Sized — **CLOSED 2026-12-04**
+
+**GitHub:** #717.
 
 Found reviewing the P4-264 fix, by reading; not yet reproduced. P4-98 records
 that `jpeg12_read_scanlines` decodes through `precision::decompress_12bit` and
@@ -15405,6 +15421,92 @@ Acceptance: `jpeg12_read_scanlines` never writes more than
 (as `JERR_CONVERSION_NOTIMPL` does upstream) before any row is written; a
 capi test asks for `JCS_GRAYSCALE` from a three-component 12-bit frame with a
 guard-page row buffer and asserts no write past it.
+
+**Reproduced 2026-12-04 on `main` de67ac69**, with rows sized from the
+published `output_width × output_components` (`monkey12.jpg`, 149×227,
+YCbCr; a stock-made 12-bit CMYK 21×13; a stock-made 16-bit lossless RGB
+24×16). Samples written past each row: 12-bit `JCS_GRAYSCALE` 298,
+`JCS_RGB` from CMYK 21, `scale 1/2` 222, `quantize_colors` 298, and
+`jpeg12_crop_scanline(16, 32)` before the first read 351 (the crop was
+dropped while nothing was decoded, so whole rows went into rows sized from
+the returned width); 16-bit `JCS_GRAYSCALE` 48, `scale 1/2` 36,
+`quantize_colors` 48. A reused handle also kept the previous image's
+decode: after an abort part-way through, the next image's reads were
+copied the old 149×3-sample rows (a guard-page fault), and after a finish
+they read as EOF.
+
+**Status (2026-12-04): closed.** Three mechanisms, in
+`crates/libjpeg-turbo-rs-capi/src/jpeglib.rs`:
+
+1. `jpeg_start_decompress` refuses a request whose published row is not
+   the native decode's, through `error_exit`, where upstream's master
+   selection raises its own errors: before the buffered-image early return,
+   the over-budget check and the input clone (a `longjmp` would leak it).
+   The predicate, `high_precision_row_refusal`, compares the row
+   `jpeg_calc_output_dimensions` publishes — through the same
+   `output_dimension` / `out_color_components` helpers — with the decode's,
+   in upstream's order: quantization (`JERR_BAD_PRECISION` above 12 bits
+   as upstream, `JERR_NOTIMPL` at 12), then colour
+   (`JERR_CONVERSION_NOTIMPL`, also for a same-size request such as
+   `JCS_YCbCr`, which would otherwise be ignored), then scaling
+   (`JERR_NOTIMPL`). `JCS_EXT_RGB` (the RGB layout) and, on the 16-bit
+   stored-sample decode, a null conversion (`out_color_space ==
+   jpeg_color_space`) are accepted. Lossless output is no longer scaled, as
+   upstream hardwires.
+2. `jpeg12_read_scanlines` and `jpeg16_read_scanlines` refuse a read before
+   a successful start with `JERR_BAD_STATE`, as upstream does (a refused
+   start leaves the state alone and publishes the refused request's row;
+   a reused handle still publishes the previous image's after the next
+   header), and refuse any copy wider than the published
+   `output_width × output_components` with `JERR_BUFFER_SIZE` before a row
+   is written, whatever last set those fields. The input is cloned only to
+   decode and dropped before any `error_exit`.
+3. `jpeg12_crop_scanline` records its window apart from the decoded state
+   and publishes the width as `output_width`; like upstream it refuses a
+   non-12-bit decompressor (`JERR_BAD_PRECISION`; the 8- and 16-bit reads
+   copy whole rows) and lossless or raw-data output (`JERR_NOTIMPL`).
+   `jpeg_crop_scanline` refuses a 12/16-bit decompressor the same way.
+   `jpeg_start_decompress` drops a window recorded before it, and
+   `jpeg_read_header` clears the high-precision state.
+
+Mechanism 1 and the crop drop run only in `DSTATE_READY`, where upstream
+runs master selection. A start once reading has begun, which upstream
+refuses with `JERR_BAD_STATE` and the shim still accepts
+([P4-298](#p4-298-jpeg_start_decompress-accepts-a-call-in-any-state-where-libjpeg-raises-jerr_bad_state--open)),
+leaves the published row and the crop window alone.
+
+Proof:
+`cargo test -p libjpeg-turbo-rs-capi --test capi_p4_267_high_precision_row_bounds`
+(26 tests; each row is a guard-page row on 64-bit macOS/Linux and a
+canary-bounded row elsewhere, asserted untouched when refused). On `main`
+de67ac69, 21 of them fail, four by a guard-page `SIGBUS`; the five that
+pass are default-request and buffered-image controls. Re-measured 2026-12-04 by disabling one
+mechanism at a time: the start refusal fails 9 tests, the read-state check
+10, the copy bound 2 (both by `SIGBUS`), the crop window 2 and the
+`DSTATE_READY` gate 1. A buffered-image output pass still reads every row,
+identical to a single-pass decode. The default-request controls are pixel-identical to
+stock djpeg 3.2.0 (12-bit `monkey12.jpg` as `JCS_RGB` and `JCS_EXT_RGB`,
+16-bit `-scale 1/2` and the null conversion), and the three 16-bit
+refusals match djpeg's own messages. The 12-bit refusals are divergences,
+not parity: stock honours `-grayscale`, `-scale 1/2` and `-colors` on
+12-bit lossy, and implementing them stays with P4-98, whose tests flip
+these. So does the 12-bit crop: its interior columns match `djpeg -crop`,
+but stock treats the window's edges as the image's for fancy upsampling,
+so its first and last columns differ (1,250 of 21,792 samples, at most 53
+apart, on `monkey12.jpg` `32x227+16+0`). Two older tests in
+`capi_classic_decode_ext.rs` read before start and now start first.
+
+Other members of the class: the raw-data copy (`jpeg_read_raw_data` /
+`jpeg12_read_raw_data` write MCU-aligned plane widths) is
+[P4-195](#p4-195-jpeg_read_raw_data-copies-mcu-aligned-plane-widths-into-caller-buffers-libjpegtxt-sizes-to-dct-blocks--open)
+(#615); 8-bit rows sized from `jpeg_calc_output_dimensions` before start
+are P4-99's acceptance (2) and (6), which also covers `JCS_RGB565`
+(`out_color_components` publishes the frame's component count where
+upstream publishes 3, and the 8-bit start decodes it as 3-byte RGB). The
+reviews also found that `jpeg_read_header` does not restore the per-image
+request defaults on a reused handle, so a scale or quantization request
+outlives its image:
+[P4-297](#p4-297-jpeg_read_header-keeps-the-previous-images-decompression-parameters--open).
 
 ## P4-265. A Scaled, Fancy-Upsampled, Cropped YCbCr Decode Returns Two Wrong Cb Samples — **OPEN**
 
@@ -16917,3 +17019,64 @@ Acceptance:
 3. `ProgressiveDecoder` either smooths as libjpeg does, checked on
    intermediate outputs against a libjpeg buffered-image harness, or
    documents that it does not.
+
+## P4-297. `jpeg_read_header` Keeps the Previous Image's Decompression Parameters — **OPEN**
+
+**GitHub:** #730.
+
+Found 2026-12-04 by the codex review of P4-267 (#717), and reproduced on
+`main` de67ac69: after `jpeg_abort_decompress`, a new source and a second
+`jpeg_read_header` on `testorig.jpg`, the handle still held `scale 1/2`,
+`quantize_colors`, `JDCT_IFAST`, no fancy upsampling, `raw_data_out`,
+`buffered_image` and 16 colours.
+Upstream's `jpeg_read_header` reaches the first SOS through
+`jpeg_consume_input`, which calls `default_decompress_parms`
+(`jdapimin.c`) for every datastream: besides `jpeg_color_space` and
+`out_color_space` it restores `scale_num`/`scale_denom` to 1/1,
+`output_gamma`, `buffered_image`, `raw_data_out`, `dct_method`,
+`do_fancy_upsampling`, `do_block_smoothing`, `quantize_colors`,
+`dither_mode`, `two_pass_quantize`, `desired_number_of_colors`,
+`colormap` and the three `enable_*_quant` flags. The shim's
+`jpeg_read_header` (`crates/libjpeg-turbo-rs-capi/src/jpeglib.rs`) sets
+only the two colour spaces, so on a reused handle every other request
+outlives the image it was made for: a `scale 1/2` or `quantize_colors`
+asked for once is applied to the next 8-bit image, and refused for the
+next 12-bit one (P4-267) where upstream decodes the default. Not a memory
+hazard since P4-267: the published row follows the request either way.
+
+Acceptance: after finish→new source→`jpeg_read_header` and
+abort→new source→`jpeg_read_header`, every field `default_decompress_parms`
+sets holds its default, compared field by field with stock libjpeg through
+a C harness, and a decode that then changes nothing matches `djpeg`'s
+default output.
+
+## P4-298. `jpeg_start_decompress` Accepts a Call in Any State Where libjpeg Raises `JERR_BAD_STATE` — **OPEN**
+
+**GitHub:** #731.
+
+Found 2026-12-04 reviewing P4-267 (#717). Upstream `jpeg_start_decompress`
+(`jdapistd.c`) runs master selection only in `DSTATE_READY`, continues a
+suspended start in `DSTATE_PRELOAD` or `DSTATE_PRESCAN`, and raises
+`JERR_BAD_STATE` with the state as the parameter in every other state. The
+shim's `jpeg_start_decompress` (`crates/libjpeg-turbo-rs-capi/src/jpeglib.rs`)
+has no entry state check. Measured on `main` de67ac69 with 8-bit
+`testorig.jpg` and an `error_exit` that records `msg_code`:
+
+- start before `jpeg_read_header` (state 200) returns FALSE with
+  `JERR_NO_IMAGE` (53), where upstream raises `JERR_BAD_STATE`, parm 200;
+- start, one `jpeg_read_scanlines`, start again (state 205) returns TRUE
+  with no error and rewinds `output_scanline` to 0, decoding the image
+  again, where upstream raises `JERR_BAD_STATE`, parm 205.
+
+Not a memory hazard: since P4-267 the high-precision row checks and the
+12-bit crop drop run only in `DSTATE_READY`, so a second start leaves the
+published row and the crop window alone
+(`twelve_bit_second_start_after_a_read_keeps_the_crop_window`).
+
+Acceptance: `jpeg_start_decompress` raises `JERR_BAD_STATE` with the state
+as the parameter outside `DSTATE_READY` / `DSTATE_PRELOAD` /
+`DSTATE_PRESCAN`, before any other work, compared with stock libjpeg-turbo
+through a C harness for at least: before the header, after a
+`require_image = FALSE` header on a tables-only stream, mid-scan, after
+`jpeg_finish_decompress`, and in buffered-image mode after
+`jpeg_start_output`. The suspension retry keeps working.

@@ -1,0 +1,1320 @@
+//! P4-267 (#717): the classic high-precision scanline readers must never
+//! write past the row a caller sized from `output_width × output_components`.
+//!
+//! `jpeg12_read_scanlines` and `jpeg16_read_scanlines` copy the row the native
+//! decode produced: the frame's full width and its own component count, in
+//! libjpeg's default output colour space. `jpeg_calc_output_dimensions`, and
+//! `jpeg_start_decompress` through it, publish the row the caller *asked for*:
+//! `out_color_space` sets the component count, `quantize_colors` makes it one,
+//! and `scale_num/scale_denom` narrow the width. A caller sizes its rows from
+//! those published fields (`wrppm.c` does), so before the fix a
+//! `JCS_GRAYSCALE` request from a colour frame wrote three samples into every
+//! one-sample slot: a heap overflow in the caller.
+//!
+//! The same overrun had other ways in, each pinned below:
+//! - a read before a successful `jpeg_start_decompress` (after a refused
+//!   start, or on a reused handle whose published row is still the previous
+//!   image's), which upstream refuses with `JERR_BAD_STATE`;
+//! - a row republished after start;
+//! - a crop the reads ignored: made before the first read, or made by the
+//!   crop function of the other precision.
+//!
+//! Every row below is sized the way a libjpeg caller sizes it, and its last
+//! sample sits flush against an inaccessible page where the platform allows
+//! it (64-bit macOS and Linux), so an overrun faults instead of passing. On
+//! other platforms a canary tail after the row catches it instead.
+//!
+//! **Divergence, not parity.** Stock libjpeg-turbo *honours* the 12-bit lossy
+//! requests refused here (djpeg 3.2.0 on `monkey12.jpg`: `-grayscale`,
+//! `-scale 1/2` and `-colors 16` all succeed). Refusing them is the safe stand
+//! in until P4-98 implements them, and closing P4-98 flips those tests. The
+//! 16-bit lossless cases do match stock, and are compared with djpeg: lossless
+//! refuses a colour conversion with `JERR_CONVERSION_NOTIMPL` (`jdcolor.c`),
+//! refuses quantization with `JERR_BAD_PRECISION` (`jdmaster.c` quantizer
+//! selection), and ignores scaling (`jdmaster.c` hardwires "no scaling").
+//!
+//! Fixtures, both made by stock libjpeg-turbo 3.2.0:
+//! - `p4_267_cmyk12_21x13.jpg`: 12-bit CMYK (Adobe transform 0), encoded by
+//!   `examples/cmyk12_c_oracle.c encode 21 13 90 cmyk` from a gradient.
+//! - `p4_267_rgb16_lossless_24x16.jpg`: 16-bit lossless RGB (Adobe transform
+//!   0, component IDs `R`, `G`, `B`), `cjpeg -precision 16 -lossless 1` from
+//!   a 16-bit gradient PPM.
+
+use std::cell::{Cell, RefCell};
+use std::ffi::{c_int, c_long, c_ulong, c_void};
+use std::fmt::Debug;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use libjpeg_turbo_rs_capi::jpeglib::{
+    jpeg12_crop_scanline, jpeg12_read_scanlines, jpeg16_read_scanlines, jpeg_CreateDecompress,
+    jpeg_abort_decompress, jpeg_calc_output_dimensions, jpeg_crop_scanline,
+    jpeg_destroy_decompress, jpeg_finish_decompress, jpeg_mem_src, jpeg_read_header,
+    jpeg_start_decompress, jpeg_start_output, jpeg_std_error, JpegDecompressPublic, JpegErrorMgr,
+    JpegSourceMgr,
+};
+
+#[path = "../../../tests/helpers/oracle_prefix.rs"]
+mod oracle_prefix;
+
+const JPEG_HEADER_OK: c_int = 1;
+const JCS_UNKNOWN: c_int = 0;
+const JCS_GRAYSCALE: c_int = 1;
+const JCS_RGB: c_int = 2;
+const JCS_YCBCR: c_int = 3;
+const JCS_CMYK: c_int = 4;
+const JCS_EXT_RGB: c_int = 6;
+/// `jpegint.h`: found SOS, ready for `jpeg_start_decompress`.
+const DSTATE_READY: c_int = 202;
+/// `jerror.h`: "Unsupported JPEG data precision %d".
+const JERR_BAD_PRECISION: c_int = 16;
+/// `jerror.h`: "Improper call to JPEG library in state %d".
+const JERR_BAD_STATE: c_int = 21;
+/// The rendered `JERR_BAD_STATE` for a read in `DSTATE_READY`.
+const READ_BEFORE_START: &str = "Improper call to JPEG library in state 202";
+/// `jerror.h`: "Buffer passed to JPEG library is too small".
+const JERR_BUFFER_SIZE: c_int = 24;
+/// `jerror.h`: "Unsupported color conversion request".
+const JERR_CONVERSION_NOTIMPL: c_int = 28;
+/// `jerror.h`: "Requested features are incompatible".
+const JERR_NOTIMPL: c_int = 48;
+/// `jpeglib.h` `JMSG_LENGTH_MAX`.
+const JMSG_LENGTH_MAX: usize = 200;
+
+/// libjpeg-turbo's own 12-bit test image: a 149×227 three-component photo.
+static MONKEY12: &[u8] =
+    include_bytes!("../../../references/libjpeg-turbo/testimages/monkey12.jpg");
+static CMYK12: &[u8] = include_bytes!("fixtures/p4_267_cmyk12_21x13.jpg");
+static RGB16: &[u8] = include_bytes!("fixtures/p4_267_rgb16_lossless_24x16.jpg");
+/// libjpeg-turbo's own 8-bit test image.
+static TESTORIG: &[u8] =
+    include_bytes!("../../../references/libjpeg-turbo/testimages/testorig.jpg");
+
+/// A 12-bit decode only produces 0..=4095, so this cannot be a decoded sample.
+const SENTINEL_12: i16 = -12_345;
+/// Every `u16` is a possible 16-bit sample; a refusal must leave the row
+/// holding this, and a whole row of it from a real decode is not plausible.
+const SENTINEL_16: u16 = 0xBEEF;
+
+thread_local! {
+    static FIRED: Cell<bool> = const { Cell::new(false) };
+    static MSG_CODE: Cell<c_int> = const { Cell::new(0) };
+    static MESSAGE: RefCell<String> = const { RefCell::new(String::new()) };
+}
+
+/// Records the first failure and its rendered text. The shim returns after
+/// `error_exit` rather than requiring a `longjmp`, which is also the strictest
+/// test of a refusal: the entry point itself must then write nothing.
+unsafe extern "C" fn recording_error_exit(cinfo: *mut c_void) {
+    if FIRED.with(|fired| fired.get()) {
+        return;
+    }
+    // SAFETY: the error path reads only the leading `err` pointer and the
+    // fields of the error manager it points at.
+    unsafe {
+        let err: *mut JpegErrorMgr = (cinfo as *const *mut JpegErrorMgr).read();
+        let code: c_int = std::ptr::addr_of!((*err).msg_code).read();
+        let mut text: [u8; JMSG_LENGTH_MAX] = [0; JMSG_LENGTH_MAX];
+        if let Some(format_message) = std::ptr::addr_of!((*err).format_message).read() {
+            format_message(cinfo, text.as_mut_ptr());
+        }
+        let end: usize = text.iter().position(|&b| b == 0).unwrap_or(text.len());
+        FIRED.with(|fired| fired.set(true));
+        MSG_CODE.with(|c| c.set(code));
+        MESSAGE.with(|m| *m.borrow_mut() = String::from_utf8_lossy(&text[..end]).into_owned());
+    }
+}
+
+fn clear_error() {
+    FIRED.with(|fired| fired.set(false));
+    MSG_CODE.with(|c| c.set(0));
+    MESSAGE.with(|m| m.borrow_mut().clear());
+}
+
+/// `(code, rendered message)` of the first error since [`clear_error`].
+fn take_error() -> Option<(c_int, String)> {
+    let error: Option<(c_int, String)> = FIRED.with(|fired| fired.get()).then(|| {
+        (
+            MSG_CODE.with(|c| c.get()),
+            MESSAGE.with(|m| m.borrow().clone()),
+        )
+    });
+    clear_error();
+    error
+}
+
+/// A classic decompressor over an in-memory stream, header already read.
+struct Decompressor {
+    cinfo: Box<JpegDecompressPublic>,
+    _err: Box<JpegErrorMgr>,
+}
+
+impl Decompressor {
+    fn new(jpeg: &'static [u8]) -> Self {
+        clear_error();
+        // SAFETY: both mirrors are plain C data for which all-zero is the state
+        // `jpeg_std_error` / `jpeg_CreateDecompress` expect to overwrite.
+        let mut err: Box<JpegErrorMgr> = Box::new(unsafe { std::mem::zeroed() });
+        let mut cinfo: Box<JpegDecompressPublic> = Box::new(unsafe { std::mem::zeroed() });
+        // SAFETY: the documented classic setup sequence; `jpeg` is `'static`.
+        unsafe {
+            let errp: *mut JpegErrorMgr = jpeg_std_error(&mut *err);
+            (*errp).error_exit = Some(recording_error_exit);
+            cinfo.err = errp;
+            let cinfo_ptr: *mut c_void = &mut *cinfo as *mut JpegDecompressPublic as *mut c_void;
+            jpeg_CreateDecompress(cinfo_ptr, 80, std::mem::size_of::<JpegDecompressPublic>());
+            jpeg_mem_src(cinfo_ptr, jpeg.as_ptr(), jpeg.len() as c_ulong);
+            assert_eq!(jpeg_read_header(cinfo_ptr, 1), JPEG_HEADER_OK);
+        }
+        assert_eq!(take_error(), None, "the header parses cleanly");
+        Self { cinfo, _err: err }
+    }
+
+    fn ptr(&mut self) -> *mut c_void {
+        &mut *self.cinfo as *mut JpegDecompressPublic as *mut c_void
+    }
+
+    fn start(&mut self) -> c_int {
+        // SAFETY: a live decompressor whose header has been read.
+        unsafe { jpeg_start_decompress(self.ptr()) }
+    }
+
+    fn calc_output_dimensions(&mut self) {
+        // SAFETY: as above.
+        unsafe { jpeg_calc_output_dimensions(self.ptr()) }
+    }
+
+    /// Samples in one row as the caller sizes it: `output_width × output_components`.
+    fn published_row_samples(&self) -> usize {
+        self.cinfo.output_width as usize * self.cinfo.output_components as usize
+    }
+
+    fn read12(&mut self, row: &mut GuardedRow<i16>) -> u32 {
+        let mut rows: [*mut i16; 1] = [row.as_mut_ptr()];
+        // SAFETY: one row pointer to `published_row_samples()` samples; the
+        // contract under test is that the shim writes no more than that.
+        unsafe { jpeg12_read_scanlines(self.ptr(), rows.as_mut_ptr(), 1) }
+    }
+
+    fn read16(&mut self, row: &mut GuardedRow<u16>) -> u32 {
+        let mut rows: [*mut u16; 1] = [row.as_mut_ptr()];
+        // SAFETY: as in `read12`.
+        unsafe { jpeg16_read_scanlines(self.ptr(), rows.as_mut_ptr(), 1) }
+    }
+}
+
+impl Drop for Decompressor {
+    fn drop(&mut self) {
+        // SAFETY: created in `new`, destroyed exactly once.
+        unsafe { jpeg_destroy_decompress(self.ptr()) };
+    }
+}
+
+/// One output row of `len` samples whose last sample is the last accessible
+/// byte before a `PROT_NONE` page (64-bit macOS/Linux), or which is followed by
+/// a canary tail (elsewhere). The bytes before the row are canary too, so a
+/// write that lands short of the row is caught as well.
+struct GuardedRow<T: Copy + PartialEq + Debug> {
+    storage: guard::Storage,
+    len: usize,
+    fill: T,
+}
+
+impl<T: Copy + PartialEq + Debug> GuardedRow<T> {
+    fn new(len: usize, fill: T) -> Self {
+        let storage: guard::Storage = guard::Storage::new(len * std::mem::size_of::<T>());
+        let mut row: Self = Self { storage, len, fill };
+        for i in 0..len {
+            // SAFETY: `i < len` and the payload holds `len` samples, aligned
+            // because the payload starts an even number of bytes before a page.
+            unsafe { row.as_mut_ptr().add(i).write(fill) };
+        }
+        row
+    }
+
+    fn as_mut_ptr(&mut self) -> *mut T {
+        self.storage.payload_mut() as *mut T
+    }
+
+    fn samples(&self) -> Vec<T> {
+        let ptr: *const T = self.storage.payload() as *const T;
+        // SAFETY: `len` initialised samples at an aligned address.
+        (0..self.len)
+            .map(|i| unsafe { ptr.add(i).read() })
+            .collect()
+    }
+
+    fn untouched(&self) -> bool {
+        self.samples().iter().all(|&s| s == self.fill)
+    }
+
+    fn assert_surroundings_intact(&self, what: &str) {
+        assert!(
+            self.storage.canaries_intact(),
+            "{what}: the shim wrote outside the {}-sample row",
+            self.len
+        );
+    }
+}
+
+#[cfg(all(
+    target_pointer_width = "64",
+    any(
+        target_os = "macos",
+        all(
+            target_os = "linux",
+            any(
+                target_arch = "x86_64",
+                target_arch = "aarch64",
+                target_arch = "riscv64"
+            )
+        )
+    )
+))]
+mod guard {
+    use std::ffi::{c_int, c_void};
+
+    // `sys/mman.h`, checked against both: identical on macOS and Linux except
+    // `MAP_ANONYMOUS` (macOS `MAP_ANON` 0x1000; Linux generic 0x20, which
+    // x86_64, aarch64 and riscv64 use). `off_t` is 64-bit on these targets.
+    const PROT_NONE: c_int = 0x0;
+    const PROT_READ: c_int = 0x1;
+    const PROT_WRITE: c_int = 0x2;
+    const MAP_PRIVATE: c_int = 0x02;
+    #[cfg(target_os = "macos")]
+    const MAP_ANONYMOUS: c_int = 0x1000;
+    #[cfg(target_os = "linux")]
+    const MAP_ANONYMOUS: c_int = 0x20;
+    const CANARY: u8 = 0xA5;
+
+    extern "C" {
+        fn mmap(
+            addr: *mut c_void,
+            len: usize,
+            prot: c_int,
+            flags: c_int,
+            fd: c_int,
+            offset: i64,
+        ) -> *mut c_void;
+        fn mprotect(addr: *mut c_void, len: usize, prot: c_int) -> c_int;
+        fn munmap(addr: *mut c_void, len: usize) -> c_int;
+        fn getpagesize() -> c_int;
+    }
+
+    /// `[slack canary][payload][PROT_NONE page]`.
+    pub struct Storage {
+        base: *mut u8,
+        map_len: usize,
+        slack: usize,
+    }
+
+    impl Storage {
+        pub fn new(payload_bytes: usize) -> Self {
+            // SAFETY: plain libc calls on a fresh private anonymous mapping.
+            unsafe {
+                let page: usize = getpagesize() as usize;
+                // `/ page + 1`, never a round-up: a payload that is a page
+                // multiple would otherwise get zero slack, and the leading
+                // canary would check nothing.
+                let data_pages: usize = payload_bytes / page + 1;
+                let map_len: usize = (data_pages + 1) * page;
+                let base: *mut c_void = mmap(
+                    std::ptr::null_mut(),
+                    map_len,
+                    PROT_READ | PROT_WRITE,
+                    MAP_PRIVATE | MAP_ANONYMOUS,
+                    -1,
+                    0,
+                );
+                assert!(base as isize != -1, "mmap failed");
+                let base: *mut u8 = base as *mut u8;
+                let guard: *mut u8 = base.add(data_pages * page);
+                assert_eq!(mprotect(guard as *mut c_void, page, PROT_NONE), 0);
+                let slack: usize = data_pages * page - payload_bytes;
+                assert!(slack > 0, "the leading canary needs room");
+                std::ptr::write_bytes(base, CANARY, slack);
+                Self {
+                    base,
+                    map_len,
+                    slack,
+                }
+            }
+        }
+
+        pub fn payload(&self) -> *const u8 {
+            // SAFETY: `slack` is within the mapping.
+            unsafe { self.base.add(self.slack) }
+        }
+
+        pub fn payload_mut(&mut self) -> *mut u8 {
+            // SAFETY: as above; the mapping is writable.
+            unsafe { self.base.add(self.slack) }
+        }
+
+        /// The leading slack is intact; anything past the payload faults.
+        pub fn canaries_intact(&self) -> bool {
+            // SAFETY: the slack bytes are mapped and initialised.
+            (0..self.slack).all(|i| unsafe { self.base.add(i).read() } == CANARY)
+        }
+    }
+
+    impl Drop for Storage {
+        fn drop(&mut self) {
+            // SAFETY: the mapping made in `new`.
+            unsafe { munmap(self.base as *mut c_void, self.map_len) };
+        }
+    }
+}
+
+#[cfg(not(all(
+    target_pointer_width = "64",
+    any(
+        target_os = "macos",
+        all(
+            target_os = "linux",
+            any(
+                target_arch = "x86_64",
+                target_arch = "aarch64",
+                target_arch = "riscv64"
+            )
+        )
+    )
+)))]
+mod guard {
+    const CANARY: u8 = 0xA5;
+    /// Leading and trailing canary, each larger than any overrun this file
+    /// provokes (at most four samples written per one sized).
+    const PAD: usize = 64 * 1024;
+
+    /// `[canary][payload][canary]`, the portable fallback for a guard page.
+    pub struct Storage {
+        bytes: Vec<u64>,
+        payload_bytes: usize,
+    }
+
+    impl Storage {
+        pub fn new(payload_bytes: usize) -> Self {
+            let total: usize = PAD + payload_bytes + PAD;
+            let mut bytes: Vec<u64> = vec![0; total.div_ceil(8)];
+            // SAFETY: `total` bytes lie inside the `u64` vector.
+            unsafe { std::ptr::write_bytes(bytes.as_mut_ptr() as *mut u8, CANARY, total) };
+            Self {
+                bytes,
+                payload_bytes,
+            }
+        }
+
+        pub fn payload(&self) -> *const u8 {
+            // SAFETY: `PAD` is within the vector; `PAD` is 8-aligned.
+            unsafe { (self.bytes.as_ptr() as *const u8).add(PAD) }
+        }
+
+        pub fn payload_mut(&mut self) -> *mut u8 {
+            // SAFETY: as above, through the vector's writable pointer.
+            unsafe { (self.bytes.as_mut_ptr() as *mut u8).add(PAD) }
+        }
+
+        pub fn canaries_intact(&self) -> bool {
+            let base: *const u8 = self.bytes.as_ptr() as *const u8;
+            let after: usize = PAD + self.payload_bytes;
+            // SAFETY: both ranges lie inside the vector.
+            (0..PAD).all(|i| unsafe { base.add(i).read() } == CANARY)
+                && (after..after + PAD).all(|i| unsafe { base.add(i).read() } == CANARY)
+        }
+    }
+}
+
+/// Asserts a request the shim cannot honour is refused by `jpeg_start_decompress`
+/// with `code`/`message`, leaving the state where it was, and that a read after
+/// it is refused as a read before start (upstream's `JERR_BAD_STATE`) and
+/// writes nothing into — or around — a row sized as the caller sizes it.
+fn assert_refused_12(dec: &mut Decompressor, code: c_int, message: &str, what: &str) {
+    assert_start_refused(dec, code, message, what);
+    assert_read_refused_12(dec, JERR_BAD_STATE, READ_BEFORE_START, what);
+}
+
+fn assert_start_refused(dec: &mut Decompressor, code: c_int, message: &str, what: &str) {
+    let started: c_int = dec.start();
+    assert_eq!(
+        take_error(),
+        Some((code, message.to_string())),
+        "{what}: jpeg_start_decompress"
+    );
+    assert_eq!(started, 0, "{what}: a refused start returns FALSE");
+    assert_eq!(
+        dec.cinfo.global_state, DSTATE_READY,
+        "{what}: a refused start leaves the state alone"
+    );
+}
+
+/// A 12-bit read refused with `code`/`message` that writes nothing into, or
+/// around, a row sized from the published `output_width × output_components`.
+fn assert_read_refused_12(dec: &mut Decompressor, code: c_int, message: &str, what: &str) {
+    let scanline_before: u32 = dec.cinfo.output_scanline;
+    let mut row: GuardedRow<i16> = GuardedRow::new(dec.published_row_samples(), SENTINEL_12);
+    let produced: u32 = dec.read12(&mut row);
+    assert_eq!(
+        take_error(),
+        Some((code, message.to_string())),
+        "{what}: jpeg12_read_scanlines"
+    );
+    assert_eq!(produced, 0, "{what}: a refused read returns no rows");
+    assert!(row.untouched(), "{what}: a refused read must write nothing");
+    row.assert_surroundings_intact(what);
+    assert_eq!(
+        dec.cinfo.output_scanline, scanline_before,
+        "{what}: no row was consumed"
+    );
+}
+
+fn assert_refused_16(dec: &mut Decompressor, code: c_int, message: &str, what: &str) {
+    assert_start_refused(dec, code, message, what);
+    assert_read_refused_16(dec, JERR_BAD_STATE, READ_BEFORE_START, what);
+}
+
+/// The 16-bit counterpart of [`assert_read_refused_12`].
+fn assert_read_refused_16(dec: &mut Decompressor, code: c_int, message: &str, what: &str) {
+    let scanline_before: u32 = dec.cinfo.output_scanline;
+    let mut row: GuardedRow<u16> = GuardedRow::new(dec.published_row_samples(), SENTINEL_16);
+    let produced: u32 = dec.read16(&mut row);
+    assert_eq!(
+        take_error(),
+        Some((code, message.to_string())),
+        "{what}: jpeg16_read_scanlines"
+    );
+    assert_eq!(produced, 0, "{what}: a refused read returns no rows");
+    assert!(row.untouched(), "{what}: a refused read must write nothing");
+    row.assert_surroundings_intact(what);
+    assert_eq!(
+        dec.cinfo.output_scanline, scanline_before,
+        "{what}: no row was consumed"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 12-bit lossy: requests the native decode cannot honour are refused.
+// Stock honours each of these; closing P4-98 flips them.
+// ---------------------------------------------------------------------------
+
+/// Issue #717 acceptance: `JCS_GRAYSCALE` from a three-component 12-bit frame
+/// (`djpeg -grayscale` linked against the shim). Before the fix the read
+/// wrote 149 × 3 samples into the 149-sample row `output_components = 1` asks
+/// for.
+#[test]
+fn twelve_bit_grayscale_from_a_colour_frame_is_refused_before_any_row() {
+    let mut dec: Decompressor = Decompressor::new(MONKEY12);
+    assert_eq!(dec.cinfo.num_components, 3);
+    dec.cinfo.out_color_space = JCS_GRAYSCALE;
+    assert_refused_12(
+        &mut dec,
+        JERR_CONVERSION_NOTIMPL,
+        "Unsupported color conversion request",
+        "12-bit JCS_GRAYSCALE from YCbCr",
+    );
+}
+
+/// The same request through another lifecycle: rows sized by
+/// `jpeg_calc_output_dimensions` (what `wrppm.c`'s `jinit_write_ppm` does) and
+/// read without `jpeg_start_decompress`. Upstream refuses any read before start
+/// with `JERR_BAD_STATE` (`jdapistd.c`); the shim accepted one straight after
+/// the header and wrote three samples into each one-sample slot.
+#[test]
+fn twelve_bit_read_before_start_is_refused_like_libjpeg() {
+    let mut dec: Decompressor = Decompressor::new(MONKEY12);
+    dec.cinfo.out_color_space = JCS_GRAYSCALE;
+    dec.calc_output_dimensions();
+    assert_eq!(dec.cinfo.output_components, 1);
+    assert_read_refused_12(
+        &mut dec,
+        JERR_BAD_STATE,
+        READ_BEFORE_START,
+        "12-bit JCS_GRAYSCALE, read without start",
+    );
+}
+
+/// A refused start publishes the refused request's row (75 pixels for
+/// `scale 1/2`) and leaves the state alone. Correcting the request and reading
+/// without starting again used to pass the request check and copy the full
+/// 149-pixel row into the 75-pixel row the caller sized.
+#[test]
+fn twelve_bit_read_after_a_refused_start_is_refused() {
+    let mut dec: Decompressor = Decompressor::new(MONKEY12);
+    dec.cinfo.scale_num = 1;
+    dec.cinfo.scale_denom = 2;
+    assert_start_refused(
+        &mut dec,
+        JERR_NOTIMPL,
+        "Requested features are incompatible",
+        "12-bit scale 1/2",
+    );
+    assert_eq!(dec.cinfo.output_width, 75, "the row the caller sized");
+    dec.cinfo.scale_denom = 1;
+    assert_read_refused_12(
+        &mut dec,
+        JERR_BAD_STATE,
+        READ_BEFORE_START,
+        "12-bit read after a refused start, request corrected",
+    );
+}
+
+/// After `jpeg_read_header` on a reused handle the published fields still
+/// describe the previous image: only `jpeg_calc_output_dimensions` and
+/// `jpeg_start_decompress` set them, upstream as here. A read before the new
+/// start used to copy the new image's 149 × 3-sample rows into rows sized from
+/// the previous 16 × 1.
+#[test]
+fn twelve_bit_reused_handle_read_before_start_is_refused() {
+    let gray: &'static [u8] = small_gray_12bit();
+    let mut dec: Decompressor = Decompressor::new(gray);
+    assert_eq!(dec.start(), 1);
+    assert_eq!(read_all_12(&mut dec).len(), 16 * 16);
+    // SAFETY: a decompressor that has read every row; `MONKEY12` is `'static`.
+    unsafe {
+        jpeg_finish_decompress(dec.ptr());
+        jpeg_mem_src(dec.ptr(), MONKEY12.as_ptr(), MONKEY12.len() as c_ulong);
+        assert_eq!(jpeg_read_header(dec.ptr(), 1), JPEG_HEADER_OK);
+    }
+    assert_eq!(take_error(), None);
+    assert_eq!(
+        (dec.cinfo.output_width, dec.cinfo.output_components),
+        (16, 1),
+        "the previous image's row is still published"
+    );
+    assert_read_refused_12(
+        &mut dec,
+        JERR_BAD_STATE,
+        READ_BEFORE_START,
+        "12-bit read on a reused handle before start",
+    );
+}
+
+/// `jpeg_calc_output_dimensions` called again after a successful start
+/// republishes a narrower row (upstream refuses that call with
+/// `JERR_BAD_STATE`; the shim accepts it). The read holds its copy to the
+/// published fields, whatever last set them.
+#[test]
+fn twelve_bit_rows_republished_after_start_are_never_overrun() {
+    let mut dec: Decompressor = Decompressor::new(MONKEY12);
+    assert_eq!(dec.start(), 1);
+    assert_eq!(take_error(), None);
+    dec.cinfo.out_color_space = JCS_GRAYSCALE;
+    dec.calc_output_dimensions();
+    assert_eq!(dec.cinfo.output_components, 1);
+    assert_read_refused_12(
+        &mut dec,
+        JERR_BUFFER_SIZE,
+        "Buffer passed to JPEG library is too small",
+        "12-bit row republished as grayscale after start",
+    );
+}
+
+/// `JCS_RGB` from a CMYK frame: three samples sized, four produced.
+#[test]
+fn twelve_bit_rgb_from_a_cmyk_frame_is_refused() {
+    let mut dec: Decompressor = Decompressor::new(CMYK12);
+    assert_eq!(dec.cinfo.num_components, 4);
+    dec.cinfo.out_color_space = JCS_RGB;
+    assert_refused_12(
+        &mut dec,
+        JERR_CONVERSION_NOTIMPL,
+        "Unsupported color conversion request",
+        "12-bit JCS_RGB from CMYK",
+    );
+}
+
+/// A request with the same row size but a different colour space is not an
+/// overflow, but returning RGB for `JCS_YCbCr` would ignore the option; the
+/// replacement gate says an unsupported option is implemented or refused.
+#[test]
+fn twelve_bit_same_size_different_colour_space_is_refused() {
+    let mut dec: Decompressor = Decompressor::new(MONKEY12);
+    dec.cinfo.out_color_space = JCS_YCBCR;
+    assert_refused_12(
+        &mut dec,
+        JERR_CONVERSION_NOTIMPL,
+        "Unsupported color conversion request",
+        "12-bit JCS_YCbCr from YCbCr",
+    );
+}
+
+/// `scale 1/2` publishes a 75-pixel row; the native decode is 149 wide.
+#[test]
+fn twelve_bit_scaling_is_refused() {
+    let mut dec: Decompressor = Decompressor::new(MONKEY12);
+    dec.cinfo.scale_num = 1;
+    dec.cinfo.scale_denom = 2;
+    assert_refused_12(
+        &mut dec,
+        JERR_NOTIMPL,
+        "Requested features are incompatible",
+        "12-bit scale 1/2",
+    );
+    assert_eq!(dec.cinfo.output_width, 75, "the row the caller sized");
+}
+
+/// `quantize_colors` publishes one component (a colormap index).
+#[test]
+fn twelve_bit_colour_quantization_is_refused() {
+    let mut dec: Decompressor = Decompressor::new(MONKEY12);
+    dec.cinfo.quantize_colors = 1;
+    assert_refused_12(
+        &mut dec,
+        JERR_NOTIMPL,
+        "Requested features are incompatible",
+        "12-bit quantize_colors",
+    );
+    assert_eq!(dec.cinfo.output_components, 1, "the row the caller sized");
+}
+
+/// `jpeg12_crop_scanline` called where libjpeg requires it — after start,
+/// before the first read — must leave the reads writing no more than the
+/// width it reports back. Before the fix it returned without touching
+/// anything when no read had decoded yet, and the read then wrote the full
+/// 149-pixel row into a row sized from the returned 32.
+#[test]
+fn twelve_bit_crop_before_the_first_read_bounds_every_row() {
+    let mut dec: Decompressor = Decompressor::new(MONKEY12);
+    assert_eq!(dec.start(), 1);
+    assert_eq!(take_error(), None);
+    let mut xoffset: u32 = 16;
+    let mut width: u32 = 32;
+    // SAFETY: a started decompressor and two live out-parameters.
+    unsafe { jpeg12_crop_scanline(dec.ptr(), &mut xoffset, &mut width) };
+    assert_eq!(take_error(), None);
+    // The window lies inside the 149-pixel row, so it is honoured as asked
+    // (not yet widened to an iMCU boundary as upstream does: P4-98).
+    assert_eq!((xoffset, width), (16, 32), "the honoured window");
+    assert_eq!(dec.cinfo.output_width, 32, "the published row");
+    let full: libjpeg_turbo_rs::precision::Image12 =
+        libjpeg_turbo_rs::precision::decompress_12bit(MONKEY12).expect("native 12-bit decode");
+    let components: usize = dec.cinfo.output_components as usize;
+    assert_eq!(components, full.num_components);
+    let mut cropped: Vec<i16> = Vec::new();
+    for y in 0..dec.cinfo.output_height as usize {
+        let mut row: GuardedRow<i16> = GuardedRow::new(width as usize * components, SENTINEL_12);
+        assert_eq!(dec.read12(&mut row), 1, "row {y}");
+        assert_eq!(take_error(), None, "row {y}");
+        row.assert_surroundings_intact("12-bit crop");
+        let start: usize = (y * full.width + xoffset as usize) * components;
+        assert_eq!(
+            row.samples(),
+            full.data[start..start + width as usize * components],
+            "row {y} is the reported window of the full decode"
+        );
+        cropped.extend(row.samples());
+    }
+    // Stock crops the same window. It treats the window's edges as the
+    // image's for fancy upsampling, so its first and last columns differ from
+    // the full decode's (measured with djpeg 3.2.0: 1,250 of 21,792 samples,
+    // all in those two columns, at most 53 apart); matching them is P4-98's.
+    // Every column between them must be identical.
+    let Some(out) = djpeg_with(&["-pnm", "-crop", "32x227+16+0"], MONKEY12, "monkey12") else {
+        return;
+    };
+    assert!(out.status.success(), "djpeg -crop");
+    let (crop_width, crop_height, channels, expected) = parse_wide_pnm(&out.stdout);
+    assert_eq!((crop_width, crop_height, channels), (32, 227, 3));
+    let interior_differing: usize = (0..crop_height)
+        .flat_map(|y| (1..crop_width - 1).map(move |x| (y, x)))
+        .flat_map(|(y, x)| (0..channels).map(move |k| (y * crop_width + x) * channels + k))
+        .filter(|&i| cropped[i] as u16 != expected[i])
+        .count();
+    assert_eq!(
+        interior_differing, 0,
+        "interior samples differing from djpeg -crop"
+    );
+}
+
+/// A second `jpeg_start_decompress` once reading has begun is refused by
+/// upstream with `JERR_BAD_STATE`; this shim still accepts it (P4-298). It must
+/// not republish the full width and drop the crop window the caller sized its
+/// rows from: the P4-267 checks belong to master selection, which upstream
+/// runs only on the first call, in `DSTATE_READY`. Running them again copied
+/// 149-pixel rows into rows sized for the 32-pixel window.
+#[test]
+fn twelve_bit_second_start_after_a_read_keeps_the_crop_window() {
+    let mut dec: Decompressor = Decompressor::new(MONKEY12);
+    assert_eq!(dec.start(), 1);
+    assert_eq!(take_error(), None);
+    let mut xoffset: u32 = 16;
+    let mut width: u32 = 32;
+    // SAFETY: a started decompressor and two live out-parameters.
+    unsafe { jpeg12_crop_scanline(dec.ptr(), &mut xoffset, &mut width) };
+    assert_eq!(take_error(), None);
+    let row_samples: usize = dec.published_row_samples();
+    assert_eq!(row_samples, 32 * 3, "the cropped row");
+    let mut first: GuardedRow<i16> = GuardedRow::new(row_samples, SENTINEL_12);
+    assert_eq!(dec.read12(&mut first), 1);
+    assert_eq!(take_error(), None);
+    first.assert_surroundings_intact("first cropped row");
+
+    // Whether this call is refused is P4-298's; either way it must leave the
+    // published row alone.
+    let _ = dec.start();
+    let _ = take_error();
+    assert_eq!(dec.cinfo.output_width, 32, "the published row after start");
+    let mut next: GuardedRow<i16> = GuardedRow::new(row_samples, SENTINEL_12);
+    let _ = dec.read12(&mut next);
+    let _ = take_error();
+    next.assert_surroundings_intact("cropped row after a second start");
+}
+
+/// Reads require `DSTATE_SCANNING`, which a buffered-image decompressor
+/// reaches through `jpeg_start_output` (`jdapistd.c` `output_pass_setup`), so
+/// that output pass must still deliver every row, the same rows as a
+/// single-pass decode.
+#[test]
+fn twelve_bit_buffered_image_output_pass_reads_every_row() {
+    let mut single_pass: Decompressor = Decompressor::new(MONKEY12);
+    assert_eq!(single_pass.start(), 1);
+    assert_eq!(take_error(), None);
+    let expected: Vec<i16> = read_all_12(&mut single_pass);
+
+    let mut dec: Decompressor = Decompressor::new(MONKEY12);
+    dec.cinfo.buffered_image = 1;
+    assert_eq!(dec.start(), 1);
+    assert_eq!(take_error(), None);
+    let scan: c_int = dec.cinfo.input_scan_number;
+    // SAFETY: a started buffered-image decompressor.
+    assert_eq!(unsafe { jpeg_start_output(dec.ptr(), scan) }, 1);
+    assert_eq!(take_error(), None);
+    assert_eq!(read_all_12(&mut dec), expected);
+}
+
+/// `jpeg12_crop_scanline` on a 16-bit decompressor used to publish the narrower
+/// width while `jpeg16_read_scanlines` kept copying whole rows: 72 samples into
+/// a row sized for 24. Upstream refuses it with `JERR_BAD_PRECISION`.
+#[test]
+fn twelve_bit_crop_on_a_sixteen_bit_decompressor_is_refused() {
+    let mut dec: Decompressor = Decompressor::new(RGB16);
+    assert_eq!(dec.start(), 1);
+    assert_eq!(take_error(), None);
+    let mut xoffset: u32 = 0;
+    let mut width: u32 = 8;
+    // SAFETY: a started decompressor and two live out-parameters.
+    unsafe { jpeg12_crop_scanline(dec.ptr(), &mut xoffset, &mut width) };
+    assert_eq!(
+        take_error(),
+        Some((
+            JERR_BAD_PRECISION,
+            "Unsupported JPEG data precision 16".to_string()
+        ))
+    );
+    assert_eq!(dec.cinfo.output_width, 24, "the published row is unchanged");
+    let mut row: GuardedRow<u16> = GuardedRow::new(dec.published_row_samples(), SENTINEL_16);
+    assert_eq!(dec.read16(&mut row), 1);
+    assert_eq!(take_error(), None);
+    row.assert_surroundings_intact("16-bit row after a refused 12-bit crop");
+}
+
+/// The same on an 8-bit decompressor, whose reads ignore the 12-bit window.
+#[test]
+fn twelve_bit_crop_on_an_eight_bit_decompressor_is_refused() {
+    let mut dec: Decompressor = Decompressor::new(TESTORIG);
+    assert_eq!(dec.start(), 1);
+    assert_eq!(take_error(), None);
+    let published_width: u32 = dec.cinfo.output_width;
+    let mut xoffset: u32 = 0;
+    let mut width: u32 = 8;
+    // SAFETY: as above.
+    unsafe { jpeg12_crop_scanline(dec.ptr(), &mut xoffset, &mut width) };
+    assert_eq!(
+        take_error(),
+        Some((
+            JERR_BAD_PRECISION,
+            "Unsupported JPEG data precision 8".to_string()
+        ))
+    );
+    assert_eq!(dec.cinfo.output_width, published_width);
+}
+
+/// The 8-bit `jpeg_crop_scanline` on a 12-bit decompressor returned a narrowed
+/// width that `jpeg12_read_scanlines` ignores, so a caller sizing its rows from
+/// it was overrun. Upstream refuses it with `JERR_BAD_PRECISION`.
+#[test]
+fn eight_bit_crop_on_a_twelve_bit_decompressor_is_refused() {
+    let mut dec: Decompressor = Decompressor::new(MONKEY12);
+    assert_eq!(dec.start(), 1);
+    assert_eq!(take_error(), None);
+    let mut xoffset: u32 = 16;
+    let mut width: u32 = 32;
+    // SAFETY: as above.
+    unsafe { jpeg_crop_scanline(dec.ptr(), &mut xoffset, &mut width) };
+    assert_eq!(
+        take_error(),
+        Some((
+            JERR_BAD_PRECISION,
+            "Unsupported JPEG data precision 12".to_string()
+        ))
+    );
+    assert_eq!(
+        dec.cinfo.output_width, 149,
+        "the published row is unchanged"
+    );
+    let mut row: GuardedRow<i16> = GuardedRow::new(dec.published_row_samples(), SENTINEL_12);
+    assert_eq!(dec.read12(&mut row), 1);
+    assert_eq!(take_error(), None);
+    row.assert_surroundings_intact("12-bit row after a refused 8-bit crop");
+}
+
+/// A suspending source manager that has delivered `data[..limit]`: past it,
+/// `fill_input_buffer` returns FALSE, libjpeg's "no more bytes yet".
+/// `pub_mgr` comes first, so `cinfo.src` and this struct share an address.
+#[repr(C)]
+struct SuspendingSource {
+    pub_mgr: JpegSourceMgr,
+    data: &'static [u8],
+    served: usize,
+    limit: usize,
+}
+
+unsafe extern "C" fn fill_until_limit(cinfo: *mut c_void) -> c_int {
+    // SAFETY: `src` is the live `SuspendingSource` the test installed.
+    unsafe {
+        let src: *mut SuspendingSource =
+            (*(cinfo as *mut JpegDecompressPublic)).src as *mut SuspendingSource;
+        if (*src).served >= (*src).limit {
+            return 0;
+        }
+        (*src).pub_mgr.next_input_byte = (*src).data.as_ptr().add((*src).served);
+        (*src).pub_mgr.bytes_in_buffer = (*src).limit - (*src).served;
+        (*src).served = (*src).limit;
+    }
+    1
+}
+
+unsafe extern "C" fn skip_within_limit(cinfo: *mut c_void, num_bytes: c_long) {
+    if num_bytes <= 0 {
+        return;
+    }
+    // SAFETY: as in `fill_until_limit`.
+    unsafe {
+        let src: *mut SuspendingSource =
+            (*(cinfo as *mut JpegDecompressPublic)).src as *mut SuspendingSource;
+        let in_buffer: usize = (*src).pub_mgr.bytes_in_buffer;
+        let step: usize = (num_bytes as usize).min(in_buffer);
+        (*src).pub_mgr.next_input_byte = (*src).pub_mgr.next_input_byte.add(step);
+        (*src).pub_mgr.bytes_in_buffer = in_buffer - step;
+        (*src).served = ((*src).served + num_bytes as usize - step).min((*src).limit);
+    }
+}
+
+unsafe extern "C" fn source_noop(_cinfo: *mut c_void) {}
+
+/// Offset just past the first SOS segment: a complete header, no body.
+fn first_sos_end(jpeg: &[u8]) -> usize {
+    let sos: usize = jpeg
+        .windows(2)
+        .position(|w| w == [0xFF, 0xDA])
+        .expect("an SOS marker");
+    sos + 2 + usize::from(u16::from_be_bytes([jpeg[sos + 2], jpeg[sos + 3]]))
+}
+
+/// The buffered-image start with the body still arriving (P4-13) publishes
+/// the output dimensions and returns before any decode. It used to return
+/// there before the high-precision check, so the request was accepted with a
+/// row the reads cannot deliver. Upstream's master selection refuses it inside
+/// `jpeg_start_decompress`, before that early return (`jdapistd.c`).
+#[test]
+fn twelve_bit_buffered_start_with_the_body_still_arriving_refuses_the_request() {
+    clear_error();
+    let mut err: Box<JpegErrorMgr> = Box::new(unsafe { std::mem::zeroed() });
+    let mut cinfo: Box<JpegDecompressPublic> = Box::new(unsafe { std::mem::zeroed() });
+    let mut source: Box<SuspendingSource> = Box::new(SuspendingSource {
+        // SAFETY: a plain `#[repr(C)]` struct of pointers, a size and
+        // `Option<fn>`s, for which all-zero is NULL / `None`.
+        pub_mgr: unsafe { std::mem::zeroed() },
+        data: MONKEY12,
+        served: 0,
+        limit: first_sos_end(MONKEY12),
+    });
+    source.pub_mgr.init_source = Some(source_noop);
+    source.pub_mgr.fill_input_buffer = Some(fill_until_limit);
+    source.pub_mgr.skip_input_data = Some(skip_within_limit);
+    source.pub_mgr.term_source = Some(source_noop);
+    // SAFETY: every pointer refers to a box owned here that outlives the
+    // decompressor, destroyed at the end.
+    unsafe {
+        let errp: *mut JpegErrorMgr = jpeg_std_error(&mut *err);
+        (*errp).error_exit = Some(recording_error_exit);
+        cinfo.err = errp;
+        let p: *mut c_void = &mut *cinfo as *mut JpegDecompressPublic as *mut c_void;
+        jpeg_CreateDecompress(p, 80, std::mem::size_of::<JpegDecompressPublic>());
+        cinfo.src = &mut source.pub_mgr as *mut JpegSourceMgr;
+        assert_eq!(jpeg_read_header(p, 1), JPEG_HEADER_OK);
+        assert_eq!(take_error(), None);
+        cinfo.buffered_image = 1;
+        cinfo.out_color_space = JCS_GRAYSCALE;
+        assert_eq!(jpeg_start_decompress(p), 0);
+        assert_eq!(
+            take_error(),
+            Some((
+                JERR_CONVERSION_NOTIMPL,
+                "Unsupported color conversion request".to_string()
+            ))
+        );
+        assert_eq!(cinfo.global_state, DSTATE_READY);
+        jpeg_destroy_decompress(p);
+    }
+}
+
+/// A 16×16 grayscale 12-bit stream, narrower and with fewer components than
+/// `monkey12.jpg`, so a row of the previous image cannot fit one of its rows.
+fn small_gray_12bit() -> &'static [u8] {
+    let samples: Vec<i16> = (0..16 * 16).map(|i| ((i * 97) % 4096) as i16).collect();
+    Box::leak(
+        libjpeg_turbo_rs::precision::compress_12bit(
+            &samples,
+            16,
+            16,
+            1,
+            90,
+            libjpeg_turbo_rs::Subsampling::S444,
+        )
+        .expect("12-bit grayscale fixture")
+        .into_boxed_slice(),
+    )
+}
+
+/// Decode `monkey12.jpg` partly or wholly, end that decode with `end_first`,
+/// then decode a second image on the same handle and require *its* samples.
+fn assert_reuse_decodes_the_second_image(
+    rows_of_first: u32,
+    end_first: unsafe extern "C" fn(*mut c_void) -> c_int,
+    what: &str,
+) {
+    let gray: &'static [u8] = small_gray_12bit();
+    let mut dec: Decompressor = Decompressor::new(MONKEY12);
+    assert_eq!(dec.start(), 1);
+    for _ in 0..rows_of_first {
+        let mut row: GuardedRow<i16> = GuardedRow::new(dec.published_row_samples(), SENTINEL_12);
+        assert_eq!(dec.read12(&mut row), 1);
+    }
+    // SAFETY: a started decompressor; `gray` is `'static`.
+    unsafe {
+        end_first(dec.ptr());
+        jpeg_mem_src(dec.ptr(), gray.as_ptr(), gray.len() as c_ulong);
+        assert_eq!(jpeg_read_header(dec.ptr(), 1), JPEG_HEADER_OK);
+    }
+    assert_eq!(take_error(), None, "{what}: ending the first decode");
+    assert_eq!(dec.start(), 1);
+    assert_eq!(take_error(), None);
+    assert_eq!(
+        (
+            dec.cinfo.output_width,
+            dec.cinfo.output_height,
+            dec.cinfo.output_components
+        ),
+        (16, 16, 1)
+    );
+    let second: Vec<i16> = read_all_12(&mut dec);
+    let native: libjpeg_turbo_rs::precision::Image12 =
+        libjpeg_turbo_rs::precision::decompress_12bit(gray).expect("native 12-bit decode");
+    assert_eq!(
+        second, native.data,
+        "{what}: the second image, not the first"
+    );
+}
+
+unsafe extern "C" fn abort_returning(cinfo: *mut c_void) -> c_int {
+    // SAFETY: forwarded from the caller's contract.
+    unsafe { jpeg_abort_decompress(cinfo) };
+    1
+}
+
+/// The lazily decoded 12-bit state outlived the decode that made it. After an
+/// abort part-way through, the second image's reads were served the first
+/// image's remaining 149 × 3-sample rows, into rows sized 16 × 1.
+#[test]
+fn twelve_bit_reuse_after_abort_decodes_the_new_image() {
+    assert_reuse_decodes_the_second_image(1, abort_returning, "abort after one row");
+}
+
+/// The same stale state after a complete decode and `jpeg_finish_decompress`:
+/// the exhausted cursor made the second image read as already at EOF.
+#[test]
+fn twelve_bit_reuse_after_finish_decodes_the_new_image() {
+    assert_reuse_decodes_the_second_image(227, jpeg_finish_decompress, "finish after every row");
+}
+
+// ---------------------------------------------------------------------------
+// Positive controls: the default request still decodes, rows flush against
+// the guard, pixel-identical to stock djpeg where djpeg can write the format.
+// ---------------------------------------------------------------------------
+
+/// Stock `djpeg` able to decode `jpeg` with `args`, or `None` when no C tool
+/// with high-precision support is installed (the one allowed skip). With
+/// `LIBJPEG_TURBO_PREFIX` set an oracle is provisioned, so a miss is fatal.
+fn djpeg_with(args: &[&str], jpeg: &[u8], label: &str) -> Option<std::process::Output> {
+    let required: bool = std::env::var_os("LIBJPEG_TURBO_PREFIX").is_some();
+    let Some(djpeg) = oracle_prefix::c_tool_path("djpeg") else {
+        assert!(!required, "LIBJPEG_TURBO_PREFIX is set but has no djpeg");
+        eprintln!("SKIP {label}: djpeg not found");
+        return None;
+    };
+    let dir: tempfile::TempDir = tempfile::tempdir().expect("tempdir");
+    let input: PathBuf = dir.path().join("in.jpg");
+    std::fs::write(&input, jpeg).expect("write input");
+    // A djpeg older than 3.0 has no 12/16-bit support; that is a missing tool.
+    let probe: std::process::Output = run(&djpeg, &[], &input);
+    if !probe.status.success() {
+        assert!(
+            !required,
+            "provisioned djpeg cannot decode the {label} fixture: {}",
+            String::from_utf8_lossy(&probe.stderr)
+        );
+        eprintln!(
+            "SKIP {label}: {} lacks high-precision support",
+            djpeg.display()
+        );
+        return None;
+    }
+    Some(run(&djpeg, args, &input))
+}
+
+fn run(djpeg: &Path, args: &[&str], input: &Path) -> std::process::Output {
+    Command::new(djpeg)
+        .args(args)
+        .arg(input)
+        .output()
+        .unwrap_or_else(|e| panic!("failed to run {}: {e}", djpeg.display()))
+}
+
+/// `(width, height, channels, samples)` of a 16-bit-per-sample PNM.
+fn parse_wide_pnm(pnm: &[u8]) -> (usize, usize, usize, Vec<u16>) {
+    let mut fields: Vec<usize> = Vec::new();
+    let mut pos: usize = 2;
+    let channels: usize = match &pnm[..2] {
+        b"P5" => 1,
+        b"P6" => 3,
+        other => panic!("not a binary PNM: {other:?}"),
+    };
+    while fields.len() < 3 {
+        while pnm[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        let start: usize = pos;
+        while pnm[pos].is_ascii_digit() {
+            pos += 1;
+        }
+        fields.push(
+            std::str::from_utf8(&pnm[start..pos])
+                .unwrap()
+                .parse()
+                .unwrap(),
+        );
+    }
+    pos += 1; // the single whitespace after maxval
+    assert!(fields[2] > 255, "expected two bytes a sample");
+    let samples: Vec<u16> = pnm[pos..]
+        .chunks_exact(2)
+        .map(|pair| u16::from_be_bytes([pair[0], pair[1]]))
+        .collect();
+    assert_eq!(samples.len(), fields[0] * fields[1] * channels);
+    (fields[0], fields[1], channels, samples)
+}
+
+/// Every row of the default request, each read into its own guarded row.
+fn read_all_12(dec: &mut Decompressor) -> Vec<i16> {
+    let mut image: Vec<i16> = Vec::new();
+    for y in 0..dec.cinfo.output_height {
+        let mut row: GuardedRow<i16> = GuardedRow::new(dec.published_row_samples(), SENTINEL_12);
+        assert_eq!(dec.read12(&mut row), 1, "row {y}");
+        assert_eq!(take_error(), None, "row {y}");
+        row.assert_surroundings_intact("12-bit default request");
+        image.extend(row.samples());
+    }
+    image
+}
+
+#[test]
+fn twelve_bit_default_request_matches_djpeg_flush_against_the_guard() {
+    let mut dec: Decompressor = Decompressor::new(MONKEY12);
+    assert_eq!(dec.start(), 1);
+    assert_eq!(take_error(), None);
+    assert_eq!(
+        (dec.cinfo.out_color_space, dec.cinfo.output_components),
+        (JCS_RGB, 3)
+    );
+    let image: Vec<i16> = read_all_12(&mut dec);
+    let Some(out) = djpeg_with(&["-pnm"], MONKEY12, "monkey12") else {
+        return;
+    };
+    assert!(out.status.success(), "djpeg monkey12.jpg");
+    let (width, height, channels, expected) = parse_wide_pnm(&out.stdout);
+    assert_eq!(
+        (width, height, channels),
+        (
+            dec.cinfo.output_width as usize,
+            dec.cinfo.output_height as usize,
+            3
+        )
+    );
+    let actual: Vec<u16> = image.iter().map(|&s| s as u16).collect();
+    let differing: usize = actual.iter().zip(&expected).filter(|(a, e)| a != e).count();
+    assert_eq!(differing, 0, "samples differing from djpeg");
+}
+
+/// A four-component default request (CMYK) still decodes. djpeg writes no
+/// four-component format, so the values are compared with the native decode,
+/// which `tests/regression_issue_694_12bit_source_colorspace.rs` holds to
+/// libjpeg's own CMYK output.
+#[test]
+fn twelve_bit_cmyk_default_request_decodes_flush_against_the_guard() {
+    let mut dec: Decompressor = Decompressor::new(CMYK12);
+    assert_eq!(dec.start(), 1);
+    assert_eq!(take_error(), None);
+    assert_eq!(
+        (dec.cinfo.out_color_space, dec.cinfo.output_components),
+        (JCS_CMYK, 4)
+    );
+    let image: Vec<i16> = read_all_12(&mut dec);
+    let native: libjpeg_turbo_rs::precision::Image12 =
+        libjpeg_turbo_rs::precision::decompress_12bit(CMYK12).expect("native 12-bit decode");
+    assert_eq!(image, native.data);
+}
+
+/// `JCS_EXT_RGB` is `JCS_RGB`'s layout under another name: the native decode is
+/// already that row, and stock honours the request with the same samples.
+#[test]
+fn twelve_bit_ext_rgb_request_is_the_rgb_row() {
+    let mut dec: Decompressor = Decompressor::new(MONKEY12);
+    dec.cinfo.out_color_space = JCS_EXT_RGB;
+    assert_eq!(dec.start(), 1);
+    assert_eq!(take_error(), None);
+    assert_eq!(dec.cinfo.output_components, 3);
+    let image: Vec<i16> = read_all_12(&mut dec);
+    let Some(out) = djpeg_with(&["-pnm"], MONKEY12, "monkey12") else {
+        return;
+    };
+    assert!(out.status.success(), "djpeg monkey12.jpg");
+    let (_, _, _, expected) = parse_wide_pnm(&out.stdout);
+    let actual: Vec<u16> = image.iter().map(|&s| s as u16).collect();
+    assert_eq!(actual, expected, "the RGB samples djpeg writes");
+}
+
+// ---------------------------------------------------------------------------
+// 16-bit lossless: the same copy, and here libjpeg's own answers are known.
+// ---------------------------------------------------------------------------
+
+/// Lossless allows no colour conversion: stock refuses `-grayscale` with
+/// `JERR_CONVERSION_NOTIMPL`. Before the fix the shim wrote 24 × 3 samples
+/// into the 24-sample row.
+#[test]
+fn sixteen_bit_lossless_grayscale_is_refused_like_libjpeg() {
+    let mut dec: Decompressor = Decompressor::new(RGB16);
+    dec.cinfo.out_color_space = JCS_GRAYSCALE;
+    assert_refused_16(
+        &mut dec,
+        JERR_CONVERSION_NOTIMPL,
+        "Unsupported color conversion request",
+        "16-bit JCS_GRAYSCALE from RGB",
+    );
+    if let Some(out) = djpeg_with(&["-grayscale"], RGB16, "rgb16") {
+        assert!(!out.status.success());
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("Unsupported color conversion request"),
+            "djpeg: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+/// libjpeg quantizes only 8- and 12-bit samples; anything else is
+/// `JERR_BAD_PRECISION` with the precision as the parameter.
+#[test]
+fn sixteen_bit_lossless_quantization_is_refused_like_libjpeg() {
+    let mut dec: Decompressor = Decompressor::new(RGB16);
+    dec.cinfo.quantize_colors = 1;
+    assert_refused_16(
+        &mut dec,
+        JERR_BAD_PRECISION,
+        "Unsupported JPEG data precision 16",
+        "16-bit quantize_colors",
+    );
+    if let Some(out) = djpeg_with(&["-colors", "16"], RGB16, "rgb16") {
+        assert!(!out.status.success());
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("Unsupported JPEG data precision 16"),
+            "djpeg: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+/// Lossless output is never scaled (`jdmaster.c` hardwires "no scaling" for
+/// it), so `scale 1/2` publishes — and decodes — the full 24-pixel row.
+/// Before the fix `jpeg_calc_output_dimensions` published 12.
+#[test]
+fn sixteen_bit_lossless_ignores_scaling_like_libjpeg() {
+    let mut dec: Decompressor = Decompressor::new(RGB16);
+    dec.cinfo.scale_num = 1;
+    dec.cinfo.scale_denom = 2;
+    dec.calc_output_dimensions();
+    assert_eq!((dec.cinfo.output_width, dec.cinfo.output_height), (24, 16));
+    assert_eq!(dec.start(), 1);
+    assert_eq!(take_error(), None);
+    let mut image: Vec<u16> = Vec::new();
+    for y in 0..dec.cinfo.output_height {
+        let mut row: GuardedRow<u16> = GuardedRow::new(dec.published_row_samples(), SENTINEL_16);
+        assert_eq!(dec.read16(&mut row), 1, "row {y}");
+        assert_eq!(take_error(), None, "row {y}");
+        row.assert_surroundings_intact("16-bit scale 1/2");
+        image.extend(row.samples());
+    }
+    let Some(out) = djpeg_with(&["-scale", "1/2", "-pnm"], RGB16, "rgb16") else {
+        return;
+    };
+    assert!(out.status.success(), "djpeg -scale 1/2");
+    let (width, height, channels, expected) = parse_wide_pnm(&out.stdout);
+    assert_eq!((width, height, channels), (24, 16, 3));
+    assert_eq!(image, expected, "pixel-identical to djpeg");
+}
+
+/// The 16-bit counterpart of
+/// `twelve_bit_rows_republished_after_start_are_never_overrun`.
+#[test]
+fn sixteen_bit_rows_republished_after_start_are_never_overrun() {
+    let mut dec: Decompressor = Decompressor::new(RGB16);
+    assert_eq!(dec.start(), 1);
+    assert_eq!(take_error(), None);
+    dec.cinfo.out_color_space = JCS_GRAYSCALE;
+    dec.calc_output_dimensions();
+    assert_eq!(dec.cinfo.output_components, 1);
+    assert_read_refused_16(
+        &mut dec,
+        JERR_BUFFER_SIZE,
+        "Buffer passed to JPEG library is too small",
+        "16-bit row republished as grayscale after start",
+    );
+}
+
+/// Besides the default, lossless output accepts a null conversion
+/// (`out_color_space == jpeg_color_space`, `jdcolor.c`'s default arm), which
+/// delivers the stored samples — exactly what the native 16-bit decode
+/// returns. Here the caller declares their colour space unknown, as libjpeg
+/// lets it; stock's default output for this RGB frame is the same samples.
+#[test]
+fn sixteen_bit_lossless_null_conversion_returns_the_stored_samples() {
+    let mut dec: Decompressor = Decompressor::new(RGB16);
+    dec.cinfo.jpeg_color_space = JCS_UNKNOWN;
+    dec.cinfo.out_color_space = JCS_UNKNOWN;
+    assert_eq!(dec.start(), 1);
+    assert_eq!(take_error(), None);
+    assert_eq!(dec.cinfo.output_components, 3);
+    let mut image: Vec<u16> = Vec::new();
+    for y in 0..dec.cinfo.output_height {
+        let mut row: GuardedRow<u16> = GuardedRow::new(dec.published_row_samples(), SENTINEL_16);
+        assert_eq!(dec.read16(&mut row), 1, "row {y}");
+        assert_eq!(take_error(), None, "row {y}");
+        row.assert_surroundings_intact("16-bit null conversion");
+        image.extend(row.samples());
+    }
+    let Some(out) = djpeg_with(&["-pnm"], RGB16, "rgb16") else {
+        return;
+    };
+    assert!(out.status.success(), "djpeg rgb16");
+    let (width, height, channels, expected) = parse_wide_pnm(&out.stdout);
+    assert_eq!((width, height, channels), (24, 16, 3));
+    assert_eq!(image, expected, "the stored samples djpeg writes");
+}

@@ -583,6 +583,13 @@ fn jpeg12_scanlines_and_skip_roundtrip() {
         > = lib.get(b"jpeg_read_header").expect("jpeg_read_header");
         assert_eq!(jpeg_read_header(cinfo_ptr, 1), JPEG_HEADER_OK);
 
+        // Reads need a started decompressor, as in libjpeg (P4-267: one read
+        // straight after the header used to be accepted).
+        let jpeg_start_decompress: libloading::Symbol<unsafe extern "C" fn(*mut c_void) -> c_int> =
+            lib.get(b"jpeg_start_decompress")
+                .expect("jpeg_start_decompress");
+        assert_ne!(jpeg_start_decompress(cinfo_ptr), 0);
+
         let jpeg12_read_scanlines: libloading::Symbol<
             unsafe extern "C" fn(*mut c_void, *mut *mut i16, u32) -> u32,
         > = lib
@@ -659,6 +666,12 @@ fn jpeg16_read_scanlines_roundtrip() {
             unsafe extern "C" fn(*mut c_void, c_int) -> c_int,
         > = lib.get(b"jpeg_read_header").expect("jpeg_read_header");
         assert_eq!(jpeg_read_header(cinfo_ptr, 1), JPEG_HEADER_OK);
+
+        // As above: reads need a started decompressor (P4-267).
+        let jpeg_start_decompress: libloading::Symbol<unsafe extern "C" fn(*mut c_void) -> c_int> =
+            lib.get(b"jpeg_start_decompress")
+                .expect("jpeg_start_decompress");
+        assert_ne!(jpeg_start_decompress(cinfo_ptr), 0);
 
         let jpeg16_read_scanlines: libloading::Symbol<
             unsafe extern "C" fn(*mut c_void, *mut *mut u16, u32) -> u32,
