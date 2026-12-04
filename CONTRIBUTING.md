@@ -53,6 +53,9 @@ conventions come out of that, and both are meant for humans to use:
   issue comments*; removing the label puts the issue back in the queue.
 
 Run reports land in `target/issue-loop-logs/` on the machine that ran the loop.
+A vulnerability an agent finds in a published release is not filed as an issue:
+the agent records it under `target/issue-loop-logs/security/`, and the
+maintainer handles it as a private advisory (`SECURITY.md`).
 
 ## Running sanitizers locally
 

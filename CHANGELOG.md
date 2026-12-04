@@ -17,6 +17,26 @@ and `git log` between tags.
   workflow line written outside the YAML subset its reader follows.
   `release.yml` defaults to read-only `permissions`.
 
+### Security
+
+- **Use-after-free read of the classic stdio source window** (#742, P4-164
+  gap 1; every published capi, 0.1.0-0.3.0, by reading the tag trees, and
+  reproduced under ASan on code unchanged since 0.3.0; the 0.10.1
+  release-prep commit, `3b674a92`, does not contain the fix). After
+  `jpeg_finish_decompress` or `jpeg_abort_decompress`, and since 0.1.1 after
+  a tables-only `jpeg_read_header`, `cinfo->src->next_input_byte` and
+  `bytes_in_buffer` still described the shim's copy of the datastream, which
+  that call had just freed. A reader of several images from one `FILE *`
+  that checks `bytes_in_buffer == 0` before calling `fill_input_buffer` read
+  freed memory instead of refilling. The window now lives in the stdio
+  source's permanent buffer. After finish it holds what libjpeg's does, the
+  unconsumed rest of the chunk that held the EOI (the start of a following
+  image), and the next `jpeg_read_header` parses from it, so a
+  `fill_input_buffer` served before the first header is no longer skipped
+  either (P4-164 gap 2). **Behaviour change:** a `fill_input_buffer` call
+  right after finish now reads the stream, as libjpeg's does; the trailing
+  bytes it used to return first are in the window.
+
 ## [0.10.1] - 2026-12-04
 
 A security release of the C API crate, `libjpeg-turbo-rs-capi` 0.3.1: three
