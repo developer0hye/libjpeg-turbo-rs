@@ -39,6 +39,14 @@ on:
   # dispatch are the entry points; the github-release job creates the
   # Release as the final step.
 
+# Read-only by default. A job that needs more asks for it itself:
+# `native-artifacts` for attestations, `github-release` for the Release.
+# Without this block every other job took the repository default, so a
+# settings change would have widened the token in the jobs that hold publish
+# secrets.
+permissions:
+  contents: read
+
 jobs:
   # Gate for root-crate (`v*`) tags: the tag's CHANGELOG.md section must
   # exist BEFORE anything publishes (issue #390; sequencing per codex P1
@@ -49,7 +57,7 @@ jobs:
     runs-on: ubuntu-latest
     if: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Require a CHANGELOG section for this version
         env:
           TAG: ${{ github.ref_name }}
@@ -80,11 +88,13 @@ jobs:
     runs-on: ubuntu-latest
     if: ${{ !cancelled() && ((github.event_name == 'push' && !startsWith(github.ref, 'refs/tags/wasm-v')) || github.event_name == 'workflow_dispatch') }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           submodules: recursive
           fetch-depth: 0
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: stable
       # 0.50.0, not the newest: releases younger than seven days are not
       # installed (supply-chain policy); bump deliberately.
       - run: cargo install cargo-semver-checks --locked --version 0.50.0
@@ -118,10 +128,12 @@ jobs:
     # sequencing exists to prevent (P4-131).
     if: ${{ !cancelled() && github.event_name == 'push' && !startsWith(github.ref, 'refs/tags/wasm-v') && !startsWith(github.ref, 'refs/tags/capi-v') && needs.changelog-check.result == 'success' && needs.native-artifacts.result == 'success' && needs.semver-check.result == 'success' }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           submodules: recursive
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: stable
       - run: cargo publish --locked --dry-run --allow-dirty
       - name: Publish to crates.io (skip if already published)
         # Codex P2: a blanket `|| echo` swallowed real upload failures
@@ -177,10 +189,12 @@ jobs:
     needs: [publish, changelog-check, native-artifacts, semver-check]
     if: ${{ !cancelled() && github.event_name == 'push' && !startsWith(github.ref, 'refs/tags/wasm-v') && (needs.publish.result == 'success' || needs.publish.result == 'skipped') && needs.changelog-check.result != 'failure' && needs.native-artifacts.result == 'success' && needs.semver-check.result == 'success' }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           submodules: recursive
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: stable
       # Wait for crates.io to index the root crate before capi's
       # `cargo publish --dry-run` resolves the dependency. The cargo
       # registry usually takes < 30 s but can spike to a minute or two
@@ -228,10 +242,12 @@ jobs:
     needs: [publish-capi, changelog-check]
     if: ${{ !cancelled() && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && !startsWith(github.ref, 'refs/tags/wasm-v') && !startsWith(github.ref, 'refs/tags/capi-v') && (needs.publish-capi.result == 'success') && needs.changelog-check.result == 'success' }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           submodules: recursive
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: stable
       - name: Wait for crates.io to index the root crate
         run: sleep 90
       - run: cargo publish --locked -p libjpeg-turbo-rs-image --dry-run --allow-dirty
@@ -273,15 +289,16 @@ jobs:
     # `skipped` cannot mask a bundle failure.
     if: ${{ !cancelled() && github.event_name == 'push' && !startsWith(github.ref, 'refs/tags/capi-v') && (needs.publish.result == 'success' || needs.publish.result == 'skipped') && needs.changelog-check.result != 'failure' && (needs.native-artifacts.result == 'success' || needs.native-artifacts.result == 'skipped') }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           submodules: recursive
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
+          toolchain: stable
           targets: wasm32-unknown-unknown,wasm32-wasip1
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: Install wasmtime
         uses: bytecodealliance/actions/wasmtime/setup@9152e710e9f7182e4c29ad218e4f335a7b203613 # v1.1.3
@@ -298,7 +315,7 @@ jobs:
       - name: Build wasm-pack (bundler target)
         run: cd crates/libjpeg-turbo-rs-wasm && wasm-pack build --target bundler --out-dir pkg
 
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: '20'
           registry-url: 'https://registry.npmjs.org'
@@ -408,11 +425,12 @@ jobs:
     steps:
       # `submodules: recursive` is load-bearing, not boilerplate: the staged
       # headers are copied verbatim out of references/libjpeg-turbo.
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           submodules: recursive
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
+          toolchain: stable
           targets: ${{ matrix.target }}
       # install_capi.sh degrades to a warning when patchelf is absent, and
       # then the staged library keeps the build-time cdylib SONAME. A
@@ -460,12 +478,12 @@ jobs:
           fi
       - name: Attest build provenance
         id: provenance
-        uses: actions/attest-build-provenance@v4
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: dist/*.tar.gz
       - name: Attest the SBOM
         id: sbom-attestation
-        uses: actions/attest@v4
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
           subject-path: dist/*.tar.gz
           sbom-path: dist/${{ steps.package.outputs.stem }}.cdx.json
@@ -484,7 +502,7 @@ jobs:
           cp "$PROVENANCE_BUNDLE" "dist/${STEM}.tar.gz.provenance.sigstore.json"
           cp "$SBOM_BUNDLE" "dist/${STEM}.tar.gz.sbom.sigstore.json"
           ls -l dist
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: native-${{ matrix.target }}
           path: dist/
@@ -507,8 +525,8 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/download-artifact@v8
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: native-*
           path: dist
