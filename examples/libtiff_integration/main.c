@@ -7,7 +7,9 @@
  * jpeg_read_scanlines. libtiff calls jpeg_write_raw_data /
  * jpeg_read_raw_data only for subsampled PHOTOMETRIC_YCBCR (tif_jpeg.c,
  * by reading, not traced), so this harness does not cover the raw-data
- * path; that is P4-303's acceptance criterion 4.
+ * path. capi_p4_303_header_block_geometry.rs's
+ * libtiff_shaped_raw_read_matches_stock replays that read's allocation and
+ * call shape against stock libjpeg, without libtiff (P4-303 criterion 4).
  *
  * Algorithm:
  *   1. Build a 64x64 RGB checkerboard in memory.

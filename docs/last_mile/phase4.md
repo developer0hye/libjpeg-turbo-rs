@@ -10162,7 +10162,7 @@ verified by a test. Repro source:
 `bisect.c`/`cmyk_repro.c` in the P4-14 review scratchpad (regenerate with
 stock cjpeg: 97×53, `-sample 2x2`, 4-component, `-progressive`).
 
-## P4-162. `max_h_samp_factor` / `max_v_samp_factor` Stay 0 After `jpeg_read_header` — **OPEN**
+## P4-162. `max_h_samp_factor` / `max_v_samp_factor` Stay 0 After `jpeg_read_header` — **PARTIAL: header and start values delivered**
 
 **Motivation.** Found by the P4-14 verification round (2026-08-13). Stock
 populates the public aggregates during header parse (`jdinput.c`
@@ -10199,6 +10199,25 @@ the 8-bit `jpeg_start_decompress`, `max_v_samp_factor` and the
 reads all rows and finishes TRUE; the explicit `calc` call is removed
 from `capi_jpeg_read_raw_data.rs` so the test exercises the consumer's
 real sequence.
+
+**Status (2026-12-04): partial.** #736's fix
+([P4-303](#p4-303-classic-decompress-publishes-comp_info-width_in_blocks--height_in_blocks-as-0-so-a-libjpegtxt-raw-data-caller-sizes-its-rows-to-zero--closed-2026-12-04))
+runs `jdinput.c`'s `initial_setup` arithmetic at the end of
+`jpeg_read_header` (`publish_initial_setup` in `jpeglib.rs`), so the maxima,
+`block_size`, `min_DCT_*_scaled_size` and `total_iMCU_rows` are stock's from
+the header on, and the 8-bit start no longer needs a calc call to have them.
+`capi_p4_303_header_block_geometry.rs` compares every one of those fields
+with stock 3.2.0 after the header, after calc and after start, with and
+without the calc call, for 4:2:0, 4:2:2, 4:4:0, 4:1:1, 4:4:4, grayscale, CMYK,
+two mixed four-component samplings and progressive 4:2:0 at 8 bits, the same
+plus a CMYK fixture at 12 bits, and lossless frames. Its
+`libtiff_shaped_raw_read_matches_stock` is probe s2's shape (no calc,
+`max_v_samp_factor * DCTSIZE` lines a call): every sample equals stock's and
+`jpeg_finish_decompress` returns TRUE. `capi_jpeg_read_raw_data.rs` no
+longer calls `jpeg_calc_output_dimensions`. Remaining:
+`coef_array_geometries` still takes only the parsed `FrameHeader` and
+recomputes the maxima and block counts itself, so nothing asserts its
+recomputation against the published fields.
 
 
 ## P4-164. Classic Source-Manager Residuals: Dangling Post-Decode Window, Pre-Parse Fill Continuity, Stream-Error Codes — **OPEN**
@@ -12074,11 +12093,13 @@ bound (criterion 4).
 Not covered here, and tracked: the shim publishes `comp_info[].width_in_blocks`
 / `height_in_blocks` as 0 on the decompress side. A caller that sizes rows from
 them, as `libjpeg.txt` says to and as libtiff does, still allocates zero
-samples. That is [P4-303](#p4-303-classic-decompress-publishes-comp_info-width_in_blocks--height_in_blocks-as-0-so-a-libjpegtxt-raw-data-caller-sizes-its-rows-to-zero--open)
+samples. That is [P4-303](#p4-303-classic-decompress-publishes-comp_info-width_in_blocks--height_in_blocks-as-0-so-a-libjpegtxt-raw-data-caller-sizes-its-rows-to-zero--closed-2026-12-04)
 (#736). The 8-bit `jpeg_start_decompress` still leaves `max_v_samp_factor` at 0,
 so the 8-bit read reports a zero-line iMCU row unless the caller calls
 `jpeg_calc_output_dimensions` first, as the regression test does
-([P4-162](#p4-162-max_h_samp_factor--max_v_samp_factor-stay-0-after-jpeg_read_header--open)).
+([P4-162](#p4-162-max_h_samp_factor--max_v_samp_factor-stay-0-after-jpeg_read_header--partial-header-and-start-values-delivered)).
+Both changed the same day: #736 publishes the block counts and the maxima at
+`jpeg_read_header`, which closed P4-303 and left P4-162 partial.
 The raw reads still ignore scaling and block smoothing (P4-102, P4-249).
 
 ## P4-196. `jpeg_abort` / `jpeg_destroy` and the Memory Manager's Precision Probe Hardcode `is_decompressor` at Byte 32, Which Is an LP64-Only Offset — **OPEN**
@@ -17502,7 +17523,7 @@ Acceptance:
    `raise_classic_error` site and one `raise_native_error` site.
 
 
-## P4-303. Classic Decompress Publishes `comp_info` `width_in_blocks` / `height_in_blocks` as 0, So a `libjpeg.txt` Raw-Data Caller Sizes Its Rows to Zero — **OPEN**
+## P4-303. Classic Decompress Publishes `comp_info` `width_in_blocks` / `height_in_blocks` as 0, So a `libjpeg.txt` Raw-Data Caller Sizes Its Rows to Zero — **CLOSED 2026-12-04**
 
 **GitHub:** #736 — found 2026-12-04 while fixing
 [P4-195](#p4-195-jpeg_read_raw_data-copies-mcu-aligned-plane-widths-into-caller-buffers-libjpegtxt-sizes-to-dct-blocks--closed-2026-12-04)
@@ -17537,7 +17558,7 @@ documented extent, but the published extent is wrong.
 
 **Relation to P4-162.** Same root, one level up: `max_h_samp_factor` /
 `max_v_samp_factor` are also `initial_setup` outputs the shim publishes late
-([P4-162](#p4-162-max_h_samp_factor--max_v_samp_factor-stay-0-after-jpeg_read_header--open)),
+([P4-162](#p4-162-max_h_samp_factor--max_v_samp_factor-stay-0-after-jpeg_read_header--partial-header-and-start-values-delivered)),
 and libtiff's `n = max_v_samp_factor * DCTSIZE` lines per call reads the
 8-bit start's 0. A fix that runs `initial_setup`'s arithmetic at header time
 likely closes both.
@@ -17562,6 +17583,71 @@ likely closes both.
    through the shim and matches stock's samples. The existing
    `libtiff_integration` harness does not count: it writes
    `PHOTOMETRIC_RGB`, which libtiff reads through the scanline calls.
+
+**Status (2026-12-04): closed.** `jpeg_read_header` now ends with
+`publish_initial_setup` (`jpeglib.rs`), the arithmetic of `jdinput.c:45-157`'s
+`initial_setup`: `max_*_samp_factor`, `block_size`, `min_DCT_*_scaled_size`,
+`total_iMCU_rows` and, per component, the DCT sizes, `width_in_blocks` /
+`height_in_blocks` and `downsampled_width` / `downsampled_height`, with a
+data unit of 1 for a lossless frame (`:50`). `calc_output_dimensions` no
+longer block-aligns `downsampled_*` and leaves a lossless frame's sizes as
+the header published them, as `jdmaster.c:330-331` does. Measured on `main`
+before the fix: 0 for every block count, `total_iMCU_rows` 0, `downsampled_*`
+104/56 after calc, `block_size` 8 on a lossless frame, and
+`alloc_sarray(0, 16)` returning NULL. Proof:
+`LIBJPEG_TURBO_PREFIX=<stock 3.2.0 v8 install> cargo test --locked -p
+libjpeg-turbo-rs-capi --test capi_p4_303_header_block_geometry --test
+capi_p4_195_raw_data_block_extent --test capi_jpeg_read_raw_data`, where the
+prefix makes the C oracle (`examples/header_geometry_oracle.c`) mandatory.
+
+1. `header_geometry_matches_stock_8bit` / `_12bit` / `_lossless` print every
+   field after the header, after calc and after start, through raw and
+   scanline sequences with and without the calc call, and require stock's
+   text byte for byte: 4:2:0, 4:2:2, 4:4:0, 4:1:1, 4:4:4, grayscale, CMYK, two
+   mixed four-component samplings and progressive 4:2:0 at 8 bits; the five
+   three-component samplings, grayscale and the committed 21x13 CMYK fixture
+   at 12 bits (the 12-bit encoder takes one or three components); 8-bit
+   grayscale and RGB and two 16-bit fixtures lossless.
+   `header_publishes_the_manuals_4_2_0_example` pins the 101x101 numbers
+   without an oracle.
+2. `capi_p4_195_raw_data_block_extent.rs` reads `width_in_blocks`,
+   `height_in_blocks` and `max_v_samp_factor` from the decompressor and no
+   longer calls `jpeg_calc_output_dimensions`.
+3. Readers: stock 3.2.0's `djpeg` and `jpegtran` were built against the shim
+   before and after and run over 14 inputs (8- and 12-bit, lossless,
+   progressive, arithmetic, CMYK) with 9 `djpeg` and 14 `jpegtran` option
+   sets plus 9 `-drop` runs (331 runs each). No output byte changed. Two
+   exit codes did. Lossless `jpegtran` crashed on `main` (SIGSEGV on 9 of 14
+   operations), because `jpeg_read_coefficients` returned NULL without
+   `error_exit` and `jpegtran` dereferenced it. It now raises `JERR_NOTIMPL`,
+   as `jdtrans.c:51-52` does
+   (`read_coefficients_refuses_a_lossless_frame_like_stock`). `-drop` failed
+   before and still fails, at a later check: `transupp.c`'s
+   `JERR_BAD_DROP_SAMPLING` before, `adjust_quant`'s `JERR_NO_QUANT_TABLE`
+   now. So `dequant_comp` / `requant_comp` still never run, and no
+   byte-identical `-drop` output was compared
+   ([P4-309](#p4-309-jpegtran--drop-fails-through-the-shim-decompress-side-comp_infoquant_table-is-never-latched--open)).
+   The wrppm/wrbmp claim in the old comment had no reader behind it:
+   neither `wrppm.c` nor `wrbmp.c` reads either field, and `djpeg -bmp`
+   crashes before and after for an unrelated reason
+   ([P4-308](#p4-308-stock-djpeg--bmp-crashes-through-the-shim-requested-virtual-arrays-are-never-realized--open)).
+   The shim's own transform paths read the compress-side fields, which this
+   change does not touch.
+4. `libtiff_shaped_raw_read_matches_stock` allocates each component's rows
+   with the shim's `alloc_sarray(width_in_blocks * DCTSIZE, v_samp_factor *
+   DCTSIZE)`, reads `max_v_samp_factor * DCTSIZE` lines a call without calc,
+   and matches stock's samples for every 8-bit case and 12-bit 4:2:0 and
+   4:2:2, with `jpeg_finish_decompress` returning TRUE.
+
+Found while closing it and filed: a scaled calc still publishes unscaled DCT
+and downsampled sizes
+([P4-307](#p4-307-a-scaled-jpeg_calc_output_dimensions-publishes-unscaled-dct-and-downsampled-sizes--open),
+#744), `natural_order` stays NULL
+([P4-310](#p4-310-natural_order-stays-null-on-the-decompress-and-compress-structs--open),
+#747), and other native coefficient-read failures still return NULL to
+`jpegtran`
+([P4-311](#p4-311-jpeg_read_coefficients-returns-null-without-error_exit-when-the-native-read-fails-so-jpegtran-dereferences-null--open),
+#748).
 
 ## P4-304. The Shared Oracle Lookup Looks for `bin/djpeg`, So a Pinned Windows Prefix Never Finds `djpeg.exe` — **OPEN**
 
@@ -17671,3 +17757,149 @@ counts, which are of `**none**` in the *Regression test* column.)
 2. Each reached row's *Tool coverage* cell credits Miri for exactly the sites
    it reaches, and the inventory's Miri note drops its "only six rows"
    caveat.
+
+## P4-307. A Scaled `jpeg_calc_output_dimensions` Publishes Unscaled DCT and Downsampled Sizes — **OPEN**
+
+**GitHub:** #744 — found 2026-12-04 while fixing
+[P4-303](#p4-303-classic-decompress-publishes-comp_info-width_in_blocks--height_in_blocks-as-0-so-a-libjpegtxt-raw-data-caller-sizes-its-rows-to-zero--closed-2026-12-04)
+(#736).
+
+**What it is.** With `scale_num` / `scale_denom` set, stock
+`jpeg_calc_output_dimensions` (`jdmaster.c:284-323`) picks each component's
+IDCT size and publishes `min_DCT_*_scaled_size`, every component's
+`DCT_*_scaled_size`, and `downsampled_width` / `downsampled_height` =
+`ceil(image_dim * samp * DCT_scaled / (max_samp * DCTSIZE))`. The shim
+publishes the scaled output size but keeps every DCT size at 8 and the
+downsampled sizes unscaled. Measured 2026-12-04 on a 101x101 4:2:0 frame
+against stock 3.2.0: at 1/2 stock publishes `min_DCT` 4, Y DCT 4, chroma DCT
+8 and 51x51 for every component; at 3/8, 3, 3, 6 and 38x38. The shim
+publishes `min_DCT` 8, every DCT 8, Y 101x101 and chroma 51x51 at both. The
+output sizes (51x51, 38x38) already match. Unscaled decodes are exact since
+P4-303. `calc_output_dimensions` carries `TODO(P4-307)`.
+
+**Who it hits.** A caller that reads the scaled per-component sizes after
+calc, for example to size per-component buffers for a scaled decode. The
+shim's own scaled decode does not read them.
+
+**Acceptance criteria.**
+
+1. After a scaled `jpeg_calc_output_dimensions`, `min_DCT_*_scaled_size` and
+   every component's `DCT_*_scaled_size` and `downsampled_*` equal stock's for
+   the scale factors 1/8 to 8/8 and at least one upscale, on 4:2:0, 4:2:2 and
+   4:4:4, compared with a C oracle (`examples/header_geometry_oracle.c` is a
+   starting point).
+2. The `TODO(P4-307)` goes away.
+
+## P4-308. Stock `djpeg -bmp` Crashes Through the Shim: Requested Virtual Arrays Are Never Realized — **OPEN**
+
+**GitHub:** #745 — found 2026-12-04 while checking P4-303's criterion 3.
+
+**What it is.** `jinit_write_bmp` requests a whole-image virtual array before
+`jpeg_start_decompress` (`wrbmp.c:548`). Stock's master selection realizes
+every requested array (`jdmaster.c:747`). The shim's `jpeg_start_decompress`
+never calls `realize_virt_arrays`, so `access_virt_sarray` returns NULL
+(`memmgr.rs`: `mem_buffer` is null) and `put_pixel_rows` writes through it:
+`EXC_BAD_ACCESS` at address 0, `put_pixel_rows + 104`. Stock raises
+`JERR_VIRTUAL_BUG` for an unrealized array instead of returning NULL.
+Measured 2026-12-04 with stock 3.2.0's `djpeg -bmp` built against the shim:
+exit 139 on all 11 8-bit test inputs (baseline, progressive, arithmetic,
+lossless), on `main` before and after P4-303; stock exits 0 on each. At
+12 bits both refuse BMP output. `-os2` takes the same path.
+
+**Acceptance criteria.**
+
+1. `jpeg_start_decompress` realizes every array requested before it, as
+   `jdmaster.c:747` does, on every start path.
+2. Stock `djpeg -bmp` and `-os2` through the shim produce output
+   byte-identical to stock's on 4:2:0, 4:2:2, 4:4:4, grayscale and
+   progressive inputs.
+3. `access_virt_sarray` / `access_virt_barray` on an unrealized array raise
+   through `error_exit` as stock does, not return NULL.
+
+## P4-309. `jpegtran -drop` Fails Through the Shim: Decompress-Side `comp_info[].quant_table` Is Never Latched — **OPEN**
+
+**GitHub:** #746 — found 2026-12-04 while checking P4-303's criterion 3.
+
+**What it is.** `transupp.c`'s `adjust_quant` (`:206-215`) reads
+`srcinfo->comp_info[ci].quant_table` and the drop image's, and raises
+`JERR_NO_QUANT_TABLE` when either is NULL. Stock latches those pointers when
+the coefficient read starts its input pass (`jdinput.c`
+`latch_quant_tables`, `:262`, called at `:300`); the shim's
+`jpeg_read_coefficients` never sets them. Measured 2026-12-04 with stock
+3.2.0's `jpegtran` built against the shim, dropping a 4:2:0 image with the
+same and with different tables into a 101x101 4:2:0 frame, with and without
+`-trim`: stock exits 0 on all four, the shim fails all four. Before P4-303 it
+failed earlier, at `transupp.c`'s sampling check (`JERR_BAD_DROP_SAMPLING`)
+while the maxima were 0; now it fails in `adjust_quant`. `dequant_comp` /
+`requant_comp` (`:93-150`), which loop on the block counts P4-303 published,
+are still never reached. [P4-101](#p4-101-classic-header-parse-does-not-publish-coding-tables-or-scan-state--open)
+covers the `quant_tbl_ptrs` slots; this is the per-component latch.
+
+**Acceptance criteria.**
+
+1. After `jpeg_read_coefficients`, every component's `quant_table` points at
+   the table it was coded with, as `latch_quant_tables` does.
+2. Stock `jpegtran -drop` through the shim produces output byte-identical to
+   stock's for same-table and different-table drop images, with and without
+   `-trim`, which runs `dequant_comp` and `requant_comp`.
+
+## P4-310. `natural_order` Stays NULL on the Decompress and Compress Structs — **OPEN**
+
+**GitHub:** #747 — found 2026-12-04 while fixing
+[P4-303](#p4-303-classic-decompress-publishes-comp_info-width_in_blocks--height_in_blocks-as-0-so-a-libjpegtxt-raw-data-caller-sizes-its-rows-to-zero--closed-2026-12-04).
+
+**What it is.** Stock sets `cinfo->natural_order = jpeg_natural_order` in
+`initial_setup` (`jdinput.c:96`) and in `jpeg_CreateCompress`
+(`jcapimin.c:89`). The shim writes NULL at create time on both structs and
+never sets it; `lim_Se` is already 63, as stock's is. Nothing inside
+libjpeg-turbo reads the field (its codecs use the global table), so stock
+tools are unaffected; an application or out-of-tree module that walks
+coefficients through `cinfo->natural_order`, public since `JPEG_LIB_VERSION`
+70, dereferences NULL.
+
+**Acceptance criteria.**
+
+1. After `jpeg_read_header` and after `jpeg_create_compress`, `natural_order`
+   is non-NULL and its 64 entries equal stock's `jpeg_natural_order`, checked
+   by a C oracle.
+2. The pointer stays valid for the struct's lifetime.
+
+## P4-311. `jpeg_read_coefficients` Returns NULL Without `error_exit` When the Native Read Fails, So `jpegtran` Dereferences NULL — **OPEN**
+
+**GitHub:** #748 — found 2026-12-04 while checking P4-303's criterion 3.
+
+**What it is.** When `libjpeg_turbo_rs::read_coefficients` returns `Err`,
+the shim's `jpeg_read_coefficients` stores the message in its private
+`last_error` and returns NULL. Stock returns NULL only for a suspending
+source; on a bad stream it raises through `error_exit`. Stock `jpegtran`
+uses a non-suspending stdio source, does not check the pointer, and passes
+it to `jtransform_execute_transform`, which dereferences it. Reproduced
+2026-12-04 with stock 3.2.0's `jpegtran -rotate 90` built against the shim,
+on a 101x101 4:2:0 file whose SOS names undefined Huffman table 3: stock
+prints "Huffman table 0x03 was not defined" and exits 1; the shim build
+stops with `EXC_BAD_ACCESS` at address 0 in `jtransform_execute_transform`
+(exit 139), on `main` before and after P4-303. Through
+`examples/header_geometry_oracle.c`'s `coefs` mode stock reports
+`COEFS ERROR 52` (`JERR_NO_HUFF_TABLE`) and the shim `COEFS NULL`.
+
+The same NULL return crashed `jpegtran` on lossless frames (9 of 14
+operations on `main`); P4-303's fix refuses lossless up front with
+`JERR_NOTIMPL` (`jdtrans.c:51-52`). Every other native read failure still
+returns NULL. It is one of
+[P4-100](#p4-100-classic-codec-failures-are-reported-as-suspension-or-silent-success--partial-translator--finishstart-entry-points-landed-batch-continues)'s
+remaining private-string-only sites, filed on its own because the result is
+a crash in a stock tool on crafted input. Every published capi version has
+the same `Err` → `last_error` → NULL path (tag trees `v0.6.1` to `v0.10.0`
+read); see `docs/security/AFFECTED_VERSIONS.md`.
+
+**Acceptance criteria.**
+
+1. Every failure of `jpeg_read_coefficients` that is not a suspension raises
+   through `error_exit` with stock's `msg_code` where one maps, and a test
+   pins the undefined-Huffman-table case against stock (`COEFS ERROR 52`),
+   failing on today's NULL.
+2. Stock `jpegtran` through the shim exits with an error, not a signal, on
+   that input, on an input truncated inside the header, and on a malformed
+   SOF.
+3. [P4-159](#p4-159-jpeg_read_coefficients-returns-null-on-multi-scan-sequential-streams--open)'s
+   multi-scan-sequential NULL is fixed or raises instead of returning NULL.

@@ -25,9 +25,8 @@ and `git log` between tags.
   provide. For the manual's own 101x101 4:2:0 example that was 8 bytes past
   every Y row (16 at 12 bits) and eight extra Y rows. Both reads now write
   exactly the block-aligned extent, as libjpeg does, and the samples inside it
-  are unchanged. The shim still publishes `comp_info[].width_in_blocks` and
-  `height_in_blocks` as 0 on the decompress side, which is tracked as #736
-  (P4-303) (#615, P4-195).
+  are unchanged. The block counts the manual sizes those rows from are
+  published since #736 (see Security) (#615, P4-195).
 - `ProgressiveDecoder::output()` panicked (index out of bounds) on a
   four-component frame with a component sampled below the frame maximum,
   including stock-shaped CMYK with 2x2 luma. It now returns `Unsupported`.
@@ -66,6 +65,32 @@ and `git log` between tags.
   Honouring the refused requests is tracked as P4-98 (#717, P4-267).
   Lossless frames below 16 bits still start and then return no rows, without
   `error_exit` (#733, P4-300).
+- `jpeg_calc_output_dimensions` published `downsampled_width` /
+  `downsampled_height` rounded up to whole blocks (104 and 56 for the
+  manual's 101x101 4:2:0 example, where libjpeg gives 101 and 51), and 8 for
+  a lossless frame's DCT sizes, where libjpeg keeps 1 (#736, P4-303).
+
+### Security
+
+- **Zero-sized raw-data rows from the classic C ABI's published geometry**
+  (#736, P4-303; every published capi, 0.1.0-0.3.0, by reading the tag
+  trees). The decompressor left `comp_info[].width_in_blocks` /
+  `height_in_blocks`, `max_h_samp_factor` / `max_v_samp_factor`,
+  `min_DCT_*_scaled_size`, `block_size` and `total_iMCU_rows` at 0 after
+  `jpeg_read_header`, and the 8-bit `jpeg_start_decompress` never set the
+  maxima. `libjpeg.txt` tells a raw-data caller to size each row as
+  `width_in_blocks * DCTSIZE` samples, so a caller that allocated its own
+  rows got zero-sample rows that `jpeg_read_raw_data` then wrote past.
+  libtiff, which allocates them with `alloc_sarray`, failed to decode
+  subsampled JPEG-in-TIFF instead. `jpeg_read_header` now publishes every
+  field `jdinput.c`'s `initial_setup` does, compared field by field with
+  libjpeg-turbo 3.2.
+- **`jpegtran` crash on a lossless JPEG** (#736, P4-303). Through the shim,
+  stock `jpegtran` dereferenced NULL (SIGSEGV) on most transforms of a
+  lossless file, because `jpeg_read_coefficients` returned NULL without
+  calling `error_exit`. It now raises `JERR_NOTIMPL` as libjpeg does. Other
+  failed coefficient reads still return NULL, so a crafted file can still
+  crash `jpegtran` that way (#748, P4-311).
 
 ## [0.10.0] - 2026-11-30
 
