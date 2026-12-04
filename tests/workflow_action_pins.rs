@@ -6,12 +6,20 @@
 //! trailing `# vX.Y.Z` comment (`# master` for an action with no releases),
 //! which Dependabot's github-actions updater rewrites along with the SHA. A
 //! `docker://` action is fetched from a registry, so it needs an image digest.
+//! A flow-style step (`- { uses: … }`) fails too: the line reader in
+//! `helpers/workflow_yaml.rs` does not parse flow mappings, and a reference it
+//! cannot read must not pass unchecked.
 //!
 //! **Environment:** this reads the repository tree, so it reports an explicit
 //! SKIP where that tree is absent — a packaged crate, or a sandboxed target
 //! such as `wasm32-wasip1`, which preopens only `.` and `/tmp`.
 
 use std::path::{Path, PathBuf};
+
+#[path = "helpers/workflow_yaml.rs"]
+mod workflow_yaml;
+
+use workflow_yaml::{action_reference, lines, ActionReference, WorkflowLine};
 
 const WORKFLOW_DIR: &str = ".github/workflows";
 
@@ -28,46 +36,6 @@ fn workflow_files() -> Vec<PathBuf> {
         .collect();
     files.sort();
     files
-}
-
-/// A line split at its YAML comment: a `#` at the start or after whitespace.
-fn split_comment(line: &str) -> (&str, Option<&str>) {
-    let bytes: &[u8] = line.as_bytes();
-    for (index, &byte) in bytes.iter().enumerate() {
-        if byte == b'#' && (index == 0 || bytes[index - 1].is_ascii_whitespace()) {
-            return (&line[..index], Some(&line[index + 1..]));
-        }
-    }
-    (line, None)
-}
-
-/// Every `uses:` value on a line, in block style (`- uses: x`, `uses: x`) or
-/// flow style (`{ uses: x, with: … }`), with surrounding quotes removed.
-fn action_references(code: &str) -> Vec<String> {
-    let mut references: Vec<String> = Vec::new();
-    let mut search_from: usize = 0;
-    while let Some(found) = code[search_from..].find("uses:") {
-        let start: usize = search_from + found;
-        search_from = start + "uses:".len();
-        let is_key: bool = start == 0
-            || code[..start]
-                .chars()
-                .next_back()
-                .is_some_and(|c| c.is_whitespace() || c == '{' || c == ',' || c == '-');
-        if !is_key {
-            continue;
-        }
-        let value: &str = code[search_from..].trim_start();
-        let reference: &str = match value.chars().next() {
-            Some(quote @ ('"' | '\'')) => value[1..].split(quote).next().unwrap_or(""),
-            _ => value
-                .split(|c: char| c.is_whitespace() || c == ',' || c == '}')
-                .next()
-                .unwrap_or(""),
-        };
-        references.push(reference.to_string());
-    }
-    references
 }
 
 fn is_hex(text: &str, length: usize) -> bool {
@@ -134,13 +102,13 @@ fn every_workflow_action_is_pinned_to_a_commit_sha() {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
-        for (index, line) in text.lines().enumerate() {
-            let (code, comment) = split_comment(line);
-            for reference in action_references(code) {
-                references += 1;
-                if let Some(problem) = pin_problem(&reference, comment) {
-                    problems.push(format!("{name}:{}: `{reference}` {problem}", index + 1));
-                }
+        for line in lines(&text) {
+            let Some(found) = action_reference(&line) else {
+                continue;
+            };
+            references += 1;
+            if let Some(problem) = line_problem(&found, &line) {
+                problems.push(format!("{name}:{}: {problem}", line.number));
             }
         }
     }
@@ -156,49 +124,82 @@ fn every_workflow_action_is_pinned_to_a_commit_sha() {
     );
 }
 
-/// Runs one workflow line through the same path as the gate.
-fn line_problems(line: &str) -> Vec<Option<&'static str>> {
-    let (code, comment) = split_comment(line);
-    action_references(code)
+/// Why an action reference on this line is not acceptable, if it is not.
+fn line_problem(found: &ActionReference, line: &WorkflowLine<'_>) -> Option<String> {
+    match found {
+        ActionReference::Flow => Some(
+            "is a flow-style step (`{ uses: … }`); write it in block style so this gate can read it"
+                .to_string(),
+        ),
+        ActionReference::Block(reference) => {
+            pin_problem(reference, line.comment).map(|problem| format!("`{reference}` {problem}"))
+        }
+    }
+}
+
+/// Runs a workflow fragment through the same path as the gate.
+fn fragment_problems(text: &str) -> Vec<Option<String>> {
+    lines(text)
         .iter()
-        .map(|reference| pin_problem(reference, comment))
+        .filter_map(|line| action_reference(line).map(|found| line_problem(&found, line)))
         .collect()
 }
 
 #[test]
-fn the_pin_check_accepts_every_yaml_spelling_of_a_pinned_step() {
+fn the_pin_check_accepts_every_block_spelling_of_a_pinned_step() {
     let sha: &str = "0123456789abcdef0123456789abcdef01234567";
     for line in [
         format!("      - uses: actions/checkout@{sha} # v7.0.1"),
         format!("        uses: actions/checkout@{sha} # v7"),
+        format!("        uses: actions/checkout@{sha} #v7.0.1"),
         format!("      - uses: \"actions/checkout@{sha}\" # v7.0.1"),
         format!("      - uses: 'actions/checkout@{sha}' # v7.0.1"),
-        format!("      - {{ uses: actions/checkout@{sha}, with: {{ fetch-depth: 0 }} }} # v7.0.1"),
         format!("      - uses: dtolnay/rust-toolchain@{sha} # master"),
         "      - uses: ./.github/actions/local".to_string(),
         format!("      - uses: docker://alpine@sha256:{}", "a".repeat(64)),
     ] {
-        assert_eq!(line_problems(&line), vec![None], "rejected: {line}");
+        assert_eq!(fragment_problems(&line), vec![None], "rejected: {line}");
     }
 }
 
 #[test]
-fn the_pin_check_rejects_tags_branches_and_unnamed_shas() {
+fn the_pin_check_rejects_tags_branches_unnamed_shas_and_flow_steps() {
     let sha: &str = "0123456789abcdef0123456789abcdef01234567";
     for line in [
         "      - uses: actions/checkout@v7".to_string(),
         "        uses: dtolnay/rust-toolchain@stable".to_string(),
-        "      - { uses: actions/checkout@v7 }".to_string(),
         format!("      - uses: actions/checkout@{} # v7.0.1", &sha[..39]),
         format!("      - uses: actions/checkout@{sha}"),
         format!("      - uses: actions/checkout@{sha} # TODO"),
+        // A ref may contain `,` or `}`; the whole block value is the revision.
+        format!("      - uses: actions/checkout@{sha},branch # v7.0.1"),
         "      - uses: docker://alpine:3.20".to_string(),
         "      - uses: docker://alpine".to_string(),
+        // Flow style is refused whatever it names, in either field order,
+        // even with a `#` inside a quoted name.
+        format!("      - {{ uses: actions/checkout@{sha} }} # v7.0.1"),
+        "      - { name: \"Build #2\", uses: actions/checkout@v7 }".to_string(),
+        format!("      - {{ uses: actions/checkout@{sha}, name: \"Build #2\" }} # v7.0.1"),
     ] {
-        let problems: Vec<Option<&'static str>> = line_problems(&line);
+        let problems: Vec<Option<String>> = fragment_problems(&line);
         assert_eq!(problems.len(), 1, "no reference found in: {line}");
         assert!(problems[0].is_some(), "accepted: {line}");
     }
-    // A key that merely ends in `uses` is not a step reference.
-    assert!(line_problems("        reuses: actions/checkout@v7").is_empty());
+}
+
+#[test]
+fn text_that_only_mentions_uses_is_not_a_reference() {
+    let workflow: &str = concat!(
+        "      - name: \"Compiler uses: clang\"\n",
+        "        reuses: actions/checkout@v7\n",
+        "        run: |\n",
+        "          uses: not-a-step@v1\n",
+        "          echo \"- uses: also-not@v2\"\n",
+        "      - name: after the script\n",
+    );
+    assert!(fragment_problems(workflow).is_empty());
+    // The block scalar ends where the indentation does: the next step's
+    // `uses:` is read again.
+    let after: String = format!("{workflow}        uses: actions/checkout@v7\n");
+    assert_eq!(fragment_problems(&after).len(), 1);
 }

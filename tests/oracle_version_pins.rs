@@ -49,6 +49,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
+#[path = "helpers/workflow_yaml.rs"]
+mod workflow_yaml;
+
 const MANIFEST: &str = "docs/oracle_versions.tsv";
 const WORKFLOW_DIR: &str = ".github/workflows";
 const SUBMODULE_CMAKE: &str = "references/libjpeg-turbo/CMakeLists.txt";
@@ -96,7 +99,8 @@ const PROVISIONED_ROLES: [(&str, SiteShape); 3] = [
 /// which collide. A future `3.x` of something else would have to be excluded
 /// here explicitly — which is the right failure, since it would otherwise be
 /// read as an undeclared oracle pin. An action's own release is excluded
-/// already, by [`scanned_text`]: an action reaching major 3 is not an oracle.
+/// already (`workflow_yaml::text_outside_action_release`): an action reaching
+/// major 3 is not an oracle.
 const ORACLE_MAJOR: &str = "3";
 
 /// The workflow carrying both tool legs.
@@ -253,38 +257,20 @@ fn version_sites_in_workflows(filter: SiteFilter) -> BTreeMap<String, Vec<String
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
-        for (index, line) in text.lines().enumerate() {
-            if !filter.accepts(line) {
+        for line in workflow_yaml::lines(&text) {
+            if !filter.accepts(line.raw) {
                 continue;
             }
-            for token in dotted_numeric_tokens(scanned_text(line)) {
+            for token in dotted_numeric_tokens(workflow_yaml::text_outside_action_release(&line)) {
                 if token.split('.').next() == Some(ORACLE_MAJOR) {
                     pins.entry(token)
                         .or_default()
-                        .push(format!("{name}:{}", index + 1));
+                        .push(format!("{name}:{}", line.number));
                 }
             }
         }
     }
     pins
-}
-
-/// The part of a workflow line the version scan reads. A step's `uses:` line
-/// pins an action by SHA and names the action's own release in a `# vX.Y.Z`
-/// comment, which Dependabot rewrites; that reference and that token are not
-/// libjpeg-turbo versions, so they are dropped. Prose after them still counts.
-fn scanned_text(line: &str) -> &str {
-    let trimmed: &str = line.trim_start();
-    if !(trimmed.starts_with("uses:") || trimmed.starts_with("- uses:")) {
-        return line;
-    }
-    let Some((_, annotation)) = line.split_once(" # ") else {
-        return "";
-    };
-    match annotation.trim_start().split_once(char::is_whitespace) {
-        Some((_, prose)) => prose,
-        None => "",
-    }
 }
 
 /// Does this line *install or build* an oracle, as opposed to merely naming a
@@ -4589,17 +4575,30 @@ fn a_step_that_may_not_run_or_may_not_fail_contributes_no_run() {
 #[test]
 fn an_action_release_is_not_an_oracle_mention_but_prose_after_it_is() {
     let sha: &str = "0123456789abcdef0123456789abcdef01234567";
-    let action: String = format!("      - uses: example/action@{sha} # v3.0.0");
-    let mixed: String =
-        format!("        uses: example/action@{sha} # v1.0.0 - installs libjpeg-turbo 3.4.0");
-    assert!(dotted_numeric_tokens(scanned_text(&action)).is_empty());
+    let scanned = |text: &str| -> Vec<String> {
+        workflow_yaml::lines(text)
+            .iter()
+            .flat_map(|line| {
+                dotted_numeric_tokens(workflow_yaml::text_outside_action_release(line))
+            })
+            .collect()
+    };
+    assert!(scanned(&format!("      - uses: example/action@{sha} # v3.0.0")).is_empty());
+    assert!(scanned(&format!("      - uses: example/action@{sha} #v3.0.0")).is_empty());
     assert_eq!(
-        dotted_numeric_tokens(scanned_text(&mixed)),
+        scanned(&format!(
+            "        uses: example/action@{sha} # v1.0.0 - installs libjpeg-turbo 3.4.0"
+        )),
         vec!["3.4.0".to_string()]
     );
-    let comment: &str = "      # Oracle: libjpeg-turbo 3.2.0";
     assert_eq!(
-        dotted_numeric_tokens(scanned_text(comment)),
+        scanned(&format!(
+            "        uses: example/action@{sha} #v1.0.0 libjpeg-turbo 3.4.0"
+        )),
+        vec!["3.4.0".to_string()]
+    );
+    assert_eq!(
+        scanned("      # Oracle: libjpeg-turbo 3.2.0"),
         vec!["3.2.0".to_string()]
     );
 }
