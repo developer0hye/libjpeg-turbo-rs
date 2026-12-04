@@ -23,7 +23,10 @@
 #
 # Stop it gracefully with `touch target/issue-loop-logs/STOP` (or the absolute STOP
 # path the loop prints at startup; finishes the current issue first) or Ctrl+C.
-# Per-run reports land in target/issue-loop-logs/.
+# Per-run reports land in target/issue-loop-logs/. Agents record vulnerabilities they
+# must not publish under its security/ subdirectory; the loop reports each new file
+# and each SECURITY-FIX line, and raises a desktop notification for those and for
+# every stop (terminal-notifier, or $ISSUE_LOOP_NOTIFIER; skipped when absent).
 #
 # Requirements: `git`, `claude` (logged in), `gh` (authenticated with push access),
 # and `python3` for --queue-file.
@@ -105,6 +108,11 @@ mkdir -p "$LOG_DIR" || exit 1
 # Absolute, because agents run the STOP command from their own worktrees.
 LOG_DIR="$(cd "$LOG_DIR" && pwd)"
 STOP_FILE="$LOG_DIR/STOP"
+# Vulnerabilities an agent finds but must not publish (the repository's
+# instructions decide which). Under the log dir, so outside every git tree.
+SECURITY_DIR="$LOG_DIR/security"
+mkdir -p "$SECURITY_DIR" || exit 1
+NOTIFIER="${ISSUE_LOOP_NOTIFIER:-terminal-notifier}"
 cd "$REPO_ROOT" || exit 1
 
 for tool in gh git; do
@@ -246,11 +254,37 @@ open_ref_pr() {
     2>/dev/null
 }
 
+# A desktop notification, so a halt or a security finding reaches the owner
+# without anyone reading the log. Best effort: no notifier, no notification.
+notify() {
+  command -v "$NOTIFIER" >/dev/null 2>&1 || return 0
+  "$NOTIFIER" -title "issue-loop" -subtitle "$1" -message "$2" -group libjpeg-issue-loop >/dev/null 2>&1 || true
+}
+
+security_findings() { (cd "$SECURITY_DIR" && find . -type f | LC_ALL=C sort); }
+
+# Reports what a run added to the findings dir and the SECURITY-FIX lines in
+# its result. Both need the owner: a private advisory, or its draft.
+report_security() {
+  local n="$1" before="$2" log="$3" found fix
+  while IFS= read -r found; do
+    [[ -z "$found" ]] && continue
+    echo "issue #$n: private security finding recorded — $SECURITY_DIR/${found#./}"
+    notify "security finding (#$n)" "${found#./} — handle privately"
+  done < <(LC_ALL=C comm -13 <(printf '%s\n' "$before") <(security_findings))
+  while IFS= read -r fix; do
+    [[ -z "$fix" ]] && continue
+    echo "issue #$n: $fix — a draft advisory is due."
+    notify "security fix (#$n)" "$fix"
+  done < <(grep -oE 'SECURITY-FIX: [^"\\]*' "$log" 2>/dev/null | sort -u)
+}
+
 build_prompt() {
   local n="$1" reason="${2:-}" from_queue="${3:-0}"
-  local ranked="" stop_command_path
+  local ranked="" stop_command_path security_dir_path
   # Shell-quoted, so a checkout path with spaces still names the sentinel.
   stop_command_path="$(printf '%q' "$STOP_FILE")"
+  security_dir_path="$(printf '%q' "$SECURITY_DIR")"
   # A ranked entry's tracking text can be older than main, so every queue pick
   # is told to reproduce first. The reason, when the entry has one, is the
   # owner's note on why it ranks there: a pointer to the impact, not a diagnosis.
@@ -277,6 +311,8 @@ Hard rules: never commit or push to the default branch directly, and never force
 
 To halt the whole loop for the owner (after this run, before any further issue), run exactly: touch ${stop_command_path}
 Do that, comment the exact reason on issue #${n}, and end your turn whenever the repository-specific instructions below say to halt the loop.
+
+To report a vulnerability privately, whenever the repository-specific instructions below say a finding must not be made public: write it as a new Markdown file in the directory ${security_dir_path} (outside every git tree; never published), put a line 'SECURITY: <that file>' in your final message, and mention it nowhere else.
 EOF
   printf '\nRepository-specific instructions:\n\n' || return 1
   cat "$PROMPT_FILE"
@@ -295,22 +331,26 @@ last_issue_attempts=0
 consecutive_failures=0
 processed=0
 exit_status=0
+stop_reason="stopped"
 
 while true; do
   if [[ -f "$STOP_FILE" ]]; then
     echo "stop file found — exiting."
     rm -f "$STOP_FILE"
+    stop_reason="halted by the STOP file (read the last issue's comments)"
     break
   fi
 
   if ! check_free_space "$REPO_ROOT" "the repository"; then
     exit_status=1
+    stop_reason="disk below the free-space floor"
     break
   fi
 
   if [[ -n "$QUEUE_FILE" && ! -f "$QUEUE_FILE" ]]; then
     echo "queue file $QUEUE_FILE is gone — exiting." >&2
     exit_status=1
+    stop_reason="queue file is gone"
     break
   fi
 
@@ -320,6 +360,7 @@ while true; do
     if (( ONCE )); then
       echo "could not pick an issue (GitHub or queue-file error) — exiting." >&2
       exit_status=1
+      stop_reason="could not pick an issue (GitHub or queue-file error)"
       break
     fi
     echo "could not pick an issue (GitHub or queue-file error) — retrying in $((LOOKUP_RETRY_SECONDS / 60))m." >&2
@@ -339,7 +380,7 @@ while true; do
     # With a queue file this also covers "every ranked entry is closed or
     # blocked"; the file is re-read on the next poll, so appending to it resumes
     # the loop without a restart.
-    (( ONCE )) && { echo "queue empty — done."; break; }
+    (( ONCE )) && { echo "queue empty — done."; stop_reason="queue empty — done"; break; }
     echo "queue empty — sleeping $((EMPTY_QUEUE_POLL_SECONDS / 60))m."
     sleep "$EMPTY_QUEUE_POLL_SECONDS"
     continue
@@ -379,6 +420,7 @@ while true; do
   if [[ -n "${CARGO_TARGET_DIR:-}" ]] &&
      ! check_free_space "$(existing_ancestor "$CARGO_TARGET_DIR")" "the agents' build dir"; then
     exit_status=1
+    stop_reason="build dir below the free-space floor"
     break
   fi
 
@@ -397,14 +439,17 @@ while true; do
   if ! prompt="$(build_prompt "$issue" "$reason" "$from_queue")"; then
     echo "could not build the agent prompt (prompt file $PROMPT_FILE) — exiting before launching an agent." >&2
     exit_status=1
+    stop_reason="could not build the agent prompt"
     break
   fi
   claude_args=(-p "$prompt" --dangerously-skip-permissions
                --max-turns "$MAX_TURNS" --output-format json)
   [[ -n "$MODEL" ]] && claude_args+=(--model "$MODEL")
+  findings_before="$(security_findings)"
   claude "${claude_args[@]}" > "$log" 2>&1
   rc=$?
   processed=$((processed + 1))
+  report_security "$issue" "$findings_before" "$log"
 
   # Both harness wordings seen in practice: "usage limit reached" and "You've
   # reached your <model> limit. Run /usage-credits to continue". Matched
@@ -469,16 +514,19 @@ while true; do
     fi
     if (( consecutive_failures >= MAX_CONSECUTIVE_FAILURES )); then
       echo "$MAX_CONSECUTIVE_FAILURES consecutive failures — circuit breaker open, exiting." >&2
+      stop_reason="circuit breaker: $MAX_CONSECUTIVE_FAILURES consecutive failures"
       break
     fi
   fi
 
   if (( MAX_ISSUES > 0 && processed >= MAX_ISSUES )); then
     echo "--max-issues $MAX_ISSUES reached — exiting."
+    stop_reason="--max-issues $MAX_ISSUES reached"
     break
   fi
 
   sleep 30
 done
 
+notify "loop stopped" "$stop_reason"
 exit "$exit_status"

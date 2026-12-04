@@ -1,4 +1,5 @@
-"""Offline tests for `scripts/issue_loop.sh` itself, with stub `gh`, `claude`, `df` and `cat`.
+"""Offline tests for `scripts/issue_loop.sh` itself, with stub `gh`, `claude`, `df`, `cat`
+and `terminal-notifier`.
 
 The queue helper's own tests cannot see what the driver does with its answer:
 the first version of the ranked queue had a helper that failed correctly and a
@@ -10,7 +11,8 @@ an agent is never launched with a partial prompt or onto a build dir below
 the disk floor or that cannot be measured, a build dir is exported only when
 it is absolute and the directory it requires exists, and what the agent is
 told (the ranking note, the absolute halt command, the repository rules)
-arrives.
+arrives, a private security finding or SECURITY-FIX line is reported and
+not lost, and every stop raises a notification with its reason.
 """
 
 import os
@@ -52,7 +54,18 @@ CLAUDE_STUB = textwrap.dedent(
     dir="$(dirname "$0")"
     echo "CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-unset}" >> "$dir/invocations"
     printf '%s' "$2" > "$dir/prompt.txt"
-    echo '{"is_error":false,"result":"stub"}'
+    # A run that records a private finding, as the prompt tells an agent to.
+    [[ -n "${STUB_CLAUDE_FINDING:-}" ]] && echo "finding" > "$STUB_CLAUDE_FINDING"
+    printf '{"is_error":false,"result":"%s"}\n' "${STUB_CLAUDE_RESULT:-stub}"
+    """
+)
+
+# Named like the real notifier, first on PATH, so no test raises a real
+# desktop notification; records one line per call.
+NOTIFIER_STUB = textwrap.dedent(
+    """\
+    #!/usr/bin/env bash
+    echo "$*" >> "$(dirname "$0")/notifications"
     """
 )
 
@@ -91,7 +104,10 @@ class DriverTest(unittest.TestCase):
         self.root = Path(self.tmp.name)
         self.bin = self.root / "bin"
         self.bin.mkdir()
-        for name, body in (("gh", GH_STUB), ("claude", CLAUDE_STUB), ("df", DF_STUB), ("cat", CAT_STUB)):
+        for name, body in (
+            ("gh", GH_STUB), ("claude", CLAUDE_STUB), ("df", DF_STUB), ("cat", CAT_STUB),
+            ("terminal-notifier", NOTIFIER_STUB),
+        ):
             path = self.bin / name
             path.write_text(body)
             path.chmod(path.stat().st_mode | stat.S_IXUSR)
@@ -116,6 +132,75 @@ class DriverTest(unittest.TestCase):
     def invocations(self) -> list:
         path = self.bin / "invocations"
         return path.read_text().splitlines() if path.exists() else []
+
+    def notifications(self) -> list:
+        path = self.bin / "notifications"
+        return path.read_text().splitlines() if path.exists() else []
+
+    def test_the_agent_is_told_where_to_record_a_private_finding(self):
+        result = self.run_driver("--max-issues", "1")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        prompt = (self.bin / "prompt.txt").read_text()
+        line = next(l for l in prompt.splitlines() if "report a vulnerability privately" in l)
+        # The path is shell-quoted (the log dir has a space); check what it
+        # names from another directory, not how it is spelled.
+        quoted = line.split("in the directory ", 1)[1].split(" (outside", 1)[0]
+        named = subprocess.run(["bash", "-c", f"cd {quoted} && pwd -P"], cwd="/", capture_output=True, text=True)
+        self.assertEqual(named.returncode, 0, named.stderr)
+        self.assertEqual(named.stdout.strip(), str((self.log_dir / "security").resolve()))
+        self.assertIn("A vulnerability stays private", prompt)  # from issue_loop_prompt.md
+
+    def test_a_new_private_finding_is_reported_and_notified(self):
+        finding = self.log_dir / "security" / "2026-12-04-raw-data.md"
+        result = self.run_driver("--max-issues", "1", STUB_CLAUDE_FINDING=str(finding))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn(f"issue #716: private security finding recorded — {finding}", result.stdout)
+        self.assertTrue(any("security finding (#716)" in n for n in self.notifications()), self.notifications())
+
+    def test_a_finding_from_an_earlier_run_is_not_reported_again(self):
+        old = self.log_dir / "security" / "old.md"
+        old.parent.mkdir(parents=True)
+        old.write_text("earlier\n")
+        result = self.run_driver("--max-issues", "1")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertNotIn("private security finding", result.stdout)
+        self.assertFalse(any("security finding" in n for n in self.notifications()), self.notifications())
+
+    def test_a_security_fix_line_is_reported_and_notified(self):
+        # The result is a JSON string, so the agent's newline arrives as "\n".
+        result = self.run_driver(
+            "--max-issues", "1", STUB_CLAUDE_RESULT="merged.\\nSECURITY-FIX: #716 P4-291\\nbye"
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("issue #716: SECURITY-FIX: #716 P4-291 — a draft advisory is due.", result.stdout)
+        self.assertTrue(any("security fix (#716)" in n for n in self.notifications()), self.notifications())
+
+    def test_every_stop_raises_a_notification_with_its_reason(self):
+        cases = {
+            "queue empty — done": dict(args=("--once",), mode="closed"),
+            "could not pick an issue": dict(args=("--once",), mode="fail"),
+            "--max-issues 1 reached": dict(args=("--max-issues", "1"), mode="open"),
+        }
+        for reason, case in cases.items():
+            with self.subTest(reason=reason):
+                (self.bin / "notifications").unlink(missing_ok=True)
+                self.run_driver(*case["args"], mode=case["mode"])
+                stops = [n for n in self.notifications() if "loop stopped" in n]
+                self.assertEqual(len(stops), 1, self.notifications())
+                self.assertIn(reason, stops[0])
+        (self.bin / "notifications").unlink(missing_ok=True)
+        (self.bin / "invocations").unlink(missing_ok=True)
+        self.log_dir.mkdir(parents=True, exist_ok=True)
+        (self.log_dir / "STOP").touch()
+        self.run_driver("--max-issues", "1")
+        self.assertEqual(self.invocations(), [])
+        self.assertTrue(any("halted by the STOP file" in n for n in self.notifications()), self.notifications())
+
+    def test_a_missing_notifier_does_not_change_the_outcome(self):
+        result = self.run_driver("--once", mode="closed", ISSUE_LOOP_NOTIFIER="no-such-notifier-xyz")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("queue empty — done", result.stdout)
+        self.assertEqual(self.notifications(), [])
 
     def test_a_failed_lookup_exits_non_zero_and_launches_no_agent(self):
         result = self.run_driver("--once", mode="fail")

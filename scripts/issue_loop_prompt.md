@@ -28,7 +28,36 @@ wrong most often; they do not replace those documents.
   canonical mapping changed. Never mark a gap `CLOSED` that is only partly done
   — that is what the `PARTIAL` state is for.
 - Anything you discover mid-work that is not already tracked gets filed as its
-  own gap, and its own issue, before the pull request that surfaced it merges.
+  own gap, and its own issue, before the pull request that surfaced it merges —
+  except a vulnerability, which the next point covers.
+- **A vulnerability stays private until a release fixes it** (`SECURITY.md`).
+  A *new* memory-safety or soundness defect is a vulnerability when a published
+  release contains it: an out-of-bounds read or write, a use-after-free, an
+  invalid or double free, uninitialized memory reaching safe code, or undefined
+  behaviour reachable from safe Rust or from C-ABI use that libjpeg/TurboJPEG
+  documents. For one of those, file no issue and no LAST_MILE entry, and write
+  nothing about it in code comments, commit messages, pull requests or issue
+  comments. Do not fix it in this run either. Report it privately as the
+  harness describes above. Give the defect with `file:line`, what triggers it,
+  the published versions that contain it, and how you know: reproduced, or by
+  reading. Find the published versions with `git show <tag>:<path>`;
+  `docs/security/AFFECTED_VERSIONS.md` §1 maps tags to crate versions. Then
+  finish your own issue. The owner's session drafts the advisory and schedules
+  the fix.
+  - A defect your assigned issue already describes is not new: fix it as usual.
+  - A defect only in code no release contains yet is not a vulnerability: file
+    it as usual.
+- **When your fix closes a memory-safety defect that a published release
+  contains**, the pull request also:
+  - adds or updates its row in `docs/security/AFFECTED_VERSIONS.md`, with the
+    affected published versions read from the tag trees and how that is known
+    (reproduced, read, or unverified);
+  - adds an entry under `### Security` in the `## [Unreleased]` section of
+    `CHANGELOG.md` that names the affected versions.
+
+  Put `SECURITY-FIX: #<issue> <P4-id>` on its own line in your final message.
+  Never create, edit or publish a GitHub security advisory, request a CVE or
+  file a RustSec entry; the owner does that.
 - Never weaken, skip, or `#[ignore]` a test to make CI green.
 - **Never change dependencies.** No `cargo update`, no `cargo add`, no edit to
   a dependency version in any `Cargo.toml` or `Cargo.lock`, and pass

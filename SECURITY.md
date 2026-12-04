@@ -41,6 +41,10 @@ What happens next:
 4. A release containing the fix, then the published advisory — and a RustSec
    advisory request for issues affecting a published crate.
 
+Vulnerabilities the maintainers or their tools find, including the unattended
+issue loop, follow the same private path: a draft advisory, not a public
+issue, until a release contains the fix.
+
 ## Scope
 
 In scope: undefined behaviour reachable from the safe Rust API; out-of-bounds
