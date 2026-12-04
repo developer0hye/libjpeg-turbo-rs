@@ -138,10 +138,11 @@ jobs:
       #
       # Selected by name because a blanket capi test build would drag in
       # suites that compile C against a real libjpeg install; none of the
-      # suites named here links an oracle at all. One test,
-      # `tj3_decompress8_writes_only_the_pitched_extent` (P4-193), spawns a
-      # `djpeg` process if it finds one and prints SKIP for that comparison
-      # if not; its extent and row assertions run either way.
+      # suites named here links an oracle at all. Three tests spawn a `djpeg`
+      # process if they find one and print SKIP for that comparison if not:
+      # `tj3_decompress8_writes_only_the_pitched_extent` (P4-193) and the two
+      # compressor `jpeg_abort` tests of capi_p4_196_common_dispatch. Their
+      # other assertions, the dispatch ones included, run either way.
       - name: Run C-ABI crate under qemu-arm (P4-139 spans, P4-196 dispatch)
         run: |
           set -euo pipefail

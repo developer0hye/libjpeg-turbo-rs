@@ -2072,7 +2072,8 @@ pub(crate) const COMMON_IS_DECOMPRESSOR_OFFSET: usize =
 // tables further down pin absolute LP64 values and are gated on
 // `all(target_pointer_width = "64", not(windows))`; these are not gated,
 // because a 32-bit target is exactly where a hard-coded 64-bit offset goes
-// wrong, and on Windows x64 they are the only layout pins that compile.
+// wrong, and on Windows x64 they are the only pins of these two offsets that
+// compile.
 const _: () = {
     use std::mem::{offset_of, size_of};
     assert!(COMMON_MEM_OFFSET == offset_of!(JpegCompressPublic, mem));

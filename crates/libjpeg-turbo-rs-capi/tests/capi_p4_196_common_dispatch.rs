@@ -1,8 +1,11 @@
 //! P4-196 (#616): the generic `jpeg_abort` / `jpeg_destroy` must tear an
 //! object down as the kind it is, at every pointer width.
 //!
-//! Both take a `j_common_ptr` and branch on `cinfo->is_decompressor`
-//! (`jcomapi.c:52-61`). The flag follows four pointers in
+//! Both take a `j_common_ptr`, and in the shim both branch on
+//! `cinfo->is_decompressor`, as upstream's `jpeg_abort` does
+//! (`jcomapi.c:52-61`). Upstream's `jpeg_destroy` branches on it only under
+//! `WITH_PROFILE`; otherwise it calls `self_destruct` and clears `mem` and
+//! `global_state` (`jcomapi.c:210-213`). The flag follows four pointers in
 //! `jpeg_common_fields` (`jpeglib.h:318-324`), so it sits at byte 32 on a
 //! 64-bit target and at byte 16 on a 32-bit one. The shim read it at a literal
 //! 32. On a 32-bit target that byte is `image_height` in both mirrors, so the
@@ -13,14 +16,15 @@
 //! * a decompressor that has not parsed a frame header yet (`image_height` is
 //!   still 0) went through the *compressor* ones.
 //!
-//! Those are the first two cases for each entry point below. The companions —
-//! a compressor that was never configured, a decompressor whose header was
-//! read — took the right branch by accident before the fix. They are here so
-//! that a dispatch on anything but the flag fails one side or the other.
+//! Each entry point below has a test on each of those two objects. The
+//! companions — a compressor that was never configured, a decompressor whose
+//! header was read — took the right branch by accident before the fix. They
+//! are here so that a dispatch on anything but the flag fails one side or the
+//! other.
 //!
 //! A 64-bit host passes every case before and after the fix, because 32 is
-//! the right offset there. On a 32-bit target without the fix the four first
-//! cases fail and the companions pass — measured under Miri for
+//! the right offset there. On a 32-bit target without the fix the four tests
+//! on those objects fail and the companions pass — measured under Miri for
 //! `armv7-unknown-linux-gnueabihf`, where each failed on its asserted state.
 //! `armv7.yml` runs this suite under `qemu-arm` for that reason.
 //!
@@ -31,10 +35,16 @@
 //! never by reading past a smaller allocation into the heap. Everything the
 //! shim retains a pointer to is held as a raw pointer from `Box::into_raw`, so
 //! no Rust reference is ever live across a call.
+//!
+//! The two compressor `jpeg_abort` tests also hand their second image to stock
+//! `djpeg` when one is found (under `LIBJPEG_TURBO_PREFIX` when that is set,
+//! else `/opt/homebrew/bin` or `PATH`), and print SKIP for that one check when
+//! none is.
 
 use std::cell::Cell;
 use std::ffi::{c_int, c_long, c_ulong, c_void};
 use std::mem::ManuallyDrop;
+use std::path::PathBuf;
 
 use libjpeg_turbo_rs_capi::inner::{Encoder, PixelFormat};
 use libjpeg_turbo_rs_capi::jpeglib::{
@@ -43,6 +53,9 @@ use libjpeg_turbo_rs_capi::jpeglib::{
     jpeg_std_error, jpeg_write_scanlines, JpegCompressPublic, JpegDecompressPublic, JpegErrorMgr,
     JpegSourceMgr,
 };
+
+#[path = "../../../tests/helpers/oracle_prefix.rs"]
+mod oracle_prefix;
 
 /// The version the create guard expects (P4-110).
 const JPEG_LIB_VERSION: c_int = 80;
@@ -439,6 +452,48 @@ fn fixture_jpeg() -> Vec<u8> {
         .expect("encode fixture")
 }
 
+/// The comparison above is shim against shim, so it cannot see output both
+/// encodes get wrong. Stock `djpeg` must decode the bytes to a full frame.
+fn assert_stock_djpeg_decodes(jpeg: &[u8]) {
+    assert!(
+        jpeg.starts_with(&[0xFF, 0xD8]) && jpeg.ends_with(&[0xFF, 0xD9]),
+        "the output must run from SOI to EOI"
+    );
+    if cfg!(miri) {
+        eprintln!("SKIP: C oracle comparison (Miri cannot spawn djpeg)");
+        return;
+    }
+    let oracle_is_provisioned: bool = std::env::var_os("LIBJPEG_TURBO_PREFIX").is_some();
+    let Some(djpeg) = oracle_prefix::c_tool_path("djpeg") else {
+        assert!(
+            !oracle_is_provisioned,
+            "LIBJPEG_TURBO_PREFIX is set but has no djpeg"
+        );
+        eprintln!("SKIP: C oracle `djpeg` not found");
+        return;
+    };
+    let tmp: tempfile::TempDir = tempfile::tempdir().expect("tempdir");
+    let input: PathBuf = tmp.path().join("reused.jpg");
+    std::fs::write(&input, jpeg).expect("write the oracle input");
+    let output: std::process::Output = std::process::Command::new(&djpeg)
+        .args(["-rgb", "-pnm"])
+        .arg(&input)
+        .output()
+        .expect("run djpeg");
+    assert!(
+        output.status.success() && output.stderr.is_empty(),
+        "{} rejected or warned: {}",
+        djpeg.display(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let header: Vec<u8> = format!("P6\n{WIDTH} {HEIGHT}\n255\n").into_bytes();
+    assert!(
+        output.stdout.starts_with(&header),
+        "djpeg must emit a {WIDTH}x{HEIGHT} binary PPM"
+    );
+    assert_eq!(output.stdout.len(), header.len() + WIDTH * HEIGHT * 3);
+}
+
 /// `jpeg_destroy` released the object the way that kind's own destroy does:
 /// the memory manager and the private state are gone and the state is reset.
 fn assert_destroyed(mem: *mut c_void, master: *mut c_void, global_state: c_int, kind: &str) {
@@ -479,9 +534,12 @@ fn jpeg_abort_returns_a_compressor_mid_image_to_cstate_start() {
     assert_eq!(unsafe { (*object.compress()).global_state }, CSTATE_START);
 
     // It then compresses a different image exactly as a compressor that was
-    // never aborted does: no row, table or marker of the aborted one survives.
+    // never aborted does, so no row of the aborted image survives. (The
+    // tables do, as `libjpeg.txt` says they persist for the object's
+    // lifetime; both images use the same defaults.)
     let reused: Vec<u8> = object.compress_image(REUSED_IMAGE);
     assert_eq!(reused, reference_image(REUSED_IMAGE));
+    assert_stock_djpeg_decodes(&reused);
 
     // SAFETY: a created compressor, destroyed once.
     unsafe { jpeg_destroy(object.ptr()) };
@@ -497,10 +555,9 @@ fn jpeg_abort_leaves_an_unconfigured_compressor_in_cstate_start() {
     // SAFETY: as above.
     assert_eq!(unsafe { (*object.compress()).global_state }, CSTATE_START);
     object.configure();
-    assert_eq!(
-        object.compress_image(REUSED_IMAGE),
-        reference_image(REUSED_IMAGE)
-    );
+    let jpeg: Vec<u8> = object.compress_image(REUSED_IMAGE);
+    assert_eq!(jpeg, reference_image(REUSED_IMAGE));
+    assert_stock_djpeg_decodes(&jpeg);
     // SAFETY: a created compressor, destroyed once.
     unsafe { jpeg_destroy(object.ptr()) };
 }

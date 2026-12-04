@@ -11719,6 +11719,11 @@ closed on 2026-09-09 (`tests/miri_once_init.rs` races the first initialisation
 and reaches the losing `compare_exchange` arm). That answer is the criterion's product,
 not a defect in it — a raw count could not have named one of them.
 
+**Progress (2026-12-05, P4-196 — #616).** The `jpeg_abort` row leaves
+`**none**`: its 32-bit dispatch now has `capi_p4_196_common_dispatch`, which
+`armv7.yml` runs. The same count gives thirty-six C-ABI rows and, with the
+root inventory's twenty, fifty-six in all.
+
 **Progress (2026-12-04, P4-193 — #612).** The `tj3Decompress8` row leaves
 `**none**` (criterion 7). Counted over the item rows with
 ``grep -c '^| `.*\*\*none\*\*'``, which skips the column-key row that also
@@ -12200,8 +12205,9 @@ saturating counters and bound checks, not these.
    pair whose product overflows `usize` and asserts that the caller's
    `error_exit` ran with the expected code — not that NULL came back and not
    that a wrapped allocation succeeded — on a 64-bit host and on the 32-bit
-   ARMv7 leg (`capi_layout_adoption` and `capi_span_overflow_guards` are the
-   two suites ARMv7 already runs, so it belongs in one of them).
+   ARMv7 leg (`capi_layout_adoption`, `capi_span_overflow_guards`,
+   `capi_p4_196_common_dispatch` and `capi_alloc_sarray_precision` are the
+   suites ARMv7 runs, so it belongs in one of them).
    `capi_alloc_failure_injection.rs` is the shape to copy for observing an
    `error_exit` from a test.
 4. The `alloc_sarray_impl` / `alloc_barray_impl` rows in
@@ -12394,9 +12400,10 @@ that it *runs*, which a documentation PR cannot demonstrate.
    whose `image_height` is still 0. It adds a companion on the other side of
    each. `capi_alloc_sarray_precision` gains compressor twins of its
    12/16/8-bit row-size tests. The criterion asked for a compressor through
-   `jpeg_destroy` and a decompressor through `jpeg_abort`; those two
-   pairings alone take the right branch by accident on 32-bit (fresh
-   compressor, parsed decompressor), so the suite covers all four.
+   `jpeg_destroy` and a decompressor through `jpeg_abort`. On 32-bit the
+   compressor pairing takes the right branch by accident until
+   `image_height` is set, and the decompressor pairing once a header has been
+   read, so the suite runs both entry points on both objects in both states.
 4. `docs/UNSAFE_INVENTORY_CAPI.md`'s `jpeg_abort`, `jpeg_destroy` and
    `sarray_sample_size` rows state the derived offset and the new tests.
 
@@ -18672,10 +18679,14 @@ reaches the library. Found by reading, not reproduced.
 
 **Acceptance criteria.**
 
-1. The mock is at least as large as the mirror the probe reads, at every
-   pointer width (a zeroed `JpegCompressPublic`, or a tail sized from
-   `size_of::<JpegCompressPublic>()`).
-2. A `const` assertion fails if the mock is smaller than that mirror again.
+1. The mock is at least as large, and at least as aligned, as the mirror
+   the probe reads, at every pointer width. A tail sized from
+   `size_of::<JpegCompressPublic>()` is not enough on its own: on armhf the
+   pointer-and-`usize` mock is 4-byte aligned and the mirror, which holds
+   the `f64` `input_gamma`, is 8-byte aligned. A zeroed `JpegCompressPublic`
+   as the mock meets both.
+2. A `const` assertion fails if the mock is smaller or less aligned than
+   that mirror again.
 
 ## P4-322. `jpeg_abort_compress` Rewinds `next_scanline`, Which Stock Leaves for `jpeg_start_compress` — **OPEN**
 
