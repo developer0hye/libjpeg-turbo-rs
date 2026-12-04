@@ -15899,7 +15899,7 @@ that `jpeg_start_decompress` has no entry state check
 ([P4-298](#p4-298-jpeg_start_decompress-accepts-a-call-in-any-state-where-libjpeg-raises-jerr_bad_state--open)),
 that `tjGetErrorStr2(NULL)` returns a pointer the next no-handle error
 frees
-([P4-301](#p4-301-tjgeterrorstr2null--tj3geterrorstrnull-return-a-pointer-into-a-process-global-string-the-next-no-handle-error-frees--closed-2026-12-04),
+([P4-301](#p4-301-tjgeterrorstr2null--tj3geterrorstrnull-return-a-pointer-into-a-process-global-string-the-next-no-handle-error-frees--closed-2026-12-05),
 #734), that `raise_classic_error` keeps a protected reference into the
 decompressor while `error_exit` runs
 ([P4-302](#p4-302-raise_classic_error--raise_native_error-hold-a-protected-mut-into-the-decompressor-while-error_exit-runs--open),
@@ -17546,7 +17546,7 @@ does at 16 bits. Suggested fix: decode lossless frames through
 `high_precision_decode_delivers`, keyed on `data_precision == 16` today) to
 every lossless frame.
 
-## P4-301. `tjGetErrorStr2(NULL)` / `tj3GetErrorStr(NULL)` Return a Pointer Into a Process-Global String the Next No-Handle Error Frees — **CLOSED 2026-12-04**
+## P4-301. `tjGetErrorStr2(NULL)` / `tj3GetErrorStr(NULL)` Return a Pointer Into a Process-Global String the Next No-Handle Error Frees — **CLOSED 2026-12-05**
 
 **GitHub:** #734.
 
@@ -17583,7 +17583,7 @@ Acceptance:
    the other's `tj3GetErrorStr(NULL)`.
 4. `legacy_aliases` no longer races.
 
-**Status (2026-12-04): closed.** Reproduced before the fix, on `main`
+**Status (2026-12-05): closed.** Reproduced before the fix, on `main`
 `d3fc9442`, with `crates/libjpeg-turbo-rs-capi/tests/capi_no_handle_error_str.rs`:
 
 - Under Miri, `held_pointer_survives_a_second_no_handle_error` stopped with
