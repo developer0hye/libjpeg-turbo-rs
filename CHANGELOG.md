@@ -8,34 +8,58 @@ and `git log` between tags.
 
 ## [Unreleased]
 
-### Fixed
+### Security
 
-- `tj3Decompress8` (and `tjDecompress2`, which calls it) formed its Rust slice
-  over `pitch * height` bytes of the caller's destination, while upstream
-  addresses only `pitch * (height - 1) + width * pixelSize`: the last row's
-  padding is never written. A caller that allocated exactly that much, which
-  stock TurboJPEG accepts, got a reference over memory it had not allocated.
-  That is undefined behaviour even though no byte past the buffer was read or
-  written. The slice now covers exactly the pitched extent, as the 12- and
-  16-bit entry points already did (#612, P4-193).
-- The classic C ABI's `jpeg_read_raw_data` and `jpeg12_read_raw_data` wrote
-  past the rows `libjpeg.txt` tells a raw-data caller to allocate. They copied
+- **Use-after-free read of the classic stdio source window** (#742, P4-164
+  gap 1; every capi through 0.3.1: 0.1.0-0.3.0 by reading the tag trees,
+  and reproduced under ASan on code unchanged since 0.3.0). After
+  `jpeg_finish_decompress` or `jpeg_abort_decompress`, and since 0.1.1 after
+  a tables-only `jpeg_read_header`, `cinfo->src->next_input_byte` and
+  `bytes_in_buffer` still described the shim's copy of the datastream, which
+  that call had just freed. A reader of several images from one `FILE *`
+  that checks `bytes_in_buffer == 0` before calling `fill_input_buffer` read
+  freed memory instead of refilling. The window now lives in the stdio
+  source's permanent buffer. After finish it holds what libjpeg's does, the
+  unconsumed rest of the chunk that held the EOI (the start of a following
+  image), and the next `jpeg_read_header` parses from it, so a
+  `fill_input_buffer` served before the first header is no longer skipped
+  either (P4-164 gap 2). **Behaviour change:** a `fill_input_buffer` call
+  right after finish now reads the stream, as libjpeg's does; the trailing
+  bytes it used to return first are in the window.
+
+## [0.10.1] - 2026-12-04
+
+A security release of the C API crate, `libjpeg-turbo-rs-capi` 0.3.1: three
+of the fixes below stop writes past caller-allocated rows, and every
+published capi version (0.1.0-0.3.0) is affected. Root crate 0.10.1 fixes a
+panic, and `ProgressiveDecoder::new` now refuses precisions other than 8.
+The image adapter (0.3.0) and the npm package are unchanged, and so is the C
+ABI layout. Requests that are now refused are named in each entry. Most are
+refusals libjpeg makes too (for example 12-bit CMYK to RGB). The 12-bit
+quantization and scaling refusals, and the 12-bit colour conversions stock
+honours, are this port's own gaps (P4-98). Before, those returned the wrong
+samples, and most of them wrote past the caller's rows. One request that
+worked is refused now: a lossy 12-bit read that declares a null conversion
+(`jpeg_color_space` and `out_color_space` both `JCS_UNKNOWN`) on a CMYK-,
+RGB- or grayscale-coded frame, which 0.3.0 served with the stored samples,
+as stock does (#751, P4-312).
+
+### Security
+
+- **Heap overflow in `jpeg_read_raw_data` / `jpeg12_read_raw_data`**
+  (#615, P4-195; every published capi, 0.1.0-0.3.0; `jpeg12_read_raw_data`
+  from 0.1.1, a stub that returned 0 rows in 0.1.0). Both wrote past the
+  rows `libjpeg.txt` tells a raw-data caller to allocate. They copied
   the MCU-aligned plane width into rows sized to `width_in_blocks * DCTSIZE`,
   and filled the rows of entirely dummy block rows that the caller need not
   provide. For the manual's own 101x101 4:2:0 example that was 8 bytes past
   every Y row (16 at 12 bits) and eight extra Y rows. Both reads now write
   exactly the block-aligned extent, as libjpeg does, and the samples inside it
-  are unchanged. The block counts the manual sizes those rows from are
-  published since #736 (see Security) (#615, P4-195).
-- `ProgressiveDecoder::output()` panicked (index out of bounds) on a
-  four-component frame with a component sampled below the frame maximum,
-  including stock-shaped CMYK with 2x2 luma. It now returns `Unsupported`.
-  `ProgressiveDecoder::new` now refuses any precision other than 8 instead of
-  decoding it through the 8-bit pipeline: libjpeg refuses DCT precisions other
-  than 8 and 12, and 12-bit frames came back `Ok` with wrong samples (#716,
-  P4-291). Decoding the frames libjpeg accepts is tracked as #724.
-- The classic C ABI's 12- and 16-bit scanline reads could write past the
-  caller's rows. `jpeg12_read_scanlines` and `jpeg16_read_scanlines` copied
+  are unchanged. The block counts the manual sizes those rows from were
+  published as 0 until this release: see the P4-303 entry below.
+- **Heap overflow in the 12- and 16-bit classic scanline reads**
+  (#717, P4-267; every published capi, 0.1.0-0.3.0).
+  `jpeg12_read_scanlines` and `jpeg16_read_scanlines` copied
   the native decode's row (full width, the frame's component count) into rows
   callers size from `output_width × output_components`. That overran the rows
   for a `JCS_GRAYSCALE` or other non-default `out_color_space`, for
@@ -62,32 +86,15 @@ and `git log` between tags.
     `jpeg12_crop_scanline` and `jpeg_crop_scanline` refuse a decompressor of
     the other precision.
 
-  Honouring the refused requests is tracked as P4-98 (#717, P4-267).
+  At 12 bits the shim delivers only the native colour space (grayscale,
+  `JCS_RGB`/`JCS_EXT_RGB` or CMYK, by component count). Stock refuses some of
+  the other requests too, such as CMYK to RGB. It honours quantization,
+  scaling, grayscale from a YCbCr or RGB frame, RGB from a grayscale frame,
+  the other RGB layouts and null conversions, which this port refuses for now
+  (P4-98). The null conversion of a lossy CMYK-, RGB- or grayscale-coded
+  frame worked in 0.3.0 and no longer does (#751, P4-312).
   Lossless frames below 16 bits still start and then return no rows, without
   `error_exit` (#733, P4-300).
-- `jpeg_calc_output_dimensions` published `downsampled_width` /
-  `downsampled_height` rounded up to whole blocks (104 and 56 for the
-  manual's 101x101 4:2:0 example, where libjpeg gives 101 and 51), and 8 for
-  a lossless frame's DCT sizes, where libjpeg keeps 1 (#736, P4-303).
-
-### Security
-
-- **Use-after-free read of the classic stdio source window** (#742, P4-164
-  gap 1; every published capi, 0.1.0-0.3.0, by reading the tag trees, and
-  reproduced under ASan on code unchanged since 0.3.0). After
-  `jpeg_finish_decompress` or `jpeg_abort_decompress`, and since 0.1.1 after
-  a tables-only `jpeg_read_header`, `cinfo->src->next_input_byte` and
-  `bytes_in_buffer` still described the shim's copy of the datastream, which
-  that call had just freed. A reader of several images from one `FILE *`
-  that checks `bytes_in_buffer == 0` before calling `fill_input_buffer` read
-  freed memory instead of refilling. The window now lives in the stdio
-  source's permanent buffer. After finish it holds what libjpeg's does, the
-  unconsumed rest of the chunk that held the EOI (the start of a following
-  image), and the next `jpeg_read_header` parses from it, so a
-  `fill_input_buffer` served before the first header is no longer skipped
-  either (P4-164 gap 2). **Behaviour change:** a `fill_input_buffer` call
-  right after finish now reads the stream, as libjpeg's does; the trailing
-  bytes it used to return first are in the window.
 - **Zero-sized raw-data rows from the classic C ABI's published geometry**
   (#736, P4-303; every published capi, 0.1.0-0.3.0, by reading the tag
   trees). The decompressor left `comp_info[].width_in_blocks` /
@@ -102,12 +109,38 @@ and `git log` between tags.
   subsampled JPEG-in-TIFF instead. `jpeg_read_header` now publishes every
   field `jdinput.c`'s `initial_setup` does except `natural_order` (#747,
   P4-310); every geometry field is compared with libjpeg-turbo 3.2's.
-- **`jpegtran` crash on a lossless JPEG** (#736, P4-303). Through the shim,
+- **`jpegtran` crash on a lossless JPEG** (#736, P4-303; every published
+  capi, 0.1.0-0.3.0, by reading the tag trees; the crash reproduced on the
+  unfixed shim). Through the shim,
   stock `jpegtran` dereferenced NULL (SIGSEGV) on most transforms of a
   lossless file, because `jpeg_read_coefficients` returned NULL without
   calling `error_exit`. It now raises `JERR_NOTIMPL` as libjpeg does. Other
   failed coefficient reads still return NULL, so a crafted file can still
-  crash `jpegtran` that way (#748, P4-311).
+  crash `jpegtran` that way, in 0.3.1 too (#748, P4-311).
+- **Over-long slice over the `tj3Decompress8` destination**
+  (#612, P4-193; every published capi, 0.1.0-0.3.0). `tj3Decompress8` (and
+  `tjDecompress2`, which calls it) formed its Rust slice over
+  `pitch * height` bytes of the caller's destination, while upstream
+  addresses only `pitch * (height - 1) + width * pixelSize`: the last row's
+  padding is never written. A caller that allocated exactly that much, which
+  stock TurboJPEG accepts, got a reference over memory it had not allocated.
+  That is undefined behaviour even though no byte past the buffer was read or
+  written. The slice now covers exactly the pitched extent, as the 12- and
+  16-bit entry points already did.
+
+### Fixed
+
+- `ProgressiveDecoder::output()` panicked (index out of bounds) on a
+  four-component frame with a component sampled below the frame maximum,
+  including stock-shaped CMYK with 2x2 luma. It now returns `Unsupported`.
+  `ProgressiveDecoder::new` now refuses any precision other than 8 instead of
+  decoding it through the 8-bit pipeline: libjpeg refuses DCT precisions other
+  than 8 and 12, and 12-bit frames came back `Ok` with wrong samples (#716,
+  P4-291). Decoding the frames libjpeg accepts is tracked as #724.
+- `jpeg_calc_output_dimensions` published `downsampled_width` /
+  `downsampled_height` rounded up to whole blocks (104 and 56 for the
+  manual's 101x101 4:2:0 example, where libjpeg gives 101 and 51), and 8 for
+  a lossless frame's DCT sizes, where libjpeg keeps 1 (#736, P4-303).
 
 ## [0.10.0] - 2026-11-30
 
@@ -1162,7 +1195,8 @@ First release with the full T1 (Rust crate) + T2 (TurboJPEG 3 cdylib)
 djpeg/cjpeg/jpegtran parity, Pillow/libtiff integration, panic guards
 on all C entry points.
 
-[Unreleased]: https://github.com/developer0hye/libjpeg-turbo-rs/compare/v0.10.0...HEAD
+[Unreleased]: https://github.com/developer0hye/libjpeg-turbo-rs/compare/v0.10.1...HEAD
+[0.10.1]: https://github.com/developer0hye/libjpeg-turbo-rs/compare/v0.10.0...v0.10.1
 [0.10.0]: https://github.com/developer0hye/libjpeg-turbo-rs/compare/v0.9.0...v0.10.0
 [0.9.0]: https://github.com/developer0hye/libjpeg-turbo-rs/compare/v0.8.0...v0.9.0
 [0.8.0]: https://github.com/developer0hye/libjpeg-turbo-rs/compare/v0.7.0...v0.8.0
