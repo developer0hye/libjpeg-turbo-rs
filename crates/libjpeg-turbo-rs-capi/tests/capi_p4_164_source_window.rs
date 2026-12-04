@@ -294,6 +294,11 @@ impl Case {
                 if (*self.cinfo.src).bytes_in_buffer == 0 {
                     let fill = (*self.cinfo.src).fill_input_buffer.expect("fill installed");
                     let _ = fill(p);
+                    assert!(
+                        !fired(),
+                        "fill raised error_exit (code {}), not the EOF warning",
+                        MSG_CODE.with(|c| c.get())
+                    );
                     if WARNED.with(|w| w.get()) {
                         break;
                     }
@@ -596,6 +601,41 @@ fn consumer_idiom_reads_only_live_source_bytes() {
             &c.rest(),
             &double[first_len..],
             &format!("{stage}: bytes after abort"),
+        );
+    }
+
+    // A window the caller filled after the header lives in the stdio
+    // buffer, not over the drained copy the decode reads, so finish and
+    // abort must leave it. Not a stock comparison: stock's decode would read
+    // the filled bytes as entropy data. Here the fill serves the 64 bytes the
+    // drain read past the EOI.
+    for stage in ["fill+finish", "fill+abort_decompress"] {
+        let mut c: Case = Case::open(&fx.trailer64);
+        assert_eq!(c.header(true), JPEG_HEADER_OK, "{stage}: header");
+        let p: *mut c_void = c.ptr();
+        // SAFETY: an ABI-level fill, then the decode or abort, on a live
+        // object.
+        unsafe {
+            let fill = (*c.cinfo.src).fill_input_buffer.expect("fill installed");
+            assert_eq!(fill(p), 1, "{stage}: fill");
+        }
+        assert!(!fired(), "{stage}: fill failed");
+        assert_bytes(
+            &c.window(),
+            &fx.trailer64_bytes,
+            &format!("{stage}: filled window"),
+        );
+        if stage.ends_with("finish") {
+            assert_eq!(c.decode(true), 149, "{stage}: rows");
+            assert!(!fired(), "{stage}: decode failed");
+        } else {
+            // SAFETY: an abort on a live object.
+            unsafe { jpeg_abort_decompress(p) };
+        }
+        assert_bytes(
+            &c.rest(),
+            &fx.trailer64_bytes,
+            &format!("{stage}: bytes after the filled window"),
         );
     }
 

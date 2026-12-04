@@ -722,8 +722,8 @@ struct DecompressPrivate {
     /// ([`STDIO_INPUT_BUF_SIZE`] bytes): `stdio_fill_input_buffer` freads
     /// into it and publishes windows from it, and a source drop publishes the
     /// post-EOI leftover from it (`retire_window_over_owned_source`), so
-    /// `next_input_byte` is
-    /// address-stable for the handle's life — stock allocates its
+    /// `next_input_byte` is address-stable for the handle's life — stock
+    /// allocates its
     /// `INPUT_BUF_SIZE` buffer once from `JPOOL_PERMANENT` in
     /// `jpeg_stdio_src` and never moves it. Allocated by the first
     /// `jpeg_stdio_src` on this handle (`Box::into_raw`), reused by later
@@ -2693,9 +2693,20 @@ fn stdio_drain_to_eoi(priv_state: &mut DecompressPrivate) -> Result<Vec<u8>, Std
     // ABI-level fill served before this header (gap 2). The remainder is
     // whatever the drain read past an EOI that no window holds yet.
     let window: &[u8] = unconsumed_stdio_window(priv_state);
-    let mut acc: Vec<u8> = Vec::with_capacity(window.len() + priv_state.stdio_remainder.len());
+    let taken: usize = window.len();
+    let mut acc: Vec<u8> = Vec::with_capacity(taken + priv_state.stdio_remainder.len());
     acc.extend_from_slice(window);
     acc.append(&mut priv_state.stdio_remainder);
+    // The window's bytes now belong to the drain. A successful drain
+    // republishes the window over its result; a failed one must not leave
+    // them advertised, or a header retried after the error would parse them
+    // twice.
+    if taken != 0 {
+        if let Some(mgr) = priv_state.source_mgr.as_mut() {
+            mgr.next_input_byte = mgr.next_input_byte.wrapping_add(taken);
+            mgr.bytes_in_buffer = 0;
+        }
+    }
     let mut sos_end: Option<usize> = libjpeg_turbo_rs::decode::boundary::find_first_sos(&acc);
     let mut cursor: usize = sos_end.unwrap_or(0);
     loop {
@@ -2797,15 +2808,23 @@ fn install_source_mgr(
 /// source buffer — where the stdio drain publishes it in `jpeg_read_header`,
 /// and so the window that dangles once that buffer is freed. A zero-capacity
 /// buffer owns no allocation and cannot dangle.
+///
+/// A window inside `stdio_fill_backing` is never over the `Owned` buffer,
+/// even at an address the range check would accept: the check admits the
+/// one-past-the-end pointer of a fully consumed window, which is also the
+/// first byte of whatever allocation follows, and the backing may be it.
 fn window_over_owned_source(priv_state: &DecompressPrivate) -> bool {
     let (start, len): (usize, usize) = match &priv_state.source {
         JpegSource::Owned(v) if v.capacity() != 0 => (v.as_ptr() as usize, v.len()),
         _ => return false,
     };
+    let backing: usize = priv_state.stdio_fill_backing as usize;
     match priv_state.source_mgr.as_deref() {
         Some(mgr) => {
             let at: usize = mgr.next_input_byte as usize;
-            at >= start && at - start <= len
+            let in_backing: bool =
+                backing != 0 && at >= backing && at - backing < STDIO_INPUT_BUF_SIZE;
+            !in_backing && at >= start && at - start <= len
         }
         None => false,
     }
@@ -3378,8 +3397,10 @@ pub unsafe extern "C" fn jpeg_read_header(cinfo: *mut c_void, require_image: CBo
             match stdio_drain_to_eoi(priv_state) {
                 Ok(bytes) => {
                     priv_state.source = JpegSource::Owned(bytes);
-                    // Every site that later drops or replaces this buffer
-                    // first calls `retire_window_over_owned_source`.
+                    // The finish, abort and tables-only sites that later
+                    // drop this buffer first move the window off it
+                    // (`retire_window_over_owned_source`); the table splice
+                    // republishes it over the combined buffer.
                     publish_window_over_owned_source(priv_state);
                 }
                 Err(StdioDrainError::Empty) => {
