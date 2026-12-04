@@ -17937,7 +17937,12 @@ grayscale frame the native 12-bit decode is exactly those samples, and capi
 0.3.0 served them without an overrun (`v0.10.0`'s `jpeg12_read_scanlines`
 copies `width * num_components`; by reading, not run). On YCbCr- and
 YCCK-coded frames 0.3.0 returned converted samples for the same request, so
-those never worked.
+those never worked. Lossy frames only: 0.3.0's `decompress_12bit_impl`
+refused 12-bit lossless frames, which returned no rows then and still start
+and return none (#733, P4-300). A two-component frame is unaffected: its
+native colour space is already `JCS_UNKNOWN`, so the request is accepted
+(by reading; the codex review ran it against stock 3.2.0, which also
+returns rows).
 
 Reproduced on the release branch:
 `twelve_bit_null_conversion_on_a_cmyk_frame_serves_the_stored_samples`
@@ -17948,10 +17953,13 @@ it is a regression in a patch release.
 
 **Acceptance criteria.**
 
-1. A 12-bit declared null conversion is served on frames whose native decode
-   returns the stored samples, sample-identical to the native read.
+1. A lossy 12-bit declared null conversion is served on one-, three- and
+   four-component frames whose native decode returns the stored samples,
+   sample-identical to the native read.
 2. On YCbCr- and YCCK-coded frames it is refused, or honoured with the
    stored samples; serving converted samples for it is not acceptable.
-3. The ignored test passes un-ignored, and a libjpeg client cross-checks the
-   rows against stock 3.2.
+3. The ignored test passes un-ignored. It compares with the native decode,
+   which another test holds to stock's CMYK output (the same `null_convert`
+   in stock); a libjpeg client that sets both fields to `JCS_UNKNOWN` and
+   compares its rows with stock 3.2 directly is part of the fix.
 

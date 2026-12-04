@@ -20,7 +20,7 @@ refusals libjpeg makes too (for example 12-bit CMYK to RGB). The 12-bit
 quantization and scaling refusals, and the 12-bit colour conversions stock
 honours, are this port's own gaps (P4-98). Before, those returned the wrong
 samples, and most of them wrote past the caller's rows. One request that
-worked is refused now: a 12-bit read that declares a null conversion
+worked is refused now: a lossy 12-bit read that declares a null conversion
 (`jpeg_color_space` and `out_color_space` both `JCS_UNKNOWN`) on a CMYK-,
 RGB- or grayscale-coded frame, which 0.3.0 served with the stored samples,
 as stock does (#751, P4-312).
@@ -72,8 +72,8 @@ as stock does (#751, P4-312).
   the other requests too, such as CMYK to RGB. It honours quantization,
   scaling, grayscale from a YCbCr or RGB frame, RGB from a grayscale frame,
   the other RGB layouts and null conversions, which this port refuses for now
-  (P4-98). The null conversion of a CMYK-, RGB- or grayscale-coded frame
-  worked in 0.3.0 and no longer does (#751, P4-312).
+  (P4-98). The null conversion of a lossy CMYK-, RGB- or grayscale-coded
+  frame worked in 0.3.0 and no longer does (#751, P4-312).
   Lossless frames below 16 bits still start and then return no rows, without
   `error_exit` (#733, P4-300).
 - **Zero-sized raw-data rows from the classic C ABI's published geometry**
