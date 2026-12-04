@@ -18,8 +18,8 @@
 //! under Miri. The capi Miri step in `.github/workflows/ci.yml` names it. That
 //! is what reports a read of freed memory as such. A normal build cannot see
 //! that read, so there the held-pointer tests check the address only and never
-//! read through the held pointer; a regression fails the pointer-equality
-//! assertion (`read_through_held`).
+//! read through the held pointer after the later error; a regression fails the
+//! pointer-equality assertion (`read_through_held`).
 
 use std::ffi::{c_char, c_int, c_void, CStr};
 use std::sync::{Arc, Barrier};
@@ -60,42 +60,49 @@ fn no_handle_message() -> String {
 ///
 /// On regressed code `held` points at freed memory, so only Miri reads through
 /// it. Miri interprets the read rather than executing it and reports a read of
-/// freed memory as such. The read comes before the getter runs again, so an
-/// implementation that brought the buffer up to date only inside
-/// `tj3GetErrorStr` would fail too.
+/// freed memory as such. It reads `held` twice: before the getter runs again,
+/// so an implementation that brought the buffer up to date only inside
+/// `tj3GetErrorStr` fails, and after it, so a getter that invalidates pointers
+/// it handed out earlier while returning the same address fails too.
 ///
 /// A native build checks the address only, and reads through the pointer the
 /// getter returns now. Equal addresses do not prove `held` is still the same
 /// allocation, since a freed string's address can be reused, so the test never
-/// reads through `held` there, and only the Miri run catches the getter-only
-/// update.
+/// reads through `held` there, and only the Miri run catches those two
+/// regressions.
 fn read_through_held(held: *const c_char) -> String {
-    let through_held: Option<String> = if cfg!(miri) {
-        // SAFETY: this is the property under test: upstream's pointer stays
-        // valid for the thread's lifetime. Only Miri runs it, and reports a
-        // dangling `held` instead of reading it.
-        Some(
-            unsafe { CStr::from_ptr(held) }
-                .to_str()
-                .expect("UTF-8")
-                .to_owned(),
-        )
-    } else {
-        None
+    // SAFETY (both reads of `held`): this is the property under test:
+    // upstream's pointer stays valid for the thread's lifetime. Only Miri runs
+    // them, and reports a dangling `held` instead of reading it.
+    let read_held = || -> String {
+        unsafe { CStr::from_ptr(held) }
+            .to_str()
+            .expect("UTF-8")
+            .to_owned()
     };
+    let before_getter: Option<String> = if cfg!(miri) { Some(read_held()) } else { None };
     // SAFETY: NULL handle, as in `no_handle_message`.
     let current: *const c_char = unsafe { tj3GetErrorStr(std::ptr::null_mut()) };
     assert_eq!(
         current, held,
         "tj3GetErrorStr(NULL) must keep returning the same per-thread buffer"
     );
-    // SAFETY: `current` is the string just returned, and nothing has run since.
-    through_held.unwrap_or_else(|| {
-        unsafe { CStr::from_ptr(current) }
+    match before_getter {
+        Some(before_getter) => {
+            assert_eq!(
+                read_held(),
+                before_getter,
+                "the held pointer must read the same message after the getter runs"
+            );
+            before_getter
+        }
+        // SAFETY: `current` is the string just returned, and nothing has run
+        // since.
+        None => unsafe { CStr::from_ptr(current) }
             .to_str()
             .expect("UTF-8")
-            .to_owned()
-    })
+            .to_owned(),
+    }
 }
 
 /// Fail a no-handle call with a componentID that no subsampling has.
@@ -132,8 +139,9 @@ fn held_pointer_survives_a_second_no_handle_error() {
 
     fail_plane_height();
 
-    // Read through the pointer held across the second error. Before the fix
-    // the second error freed the string `held` points into.
+    // Read through the pointer held across the second error (under Miri;
+    // natively, check its address). Before the fix the second error freed the
+    // string `held` points into.
     let through_held: String = read_through_held(held);
     assert_eq!(through_held, no_handle_message());
     assert!(
@@ -168,9 +176,10 @@ fn tj_get_error_str2_null_returns_the_same_buffer() {
 /// result does not depend on scheduling: thread A fails first, then thread B
 /// fails, then both read.
 ///
-/// The workers assert nothing. Each returns its call's result with its
-/// message, and the checks run after both joins: a worker that panicked
-/// before its second `wait` would leave the other blocked forever.
+/// The workers assert nothing before their second `wait`. Each returns its
+/// call's result with its message, and the checks run after both joins: a
+/// worker that panicked before its second `wait` would leave the other blocked
+/// forever.
 #[test]
 fn no_handle_errors_stay_on_the_thread_that_raised_them() {
     let barrier: Arc<Barrier> = Arc::new(Barrier::new(2));
@@ -214,15 +223,17 @@ fn no_handle_errors_stay_on_the_thread_that_raised_them() {
 /// `tjLoadImage` has no handle to report through, so it copies its temporary
 /// handle's error into the calling thread's no-handle string before destroying
 /// the handle. The copy holds at most `JMSG_LENGTH_MAX - 1` bytes, as
-/// upstream's `SNPRINTF(errStr, JMSG_LENGTH_MAX, ...)` does, and is a prefix of
-/// the handle's own message; a shorter message written afterwards ends at its
-/// own terminator rather than running into the tail of the long one.
+/// upstream's `SNPRINTF(errStr, JMSG_LENGTH_MAX, ...)` does, and is the longest
+/// prefix of the handle's own message that fits; a shorter message written
+/// afterwards ends at its own terminator rather than running into the tail of
+/// the long one.
 ///
 /// The shim's load error names the path, so the long missing path below makes
-/// a message longer than the buffer, and this test sees the cut. Upstream's
-/// message does not name the path, and the assertions hold for that wording
-/// too; the exact cut rules are pinned by the unit tests in `bufsize.rs`, where
-/// the input is controlled.
+/// a message longer than the buffer. The test requires that, so it cannot pass
+/// without seeing the cut; upstream's message does not name the path, and a
+/// shim that stopped naming it would need another way to make a long message.
+/// The cut lands in the ASCII path, so the character-boundary rule is pinned
+/// only by the unit tests in `bufsize.rs`, where the input is controlled.
 #[test]
 fn long_message_is_cut_to_the_buffer_and_a_shorter_one_is_terminated() {
     let mut missing_path: String = String::from("/nonexistent-p4-301");
@@ -261,6 +272,12 @@ fn long_message_is_cut_to_the_buffer_and_a_shorter_one_is_terminated() {
         .to_owned();
     // SAFETY: `handle` came from `tj3Init` and is destroyed once.
     unsafe { tj3Destroy(handle) };
+    assert!(
+        full.len() >= JMSG_LENGTH_MAX,
+        "the load error must be longer than the buffer for this test to see \
+         the cut; got {} bytes: {full:?}",
+        full.len()
+    );
 
     // The same failure through the handle-less legacy call.
     pixel_format = TJPF_UNKNOWN;

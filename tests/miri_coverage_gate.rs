@@ -62,7 +62,7 @@
 //!   hold that to citing an issue.
 //!
 //! Isolation is required only of the steps whose suites read files (the `--lib`
-//! run and the three C-ABI suites). Requiring it everywhere would report a step
+//! run and the four C-ABI suites). Requiring it everywhere would report a step
 //! that runs *with* isolation — a stronger configuration — as a problem.
 //!
 //! What it cannot check is that a selected suite *asserts* anything; that is a
@@ -194,9 +194,9 @@ const CAPI_LAYOUT_ADOPTION_SELECTION: &str = "--test capi_layout_adoption";
 
 /// The no-handle error string (P4-301, #734): a pointer `tj3GetErrorStr(NULL)`
 /// returned is read after a second no-handle error on the same thread. The
-/// native legs see reused bytes or the pointer move; an interpreter reports
-/// the read of freed memory itself, which is the defect's own shape, so the
-/// selection is pinned like the pitched destinations above.
+/// native legs never make that read and see only the pointer move; an
+/// interpreter reports the read of freed memory itself, which is the defect's
+/// own shape, so the selection is pinned like the pitched destinations above.
 const NO_HANDLE_ERROR_STRING: Surface = Surface {
     named: "C-ABI no-handle error string outlives the next error (P4-301)",
     suite: CAPI_NO_HANDLE_ERROR_STR,

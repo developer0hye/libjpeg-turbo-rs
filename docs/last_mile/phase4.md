@@ -17592,9 +17592,9 @@ Acceptance:
   `:83` by the second error.
 - On a native build the first version of the test made the same read and got
   reused bytes (`Utf8Error` at byte 0). The committed test never reads
-  through the held pointer natively, since a reused address would hide a
-  dangling one; there it checks the address, and fails on `d3fc9442` with
-  the pointer-equality assertion.
+  through the held pointer natively after the second error, since a reused
+  address would hide a dangling one; there it checks the address, and fails
+  on `d3fc9442` with the pointer-equality assertion.
 - In the two-thread test, thread A read thread B's message.
 - A long load error came back at 342 bytes.
 
@@ -17604,10 +17604,13 @@ The message now lives in a `thread_local!` `UnsafeCell<[u8; 200]>`
 on a UTF-8 boundary, and always terminated (`crates/libjpeg-turbo-rs-capi/src/bufsize.rs`).
 `tj3GetErrorStr(NULL)` returns its address.
 
-1. `tj3GetErrorStr(NULL)` keeps returning the same address, and under Miri
-   the held pointer reads the second message before the getter runs again,
-   so an implementation that updated the buffer only inside the getter fails
-   too (checked with such a mutant: native passes, Miri fails).
+1. `tj3GetErrorStr(NULL)` keeps returning the same address. Under Miri the
+   held pointer reads the second message before the getter runs again and
+   the same message after it, so an implementation that updated the buffer
+   only inside the getter fails, and so does a getter that forms a `&mut`
+   to the array, invalidating earlier pointers at the same address. Both
+   were checked with mutants: native passes, Miri fails (the second under
+   Stacked and Tree Borrows).
 2. The read passes under Miri with Stacked and Tree Borrows. The capi Miri
    step in `.github/workflows/ci.yml` selects the file, and
    `tests/miri_coverage_gate.rs` names `held_pointer_survives_a_second_no_handle_error`
@@ -18125,7 +18128,7 @@ raises on a handle writes only the instance's message (`my_output_message`,
   `"<function>(): Invalid handle"` to the thread's string for a NULL handle.
   `tjDestroy(NULL)` writes `"tjDestroy(): Invalid handle"` and returns -1
   through its own `THROWG` (`:666`); the shim returns 0 and writes nothing.
-  `tj3Destroy(NULL)` returns before writing anything (`:640`).
+  `tj3Destroy(NULL)` returns before writing anything (`:641`).
 - `tjDestroy` on a live handle resets the thread's string to "No error"
   before destroying it (`:668`).
 - The progressive scan-limit monitor writes the thread's string as well as
@@ -18139,7 +18142,10 @@ raises on a handle writes only the instance's message (`my_output_message`,
   so a second call, or one after a success, reads the thread's latest error.
 
 The shim writes the thread's string only from the handle-less sizing calls
-and from `tjLoadImage` / `tjSaveImage`. `tj3Init(-1)` returns NULL and leaves
+(including a handle call's internal one, such as `tjCompress2` sizing through
+`tj3JPEGBufSize` under `TJFLAG_NOREALLOC`) and from `tjLoadImage` /
+`tjSaveImage`, which copy any error of their temporary handle
+(`copy_handle_error_to_no_handle_slot`). `tj3Init(-1)` returns NULL and leaves
 it unchanged, `with_handle` returns `None` for a NULL handle without writing
 it, and `tj3GetErrorStr(h)` always returns the handle's own message. A caller
 that diagnoses a failed `tj3Init` through `tj3GetErrorStr(NULL)` gets
@@ -18161,8 +18167,13 @@ is a write the shim must make under the same condition.
 3. Every handle error raised through `THROWRV`/`THROW`, `THROWI` or
    `THROW_UNIX`, and the scan-limit failure, also fills it.
 4. `tjDestroy` on a live handle resets it to "No error".
-5. Controls that leave it unchanged, as upstream: `tj3Destroy(NULL)`, and an
-   error libjpeg raises on a handle.
+5. Controls that leave it unchanged, as upstream: `tj3Destroy(NULL)`; an
+   error libjpeg raises on a handle; and an error libjpeg raises inside the
+   image reader or writer, which upstream's `tj3LoadImage8` / `tj3SaveImage8`
+   run on an internal handle (`turbojpeg-mp.c:330`, `:339`, `:373-375`,
+   destroyed at `:435`; `:522`, `:534`, `:612` for saving), so `tjLoadImage`
+   / `tjSaveImage` leave the thread's string unchanged there while the shim
+   copies it.
 6. `tj3GetErrorStr(handle)` follows `isInstanceError`: the instance message
    once after an error, the thread's string otherwise.
 7. A differential test against stock libturbojpeg (for example a

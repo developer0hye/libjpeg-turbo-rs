@@ -290,9 +290,9 @@ three things.
 >    capi_thread_affinity` — both suites are on this surface, so the create
 >    guards, the private-state plumbing and one whole classic decode sequence are
 >    interpreted. Until 2026-12-04 this was the only section Miri reached at
->    all; the same step now also runs the TurboJPEG suite
->    `capi_layout_adoption` (P4-193), which the preamble's *Miri* entry
->    describes.
+>    all; the same step now also runs the TurboJPEG suites
+>    `capi_layout_adoption` (P4-193) and `capi_no_handle_error_str` (P4-301),
+>    which the preamble's *Miri* entry describes.
 
 | Item | Sites | Why not safe Rust | Invariant | Safe caller | Regression test | Tool coverage | Reviewer |
 |---|---|---|---|---|---|---|---|
