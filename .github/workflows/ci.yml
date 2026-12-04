@@ -759,8 +759,9 @@ jobs:
       # landing on, while its release build raised JERR_TOO_LITTLE_DATA
       # where stock decodes all 64 rows. This is the C-ABI parity leg that runs
       # optimised. --no-fail-fast so one failing suite does not hide the
-      # rest. Measured 43 s clean on macOS aarch64 (4 jobs); the bound
-      # leaves room for a slower runner and a cold cache.
+      # rest. The build took 42 and 52 s on this runner (#764) and 43 s
+      # clean on macOS aarch64; the bound leaves room for a cold cache.
+      # tests/oracle_version_pins.rs pins this command and its env.
       - name: Classic C-ABI state transitions, release profile (P4-170)
         run: >
           cargo test --locked --release --no-fail-fast -p libjpeg-turbo-rs-capi

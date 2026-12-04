@@ -10687,7 +10687,7 @@ verification honest.
 
 ---
 
-## P4-170. Classic Source-Manager Parity Fails in `--release` and Passes in Debug, So CI Never Sees It — **OPEN**
+## P4-170. Classic Source-Manager Parity Fails in `--release` and Passes in Debug, So CI Never Sees It — **CLOSED 2026-12-05**
 
 **Motivation.** Filed 2026-08-17 while running the live gate's own command
 (`cargo test --workspace --release`) to re-measure test counts for the
@@ -10766,6 +10766,117 @@ crate branches on `debug_assertions`, which leaves undefined behavior the
 optimizer exploits (an aliasing or lifetime violation in the shim's
 source-manager or decode path) as the leading explanation for acceptance
 criterion 1.
+
+**Resolution (2026-12-05, #743): undefined behaviour in the test harness, not
+in the shim.** Both earlier hypotheses were wrong about *where* the cause was.
+It was not the shim-encoded fixture (2026-12-04), and it was not the shim's
+source manager or decode path (2026-11-12). The suite's own helper
+`decode_fully(p: *mut c_void, c: &mut JpegDecompressPublic)` took the same
+decompressor twice: as the raw pointer the C-ABI entry points write through,
+and as a `&mut` reference. A `&mut` argument is `noalias`. In the release
+build of `capi_classic_source_mgr` (macOS aarch64, `main` `2a454ea0`), LLVM
+promoted that argument to the two fields the loop reads. The disassembly shows
+`decode_fully` receiving `output_scanline` and `output_height` by value: every
+caller loads `+0xa8` and `+0x8c` right after `jpeg_mem_src` or
+`jpeg_stdio_src` and passes them in `w2` and `w1`, so both are read before
+`jpeg_read_header` runs. The callee compares them once
+(`cmp w19, w22; b.hs`), never reloads them, and returns the stale
+`output_scanline` as the row count. On a zeroed decompressor that is `0 >= 0`:
+the loop never runs, and `jpeg_finish_decompress` correctly raises
+`JERR_TOO_LITTLE_DATA` (69) for an application that read no scanlines. The
+earlier observations all fit this cause:
+
+- It follows the optimiser, not LTO or `debug_assertions` (2026-11-12).
+- The failing rows are exactly the ones that decode through `decode_fully`:
+  `m4`, `f1`, `f2` and `stdio_trailing_bytes_are_the_window_after_decode`.
+  `stdio_fill_mid_decode_serves_the_read_ahead_first` and
+  `capi_p4_164_source_window` do not call it, and they pass. That is why the
+  fixture looked guilty (2026-12-04). Read correctly, it decodes to 64 rows,
+  as stock does.
+
+The fix (`29eeaf54`) is in the test alone. `decode_fully` takes only `p` and
+reads both fields through it after each call. The fixed release build loads
+them from the struct on every iteration. No shim source changed.
+
+Evidence that this was the whole cause:
+
+| Run (macOS aarch64, stock libjpeg-turbo oracle via `helpers::build_classic_oracle`) | Before fix | After fix |
+| --- | --- | --- |
+| `cargo test --locked --release -p libjpeg-turbo-rs-capi --test capi_classic_source_mgr` | 2 of 3 fail (69) | 3 pass |
+| same, debug | 3 pass | 3 pass |
+| same, release, `RUSTFLAGS=-Zsanitizer=address cargo +nightly … --target aarch64-apple-darwin -- --test-threads=1` (with `capi_p4_164_source_window` after the fix) | 2 of 3 fail (69); **no ASan report** | 5 pass; no ASan report |
+
+The ASan row shows that the failure is not a memory error. ASan sees nothing
+while the failure still occurs, and that is the signature of a value the
+optimiser cached. **Miri was not run.** The suite needs C stdio `FILE *` calls
+and a C oracle subprocess, which Miri cannot interpret. The disassembly is the
+direct evidence instead.
+
+**What this does not establish.** It explains this divergence. It does not
+show that the classic source manager is free of UB. That remains the job of
+[P4-141](#p4-141-soundness-verification-program-mirisanitizerfuzz-coverage-gaps-and-an-unsafe-inventory-gate--partial-criteria-3-4-and-5-landed-and-gated-except-criterion-3s-callback-reentry-scenario-criterion-1-landed-except-the-pre-existing-integration-suites-criteria-2-6-and-7-open)'s
+coverage program, and P4-164 gaps 3 and 4 stay open. Because the UB was in a
+test, no published library version is affected (`docs/security/AFFECTED_VERSIONS.md`
+§10).
+
+**The rest of the class.** "A test helper holds a Rust reference to the cinfo
+mirror across a C-ABI call that writes it through a raw pointer." Every helper
+in the capi tests that takes a raw decompressor pointer was checked:
+
+- `capi_input_complete_contract.rs`'s
+  `drain_all_scanlines(p, &mut Harness)` reads the geometry before any call,
+  and reaches the struct through a `Box` field, which `noalias` on the outer
+  reference does not cover.
+- `capi_p4_164_source_window.rs`'s `Case::decode` reads through the same kind
+  of `Box` field.
+- `capi_p4_303_header_block_geometry.rs`'s `geometry_block` holds a
+  `&JpegDecompressPublic` across no C call.
+
+None was affected. The review of #764 found the same class in latent form
+elsewhere: writes through the owning `Box` after the raw pointer is derived,
+a `&mut` local held across a writing call, and a Tree-Borrows-only read. None
+of these reaches LLVM as `noalias`, and they are tracked as
+[P4-319](#p4-319-c-abi-test-harnesses-alias-the-cinfo-mirror-across-c-abi-calls--open)
+(#765).
+
+**CI (criterion 3).** The Integration Tests job (Linux x86_64, the pinned
+3.2.0 submodule build at `/tmp/ljt8/prefix`) gains
+`Classic C-ABI state transitions, release profile (P4-170)`. It runs the seven
+classic differential-trace suites, `capi_classic_source_mgr` included, with
+`--release --no-fail-fast`. The guard landed first, alone, in `3346f4b2`, so
+that CI would show the Linux red before the fix. It did: in run 47407921823 the
+release build took 51.5 s, `capi_classic_source_mgr` failed 2 of 3 with 69
+(`m4`, `f1`, `f2` against stock's 64 rows), and the other six suites passed.
+With the fix, in run 47411705913 on `d82eb731`, the step passes on Linux
+x86_64: 7 suites, 22 tests, `capi_classic_source_mgr` 3 of 3, built in 42.3 s.
+`tests/oracle_version_pins.rs`'s
+`the_classic_trace_suites_run_in_the_release_profile_on_the_baseline_leg`
+pins the step, and it fails closed. It requires:
+
+- the exact command, with no `#` line cutting the folded `run: >`;
+- a step env that holds only the oracle prefix;
+- workflow- and job-level env keys only from an allowlist (`CARGO_TERM_COLOR`,
+  `RUST_BACKTRACE`), read decoded. That refuses profile, flag and
+  target-runner overrides however they are spelled;
+- no `$GITHUB_ENV`, no `${{ … }}` expression and no YAML escape in the job.
+
+Dropping `--release` from the step fails it. The pin reads YAML, not shell, so
+a script that computes the env file's name or writes Cargo configuration is
+beyond it. Four review rounds (codex) shaped these refusals, and
+`release_trace_pin_rejects_a_debug_build_and_a_deoptimised_one` covers each
+one.
+
+**Status (2026-12-05): closed.**
+
+- Criterion 1: the cause is above.
+- Criterion 2: the commands in the table pass on macOS aarch64. On Linux
+  x86_64 the new release step (run 47411705913) and the existing debug steps
+  pass on #764.
+- Criterion 3: the new step.
+- Criterion 4: the live-gate row in `docs/LAST_MILE.md` is re-measured. The
+  run was `cargo test --locked --workspace --release --no-fail-fast` at
+  `29eeaf54` on macOS aarch64: 3159 passed, 0 failed, 8 ignored across 357
+  sections, cargo exit 0.
 
 ## P4-171. 8-Bit Lossy JPEG Cannot Be Decompressed to 12-Bit Output (3.2 beta1 note 8) — **OPEN**
 
@@ -18425,3 +18536,49 @@ raise. By reading; not measured.
 3. A test pins it without relying on a leak checker that native CI does
    not run (for example an allocation counter across a raise whose handler
    does not return into the frame).
+
+## P4-319. C-ABI Test Harnesses Alias the cinfo Mirror Across C-ABI Calls — **OPEN**
+
+**Motivation.** Filed 2026-12-05 (#765) from the review of
+[P4-170](#p4-170-classic-source-manager-parity-fails-in---release-and-passes-in-debug-so-ci-never-sees-it--closed-2026-12-05)'s
+fix (#764). P4-170 was a test helper holding a `&mut JpegDecompressPublic`
+argument while the C-ABI calls wrote the same struct through a raw pointer.
+LLVM used the argument's `noalias` to cache two fields. The same class, a
+harness aliasing the cinfo mirror around C-ABI calls, has three more shapes
+under `crates/libjpeg-turbo-rs-capi/tests/`. None fails today, because no
+`noalias` reaches LLVM for a local. All are undefined behaviour under the
+aliasing model, and a refactor that moves one into a helper argument
+reproduces P4-170.
+
+1. **Write through the owning `Box` after deriving the raw pointer.**
+   `let cinfo_ptr: *mut c_void = &mut *cinfo as ...;` is followed by
+   `cinfo.err = ...` / `cinfo.image_width = ...` through the `Box`, and
+   `cinfo_ptr` is used afterwards. Stacked Borrows removes the pointer's
+   permission and Tree Borrows disables its tag. Seen in
+   `capi_classic_source_mgr.rs` (`make_source`),
+   `capi_classic_lifecycle_state.rs`, `capi_classic_decode_budget.rs`,
+   `capi_alloc_failure_injection.rs` and `capi_p4_258_short_segment.rs`.
+   `capi_classic_compress_precision.rs` and
+   `capi_p4_267_high_precision_row_bounds.rs` derive `cinfo_ptr` the same
+   way and need checking.
+2. **A `&mut` held across a call that writes the struct.**
+   `capi_jpeglib_encode.rs` (around lines 300-310) makes
+   `state: &mut JpegCompressPrefix` from `cinfo_ptr`, keeps it live across
+   `jpeg_calc_jpeg_dimensions(cinfo_ptr)`, and reads `state.jpeg_width`
+   afterwards. This is P4-170's shape with a local instead of an argument.
+3. **Tree Borrows only.** In `capi_p4_164_source_window.rs`, `Case::decode`
+   reads `output_*` through `self.cinfo` between calls that write through
+   `p`. That freezes `p`'s tag, and the next write through it is UB under
+   Tree Borrows. Stacked Borrows accepts it.
+
+**Acceptance criteria.**
+
+1. Each site does every access through one raw pointer derived after the
+   last write through the owner, as `decode_fully` does since #764.
+2. A grep-level or Miri-level check stops the shape from returning, or this
+   section records why none is practical. Most of these suites need C stdio
+   and oracle subprocesses, which Miri cannot interpret.
+
+**Why deferred.** Test-only and latent: no shim or library code is involved,
+and no build currently miscompiles these sites. P4-170 was scoped to the
+failing helper.

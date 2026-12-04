@@ -56,10 +56,11 @@ one, P4-192 (#610, a custom scan script writing past stack arrays on x86_64),
 closed that day. That is an absence of reports, not a guarantee: P4-139
 (layout arithmetic still partly decentralised) and P4-141 (the soundness
 verification program) are both PARTIAL, and the findings so far came from
-reading code rather than from a gate. The full release-mode workspace run is
-red on
-[P4-170](last_mile/phase4.md#p4-170-classic-source-manager-parity-fails-in---release-and-passes-in-debug-so-ci-never-sees-it--open)
-(classic C ABI). The evidence is the T1 bullet and live-gate table in
+reading code rather than from a gate. The full release-mode workspace run
+passes as of 2026-12-05. Its earlier red,
+[P4-170](last_mile/phase4.md#p4-170-classic-source-manager-parity-fails-in---release-and-passes-in-debug-so-ci-never-sees-it--closed-2026-12-05),
+was a defect in a test helper, not in the classic C ABI. The evidence is the
+T1 bullet and live-gate table in
 [`LAST_MILE.md`](LAST_MILE.md); every `unsafe` item is listed in
 [`UNSAFE_INVENTORY.md`](UNSAFE_INVENTORY.md) and
 [`UNSAFE_INVENTORY_CAPI.md`](UNSAFE_INVENTORY_CAPI.md).
@@ -170,7 +171,6 @@ Open on `main` (the [OPEN Items table](LAST_MILE.md#open-items) is the full list
 | [P4-219](last_mile/phase4.md#p4-219-12-bit-decodes-ignore-the-horizontal-crop-and-tjhandles-1216-bit-decompress-ignores-the-cropping-region-entirely--open) | 12-bit decodes ignore the horizontal crop. |
 | [P4-221](last_mile/phase4.md#p4-221-encode-path-allocations-are-all-infallible-and-no-gate-tracks-them--open) | Encode-path allocations abort on allocator refusal. |
 | [P4-217](last_mile/phase4.md#p4-217-no-written-release-semver-msrv-or-security-policy-no-private-reporting-route-and-no-api-check-before-publish--partial-policy-api-gate-and-affected-version-record-landed-private-reporting-route-not-enabled-oss-fuzz-not-submitted) | GitHub private vulnerability reporting is not enabled yet; [`SECURITY.md`](../SECURITY.md) gives the fallback. |
-| [P4-170](last_mile/phase4.md#p4-170-classic-source-manager-parity-fails-in---release-and-passes-in-debug-so-ci-never-sees-it--open) | Classic source-manager parity fails in `--release` builds. |
 
 Also open on `main`, filed by the pull requests linked:
 

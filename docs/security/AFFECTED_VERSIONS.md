@@ -125,6 +125,7 @@ All rows below were introduced before the `v0.6.0` tag (2026-04-18/19 unless sta
     - P4-97: its aliasing UB was caught in review before merge and never shipped.
     - P4-149: an uninitialized `client_data` under `&mut`. The UCG question is unsettled, it was introduced by the unreleased P4-110 fix, and it was fixed before any release.
     - P4-148: test-only.
+    - P4-170: test-only. The release-only divergence was undefined behaviour in a test helper of `capi_classic_source_mgr.rs`, which held a `&mut` to the decompressor while the C-ABI calls wrote it through a raw pointer. No shim source was involved (phase4, resolved 2026-12-05).
     - P4-126: phase4 says no out-of-bounds write is reachable.
     - P4-166: compresses the caller's own uninitialized buffer. The library makes no out-of-bounds access.
     - P4-184: a narrow pitch or stride is caller misuse.
@@ -133,7 +134,6 @@ All rows below were introduced before the `v0.6.0` tag (2026-04-18/19 unless sta
 11. **P4-134 is not a soundness item.** On `main`, P4-134 is "No RISC-V RVV SIMD backend" (performance). The 2026-08-09 audit items were renumbered to P4-135..P4-141 after an ID collision (`5fc72c9`). Older notes that tie "P4-134" to the unsound-safe-API headline mean today's P4-135.
 
 12. **Unclassified and needing a decision.**
-    - P4-170: classic source-manager parity passes in debug and fails in `--release`. Phase4's open question is whether this is UB that the optimizer exposes. Until that is answered, it may belong in table 2b.
     - Also not assessed: the npm `libjpeg-turbo-rs-wasm` package beyond its API surface, and `git`-dependency users of the unpublished `v0.6.0` capi tree.
 
 13. **Severity ordering for disclosure.**
