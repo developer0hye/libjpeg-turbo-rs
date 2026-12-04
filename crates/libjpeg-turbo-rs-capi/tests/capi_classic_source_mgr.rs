@@ -172,20 +172,35 @@ unsafe extern "C" fn fake_term(_c: *mut c_void) {}
 
 /// Drain all rows then finish; append the oracle-format tokens for a
 /// full-decode case.
-unsafe fn decode_fully(p: *mut c_void, c: &mut JpegDecompressPublic) -> u32 {
+///
+/// P4-170 (#743): the decompressor is read through `p` alone, the pointer
+/// the entry points write through. This helper used to take a second
+/// `c: &mut JpegDecompressPublic` for the same object. A `&mut` argument is
+/// `noalias`, so the release build promoted it to the two values it read,
+/// loaded by the caller before `jpeg_read_header` ran. With `output_height`
+/// still 0 the loop never ran, and `jpeg_finish_decompress` raised
+/// `JERR_TOO_LITTLE_DATA` (69) where stock decodes 64 rows. That was
+/// undefined behaviour in this harness, not in the shim, and it showed only
+/// under `--release`.
+///
+/// # Safety
+/// `p` is a live decompressor with a source manager installed.
+unsafe fn decode_fully(p: *mut c_void) -> u32 {
+    let c: *const JpegDecompressPublic = p as *const JpegDecompressPublic;
     let mut row: Vec<u8> = vec![0; WIDTH * 4];
-    // SAFETY: caller established the classic sequence.
+    // SAFETY: caller established the classic sequence. Each field read is a
+    // fresh load through the raw pointer, after the call that set it.
     unsafe {
         let _ = jpeg_read_header(p, 1);
         let _ = jpeg_start_decompress(p);
-        while !fired() && c.output_scanline < c.output_height {
+        while !fired() && (*c).output_scanline < (*c).output_height {
             let mut rows: [*mut u8; 1] = [row.as_mut_ptr()];
             let got: u32 = jpeg_read_scanlines(p, rows.as_mut_ptr(), 1);
             if got == 0 {
                 break;
             }
         }
-        let rows_read: u32 = c.output_scanline;
+        let rows_read: u32 = (*c).output_scanline;
         if !fired() {
             let _ = jpeg_finish_decompress(p);
         }
@@ -251,9 +266,9 @@ fn our_trace() -> String {
         // SAFETY: classic sequence, twice.
         unsafe {
             jpeg_mem_src(p, src.as_ptr(), src.len() as std::ffi::c_ulong);
-            let _ = decode_fully(p, &mut d.cinfo);
+            let _ = decode_fully(p);
             jpeg_mem_src(p, src.as_ptr(), src.len() as std::ffi::c_ulong);
-            let rows = decode_fully(p, &mut d.cinfo);
+            let rows = decode_fully(p);
             out.push_str(&if fired() {
                 format!("m4 err {}\n", code())
             } else {
@@ -348,7 +363,7 @@ fn our_trace() -> String {
             assert!(!f.is_null(), "fopen(f1)");
             fseek(f, 16, 0 /* SEEK_SET */);
             jpeg_stdio_src(p, f);
-            let rows = decode_fully(p, &mut d.cinfo);
+            let rows = decode_fully(p);
             if fired() {
                 out.push_str(&format!("f1 err {}\n", code()));
             } else {
@@ -377,7 +392,7 @@ fn our_trace() -> String {
                 let _ = fgetc(f);
             }
             jpeg_stdio_src(p, f);
-            let rows = decode_fully(p, &mut d.cinfo);
+            let rows = decode_fully(p);
             if fired() {
                 out.push_str(&format!("f2 err {}\n", code()));
             } else {
@@ -509,7 +524,7 @@ fn stdio_trailing_bytes_are_the_window_after_decode() {
         let f = fopen(path_c.as_ptr(), mode_r.as_ptr());
         assert!(!f.is_null(), "fopen(trailing)");
         jpeg_stdio_src(p, f);
-        let rows: u32 = decode_fully(p, &mut d.cinfo);
+        let rows: u32 = decode_fully(p);
         assert!(!fired(), "decode failed with code {}", code());
         assert_eq!(rows, HEIGHT as u32, "full decode before the fill probe");
         assert!(drain_warns().is_empty(), "the decode itself warns nothing");
