@@ -4377,6 +4377,376 @@ fn complete_capi_coverage_rejects_compilation_filters_and_wrong_oracles() {
     }
 }
 
+// P4-170 (#743): the classic C-ABI trace suites must also run optimised.
+// `capi_classic_source_mgr` passed every debug run while its release build
+// failed, because undefined behaviour in its harness was visible only to the
+// optimiser. Every other gate here reads which suites a leg runs, not which
+// profile builds them, so deleting `--release` from this step, or setting a
+// variable that de-optimises it, would keep them all green.
+const RELEASE_CLASSIC_TRACE_COMMAND: &str = "cargo test --locked --release --no-fail-fast \
+     -p libjpeg-turbo-rs-capi --test capi_input_complete_contract \
+     --test capi_consume_input_states --test capi_preload_resume \
+     --test capi_classic_lifecycle_state --test capi_classic_source_mgr \
+     --test capi_p4_164_source_window --test capi_resync_suspend -- --nocapture";
+
+/// The only variables the release trace step may inherit from the workflow or
+/// its job. Everything else is refused rather than classified. Besides the
+/// `CARGO_PROFILE_*` and `*RUSTFLAGS` variables that change what `--release`
+/// compiles, `CARGO_TARGET_<triple>_RUNNER` can hand every test binary to
+/// `echo` and report success, and YAML can spell any key several ways
+/// (quoted, escaped). An allowlist does not have to enumerate those.
+const RELEASE_STEP_INHERITABLE_ENV: [&str; 2] = ["CARGO_TERM_COLOR", "RUST_BACKTRACE"];
+
+/// The keys of every `env:` mapping whose header sits at exactly
+/// `header_indent` spaces (0 for the workflow's, 4 for a job's), decoded by
+/// `workflow_yaml::block_key` as Actions would read them, so `'env':`,
+/// `env :` and an escaped spelling are all the header. Anything in or on the
+/// header that is not a readable `KEY: value` entry (`env: ${{ fromJSON(...) }}`,
+/// that expression on the next line, a key the reader cannot decode) cannot
+/// be read key by key, so it is reported as a key no allowlist holds.
+fn env_keys_at(lines: &[workflow_yaml::WorkflowLine<'_>], header_indent: usize) -> Vec<String> {
+    let mut keys: Vec<String> = Vec::new();
+    let mut in_env: bool = false;
+    for line in lines.iter().filter(|line| !line.is_block_scalar_content) {
+        let code: &str = line.code.trim_end();
+        if code.trim().is_empty() {
+            continue;
+        }
+        let indent: usize = code.len() - code.trim_start().len();
+        if in_env && indent <= header_indent {
+            in_env = false;
+        }
+        let entry: Option<(String, String)> = match workflow_yaml::block_key(code) {
+            Ok(Some((key, value))) => Some((key, value.trim().to_string())),
+            Ok(None) | Err(()) => None,
+        };
+        if in_env {
+            keys.push(match entry {
+                Some((key, _)) => key,
+                None => format!("<unreadable: {}>", code.trim()),
+            });
+            continue;
+        }
+        if indent == header_indent {
+            if let Some((key, value)) = entry {
+                if key == "env" && value.is_empty() {
+                    in_env = true;
+                } else if key == "env" {
+                    keys.push(format!("<unreadable: {}>", code.trim()));
+                }
+            }
+        }
+    }
+    keys
+}
+
+/// The folded (`run: >`) scripts of a job, each with its `#` lines removed,
+/// and whether it had any.
+///
+/// Inside a folded scalar a `#` line is content, not a YAML comment: folding
+/// joins it onto the command, and the shell then treats every argument after
+/// it as a comment. `steps_in` drops such lines, so its script still shows the
+/// whole command while the runner executes only the part before the `#`.
+/// `workflow_yaml` decides where the scalar ends, so a comment indented less
+/// than its content is outside it, as YAML reads it.
+fn folded_run_scripts(lines: &[workflow_yaml::WorkflowLine<'_>]) -> Vec<(String, bool)> {
+    let mut scripts: Vec<(String, bool)> = Vec::new();
+    let mut open: Option<(String, bool)> = None;
+    for line in lines {
+        if line.is_block_scalar_content {
+            if let Some((script, has_hash_line)) = open.as_mut() {
+                let content: &str = line.raw.trim();
+                if content.starts_with('#') {
+                    *has_hash_line = true;
+                } else if !content.is_empty() {
+                    script.push(' ');
+                    script.push_str(content);
+                }
+            }
+            continue;
+        }
+        scripts.extend(open.take());
+        let key: &str = line.code.trim().trim_start_matches("- ");
+        if let Some(rest) = key.strip_prefix("run:") {
+            if rest.trim_start().starts_with('>') {
+                open = Some((String::new(), false));
+            }
+        }
+    }
+    scripts.extend(open);
+    scripts
+}
+
+fn has_release_classic_trace_run(workflow: &str, job: &str, prefix: &str) -> bool {
+    let workflow_lines: Vec<workflow_yaml::WorkflowLine<'_>> = workflow_yaml::lines(workflow);
+    let job_lines: Vec<workflow_yaml::WorkflowLine<'_>> = workflow_yaml::lines(job);
+    if workflow_lines
+        .iter()
+        .chain(job_lines.iter())
+        .any(|line| line.outside_subset.is_some())
+    {
+        return false;
+    }
+    let inherits_only_allowed_env: bool = env_keys_at(&workflow_lines, 0)
+        .iter()
+        .chain(env_keys_at(&job_lines, 4).iter())
+        .all(|key| RELEASE_STEP_INHERITABLE_ENV.contains(&key.as_str()));
+    // A step that appends to the Actions environment file sets variables for
+    // every later step with no `env:` mapping showing them. In the shell the
+    // file is `$GITHUB_ENV`; an expression can name it in unboundedly many
+    // spellings (`github.env`, `github['env']`, ...). This job uses neither,
+    // so any mention of the first and any expression at all are refused,
+    // rather than parsed for what they might export. The pin reads YAML, not
+    // shell: a script that computes the file's name, or writes Cargo
+    // configuration, is beyond it, and is a reviewed change, not an accident.
+    //
+    // What Actions executes is the decoded YAML, so the scan covers keys,
+    // values and block-scalar content but not comments, and a backslash in
+    // YAML code (outside a block scalar) is refused: in a double-quoted
+    // scalar, `\x24{{` decodes to `${{`, and an escape can spell any name.
+    let executable_text: String = job_lines
+        .iter()
+        .map(|line| {
+            if line.is_block_scalar_content {
+                line.raw
+            } else {
+                line.code
+            }
+        })
+        .collect::<Vec<&str>>()
+        .join("\n");
+    let job_names_the_env_file: bool = executable_text.to_ascii_uppercase().contains("GITHUB_ENV");
+    let job_has_an_expression: bool = executable_text.contains("${{");
+    let job_has_a_yaml_escape: bool = job_lines
+        .iter()
+        .any(|line| !line.is_block_scalar_content && line.code.contains('\\'));
+    if !inherits_only_allowed_env
+        || job_names_the_env_file
+        || job_has_an_expression
+        || job_has_a_yaml_escape
+    {
+        return false;
+    }
+    if job.lines().any(|line| {
+        ["    if:", "    continue-on-error:", "    defaults:"]
+            .iter()
+            .any(|key| line.starts_with(key))
+    }) {
+        return false;
+    }
+    let command_is_cut_by_a_hash_line: bool =
+        folded_run_scripts(&job_lines)
+            .iter()
+            .any(|(script, has_hash_line)| {
+                *has_hash_line
+                    && script
+                        .split_whitespace()
+                        .eq(RELEASE_CLASSIC_TRACE_COMMAND.split_whitespace())
+            });
+    if command_is_cut_by_a_hash_line {
+        return false;
+    }
+    steps_in(job).iter().any(|step| {
+        !step.has_execution_override
+            && step
+                .script
+                .split_whitespace()
+                .eq(RELEASE_CLASSIC_TRACE_COMMAND.split_whitespace())
+            && step.environment.len() == 1
+            && step
+                .environment
+                .get("LIBJPEG_TURBO_PREFIX")
+                .map(String::as_str)
+                == Some(prefix)
+    })
+}
+
+#[test]
+fn the_classic_trace_suites_run_in_the_release_profile_on_the_baseline_leg() {
+    if !repository_tree_is_readable() {
+        eprintln!("SKIP: repository tree not readable; see the sibling test.");
+        return;
+    }
+    let workflow: String = workflow_text(CI_WORKFLOW);
+    assert!(
+        has_release_classic_trace_run(
+            &workflow,
+            &job_block(&workflow, BASELINE_LEG_JOB, CI_WORKFLOW),
+            "/tmp/ljt8/prefix"
+        ),
+        "the release-profile classic trace pin (P4-170, #743) refused the \
+         {BASELINE_LEG_JOB} job. It fails closed on the whole job, not just the \
+         step, so check each of these:\n\
+         - a step runs exactly `{RELEASE_CLASSIC_TRACE_COMMAND}`, with no `#` \
+           line inside its folded `run: >`, no `if:`/`continue-on-error:`/\
+           `shell:`/`working-directory:`, and an `env:` holding only \
+           LIBJPEG_TURBO_PREFIX=/tmp/ljt8/prefix;\n\
+         - workflow- and job-level `env:` keys are only {RELEASE_STEP_INHERITABLE_ENV:?}, \
+           and the job has no `if:`/`continue-on-error:`/`defaults:`;\n\
+         - no step in the job mentions GITHUB_ENV, uses a `${{{{ … }}}}` \
+           expression, or has a backslash in YAML code outside a block scalar;\n\
+         - no line of the workflow is outside the subset tests/helpers/workflow_yaml.rs reads.\n\
+         Each guards the release build against de-optimisation: a debug-only run \
+         of these traces cannot see undefined behaviour the optimiser exploits."
+    );
+}
+
+#[test]
+fn release_trace_pin_rejects_a_debug_build_and_a_deoptimised_one() {
+    let workflow = |top_env: &str, job_env: &str, command: &str, step_env: &str| {
+        format!(
+            "name: CI\n\nenv:\n  CARGO_TERM_COLOR: always\n{top_env}\njobs:\n  job:\n    runs-on: ubuntu-latest\n{job_env}    steps:\n      - name: traces\n        run: >\n          {command}\n        env:\n          LIBJPEG_TURBO_PREFIX: /oracle\n{step_env}"
+        )
+    };
+    let holds = |text: &str| {
+        has_release_classic_trace_run(text, &job_block(text, "job", "synthetic"), "/oracle")
+    };
+    assert!(holds(&workflow("", "", RELEASE_CLASSIC_TRACE_COMMAND, "")));
+    assert!(!holds(&workflow(
+        "",
+        "",
+        &RELEASE_CLASSIC_TRACE_COMMAND.replace("--release ", ""),
+        ""
+    )));
+    assert!(!holds(&workflow(
+        "",
+        "",
+        &RELEASE_CLASSIC_TRACE_COMMAND.replace("--test capi_classic_source_mgr ", ""),
+        ""
+    )));
+    assert!(!holds(&workflow(
+        "",
+        "",
+        &format!("{RELEASE_CLASSIC_TRACE_COMMAND} || true"),
+        ""
+    )));
+    assert!(!holds(&workflow(
+        "",
+        "",
+        RELEASE_CLASSIC_TRACE_COMMAND,
+        "          CARGO_PROFILE_RELEASE_OPT_LEVEL: 0\n"
+    )));
+    assert!(!holds(&workflow(
+        "  RUSTFLAGS: -Copt-level=0\n",
+        "",
+        RELEASE_CLASSIC_TRACE_COMMAND,
+        ""
+    )));
+    assert!(!holds(&workflow(
+        "",
+        "    env:\n      CARGO_PROFILE_RELEASE_OPT_LEVEL: 0\n",
+        RELEASE_CLASSIC_TRACE_COMMAND,
+        ""
+    )));
+    assert!(!holds(&workflow(
+        "",
+        "    if: false\n",
+        RELEASE_CLASSIC_TRACE_COMMAND,
+        ""
+    )));
+    assert!(!holds(
+        &workflow("", "", RELEASE_CLASSIC_TRACE_COMMAND, "").replace(
+            "        run: >",
+            "        continue-on-error: true\n        run: >"
+        )
+    ));
+    assert!(!holds(
+        &workflow("", "", RELEASE_CLASSIC_TRACE_COMMAND, "").replace("/oracle\n", "/other\n")
+    ));
+    let clean: String = workflow("", "", RELEASE_CLASSIC_TRACE_COMMAND, "");
+    // A `#` line inside the folded command: the shell drops every suite
+    // after it, while `steps_in` still reads the whole command.
+    assert!(!holds(&clean.replace(
+        " --test capi_classic_source_mgr",
+        "\n          # the P4-109 trace\n          --test capi_classic_source_mgr"
+    )));
+    // The same line in some other folded step leaves this one intact.
+    assert!(holds(&clean.replace(
+        "      - name: traces\n",
+        "      - name: other\n        run: >\n          cargo build\n          # note\n          --locked\n      - name: traces\n"
+    )));
+    // A commented workflow `env:` header is still the workflow's env.
+    assert!(!holds(
+        &workflow(
+            "  CARGO_PROFILE_RELEASE_OPT_LEVEL: 0\n",
+            "",
+            RELEASE_CLASSIC_TRACE_COMMAND,
+            ""
+        )
+        .replace("\nenv:\n", "\nenv: # defaults\n")
+    ));
+    // An earlier step exporting through `$GITHUB_ENV`.
+    assert!(!holds(&clean.replace(
+        "      - name: traces\n",
+        "      - name: setup\n        run: echo \"CARGO_PROFILE_RELEASE_OPT_LEVEL=0\" >> \"$GITHUB_ENV\"\n      - name: traces\n"
+    )));
+    // A job variable on the allowlist is not an override.
+    assert!(holds(&workflow(
+        "",
+        "    env:\n      RUST_BACKTRACE: 1\n",
+        RELEASE_CLASSIC_TRACE_COMMAND,
+        ""
+    )));
+    // Anything else in scope is refused, however it is spelled: a quoted
+    // profile key, a target runner that would hand each test binary to
+    // `echo`, a quoted or spaced header, or an `env:` built by an expression,
+    // inline or on the next line.
+    for job_env in [
+        "    env:\n      'CARGO_PROFILE_RELEASE_OPT_LEVEL': '0'\n",
+        "    env:\n      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: echo\n",
+        "    'env':\n      CARGO_PROFILE_RELEASE_OPT_LEVEL: 0\n",
+        "    env :\n      CARGO_PROFILE_RELEASE_OPT_LEVEL: 0\n",
+        "    env: ${{ fromJSON(vars.JOB_ENV) }}\n",
+        "    env:\n      ${{ fromJSON(vars.JOB_ENV) }}\n",
+    ] {
+        assert!(
+            !holds(&workflow("", job_env, RELEASE_CLASSIC_TRACE_COMMAND, "")),
+            "{job_env}"
+        );
+    }
+    // The Actions environment file written through its expression spellings.
+    for env_file in ["${{ github.env }}", "${{ github['env'] }}"] {
+        assert!(
+            !holds(&clean.replace(
+                "      - name: traces\n",
+                &format!(
+                    "      - name: setup\n        run: echo \"CARGO_PROFILE_RELEASE_OPT_LEVEL=0\" >> \"{env_file}\"\n      - name: traces\n"
+                )
+            )),
+            "{env_file}"
+        );
+    }
+    // The workflow's own env, from an expression on the line under its
+    // header (the header's only content): no job-level check sees it.
+    assert!(!holds(&clean.replace(
+        "env:\n  CARGO_TERM_COLOR: always\n",
+        "env:\n  ${{ fromJSON(vars.WORKFLOW_ENV) }}\n"
+    )));
+    // An escaped header is still the header. At workflow scope, where the
+    // job's escape refusal does not reach, only decoding the key catches it.
+    assert!(!holds(&clean.replace(
+        "env:\n  CARGO_TERM_COLOR: always\n",
+        "\"\\u0065nv\":\n  CARGO_PROFILE_RELEASE_OPT_LEVEL: '0'\n"
+    )));
+    // An escape in a double-quoted value spells the expression's `$`.
+    assert!(!holds(&clean.replace(
+        "      - name: traces\n",
+        "      - name: setup\n        run: \"echo CARGO_PROFILE_RELEASE_OPT_LEVEL=0 >> \\x24{{ github.env }}\"\n      - name: traces\n"
+    )));
+    // A YAML comment is never evaluated, so naming an expression in one is
+    // not a refusal.
+    assert!(holds(&clean.replace(
+        "      - name: traces\n",
+        "      # no ${{ github.env }} write here\n      - name: traces\n"
+    )));
+    // A comment indented less than the command is outside the folded
+    // scalar, so the shell never sees it.
+    assert!(holds(&clean.replace(
+        " -- --nocapture\n",
+        " -- --nocapture\n         # after the command, outside the scalar\n"
+    )));
+}
+
 #[test]
 fn a_measurement_is_any_cargo_command_that_can_reach_the_oracle() {
     // `test-corpus` does not measure with `cargo test`. It generates a corpus
