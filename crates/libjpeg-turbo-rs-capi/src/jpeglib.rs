@@ -702,29 +702,36 @@ struct DecompressPrivate {
     source_mgr_kind: ShimSourceKind,
     /// The caller's `FILE *` from `jpeg_stdio_src` (P4-109, #469). Never
     /// closed by the shim; reads go through C `fread` so the stream's stdio
-    /// buffer and fd offset behave exactly as stock's `jdatasrc.c` reader.
+    /// buffer and fd offset behave as stock's `jdatasrc.c` reader once an
+    /// image is finished. Before that the drain is ahead of stock's lazy
+    /// reader (P4-164 gap 4, #752).
     stdio_file: *mut c_void,
     /// Whether the next stdio fill is the first for this datastream —
     /// stock's `start_of_file`, deciding `JERR_INPUT_EMPTY` vs the
     /// fake-EOI warning path.
     stdio_start_of_file: bool,
     /// Bytes read from the caller's `FILE *` but not yet handed to the
-    /// library: the chunked stdio drain parks its post-EOI overshoot here,
-    /// and whichever comes first consumes it — the next drain prepends it
-    /// (back-to-back JPEGs closer than one chunk survive handle reuse,
-    /// stock's `bytes_in_buffer`), or `stdio_fill_input_buffer` serves it
-    /// before touching the stream again.
+    /// library: the chunked stdio drain parks its post-EOI overshoot here
+    /// while the decode runs. When the drained source drops (finish,
+    /// abort, a tables-only header), up to one chunk of it moves into
+    /// `stdio_fill_backing` as the published window — stock's post-finish
+    /// `bytes_in_buffer` (P4-164 gap 1). Whatever remains is consumed by
+    /// whichever comes first: the next drain appends it after the window
+    /// (back-to-back JPEGs closer than one chunk survive handle reuse), or
+    /// `stdio_fill_input_buffer` serves it before touching the stream again.
     stdio_remainder: Vec<u8>,
     /// The stdio source's permanent read buffer
     /// ([`STDIO_INPUT_BUF_SIZE`] bytes): `stdio_fill_input_buffer` freads
-    /// into it and publishes windows from it, so `next_input_byte` is
-    /// address-stable for the handle's life — stock allocates its
+    /// into it and publishes windows from it, and a source drop publishes the
+    /// post-EOI leftover from it (`retire_window_over_owned_source`), so
+    /// `next_input_byte` is address-stable for the handle's life — stock
+    /// allocates its
     /// `INPUT_BUF_SIZE` buffer once from `JPOOL_PERMANENT` in
     /// `jpeg_stdio_src` and never moves it. Allocated by the first
     /// `jpeg_stdio_src` on this handle (`Box::into_raw`), reused by later
     /// installs, freed in `Drop`. Kept apart from `stdio_remainder`, whose
-    /// Vec the next drain takes and grows — a realloc there would leave
-    /// the published pointer dangling.
+    /// Vec the next drain empties and, at the EOI, replaces (`split_off`) —
+    /// a window published over it would dangle.
     stdio_fill_backing: *mut u8,
     /// Owned backing for `JpegDecompressPublic::comp_info`. Populated in
     /// `jpeg_read_header`; the public struct exposes a raw pointer into
@@ -2617,8 +2624,9 @@ pub unsafe extern "C" fn jpeg_stdio_src(cinfo: *mut c_void, infile: *mut c_void)
         }
         // Defer all reading to the chunked drain at `jpeg_read_header`
         // (`stdio_drain_to_eoi`): reads go through C `fread` on the
-        // caller's stream, so the stdio buffer and fd offset behave
-        // exactly as stock's chunked reader — a pre-positioned stream
+        // caller's stream, so the stdio buffer and fd offset behave as
+        // stock's chunked reader once an image is finished (before that
+        // the drain is ahead of it, P4-164 gap 4) — a pre-positioned stream
         // decodes from its current position, and trailing bytes beyond
         // the chunk containing EOI stay readable (oracle f1/f2). The
         // previous implementation slurped the whole file through a
@@ -2658,8 +2666,10 @@ enum StdioDrainError {
 /// until the marker walk (`find_first_sos` + `scan_next_boundary`, the
 /// P4-13 primitives, which skip APPn/COM segment bodies so an embedded
 /// EXIF-thumbnail EOI cannot end the walk early) reaches the datastream's
-/// EOI. Bytes read past the EOI within the final chunk are retained in
-/// `stdio_remainder` for the next image on a reused handle, mirroring what
+/// EOI. The walk starts from the unconsumed published window, as stock's
+/// parse does ([`take_unconsumed_stdio_input`]). Bytes read past the EOI within the final chunk are retained
+/// in `stdio_remainder` until the datastream's source drops, when
+/// [`retire_window_over_owned_source`] serves them as the window — what
 /// stock keeps in `bytes_in_buffer`. Returns the image bytes, or what was
 /// read if the stream ends without EOI (the lenient truncated-stream path);
 /// a stream that yielded nothing at all and the cap below are the two `Err`
@@ -2679,7 +2689,13 @@ fn stdio_drain_to_eoi(priv_state: &mut DecompressPrivate) -> Result<Vec<u8>, Std
     if file.is_null() {
         return Err(StdioDrainError::Empty);
     }
-    let mut acc: Vec<u8> = std::mem::take(&mut priv_state.stdio_remainder);
+    // Stock parses from the published window, then from the stream
+    // (`jdatasrc.c`: `init_source` keeps the buffer "for reading a series
+    // of images from one source"). The unconsumed window comes first: it
+    // holds what a previous finish left (P4-164 gap 1) or what a caller's
+    // ABI-level fill served before this header (gap 2). The remainder is
+    // whatever the drain read past an EOI that no window holds yet.
+    let mut acc: Vec<u8> = take_unconsumed_stdio_input(priv_state);
     let mut sos_end: Option<usize> = libjpeg_turbo_rs::decode::boundary::find_first_sos(&acc);
     let mut cursor: usize = sos_end.unwrap_or(0);
     loop {
@@ -2775,6 +2791,141 @@ fn install_source_mgr(
         .as_mut()
         .map(|b| b.as_mut() as *mut JpegSourceMgr)
         .unwrap_or(std::ptr::null_mut());
+}
+
+/// Whether the shim manager's published window lies over the `Owned`
+/// source buffer — where the stdio drain publishes it in `jpeg_read_header`,
+/// and so the window that dangles once that buffer is freed. A zero-capacity
+/// buffer owns no allocation and cannot dangle.
+fn window_over_owned_source(priv_state: &DecompressPrivate) -> bool {
+    let (start, len): (usize, usize) = match &priv_state.source {
+        JpegSource::Owned(v) if v.capacity() != 0 => (v.as_ptr() as usize, v.len()),
+        _ => return false,
+    };
+    match priv_state.source_mgr.as_deref() {
+        Some(mgr) => window_within(
+            start,
+            len,
+            mgr.next_input_byte as usize,
+            mgr.bytes_in_buffer,
+        ),
+        None => false,
+    }
+}
+
+/// Whether a window of `available` bytes at address `at` lies inside the
+/// `len` bytes at `start`, its one-past-the-end included when the window is
+/// empty (a fully consumed window). Every byte must be inside, not just the
+/// first: one past the end of one allocation can be the first byte of the
+/// next, so a non-empty window starting there — the stdio buffer, should it
+/// follow the drained one — belongs to that next allocation.
+fn window_within(start: usize, len: usize, at: usize, available: usize) -> bool {
+    at.checked_sub(start)
+        .and_then(|offset| offset.checked_add(available))
+        .is_some_and(|end| end <= len)
+}
+
+/// Publish the shim manager's window over the whole `Owned` source buffer:
+/// the stdio drain's datastream, which the decode reads in place.
+fn publish_window_over_owned_source(priv_state: &mut DecompressPrivate) {
+    if let (Some(mgr), JpegSource::Owned(v)) = (priv_state.source_mgr.as_mut(), &priv_state.source)
+    {
+        mgr.next_input_byte = v.as_ptr();
+        mgr.bytes_in_buffer = v.len();
+    }
+}
+
+/// Call before `priv_state.source` is dropped or replaced (P4-164 gap 1,
+/// #742). If the shim manager's window lies over the `Owned` buffer about to
+/// be freed, move it to the post-EOI leftover: up to one chunk of
+/// `stdio_remainder`, served into the permanent `stdio_fill_backing` exactly
+/// as `stdio_fill_input_buffer` serves it. The drain stopped at the chunk
+/// holding the EOI, so that is the tail stock's one permanent buffer still
+/// holds after finish (`jdatasrc.c` never discards it between images); with
+/// no remainder the window is empty. The next drain starts from it
+/// ([`unconsumed_stdio_window`]), so the bytes are neither lost nor read
+/// twice.
+///
+/// A window anywhere else is left alone: it is not about to dangle, and it
+/// may hold bytes the caller has yet to consume — an abort after a finish
+/// must not clobber the window that finish published.
+fn retire_window_over_owned_source(priv_state: &mut DecompressPrivate) {
+    if !window_over_owned_source(priv_state) {
+        return;
+    }
+    let backing: *mut u8 = priv_state.stdio_fill_backing;
+    let (ptr, served): (*const u8, usize) = if backing.is_null() {
+        // Only the stdio drain publishes over an `Owned` buffer, and
+        // `jpeg_stdio_src` allocates the backing before any drain; an
+        // empty window is the safe answer should that ever change.
+        (std::ptr::null(), 0)
+    } else {
+        let n: usize = priv_state.stdio_remainder.len().min(STDIO_INPUT_BUF_SIZE);
+        // SAFETY: `backing` is the live STDIO_INPUT_BUF_SIZE allocation, a
+        // distinct allocation from the remainder, and `n` bytes fit both.
+        unsafe { std::ptr::copy_nonoverlapping(priv_state.stdio_remainder.as_ptr(), backing, n) };
+        // Bytes past one chunk stay behind the window, the order the next
+        // drain and the next fill both take them in.
+        priv_state.stdio_remainder.drain(..n);
+        (backing as *const u8, n)
+    };
+    if let Some(mgr) = priv_state.source_mgr.as_mut() {
+        mgr.next_input_byte = ptr;
+        mgr.bytes_in_buffer = served;
+    }
+}
+
+/// Everything the stdio source has read and the library has not yet parsed,
+/// in stream order: the unconsumed window ([`unconsumed_stdio_window`]),
+/// then `stdio_remainder`. Both are emptied, the window by marking its bytes
+/// consumed: a drain republishes the window over its result when it
+/// succeeds, but one that fails after this (the 256 MiB cap) must not leave
+/// the bytes advertised, or a header retried after the error would parse
+/// them twice.
+fn take_unconsumed_stdio_input(priv_state: &mut DecompressPrivate) -> Vec<u8> {
+    let window: &[u8] = unconsumed_stdio_window(priv_state);
+    let taken: usize = window.len();
+    let mut acc: Vec<u8> = Vec::with_capacity(taken + priv_state.stdio_remainder.len());
+    acc.extend_from_slice(window);
+    acc.append(&mut priv_state.stdio_remainder);
+    if taken != 0 {
+        if let Some(mgr) = priv_state.source_mgr.as_mut() {
+            mgr.next_input_byte = mgr.next_input_byte.wrapping_add(taken);
+            mgr.bytes_in_buffer = 0;
+        }
+    }
+    acc
+}
+
+/// The shim manager's unconsumed window, when it lies inside the permanent
+/// `stdio_fill_backing` buffer: what a source drop left there
+/// ([`retire_window_over_owned_source`]) or what a caller's ABI-level fill
+/// served. Stock's parse starts from the window, so the stdio drain must
+/// too (P4-164 gaps 1 and 2). A window anywhere else — NULL, the static fake
+/// EOI, the drained `Owned` buffer the drain itself already took, memory a
+/// caller pointed it at — or one whose length runs past the buffer yields
+/// nothing.
+fn unconsumed_stdio_window(priv_state: &DecompressPrivate) -> &[u8] {
+    let backing: *mut u8 = priv_state.stdio_fill_backing;
+    let Some(mgr) = priv_state.source_mgr.as_deref() else {
+        return &[];
+    };
+    let len: usize = mgr.bytes_in_buffer;
+    let base: usize = backing as usize;
+    let at: usize = mgr.next_input_byte as usize;
+    if backing.is_null()
+        || len == 0
+        || at < base
+        || at - base > STDIO_INPUT_BUF_SIZE
+        || len > STDIO_INPUT_BUF_SIZE - (at - base)
+    {
+        return &[];
+    }
+    // SAFETY: `[at, at + len)` lies inside the live STDIO_INPUT_BUF_SIZE
+    // allocation (checked above). The slice is derived from `backing` itself,
+    // so it carries that allocation's provenance rather than whatever the
+    // caller stored in `next_input_byte`.
+    unsafe { std::slice::from_raw_parts(backing.add(at - base), len) }
 }
 
 /// Drain a caller-installed source manager (`cinfo.src`) into a
@@ -3263,12 +3414,11 @@ pub unsafe extern "C" fn jpeg_read_header(cinfo: *mut c_void, require_image: CBo
             match stdio_drain_to_eoi(priv_state) {
                 Ok(bytes) => {
                     priv_state.source = JpegSource::Owned(bytes);
-                    if let (Some(mgr), JpegSource::Owned(ref v)) =
-                        (priv_state.source_mgr.as_mut(), &priv_state.source)
-                    {
-                        mgr.next_input_byte = v.as_ptr();
-                        mgr.bytes_in_buffer = v.len();
-                    }
+                    // The finish, abort and tables-only sites that later
+                    // drop this buffer first move the window off it
+                    // (`retire_window_over_owned_source`); the table splice
+                    // republishes it over the combined buffer.
+                    publish_window_over_owned_source(priv_state);
                 }
                 Err(StdioDrainError::Empty) => {
                     invoke_error_exit(cinfo, JERR_INPUT_EMPTY);
@@ -3388,6 +3538,9 @@ pub unsafe extern "C" fn jpeg_read_header(cinfo: *mut c_void, require_image: CBo
                 return JPEG_SUSPENDED;
             }
             priv_state.tables_only_prefix = Some(prefix);
+            // Stock's window now sits just past the tables' EOI, where the
+            // next `jpeg_read_header` parses the image from (P4-164 gap 1).
+            retire_window_over_owned_source(priv_state);
             priv_state.source = JpegSource::None;
             // Upstream's `consume_markers` reaches the tables-only EOI and
             // sets `eoi_reached` before `jpeg_read_header`'s abort, and the
@@ -3424,7 +3577,14 @@ pub unsafe extern "C" fn jpeg_read_header(cinfo: *mut c_void, require_image: CBo
             let mut combined: Vec<u8> = Vec::with_capacity(prefix_clone.len() + strip_body.len());
             combined.extend_from_slice(&prefix_clone);
             combined.extend_from_slice(&strip_body);
+            // The drained buffer the window may lie over is freed by this
+            // assignment; keep the window over the datastream the decode
+            // now reads (P4-164 gap 1).
+            let window_moves: bool = window_over_owned_source(priv_state);
             priv_state.source = JpegSource::Owned(combined);
+            if window_moves {
+                publish_window_over_owned_source(priv_state);
+            }
         }
         // P4-13: re-derive the body scan cursor from the FINAL source buffer.
         // If a tables-only prefix was spliced in just above, the first-SOS
@@ -4995,6 +5155,10 @@ pub unsafe extern "C" fn jpeg_finish_decompress(cinfo: *mut c_void) -> CBoolean 
         let priv_ptr: *mut c_void = decompress_private_of(c);
         if let Some(priv_state) = unsafe { priv_from_ptr(priv_ptr) } {
             priv_state.decoded = None;
+            // The window must not outlive the buffer: after finish stock's
+            // stdio window is the unconsumed tail of the EOI's chunk, the
+            // start of a following image (P4-164 gap 1, #742).
+            retire_window_over_owned_source(priv_state);
             priv_state.source = JpegSource::None;
             priv_state.bridge_partial.clear();
             // A reuse path will re-call `jpeg_read_header` for the new
@@ -7863,6 +8027,11 @@ pub unsafe extern "C" fn jpeg_abort_decompress(cinfo: *mut c_void) {
             // `cinfo->src` next time. Also clear the bridge resume buffer
             // so a non-blocking source from a future image doesn't
             // accidentally resume in the middle of an unrelated stream.
+            // A window over the drained stdio buffer moves to the post-EOI
+            // leftover first, as at finish (P4-164 gap 1, #742). Mid-image
+            // that is past where stock's window sits: the drain already read
+            // through the EOI (gap 4).
+            retire_window_over_owned_source(p);
             p.source = JpegSource::None;
             p.bridge_partial.clear();
             // Force a re-parse of the next image's header.
@@ -13666,6 +13835,86 @@ mod raw_copy_extent_tests {
         assert_eq!(
             raw_copy_extents(0, 0, &[], &[]),
             Vec::<(usize, usize)>::new()
+        );
+    }
+}
+
+#[cfg(test)]
+mod stdio_window_tests {
+    use super::*;
+
+    /// A private state whose stdio buffer holds `window` as the published,
+    /// unconsumed window, with `remainder` read past it.
+    fn private_with_window(window: &[u8], remainder: &[u8]) -> DecompressPrivate {
+        let mut backing: Box<[u8; STDIO_INPUT_BUF_SIZE]> = Box::new([0u8; STDIO_INPUT_BUF_SIZE]);
+        backing[..window.len()].copy_from_slice(window);
+        let mut state: DecompressPrivate = DecompressPrivate::default();
+        // `Drop` frees the backing with the same `Box` type.
+        state.stdio_fill_backing = Box::into_raw(backing) as *mut u8;
+        state.source_mgr = Some(Box::new(JpegSourceMgr {
+            next_input_byte: state.stdio_fill_backing as *const u8,
+            bytes_in_buffer: window.len(),
+            init_source: None,
+            fill_input_buffer: None,
+            skip_input_data: None,
+            resync_to_restart: None,
+            term_source: None,
+        }));
+        state.stdio_remainder = remainder.to_vec();
+        state
+    }
+
+    /// #742 review: the drain takes the window and the remainder in stream
+    /// order and leaves neither behind, so a header retried after a failed
+    /// drain (the 256 MiB cap, whose error arm needs a 256 MiB stream to
+    /// reach) cannot parse the window's bytes a second time.
+    #[test]
+    fn taking_the_unread_stdio_input_consumes_the_window() {
+        let window: &[u8] = &[0xFF, 0xD8, 0xFF, 0xDB, 0x00, 0x43];
+        let remainder: &[u8] = &[0x00, 0x08, 0x06];
+        let mut state: DecompressPrivate = private_with_window(window, remainder);
+
+        assert_eq!(
+            take_unconsumed_stdio_input(&mut state),
+            [window, remainder].concat()
+        );
+        let mgr: &JpegSourceMgr = state.source_mgr.as_deref().expect("manager");
+        assert_eq!(mgr.bytes_in_buffer, 0, "the window is consumed");
+        assert_eq!(
+            mgr.next_input_byte,
+            state.stdio_fill_backing.wrapping_add(window.len()) as *const u8,
+            "past the bytes taken, as a reader that consumed them leaves it"
+        );
+        assert!(
+            take_unconsumed_stdio_input(&mut state).is_empty(),
+            "a second take finds nothing left"
+        );
+    }
+
+    /// #742 review: a window is over the drained buffer only when all of
+    /// its bytes are. At synthetic addresses, so the adjacent-allocation
+    /// case needs no allocator cooperation.
+    #[test]
+    fn a_window_is_within_a_buffer_only_if_all_its_bytes_are() {
+        let (start, len): (usize, usize) = (0x1000, 0x100);
+        assert!(window_within(start, len, start, len), "the whole buffer");
+        assert!(window_within(start, len, start + 0x80, 0x80), "its tail");
+        assert!(
+            window_within(start, len, start + len, 0),
+            "a fully consumed window, one past the end"
+        );
+        assert!(
+            !window_within(start, len, start + len, 64),
+            "a filled window in the next allocation, starting one past the end"
+        );
+        assert!(
+            !window_within(start, len, start + 0x80, 0x81),
+            "runs past the end"
+        );
+        assert!(!window_within(start, len, start - 1, 0), "before the start");
+        assert!(
+            !window_within(start, len, start + 1, usize::MAX),
+            "length overflow"
         );
     }
 }
