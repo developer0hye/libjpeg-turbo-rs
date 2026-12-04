@@ -26,7 +26,8 @@
 # Per-run reports land in target/issue-loop-logs/. Agents record vulnerabilities they
 # must not publish under its security/ subdirectory; the loop reports each new file
 # and each SECURITY-FIX line, and raises a desktop notification for those and for
-# every stop (terminal-notifier, or $ISSUE_LOOP_NOTIFIER; skipped when absent).
+# every stop, including startup failures and signals (terminal-notifier, or
+# $ISSUE_LOOP_NOTIFIER; skipped when absent).
 #
 # Requirements: `git`, `claude` (logged in), `gh` (authenticated with push access),
 # and `python3` for --queue-file.
@@ -111,8 +112,33 @@ STOP_FILE="$LOG_DIR/STOP"
 # Vulnerabilities an agent finds but must not publish (the repository's
 # instructions decide which). Under the log dir, so outside every git tree.
 SECURITY_DIR="$LOG_DIR/security"
-mkdir -p "$SECURITY_DIR" || exit 1
+# Owner-only: its files are unpublished vulnerability reports. A directory
+# someone else owns could be read or swapped by them, so it is refused.
+mkdir -p "$SECURITY_DIR" && chmod 700 "$SECURITY_DIR" || exit 1
+[[ -O "$SECURITY_DIR" ]] || { echo "$SECURITY_DIR is not owned by $(id -un) — refusing to use it." >&2; exit 1; }
+# Names of the findings already announced, so a report written just before an
+# interrupted exit is still announced at the next start, and none twice.
+SECURITY_LEDGER="$LOG_DIR/security-announced"
 NOTIFIER="${ISSUE_LOOP_NOTIFIER:-terminal-notifier}"
+
+# A desktop notification, so a stop or a security finding reaches the owner
+# without anyone reading the log. Best effort: no notifier, no notification.
+# No -group: terminal-notifier keeps only the newest notification of a group,
+# so a routine stop would replace the security alert before it.
+notify() {
+  command -v "$NOTIFIER" >/dev/null 2>&1 || return 0
+  "$NOTIFIER" -title "issue-loop" -subtitle "$1" -message "$2" >/dev/null 2>&1 || true
+}
+
+# Every exit from here on, including a failed startup check and a signal,
+# notifies with the reason the code that stopped set.
+stop_reason="a startup check failed (see the loop's output)"
+on_exit() {
+  local status=$?
+  notify "loop stopped" "$stop_reason (exit $status)"
+}
+trap on_exit EXIT
+trap 'stop_reason="interrupted by a signal"; exit 130' INT TERM
 cd "$REPO_ROOT" || exit 1
 
 for tool in gh git; do
@@ -166,6 +192,7 @@ pick_issue() {
 }
 
 if (( SHOW_QUEUE )); then
+  trap - EXIT
   queue_helper show
   exit $?
 fi
@@ -218,11 +245,13 @@ existing_ancestor() {
 check_free_space() {
   local where="$1" what="$2" available
   if ! available="$(free_gb "$where")"; then
-    echo "cannot measure free space under $where ($what) — exiting." >&2
+    free_space_problem="cannot measure free space under $where ($what)"
+    echo "$free_space_problem — exiting." >&2
     return 1
   fi
   if (( available < MIN_FREE_GB )); then
-    echo "less than ${MIN_FREE_GB}GB free under $where ($what) — exiting." >&2
+    free_space_problem="less than ${MIN_FREE_GB}GB free under $where ($what)"
+    echo "$free_space_problem — exiting." >&2
     return 1
   fi
 }
@@ -254,29 +283,58 @@ open_ref_pr() {
     2>/dev/null
 }
 
-# A desktop notification, so a halt or a security finding reaches the owner
-# without anyone reading the log. Best effort: no notifier, no notification.
-notify() {
-  command -v "$NOTIFIER" >/dev/null 2>&1 || return 0
-  "$NOTIFIER" -title "issue-loop" -subtitle "$1" -message "$2" -group libjpeg-issue-loop >/dev/null 2>&1 || true
-}
-
 security_findings() { (cd "$SECURITY_DIR" && find . -type f | LC_ALL=C sort); }
 
-# Reports what a run added to the findings dir and the SECURITY-FIX lines in
-# its result. Both need the owner: a private advisory, or its draft.
-report_security() {
-  local n="$1" before="$2" log="$3" found fix
+# Announces every finding not yet in the ledger, then records it there. The
+# owner turns each one into a private advisory.
+announce_findings() {
+  local source="$1" found
+  touch "$SECURITY_LEDGER" || return 0
   while IFS= read -r found; do
     [[ -z "$found" ]] && continue
-    echo "issue #$n: private security finding recorded — $SECURITY_DIR/${found#./}"
-    notify "security finding (#$n)" "${found#./} — handle privately"
-  done < <(LC_ALL=C comm -13 <(printf '%s\n' "$before") <(security_findings))
+    grep -qxF -- "$found" "$SECURITY_LEDGER" && continue
+    echo "$source: private security finding recorded — $SECURITY_DIR/${found#./}"
+    notify "security finding ($source)" "${found#./} — handle privately"
+    printf '%s\n' "$found" >> "$SECURITY_LEDGER"
+  done < <(security_findings)
+}
+
+# The standalone "SECURITY-FIX: #<n> ..." lines of a run's final message (the
+# JSON `result`), not a substring anywhere in the log: a sentence that merely
+# mentions the marker is not one.
+security_fix_lines() {
+  command -v python3 >/dev/null 2>&1 || return 0
+  python3 - "$1" <<'PY'
+import json
+import re
+import sys
+
+text = open(sys.argv[1], encoding="utf-8", errors="replace").read()
+result = ""
+for candidate in [text] + text.splitlines()[::-1]:
+    try:
+        value = json.loads(candidate)
+    except ValueError:
+        continue
+    if isinstance(value, dict) and isinstance(value.get("result"), str):
+        result = value["result"]
+        break
+for line in result.splitlines():
+    if re.match(r"SECURITY-FIX: #[0-9]+(\s|$)", line.strip()):
+        print(line.strip())
+PY
+}
+
+# What a run left for the owner: new private findings, and fixes that need a
+# draft advisory.
+report_security() {
+  local n="$1" log="$2" fix
+  announce_findings "issue #$n"
   while IFS= read -r fix; do
     [[ -z "$fix" ]] && continue
     echo "issue #$n: $fix — a draft advisory is due."
     notify "security fix (#$n)" "$fix"
-  done < <(grep -oE 'SECURITY-FIX: [^"\\]*' "$log" 2>/dev/null | sort -u)
+  done < <(security_fix_lines "$log" | sort -u)
 }
 
 build_prompt() {
@@ -332,6 +390,7 @@ consecutive_failures=0
 processed=0
 exit_status=0
 stop_reason="stopped"
+announce_findings "an earlier run"
 
 while true; do
   if [[ -f "$STOP_FILE" ]]; then
@@ -343,7 +402,7 @@ while true; do
 
   if ! check_free_space "$REPO_ROOT" "the repository"; then
     exit_status=1
-    stop_reason="disk below the free-space floor"
+    stop_reason="$free_space_problem"
     break
   fi
 
@@ -420,7 +479,7 @@ while true; do
   if [[ -n "${CARGO_TARGET_DIR:-}" ]] &&
      ! check_free_space "$(existing_ancestor "$CARGO_TARGET_DIR")" "the agents' build dir"; then
     exit_status=1
-    stop_reason="build dir below the free-space floor"
+    stop_reason="$free_space_problem"
     break
   fi
 
@@ -445,11 +504,10 @@ while true; do
   claude_args=(-p "$prompt" --dangerously-skip-permissions
                --max-turns "$MAX_TURNS" --output-format json)
   [[ -n "$MODEL" ]] && claude_args+=(--model "$MODEL")
-  findings_before="$(security_findings)"
   claude "${claude_args[@]}" > "$log" 2>&1
   rc=$?
   processed=$((processed + 1))
-  report_security "$issue" "$findings_before" "$log"
+  report_security "$issue" "$log"
 
   # Both harness wordings seen in practice: "usage limit reached" and "You've
   # reached your <model> limit. Run /usage-credits to continue". Matched
@@ -528,5 +586,4 @@ while true; do
   sleep 30
 done
 
-notify "loop stopped" "$stop_reason"
 exit "$exit_status"

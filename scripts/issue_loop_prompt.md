@@ -40,13 +40,16 @@ wrong most often; they do not replace those documents.
   comments. Do not fix it in this run either. Report it privately as the
   harness describes above. Give the defect with `file:line`, what triggers it,
   the published versions that contain it, and how you know: reproduced, or by
-  reading. Find the published versions with `git show <tag>:<path>`;
-  `docs/security/AFFECTED_VERSIONS.md` §1 maps tags to crate versions. Then
-  finish your own issue. The owner's session drafts the advisory and schedules
-  the fix.
+  reading. Find the published versions from the source tree each one was
+  published from, which `docs/security/AFFECTED_VERSIONS.md` §1 maps: read it
+  with `git show <tree>:<path>`. A tag is not always that tree (core 0.2.1 is
+  untagged; published 0.5.0 is not `v0.5.0`), and releases after that table
+  are their `vX.Y.Z` / `capi-vX.Y.Z` tags. Then finish your own issue. The
+  owner's session drafts the advisory and schedules the fix.
   - A defect your assigned issue already describes is not new: fix it as usual.
   - A defect only in code no release contains yet is not a vulnerability: file
-    it as usual.
+    it as usual. If you cannot tell whether a release contains it, report it
+    privately and say so; the owner decides.
 - **When your fix closes a memory-safety defect that a published release
   contains**, the pull request also:
   - adds or updates its row in `docs/security/AFFECTED_VERSIONS.md`, with the

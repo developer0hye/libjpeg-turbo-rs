@@ -16,10 +16,12 @@ not lost, and every stop raises a notification with its reason.
 """
 
 import os
+import signal
 import stat
 import subprocess
 import tempfile
 import textwrap
+import time
 import unittest
 from pathlib import Path
 
@@ -30,7 +32,7 @@ GH_STUB = textwrap.dedent(
     #!/usr/bin/env bash
     args="$*"
     case "$1 $2" in
-      "api user") echo stub-user ;;
+      "api user") [[ "$STUB_GH_MODE" == noauth ]] && exit 1; echo stub-user ;;
       "label create"|"issue edit"|"issue comment") exit 0 ;;
       "issue view")
         case "$STUB_GH_MODE" in
@@ -54,6 +56,8 @@ CLAUDE_STUB = textwrap.dedent(
     dir="$(dirname "$0")"
     echo "CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-unset}" >> "$dir/invocations"
     printf '%s' "$2" > "$dir/prompt.txt"
+    # Long enough for a test to signal the loop while an agent runs.
+    [[ -n "${STUB_CLAUDE_SLEEP:-}" ]] && sleep "$STUB_CLAUDE_SLEEP"
     # A run that records a private finding, as the prompt tells an agent to.
     [[ -n "${STUB_CLAUDE_FINDING:-}" ]] && echo "finding" > "$STUB_CLAUDE_FINDING"
     printf '{"is_error":false,"result":"%s"}\n' "${STUB_CLAUDE_RESULT:-stub}"
@@ -122,6 +126,8 @@ class DriverTest(unittest.TestCase):
     def run_driver(self, *args: str, mode: str = "open", **extra_env: str) -> subprocess.CompletedProcess:
         env = dict(os.environ, PATH=f"{self.bin}:{os.environ['PATH']}", STUB_GH_MODE=mode)
         env.pop("CARGO_TARGET_DIR", None)
+        # The caller's own notifier would receive test alerts and bypass the stub.
+        env.pop("ISSUE_LOOP_NOTIFIER", None)
         env.update(extra_env)
         return subprocess.run(
             ["bash", str(DRIVER), "--queue-file", str(self.queue), "--log-dir", str(self.log_dir),
@@ -155,16 +161,40 @@ class DriverTest(unittest.TestCase):
         result = self.run_driver("--max-issues", "1", STUB_CLAUDE_FINDING=str(finding))
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn(f"issue #716: private security finding recorded — {finding}", result.stdout)
-        self.assertTrue(any("security finding (#716)" in n for n in self.notifications()), self.notifications())
+        self.assertTrue(any("security finding (issue #716)" in n for n in self.notifications()), self.notifications())
 
-    def test_a_finding_from_an_earlier_run_is_not_reported_again(self):
-        old = self.log_dir / "security" / "old.md"
-        old.parent.mkdir(parents=True)
-        old.write_text("earlier\n")
+    def test_a_finding_is_announced_once_across_runs(self):
+        finding = self.log_dir / "security" / "2026-12-04-raw-data.md"
+        self.run_driver("--max-issues", "1", STUB_CLAUDE_FINDING=str(finding))
+        (self.bin / "notifications").unlink()
         result = self.run_driver("--max-issues", "1")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertNotIn("private security finding", result.stdout)
         self.assertFalse(any("security finding" in n for n in self.notifications()), self.notifications())
+
+    def test_a_finding_left_by_an_interrupted_run_is_announced_at_the_next_start(self):
+        # The agent wrote it, then the driver died before announcing it.
+        left = self.log_dir / "security" / "left-behind.md"
+        left.parent.mkdir(parents=True)
+        left.write_text("unannounced\n")
+        result = self.run_driver("--once", mode="closed")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn(f"an earlier run: private security finding recorded — {left}", result.stdout)
+        self.assertTrue(any("left-behind.md" in n for n in self.notifications()), self.notifications())
+
+    def test_the_findings_dir_is_readable_only_by_its_owner(self):
+        (self.log_dir / "security").mkdir(parents=True)
+        (self.log_dir / "security").chmod(0o755)
+        self.run_driver("--once", mode="closed")
+        self.assertEqual(stat.S_IMODE((self.log_dir / "security").stat().st_mode), 0o700)
+
+    def test_a_sentence_that_mentions_the_marker_is_not_a_security_fix(self):
+        result = self.run_driver(
+            "--max-issues", "1", STUB_CLAUDE_RESULT="No SECURITY-FIX: line is needed here."
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertNotIn("draft advisory is due", result.stdout)
+        self.assertFalse(any("security fix" in n for n in self.notifications()), self.notifications())
 
     def test_a_security_fix_line_is_reported_and_notified(self):
         # The result is a JSON string, so the agent's newline arrives as "\n".
@@ -195,6 +225,46 @@ class DriverTest(unittest.TestCase):
         self.run_driver("--max-issues", "1")
         self.assertEqual(self.invocations(), [])
         self.assertTrue(any("halted by the STOP file" in n for n in self.notifications()), self.notifications())
+
+    def test_a_failed_startup_check_raises_a_notification(self):
+        result = self.run_driver("--once", mode="noauth")
+        self.assertNotEqual(result.returncode, 0)
+        stops = [n for n in self.notifications() if "loop stopped" in n]
+        self.assertEqual(len(stops), 1, self.notifications())
+        self.assertIn("a startup check failed", stops[0])
+
+    def test_a_signal_while_an_agent_runs_raises_a_notification(self):
+        env = dict(os.environ, PATH=f"{self.bin}:{os.environ['PATH']}", STUB_GH_MODE="open",
+                   STUB_CLAUDE_SLEEP="30")
+        env.pop("CARGO_TARGET_DIR", None)
+        env.pop("ISSUE_LOOP_NOTIFIER", None)
+        driver = subprocess.Popen(
+            ["bash", str(DRIVER), "--queue-file", str(self.queue), "--log-dir", str(self.log_dir),
+             "--min-free-gb", "0", "--max-issues", "1"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env, start_new_session=True,
+        )
+        try:
+            deadline = time.monotonic() + 60
+            while not self.invocations() and time.monotonic() < deadline:
+                time.sleep(0.1)
+            self.assertTrue(self.invocations(), "the agent never started")
+            # As Ctrl+C does: the whole foreground process group.
+            os.killpg(driver.pid, signal.SIGTERM)
+            self.assertEqual(driver.wait(timeout=30), 130)
+        finally:
+            if driver.poll() is None:
+                os.killpg(driver.pid, signal.SIGKILL)
+        stops = [n for n in self.notifications() if "loop stopped" in n]
+        self.assertEqual(len(stops), 1, self.notifications())
+        self.assertIn("interrupted by a signal", stops[0])
+
+    def test_no_notification_shares_a_replaceable_group(self):
+        # terminal-notifier keeps only the newest notification of a -group, so
+        # a stop would hide the security alert raised just before it.
+        finding = self.log_dir / "security" / "f.md"
+        self.run_driver("--max-issues", "1", STUB_CLAUDE_FINDING=str(finding))
+        self.assertGreaterEqual(len(self.notifications()), 2, self.notifications())
+        self.assertFalse(any("-group" in n for n in self.notifications()), self.notifications())
 
     def test_a_missing_notifier_does_not_change_the_outcome(self):
         result = self.run_driver("--once", mode="closed", ISSUE_LOOP_NOTIFIER="no-such-notifier-xyz")
