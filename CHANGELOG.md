@@ -10,17 +10,23 @@ and `git log` between tags.
 
 ## [0.10.1] - 2026-12-04
 
-A security release of the C API crate, `libjpeg-turbo-rs-capi` 0.3.1: four
+A security release of the C API crate, `libjpeg-turbo-rs-capi` 0.3.1: three
 of the fixes below stop writes past caller-allocated rows, and every
 published capi version (0.1.0-0.3.0) is affected. Root crate 0.10.1 fixes a
-panic. The image adapter (0.3.0) and the npm package are unchanged. Calls
-that now refuse a request, as libjpeg refuses it, are named in each entry;
-the C ABI layout is unchanged.
+panic, and `ProgressiveDecoder::new` now refuses precisions other than 8.
+The image adapter (0.3.0) and the npm package are unchanged, and so is the C
+ABI layout. Requests that are now refused are named in each entry. Most are
+refusals libjpeg makes; the 12-bit quantization, colour conversion and
+scaling refusals are not. Stock libjpeg-turbo honours those, and this port
+cannot yet deliver their rows (P4-98). Before, they returned the wrong
+samples, and most of them wrote past the caller's rows, so no caller could
+rely on them.
 
 ### Security
 
 - **Heap overflow in `jpeg_read_raw_data` / `jpeg12_read_raw_data`**
-  (#615, P4-195; every published capi, 0.1.0-0.3.0). Both wrote past the
+  (#615, P4-195; every published capi, 0.1.0-0.3.0; `jpeg12_read_raw_data`
+  from 0.1.1, a stub that returned 0 rows in 0.1.0). Both wrote past the
   rows `libjpeg.txt` tells a raw-data caller to allocate. They copied
   the MCU-aligned plane width into rows sized to `width_in_blocks * DCTSIZE`,
   and filled the rows of entirely dummy block rows that the caller need not
@@ -58,7 +64,9 @@ the C ABI layout is unchanged.
     `jpeg12_crop_scanline` and `jpeg_crop_scanline` refuse a decompressor of
     the other precision.
 
-  Honouring the refused requests is tracked as P4-98.
+  The 12-bit refusals of quantization, colour conversion and scaling are
+  this port's own gaps, where stock libjpeg-turbo honours the request;
+  honouring them is tracked as P4-98.
   Lossless frames below 16 bits still start and then return no rows, without
   `error_exit` (#733, P4-300).
 - **Zero-sized raw-data rows from the classic C ABI's published geometry**
@@ -82,7 +90,7 @@ the C ABI layout is unchanged.
   lossless file, because `jpeg_read_coefficients` returned NULL without
   calling `error_exit`. It now raises `JERR_NOTIMPL` as libjpeg does. Other
   failed coefficient reads still return NULL, so a crafted file can still
-  crash `jpegtran` that way (#748, P4-311).
+  crash `jpegtran` that way, in 0.3.1 too (#748, P4-311).
 - **Over-long slice over the `tj3Decompress8` destination**
   (#612, P4-193; every published capi, 0.1.0-0.3.0). `tj3Decompress8` (and
   `tjDecompress2`, which calls it) formed its Rust slice over
