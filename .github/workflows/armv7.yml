@@ -131,7 +131,10 @@ jobs:
       # (not `jpeg_destroy_compress` / `_decompress`), and
       # capi_alloc_sarray_precision sizes 12- and 16-bit rows through the
       # probe on both kinds of object. Under the literal, four of the first
-      # suite's seven tests and three of the second's five fail here.
+      # suite's eight tests and four of the second's six fail on this target
+      # (measured under Miri for armv7-unknown-linux-gnueabihf; run natively,
+      # a misdispatched destroy may crash the test binary instead, which
+      # fails this step all the same).
       #
       # Selected by name because a blanket capi test build would drag in
       # suites that compile C against a real libjpeg install; none of the

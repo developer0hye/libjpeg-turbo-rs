@@ -91,6 +91,17 @@ fn compressor_sarray_rows_are_two_bytes_per_sample_at_12_bit() {
 }
 
 #[test]
+fn compressor_sarray_rows_are_two_bytes_per_sample_at_16_bit() {
+    let samplesperrow: u32 = 301 * 3;
+    let stride = compressor_row_stride_for_precision(16, samplesperrow);
+    assert!(
+        stride >= samplesperrow as usize * 2,
+        "16-bit compressor sarray row stride {stride} < {} bytes",
+        samplesperrow * 2
+    );
+}
+
+#[test]
 fn compressor_sarray_rows_stay_compact_at_8_bit() {
     let samplesperrow: u32 = 640 * 3;
     let stride = compressor_row_stride_for_precision(8, samplesperrow);

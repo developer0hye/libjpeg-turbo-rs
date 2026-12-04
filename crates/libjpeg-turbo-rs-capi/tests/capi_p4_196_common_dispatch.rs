@@ -19,14 +19,18 @@
 //! that a dispatch on anything but the flag fails one side or the other.
 //!
 //! A 64-bit host passes every case before and after the fix, because 32 is
-//! the right offset there. The 32-bit leg (`armv7.yml`, under `qemu-arm`) is
-//! the one that fails without it, which is why that workflow names this suite.
+//! the right offset there. On a 32-bit target without the fix the four first
+//! cases fail and the companions pass — measured under Miri for
+//! `armv7-unknown-linux-gnueabihf`, where each failed on its asserted state.
+//! `armv7.yml` runs this suite under `qemu-arm` for that reason.
 //!
 //! Each object is allocated as a zeroed union of the two mirrors. A real
-//! caller allocates exactly one `struct`, but here a misdispatch must fail on
-//! the asserted state, not by reaching past a smaller allocation into the
-//! heap. Everything the shim retains a pointer to is held as a raw pointer
-//! from `Box::into_raw`, so no Rust reference is ever live across a call.
+//! caller allocates exactly one `struct`; here a misdispatched teardown stays
+//! inside the allocation, so it fails on the asserted state — or, run
+//! natively, may crash the binary through the type confusion itself — but
+//! never by reading past a smaller allocation into the heap. Everything the
+//! shim retains a pointer to is held as a raw pointer from `Box::into_raw`, so
+//! no Rust reference is ever live across a call.
 
 use std::cell::Cell;
 use std::ffi::{c_int, c_long, c_ulong, c_void};
@@ -42,8 +46,7 @@ use libjpeg_turbo_rs_capi::jpeglib::{
 
 /// The version the create guard expects (P4-110).
 const JPEG_LIB_VERSION: c_int = 80;
-/// `jpegint.h` global states, cross-checked against upstream by
-/// `every_state_constant_matches_upstream_jpegint_h`.
+/// `jpegint.h` global states.
 const CSTATE_START: c_int = 100;
 const DSTATE_START: c_int = 200;
 const DSTATE_INHEADER: c_int = 201;
@@ -56,6 +59,10 @@ const JCS_RGB: c_int = 2;
 
 const WIDTH: usize = 64;
 const HEIGHT: usize = 48;
+/// Pixel patterns: the aborted image and the one compressed after the abort
+/// differ, so rows left over from the first would show in the second.
+const ABORTED_IMAGE: usize = 0;
+const REUSED_IMAGE: usize = 117;
 
 extern "C" {
     /// `jpeg_mem_dest` hands its buffer to the caller, who releases it with
@@ -177,40 +184,62 @@ impl Object {
         object
     }
 
-    /// A compressor part-way through an image: started, with half its rows
-    /// written. `image_height` is set, as it is on every configured compressor.
-    fn new_compressor_mid_image() -> Object {
-        let object: Object = Object::new_compressor();
-        let c: *mut JpegCompressPublic = object.compress();
-        // SAFETY: the classic compress sequence on a created object; the
-        // destination out-parameters live in `object.dest`.
+    /// Sets the frame (`WIDTH` x `HEIGHT` RGB) and the defaults for it.
+    fn configure(&self) {
+        let c: *mut JpegCompressPublic = self.compress();
+        // SAFETY: a created compressor; plain field writes, then the defaults
+        // call `libjpeg.txt` requires after `in_color_space`.
         unsafe {
-            jpeg_mem_dest(
-                object.ptr(),
-                &raw mut (*object.dest).buffer,
-                &raw mut (*object.dest).size,
-            );
             (*c).image_width = WIDTH as u32;
             (*c).image_height = HEIGHT as u32;
             (*c).input_components = 3;
             (*c).in_color_space = JCS_RGB;
-            jpeg_set_defaults(object.ptr());
-            jpeg_start_compress(object.ptr(), 1);
+            jpeg_set_defaults(self.ptr());
         }
-        object.write_rows(HEIGHT / 2);
+        assert_nothing_raised("configuring the compressor");
+    }
+
+    /// A compressor part-way through an image: started, with half its rows
+    /// written. `image_height` is set, as it is on every configured compressor.
+    fn new_compressor_mid_image() -> Object {
+        let object: Object = Object::new_compressor();
+        object.configure();
+        object.reset_destination();
+        // SAFETY: a configured compressor with a destination.
+        unsafe { jpeg_start_compress(object.ptr(), 1) };
+        object.write_rows(HEIGHT / 2, ABORTED_IMAGE);
         assert_nothing_raised("starting the compressor");
         // SAFETY: a created compressor.
-        assert_eq!(unsafe { (*c).next_scanline }, (HEIGHT / 2) as u32);
+        assert_eq!(
+            unsafe { (*object.compress()).next_scanline },
+            (HEIGHT / 2) as u32
+        );
         object
     }
 
-    fn write_rows(&self, count: usize) {
+    /// Compresses one whole image with pixel pattern `pattern` into a fresh
+    /// memory destination and returns the bytes.
+    fn compress_image(&self, pattern: usize) -> Vec<u8> {
+        self.reset_destination();
+        // SAFETY: a configured compressor with a destination.
+        unsafe { jpeg_start_compress(self.ptr(), 1) };
+        // `jcapistd.c:62` — the start, not an abort, rewinds the row counter.
+        // SAFETY: as above.
+        assert_eq!(unsafe { (*self.compress()).next_scanline }, 0);
+        self.write_rows(HEIGHT, pattern);
+        // SAFETY: every row written.
+        unsafe { jpeg_finish_compress(self.ptr()) };
+        assert_nothing_raised("compressing an image");
+        self.output()
+    }
+
+    fn write_rows(&self, count: usize, pattern: usize) {
         let mut row: Vec<u8> = vec![0; WIDTH * 3];
         for _ in 0..count {
             // SAFETY: a created compressor.
             let y: usize = unsafe { (*self.compress()).next_scanline } as usize;
             for (x, sample) in row.iter_mut().enumerate() {
-                *sample = ((x * 5 + y * 3) % 251) as u8;
+                *sample = ((x * 5 + y * 3 + pattern) % 251) as u8;
             }
             let mut rows: [*mut u8; 1] = [row.as_mut_ptr()];
             // SAFETY: one row of `WIDTH * 3` samples, as configured.
@@ -278,8 +307,14 @@ impl Object {
         object
     }
 
-    /// Re-installs the memory destination on a fresh buffer, as a caller does
-    /// after an abort, releasing the old one first.
+    /// Installs the memory destination on a fresh buffer, releasing the old
+    /// one first, as a caller does after an abort.
+    ///
+    /// Freeing `*outbuffer` is right only while the output has not outgrown
+    /// the first buffer: once `empty_output_buffer` grows it, `jdatadst.c`
+    /// frees the old buffer itself and publishes the new one only at
+    /// `term_destination`. The aborted image here is half of a 64x48 frame,
+    /// far short of the 4096-byte first buffer; keep it that way.
     fn reset_destination(&self) {
         // SAFETY: `dest` is live; its buffer, if any, came from `jpeg_mem_dest`.
         unsafe {
@@ -420,32 +455,52 @@ fn assert_destroyed(mem: *mut c_void, master: *mut c_void, global_state: c_int, 
 // jpeg_abort
 // ---------------------------------------------------------------------------
 
+/// What a compressor that was never aborted produces for `pattern`.
+fn reference_image(pattern: usize) -> Vec<u8> {
+    let object: Object = Object::new_compressor();
+    object.configure();
+    let jpeg: Vec<u8> = object.compress_image(pattern);
+    // SAFETY: a created compressor, destroyed once.
+    unsafe { jpeg_destroy(object.ptr()) };
+    jpeg
+}
+
 /// `jcomapi.c:59-60`: a compressor returns to `CSTATE_START`. Misdispatched,
-/// the decompressor abort set `DSTATE_START` (200) on it instead.
+/// the decompressor abort set `DSTATE_START` (200) on it instead. Stock leaves
+/// `next_scanline` alone here (`jpeg_start_compress` rewinds it), so only the
+/// state is asserted.
 #[test]
 fn jpeg_abort_returns_a_compressor_mid_image_to_cstate_start() {
     let object: Object = Object::new_compressor_mid_image();
-    let c: *mut JpegCompressPublic = object.compress();
     // SAFETY: a created compressor.
     unsafe { jpeg_abort(object.ptr()) };
     assert_nothing_raised("jpeg_abort");
     // SAFETY: as above.
-    unsafe {
-        assert_eq!((*c).global_state, CSTATE_START);
-        assert_eq!((*c).next_scanline, 0);
-    }
+    assert_eq!(unsafe { (*object.compress()).global_state }, CSTATE_START);
 
-    // And it compresses a whole image again, which `CSTATE_START` permits.
-    object.reset_destination();
-    // SAFETY: a created compressor with a destination installed.
-    unsafe { jpeg_start_compress(object.ptr(), 1) };
-    object.write_rows(HEIGHT);
-    // SAFETY: every row written.
-    unsafe { jpeg_finish_compress(object.ptr()) };
-    assert_nothing_raised("compressing again after jpeg_abort");
-    let jpeg: Vec<u8> = object.output();
-    assert!(jpeg.starts_with(&[0xFF, 0xD8]) && jpeg.ends_with(&[0xFF, 0xD9]));
+    // It then compresses a different image exactly as a compressor that was
+    // never aborted does: no row, table or marker of the aborted one survives.
+    let reused: Vec<u8> = object.compress_image(REUSED_IMAGE);
+    assert_eq!(reused, reference_image(REUSED_IMAGE));
 
+    // SAFETY: a created compressor, destroyed once.
+    unsafe { jpeg_destroy(object.ptr()) };
+}
+
+/// Companion: a compressor that was never configured (`image_height` 0).
+#[test]
+fn jpeg_abort_leaves_an_unconfigured_compressor_in_cstate_start() {
+    let object: Object = Object::new_compressor();
+    // SAFETY: a created compressor.
+    unsafe { jpeg_abort(object.ptr()) };
+    assert_nothing_raised("jpeg_abort");
+    // SAFETY: as above.
+    assert_eq!(unsafe { (*object.compress()).global_state }, CSTATE_START);
+    object.configure();
+    assert_eq!(
+        object.compress_image(REUSED_IMAGE),
+        reference_image(REUSED_IMAGE)
+    );
     // SAFETY: a created compressor, destroyed once.
     unsafe { jpeg_destroy(object.ptr()) };
 }

@@ -2050,9 +2050,10 @@ unsafe fn zero_public_struct_preserving_err_and_client_data(
 }
 
 /// Byte offset of `mem` in the `jpeg_common_fields` prefix both public structs
-/// begin with. Asserted equal for the two mirrors by
-/// `common_mem_offset_is_shared`, because the generic `jpeg_destroy` /
-/// `jpeg_abort` entry points must read it before they know which one they have.
+/// begin with. Asserted equal for the two mirrors by the ungated `const _`
+/// below (and by the `common_mem_offset_is_shared` unit test), because the
+/// generic `jpeg_destroy` / `jpeg_abort` entry points must read it before they
+/// know which one they have.
 const COMMON_MEM_OFFSET: usize = std::mem::offset_of!(JpegDecompressPublic, mem);
 
 /// Byte offset of `is_decompressor` in the `jpeg_common_fields` prefix: the
@@ -2068,9 +2069,10 @@ pub(crate) const COMMON_IS_DECOMPRESSOR_OFFSET: usize =
 
 // The two `COMMON_*` offsets above are read before the shim knows which mirror
 // it has, so both mirrors must agree on them — at every pointer width. The
-// LP64 tables further down pin absolute values and are gated to 64-bit
-// targets; these are not gated, because a 32-bit target is exactly where a
-// hard-coded 64-bit offset goes wrong.
+// tables further down pin absolute LP64 values and are gated on
+// `all(target_pointer_width = "64", not(windows))`; these are not gated,
+// because a 32-bit target is exactly where a hard-coded 64-bit offset goes
+// wrong, and on Windows x64 they are the only layout pins that compile.
 const _: () = {
     use std::mem::{offset_of, size_of};
     assert!(COMMON_MEM_OFFSET == offset_of!(JpegCompressPublic, mem));
