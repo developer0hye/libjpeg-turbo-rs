@@ -15,9 +15,11 @@ arrives, a private security finding or SECURITY-FIX line is reported and
 not lost, and every stop raises a notification with its reason.
 """
 
+import errno
+import importlib.util
 import os
-import signal
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -25,6 +27,7 @@ import tempfile
 import textwrap
 import time
 import unittest
+import unittest.mock
 from pathlib import Path
 
 DRIVER = Path(__file__).resolve().parents[1] / "issue_loop.sh"
@@ -149,6 +152,124 @@ CAT_STUB = textwrap.dedent(
     exec /bin/cat "$@"
     """
 )
+
+
+def load_private_dir_module():
+    path = Path(__file__).resolve().parent.parent / "issue_loop_private_dir.py"
+    spec = importlib.util.spec_from_file_location("issue_loop_private_dir", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+class FakeAclLibc:
+    """Stands in for libSystem's ACL calls: acl_get_link_np returns NULL (with
+    `failure` as errno) or an ACL holding `tags`."""
+
+    class Cell:
+        def __init__(self, value=None):
+            self.value = value
+
+    def __init__(self, failure=None, tags=()):
+        self.failure, self.tags, self.freed = failure, list(tags), False
+
+    def new_pointer(self):
+        return self.Cell()
+
+    def new_int(self):
+        return self.Cell(0)
+
+    def by_reference(self, cell):
+        return cell
+
+    def acl_get_link_np(self, path, kind):
+        return None if self.failure is not None else 1
+
+    def acl_get_entry(self, acl, which, entry):
+        index = 0 if which == 0 else entry.value + 1
+        if index >= len(self.tags):
+            return -1
+        entry.value = index
+        return 0
+
+    def acl_get_tag_type(self, entry, tag):
+        tag.value = self.tags[entry.value]
+        return 0
+
+    def acl_free(self, acl):
+        self.freed = True
+
+
+class PrivateDirCheckTest(unittest.TestCase):
+    """The ACL half of guarantee 2, which needs another account or a broken
+    file system to drive end to end."""
+
+    def setUp(self):
+        self.module = load_private_dir_module()
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name).resolve() / "logs"
+        self.dir.mkdir(mode=0o700)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def darwin(self, **fake):
+        libc = FakeAclLibc(**fake)
+        return self.module.darwin_acl_entries(
+            str(self.dir), libc=libc, get_errno=lambda: libc.failure
+        ), libc
+
+    def test_an_absent_acl_is_none_and_an_unreadable_one_is_an_error(self):
+        self.assertEqual(self.darwin(failure=errno.ENOENT)[0], (0, 0))
+        for failure in (errno.EACCES, errno.EPERM, errno.EIO):
+            with self.subTest(failure=errno.errorcode[failure]):
+                with self.assertRaises(OSError):
+                    self.darwin(failure=failure)
+
+    def test_deny_entries_allow_nothing(self):
+        (counts, libc) = self.darwin(tags=[2, 2])
+        self.assertEqual(counts, (2, 0))
+        self.assertTrue(libc.freed)
+        self.assertEqual(self.darwin(tags=[2, 1])[0], (2, 1))
+
+    def test_an_acl_that_cannot_be_read_refuses_the_directory_and_its_ancestors(self):
+        def unreadable(path):
+            raise OSError(errno.EACCES, os.strerror(errno.EACCES))
+
+        for kind in ("private", "tree"):
+            reason = self.module.problem(kind, str(self.dir), acl_entries=unreadable)
+            self.assertIn("cannot be inspected", reason)
+        target = str(self.dir)
+
+        def only_ancestors_unreadable(path):
+            if path == target:
+                return 0, 0
+            raise OSError(errno.EACCES, os.strerror(errno.EACCES))
+
+        reason = self.module.problem("tree", target, acl_entries=only_ancestors_unreadable)
+        self.assertIn("which cannot be inspected", reason)
+        self.assertEqual(self.module.problem("tree", target, acl_entries=lambda path: (0, 0)), None)
+
+    def test_linux_counts_each_acl_attribute_and_refuses_read_errors(self):
+        def getxattr_with(present, failing=None):
+            def getxattr(path, name, follow_symlinks):
+                if name == failing:
+                    raise OSError(errno.EACCES, "denied")
+                if name in present:
+                    return b"acl"
+                raise OSError(errno.ENODATA, "no data")
+            return getxattr
+
+        entries = self.module.linux_acl_entries
+        self.assertEqual(entries("d", getxattr=getxattr_with(set())), (0, 0))
+        self.assertEqual(entries("d", getxattr=getxattr_with({"system.nfs4_acl"})), (1, 1))
+        with self.assertRaises(OSError):
+            entries("d", getxattr=getxattr_with(set(), failing="system.posix_acl_default"))
+
+    def test_an_unsupported_platform_refuses(self):
+        with unittest.mock.patch.object(self.module.sys, "platform", "freebsd14"):
+            with self.assertRaises(OSError):
+                self.module.platform_acl_entries(str(self.dir))
 
 
 class DriverTest(unittest.TestCase):

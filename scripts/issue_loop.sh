@@ -48,6 +48,9 @@
 #
 # Requirements: `git`, `claude` (logged in), `gh` (authenticated with push access),
 # and `python3` (it reads each run's final message, and the --queue-file queue).
+# macOS or Linux, with the log dir on a local disk: the ACL check of guarantee 2
+# (scripts/issue_loop_private_dir.py) refuses every directory elsewhere, and on
+# an NFSv4 mount, which reports an ACL for every file.
 set -u
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -329,109 +332,13 @@ command -v claude >/dev/null || die 1 "missing required tool: claude"
 # Reads each run's final message for SECURITY-FIX lines; without it they would
 # be dropped silently.
 command -v python3 >/dev/null || die 1 "missing required tool: python3"
-# Prints why $2 cannot hold private files, or nothing if it can. `owner`
-# checks only that it is a real directory (lstat, not a symlink) owned by this
-# user; `private` also requires that nobody else can write it and that it has
-# no ACL, which can grant access the mode bits do not show; `tree` also
-# requires that no directory above it can be written by anyone but its owner
-# (a sticky one, like /tmp, aside), is owned by anyone but this user or root,
-# or has an ACL entry that allows anything (macOS gives home folders
-# deny-only entries). ACLs are asked of the OS, not of `ls`: macOS `ls`
-# shows an ACL it cannot read as none. Anything that cannot be inspected is
-# a reason.
+# Prints why $2 cannot hold private files, or nothing if it can: `owner`,
+# `private` or `tree` (the directory and everything above it), as
+# scripts/issue_loop_private_dir.py describes. Anything that cannot be
+# inspected is a reason.
 private_dir_problem() {
-  python3 -I -c '
-import ctypes, errno, os, stat, sys
-
-kind, target = sys.argv[1], sys.argv[2]
-
-def acl_entries(path):
-    """(entries, entries that allow something) of the ACL on path, which
-    exists. Raises OSError when the ACL cannot be read."""
-    if sys.platform == "darwin":
-        libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
-        libc.acl_get_link_np.restype = ctypes.c_void_p
-        libc.acl_get_link_np.argtypes = [ctypes.c_char_p, ctypes.c_int]
-        libc.acl_get_entry.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.POINTER(ctypes.c_void_p)]
-        libc.acl_get_tag_type.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int)]
-        libc.acl_free.argtypes = [ctypes.c_void_p]
-        acl = libc.acl_get_link_np(os.fsencode(path), 0x100)  # ACL_TYPE_EXTENDED
-        if not acl:
-            error = ctypes.get_errno()
-            if error == errno.ENOENT:  # the path exists, so: no ACL
-                return 0, 0
-            raise OSError(error, os.strerror(error))
-        try:
-            entries = allows = 0
-            entry = ctypes.c_void_p()
-            which = 0  # ACL_FIRST_ENTRY, then ACL_NEXT_ENTRY
-            while libc.acl_get_entry(acl, which, ctypes.byref(entry)) == 0:
-                tag = ctypes.c_int()
-                if libc.acl_get_tag_type(entry, ctypes.byref(tag)) != 0:
-                    raise OSError(ctypes.get_errno(), "acl_get_tag_type failed")
-                entries += 1
-                allows += tag.value != 2  # anything but ACL_EXTENDED_DENY
-                which = -1
-            return entries, allows
-        finally:
-            libc.acl_free(acl)
-    # POSIX and NFSv4 ACLs live in these attributes; POSIX ones have no deny.
-    entries = 0
-    for name in ("system.posix_acl_access", "system.posix_acl_default", "system.nfs4_acl"):
-        try:
-            os.getxattr(path, name, follow_symlinks=False)
-        except OSError as error:
-            if error.errno in (errno.ENODATA, errno.ENOTSUP, errno.EOPNOTSUPP):
-                continue
-            raise
-        entries += 1
-    return entries, entries
-
-def problem():
-    try:
-        info = os.lstat(target)
-    except OSError as error:
-        return f"cannot be inspected ({error.strerror})"
-    if stat.S_ISLNK(info.st_mode):
-        return "is a symlink"
-    if not stat.S_ISDIR(info.st_mode):
-        return "is not a directory"
-    if info.st_uid != os.getuid():
-        return "is not owned by you"
-    if kind == "owner":
-        return None
-    if info.st_mode & 0o022:
-        return "is writable by other users"
-    try:
-        if acl_entries(target)[0]:
-            return "has an ACL, which can grant other users access"
-    except OSError as error:
-        return f"cannot be inspected (its ACL: {error.strerror})"
-    if kind != "tree":
-        return None
-    path = os.path.dirname(target)
-    while True:
-        try:
-            above = os.lstat(path)
-            grants = acl_entries(path)[1]
-        except OSError as error:
-            return f"is under {path}, which cannot be inspected ({error.strerror})"
-        if above.st_uid not in (0, os.getuid()):
-            return f"is under {path}, which another user owns"
-        if above.st_mode & 0o022 and not above.st_mode & stat.S_ISVTX:
-            return f"is under {path}, which other users can write"
-        if grants:
-            return f"is under {path}, whose ACL can grant other users access"
-        parent = os.path.dirname(path)
-        if parent == path:
-            return None
-        path = parent
-
-try:
-    print(problem() or "", end="")
-except Exception as error:  # ctypes and the like: refuse, never pass
-    print(f"cannot be inspected ({error})", end="")
-' "$1" "$2" || printf '%s' "cannot be inspected (python3 failed)"
+  python3 -I "$SCRIPT_DIR/issue_loop_private_dir.py" "$1" "$2" \
+    || printf '%s' "cannot be inspected (python3 failed)"
 }
 # Owner-only: its files are unpublished vulnerability reports. Another user
 # who can write the log dir, or a directory above it, could swap `security/`
