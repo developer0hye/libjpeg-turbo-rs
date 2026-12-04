@@ -47,7 +47,7 @@ For each item below, the **agreement** line states whether the gap is reproducib
 
 **Future hardening (not blocking closure):**
 
-- Windows MSVC leg of the `abi-offsets` matrix — helper currently emits gcc/clang flags only; adding MSVC dispatch (`/I`, `/Fe:`, `/Fo:`, `cl /?`) plus an `ilammy/msvc-dev-cmd@v1` step on `windows-latest` would surface LLP64-specific drift in CI. The runtime gate is already platform-aware (it reads the host's actual struct layout, not a per-platform const block), so a Windows leg would be additive coverage rather than fixing a known gap.
+- Windows MSVC leg of the `abi-offsets` matrix — helper currently emits gcc/clang flags only; adding MSVC dispatch (`/I`, `/Fe:`, `/Fo:`, `cl /?`) plus an `ilammy/msvc-dev-cmd` step (pinned to a commit SHA with a `# vX.Y.Z` comment; `tests/workflow_action_pins.rs` refuses a tag) on `windows-latest` would surface LLP64-specific drift in CI. The runtime gate is already platform-aware (it reads the host's actual struct layout, not a per-platform const block), so a Windows leg would be additive coverage rather than fixing a known gap.
   - **Trigger:** Windows MSVC consumer, or a measurable LLP64-vs-LP64 layout concern.
 - `jvirt_barray_control` / `jvirt_sarray_control` — opaque types in upstream `jpeglib.h` (forward-declared, definition in `jmemmgr.c` only). Consumers don't pin field offsets; they treat the `jvirt_*_ptr` as an opaque handle. **No cross-check needed**, kept here as a tracking note for the original P3-1 scope.
 

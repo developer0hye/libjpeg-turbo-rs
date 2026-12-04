@@ -66,11 +66,12 @@ jobs:
     steps:
       # The upstream test images (testorig.jpg, testimgint.jpg) live in the
       # references submodule.
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           submodules: true
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
+          toolchain: stable
           components: clippy, rustfmt
       # No rust-cache: the report's clean build time is only true for a
       # build that starts from nothing.
@@ -97,7 +98,7 @@ jobs:
         run: |
           experiments/downstream/run.sh --iterations "$ITERATIONS" --warmup "$WARMUP" --no-c-oracle
           cat "$DOWNSTREAM_OUT_DIR/report.md" >> "$GITHUB_STEP_SUMMARY"
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: downstream-report-${{ matrix.label }}-${{ inputs.variant }}

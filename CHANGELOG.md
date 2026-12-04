@@ -8,6 +8,15 @@ and `git log` between tags.
 
 ## [Unreleased]
 
+### Added
+- Every GitHub Actions step runs an action pinned to a full commit SHA,
+  with a `# vX.Y.Z` comment naming the release (`# master` for
+  `dtolnay/rust-toolchain`, which pins its toolchain explicitly). A tag or
+  branch can be moved to other code; a SHA cannot. The
+  `workflow_action_pins` test fails CI on any unpinned `uses:`, and on any
+  workflow line written outside the YAML subset its reader follows.
+  `release.yml` defaults to read-only `permissions`.
+
 ### Security
 
 - **Use-after-free read of the classic stdio source window** (#742, P4-164
@@ -27,6 +36,18 @@ and `git log` between tags.
   either (P4-164 gap 2). **Behaviour change:** a `fill_input_buffer` call
   right after finish now reads the stream, as libjpeg's does; the trailing
   bytes it used to return first are in the window.
+- **Use-after-free read of the no-handle error string** (#734, P4-301; every
+  published capi, 0.1.0-0.3.1, by reading the tag trees, and reproduced under
+  Miri on `main`). `tj3GetErrorStr(NULL)` and `tjGetErrorStr2(NULL)` returned
+  a pointer into one process-global string, which the next failing no-handle
+  call on any thread freed. A caller that read the string after a later
+  failing `tj3YUVBufSize`, `tj3JPEGBufSize`, `tjLoadImage` or similar call, or
+  while another thread failed one, read freed memory, and one thread could see
+  another thread's message. The string is now a fixed per-thread buffer, as
+  upstream's `errStr` is. The pointer stays valid until the thread exits, and
+  each thread sees only its own errors. **Behaviour change:** a message longer
+  than 199 bytes is cut, as upstream cuts it, and a thread that has not failed
+  a no-handle call reads "No error" even when another thread has.
 
 ## [0.10.1] - 2026-12-04
 
