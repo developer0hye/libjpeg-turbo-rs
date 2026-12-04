@@ -4398,44 +4398,110 @@ fn changes_release_codegen(variable: &str) -> bool {
         || variable.starts_with("CARGO_BUILD_")
 }
 
-/// The top-level `env:` mapping's keys of a workflow.
-fn workflow_env_keys(workflow: &str) -> Vec<String> {
+/// A line without its trailing YAML comment (`env: # note` is `env:`).
+fn without_yaml_comment(line: &str) -> &str {
+    match line.find(" #") {
+        Some(at) => line[..at].trim_end(),
+        None => line.trim_end(),
+    }
+}
+
+/// The keys of the `env:` mapping whose header sits at exactly
+/// `header_indent` spaces: 0 for the workflow, 4 for a job. A step's own
+/// `env:` is deeper and is read by `steps_in`.
+fn env_keys_at(text: &str, header_indent: usize) -> Vec<String> {
+    let header: String = format!("{}env:", " ".repeat(header_indent));
     let mut keys: Vec<String> = Vec::new();
     let mut in_env: bool = false;
-    for line in workflow.lines() {
-        if line == "env:" {
-            in_env = true;
+    for line in text.lines() {
+        let trimmed: &str = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
-        if in_env {
-            if !line.starts_with(' ') && !line.trim().is_empty() {
-                break;
-            }
-            if let Some((name, _)) = line.trim().split_once(':') {
-                keys.push(name.trim().to_string());
-            }
+        let indent: usize = line.len() - line.trim_start().len();
+        if in_env && indent <= header_indent {
+            in_env = false;
+        }
+        if !in_env {
+            in_env = without_yaml_comment(line) == header;
+            continue;
+        }
+        if let Some((name, _)) = trimmed.split_once(':') {
+            keys.push(name.trim().to_string());
         }
     }
     keys
 }
 
+/// The folded (`run: >`) scripts of a job, each with its `#` lines removed,
+/// and whether it had any.
+///
+/// Inside a folded scalar a `#` line is content, not a YAML comment: folding
+/// joins it onto the command, and the shell then treats every argument after
+/// it as a comment. `steps_in` drops such lines, so its script still shows the
+/// whole command while the runner executes only the part before the `#`.
+fn folded_run_scripts(job: &str) -> Vec<(String, bool)> {
+    let mut scripts: Vec<(String, bool)> = Vec::new();
+    let mut open: Option<(usize, String, bool)> = None;
+    for line in job.lines() {
+        let trimmed: &str = line.trim();
+        let indent: usize = line.len() - line.trim_start().len();
+        if let Some((key_indent, script, has_hash_line)) = open.as_mut() {
+            if trimmed.is_empty() {
+                continue;
+            }
+            if indent > *key_indent {
+                if trimmed.starts_with('#') {
+                    *has_hash_line = true;
+                } else {
+                    script.push(' ');
+                    script.push_str(trimmed);
+                }
+                continue;
+            }
+            scripts.extend(open.take().map(|(_, script, hash)| (script, hash)));
+        }
+        let key: &str = trimmed.trim_start_matches("- ");
+        if let Some(rest) = key.strip_prefix("run:") {
+            if rest.trim_start().starts_with('>') {
+                let key_indent: usize = indent + (trimmed.len() - key.len());
+                open = Some((key_indent, String::new(), false));
+            }
+        }
+    }
+    scripts.extend(open.map(|(_, script, hash)| (script, hash)));
+    scripts
+}
+
 fn has_release_classic_trace_run(workflow: &str, job: &str, prefix: &str) -> bool {
-    if workflow_env_keys(workflow)
+    let workflow_or_job_codegen_override: bool = env_keys_at(workflow, 0)
         .iter()
-        .any(|key| changes_release_codegen(key))
-    {
+        .chain(env_keys_at(job, 4).iter())
+        .any(|key| changes_release_codegen(key));
+    // A step that appends to `$GITHUB_ENV` sets variables for every later
+    // step without any `env:` mapping showing them. This job writes none, so
+    // any write is refused rather than parsed for what it might export.
+    let job_exports_environment: bool = job.contains("GITHUB_ENV");
+    if workflow_or_job_codegen_override || job_exports_environment {
         return false;
     }
     if job.lines().any(|line| {
-        [
-            "    if:",
-            "    continue-on-error:",
-            "    defaults:",
-            "    env:",
-        ]
-        .iter()
-        .any(|key| line.starts_with(key))
+        ["    if:", "    continue-on-error:", "    defaults:"]
+            .iter()
+            .any(|key| line.starts_with(key))
     }) {
+        return false;
+    }
+    let command_is_cut_by_a_hash_line: bool =
+        folded_run_scripts(job)
+            .iter()
+            .any(|(script, has_hash_line)| {
+                *has_hash_line
+                    && script
+                        .split_whitespace()
+                        .eq(RELEASE_CLASSIC_TRACE_COMMAND.split_whitespace())
+            });
+    if command_is_cut_by_a_hash_line {
         return false;
     }
     steps_in(job).iter().any(|step| {
@@ -4536,6 +4602,40 @@ fn release_trace_pin_rejects_a_debug_build_and_a_deoptimised_one() {
     assert!(!holds(
         &workflow("", "", RELEASE_CLASSIC_TRACE_COMMAND, "").replace("/oracle\n", "/other\n")
     ));
+    let clean: String = workflow("", "", RELEASE_CLASSIC_TRACE_COMMAND, "");
+    // A `#` line inside the folded command: the shell drops every suite
+    // after it, while `steps_in` still reads the whole command.
+    assert!(!holds(&clean.replace(
+        " --test capi_classic_source_mgr",
+        "\n          # the P4-109 trace\n          --test capi_classic_source_mgr"
+    )));
+    // The same line in some other folded step leaves this one intact.
+    assert!(holds(&clean.replace(
+        "      - name: traces\n",
+        "      - name: other\n        run: >\n          cargo build\n          # note\n          --locked\n      - name: traces\n"
+    )));
+    // A commented workflow `env:` header is still the workflow's env.
+    assert!(!holds(
+        &workflow(
+            "  CARGO_PROFILE_RELEASE_OPT_LEVEL: 0\n",
+            "",
+            RELEASE_CLASSIC_TRACE_COMMAND,
+            ""
+        )
+        .replace("\nenv:\n", "\nenv: # defaults\n")
+    ));
+    // An earlier step exporting through `$GITHUB_ENV`.
+    assert!(!holds(&clean.replace(
+        "      - name: traces\n",
+        "      - name: setup\n        run: echo \"CARGO_PROFILE_RELEASE_OPT_LEVEL=0\" >> \"$GITHUB_ENV\"\n      - name: traces\n"
+    )));
+    // A job variable that does not touch code generation is not an override.
+    assert!(holds(&workflow(
+        "",
+        "    env:\n      RUST_BACKTRACE: 1\n",
+        RELEASE_CLASSIC_TRACE_COMMAND,
+        ""
+    )));
 }
 
 #[test]
