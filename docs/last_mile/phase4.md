@@ -3189,6 +3189,11 @@ them), covering every criterion:
   additionally pins (Rust-side) that a fill after a drained decode serves
   the retained post-EOI remainder before touching the stream — the drain
   already read those bytes, so a fresh `fread` would silently skip them.
+  (Superseded 2026-12-04 by P4-164 gap 1: after finish the remainder is the
+  published window, as stock's chunk tail is, and the test is now
+  `stdio_trailing_bytes_are_the_window_after_decode`; the fill-serves-the-
+  remainder arm is pinned mid-decode by
+  `stdio_fill_mid_decode_serves_the_read_ahead_first`.)
 - **`term_source` and reuse across decodes**: the P4-104 lifecycle trace
   (`capi_classic_lifecycle_state`, d5 `term 1`) pins term through finish, and
   m4 exercises the full cycle twice.
@@ -8637,8 +8642,9 @@ the harness first would only pin current behaviour.
   (#616), a literal `.add(32)` for `is_decompressor` that is the LP64 offset
   only, with the `const _` pinning it gated to 64-bit so it compiles out
   exactly where it is wrong. And a coverage
-  fact the document now records per site: **no sanitizer executes a single
-  site in `jpeglib.rs`** — `sanitizers.yml` is `--workspace --lib`, this
+  fact the document recorded per site: **no sanitizer executes a single
+  site in `jpeglib.rs`** (true until 2026-12-04, when P4-164's ASan step
+  began running one stdio decode test through the file) — `sanitizers.yml` is `--workspace --lib`, this
   file's four `#[cfg(test)]` modules parse headers and marker bytes without
   calling an entry point, and the C-boundary harnesses resolve fifteen `tj3*`
   symbols between them and no `jpeg_*` symbol. Miri is the only instrumented tool that
@@ -10230,7 +10236,7 @@ recomputes the maxima and block counts itself, so nothing asserts its
 recomputation against the published fields.
 
 
-## P4-164. Classic Source-Manager Residuals: Dangling Post-Decode Window, Pre-Parse Fill Continuity, Stream-Error Codes — **OPEN**
+## P4-164. Classic Source-Manager Residuals: Dangling Post-Decode Window, Pre-Parse Fill Continuity, Stream-Error Codes — **PARTIAL: gaps 1 and 2 closed 2026-12-04; gaps 3 and 4 open**
 
 **Motivation.** Filed 2026-08-14 from the P4-109 closure's adversarial
 review. The 10-case oracle closed P4-109's named criteria; the review's
@@ -10256,6 +10262,22 @@ reproduces through `jpeg_mem_src` too.
    source-drop site republish an honest window — empty, or the
    still-owned `stdio_remainder` (which is exactly stock's post-finish
    leftover for the stdio family).
+   **Closed 2026-12-04 (#742).** Re-measured on `main` (`8d96b8b1`) first:
+   the oracle below linked against the shim cdylib under ASan stops at a
+   `heap-use-after-free` READ of the window right after
+   `jpeg_finish_decompress` (freed by `source = JpegSource::None`), and
+   without ASan the post-finish window is the whole 5770-byte first image
+   where stock's is the 2422-byte chunk tail. Every site that drops or
+   replaces the drained buffer now calls `retire_window_over_owned_source`
+   first — finish, `jpeg_abort_decompress` (so `jpeg_abort`), the
+   tables-only return — and the table splice re-points the window over the
+   spliced buffer. Retiring serves up to one chunk of `stdio_remainder` into
+   the permanent `stdio_fill_backing` and publishes it, so the window is
+   stock's leftover and lives as long as the handle; a window elsewhere (a
+   finish already retired it, a caller filled) is left alone. The
+   remainder moves into the window rather than being copied, because the
+   consumer idiom takes the window and then calls fill — a copy would hand
+   the same bytes back twice.
 2. **A fill served before `jpeg_read_header` is not part of the parse.**
    Stock parses starting from the currently-published window, so
    `jpeg_stdio_src` → ABI-level `fill_input_buffer` → `jpeg_read_header`
@@ -10264,6 +10286,12 @@ reproduces through `jpeg_mem_src` too.
    by that fill is skipped. Fix shape: the drain prepends the unconsumed
    window when `next_input_byte` points into `stdio_fill_backing` (the
    discriminator excludes dangling `Owned` windows, gap 1).
+   **Closed 2026-12-04 (#742), by gap 1's fix.** Once the post-finish
+   leftover lives in the window, the drain has to start from the window or
+   a second image is lost, so `stdio_drain_to_eoi` now begins with
+   `unconsumed_stdio_window` (range-checked against the backing buffer)
+   followed by the remainder. Measured before: stock decodes 149 rows after
+   a pre-header fill, the shim raised `JERR_BAD_LENGTH` (12).
 3. **Stream-error code and warning gaps.** A no-SOI stream raises
    `JERR_BAD_LENGTH` (12) where stock raises `JERR_NO_SOI` (55). A
    truncated sequential stream now fails with `JERR_INPUT_EOF` (44): P4-254
@@ -10275,6 +10303,28 @@ reproduces through `jpeg_mem_src` too.
    decode path (P4-100's theme), recorded here because the measurements
    came from this path's probes.
 
+4. **Before finish the stdio drain is ahead of stock's reader.** Found
+   2026-12-04 while closing gap 1. `jpeg_read_header` drains through the
+   chunk holding the EOI (P4-109's design), so a decode that ends before
+   finish leaves a window stock does not. Measured on the two-image file
+   (`testorig.jpg` + `testimgint.jpg`), stock 3.2.0 (Homebrew) against the
+   fixed shim: after `jpeg_read_header` then `jpeg_abort_decompress`, stock's
+   window is 3473 bytes inside the first image with the `FILE` at offset
+   4096, the shim's the 2422-byte post-EOI leftover with the `FILE` at
+   8192; after every scanline and an abort without finish, stock's is 2424
+   bytes starting at the first image's `FF D9`, the shim's the 2422 bytes
+   after it. Both windows are live memory (ASan-clean since gap 1), and
+   after finish the two agree. Root cause: stock reads lazily, so its
+   position mid-image depends on how far its entropy decoder read; the
+   shim has already consumed the image. Acceptance: either the stdio path
+   reads lazily enough that the window and `FILE` position match stock at
+   each API boundary (the mid-scan position is decoder-specific, so
+   probably only after the header), or the divergence is documented as a
+   chosen behaviour in `C_API_REFERENCE.md` with the oracle rows pinning
+   it. Why deferred: structural (the decode path wants the whole datastream
+   in one buffer), no consumer known to depend on the mid-image position,
+   and no memory-safety exposure.
+
 **Acceptance criteria.** Extend the P4-109 oracle (or a sibling) with
 rows that pin: post-finish/abort window contents against stock on
 single-image, two-image and trailer files; the fill-then-read-header
@@ -10282,6 +10332,24 @@ sequence; no-SOI and truncated-stream error/warning traces. Fix the
 shim until the traces match. Gap 1's fix must also be exercised by a
 consumer-idiom probe (`bytes_in_buffer == 0 ? fill : read window`) that
 never touches freed memory under ASan.
+
+**Status (2026-12-04): partial.** Gaps 1 and 2 closed by #742.
+`post_decode_source_window_matches_stock_libjpeg`
+(`crates/libjpeg-turbo-rs-capi/tests/capi_p4_164_source_window.rs`, oracle
+`examples/classic_source_window_oracle.c`) compares 32 lines verbatim with
+stock: the window and the consumer idiom's bytes after finish on one image,
+two images and a 64-byte and an 8 KiB trailer; `jpeg_abort_decompress` and
+`jpeg_abort` after finish; a tables-only datastream then the abbreviated
+image after it; a fill served before the first header. It passes against
+3.2.0 (Homebrew) locally (debug and `--release`) and runs on both oracle legs.
+`consumer_idiom_reads_only_live_source_bytes` drives the idiom after every
+drop site, including the mid-image aborts of gap 4, and checks the bytes
+against the file itself; the ASan job runs it, and with the finish-site call
+removed ASan reports a 5770-byte `heap-use-after-free` READ there. The same
+oracle linked against the fixed cdylib under clang ASan is byte-identical to
+stock with no report. Verify:
+`cargo test --locked -p libjpeg-turbo-rs-capi --test capi_p4_164_source_window`.
+Gaps 3 and 4 remain.
 
 ## P4-165. Packed-YUV and Plane-Array Paths Size Three Planes for `TJSAMP_GRAY` — **CLOSED 2026-08-14**
 
@@ -10619,6 +10687,15 @@ classic_source_mgr_matches_stock_libjpeg      FAILED
 stdio_fill_after_decode_serves_trailing_bytes_first  FAILED  (decode failed with code 69)
 ```
 
+(The second test is `stdio_trailing_bytes_are_the_window_after_decode` since
+P4-164 gap 1. Re-measured 2026-12-04 on that branch, macOS aarch64, stock
+3.2.0 (Homebrew): unchanged — both fail at the same decode with 69 — while the new
+`capi_p4_164_source_window` suite passes in `--release`. Every failing row
+decodes the suite's `make_source()` image, which the shim's own classic
+compressor writes; the passing suite decodes `testorig.jpg` and
+`testimgint.jpg`. That points at the shim-encoded fixture, not the source
+manager.)
+
 The trace diff is ours-vs-stock on three rows; stock decodes where we raise 69:
 
 ```
@@ -10651,7 +10728,7 @@ passes. That combination is how a release-only divergence stays invisible.
 
 1. Identify why the release profile changes classic source-manager behaviour.
    Error 69 arriving where stock returns 64 rows points at the fill/drain
-   bookkeeping P4-109 and [P4-164](#p4-164-classic-source-manager-residuals-dangling-post-decode-window-pre-parse-fill-continuity-stream-error-codes--open)
+   bookkeeping P4-109 and [P4-164](#p4-164-classic-source-manager-residuals-dangling-post-decode-window-pre-parse-fill-continuity-stream-error-codes--partial-gaps-1-and-2-closed-2026-12-04-gaps-3-and-4-open)
    own; determine whether this is UB the optimiser exposes (in which case it
    outranks everything in Stage 0), a debug-only assertion masking a real error
    path, or a genuine profile-conditional branch.

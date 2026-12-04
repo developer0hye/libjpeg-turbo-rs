@@ -391,7 +391,7 @@
 - [x] Classic `jpeg_CreateCompress` / `jpeg_CreateDecompress` version/size guards — P4-110 (closed 2026-08-11; `JERR_BAD_LIB_VERSION` / `JERR_BAD_STRUCT_SIZE` compared against a real libjpeg by `capi_create_abi_guards.rs`)
 - [x] Classic `cinfo` ownership transfer between threads — private state travels with the struct (behind the opaque `master` slot), so create on one thread, use and destroy on another, as upstream allows; concurrent use of one `cinfo` stays undefined, as upstream — P4-132 (closed 2026-09-08; `capi_thread_affinity.rs`)
 - [x] Full classic `jpeg_stdio_dest()` contract — short writes, `fflush`, and `ferror` raise `JERR_FILE_WRITE`; foreign-manager reuse raises `JERR_BUFFER_SIZE` (P4-108)
-- [x] Full classic `jpeg_stdio_src()` contract — chunked `fread` through the caller's `FILE *`, trace-compared vs stock (P4-109, 2026-08-14)
+- [x] Full classic `jpeg_stdio_src()` contract — chunked `fread` through the caller's `FILE *`, trace-compared vs stock (P4-109, 2026-08-14); the window after finish/abort/tables-only is stock's, in live memory, and the next header parses from it (P4-164 gaps 1–2, 2026-12-04, `capi_p4_164_source_window`). Open: a mid-image abort leaves the window ahead of stock's (P4-164 gap 4)
 - [x] Full classic `jpeg_mem_dest()` ownership/reallocation contract — caller capacity honoured, caller buffers never freed, doubling growth into library memory (P4-108)
 - [x] Full classic `jpeg_mem_src()` validation/manager-replacement contract — trace-compared vs stock (P4-109, 2026-08-14)
 - [x] Custom `jpeg_destination_mgr` — User-defined output stream (`stream::compress_to_writer`)

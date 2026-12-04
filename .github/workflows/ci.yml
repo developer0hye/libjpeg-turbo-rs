@@ -696,6 +696,7 @@ jobs:
           --test capi_preload_resume
           --test capi_classic_lifecycle_state
           --test capi_classic_source_mgr
+          --test capi_p4_164_source_window
           --test capi_resync_suspend -- --nocapture
         env:
           # capi_classic_lifecycle_state is the P4-104/P4-106 (#468)
@@ -703,7 +704,9 @@ jobs:
           # libjpeg oracle. capi_classic_source_mgr (P4-109) and
           # capi_resync_suspend (P4-97) are the #469 differential traces —
           # source-manager setup/stdio semantics and suspending-source
-          # resync — compared the same way. Without the prefix all three
+          # resync — compared the same way, and capi_p4_164_source_window
+          # (#742) is the stdio source window a finished, aborted or
+          # tables-only decode leaves. Without the prefix all four
           # soft-skip, which is exactly the vacuous green this step exists
           # to prevent.
           LIBJPEG_TURBO_PREFIX: /tmp/ljt8/prefix
@@ -897,6 +900,7 @@ jobs:
           --test capi_preload_resume
           --test capi_classic_lifecycle_state
           --test capi_classic_source_mgr
+          --test capi_p4_164_source_window
           --test capi_resync_suspend -- --nocapture
         env:
           LIBJPEG_TURBO_PREFIX: /tmp/ljt320v8/prefix

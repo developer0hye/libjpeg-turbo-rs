@@ -72,6 +72,22 @@ and `git log` between tags.
 
 ### Security
 
+- **Use-after-free read of the classic stdio source window** (#742, P4-164
+  gap 1; every published capi, 0.1.0-0.3.0, by reading the tag trees, and
+  reproduced under ASan on code unchanged since 0.3.0). After
+  `jpeg_finish_decompress` or `jpeg_abort_decompress`, and since 0.1.1 after
+  a tables-only `jpeg_read_header`, `cinfo->src->next_input_byte` and
+  `bytes_in_buffer` still described the shim's copy of the datastream, which
+  that call had just freed. A reader of several images from one `FILE *`
+  that checks `bytes_in_buffer == 0` before calling `fill_input_buffer` read
+  freed memory instead of refilling. The window now lives in the stdio
+  source's permanent buffer. After finish it holds what libjpeg's does, the
+  unconsumed rest of the chunk that held the EOI (the start of a following
+  image), and the next `jpeg_read_header` parses from it, so a
+  `fill_input_buffer` served before the first header is no longer skipped
+  either (P4-164 gap 2). **Behaviour change:** a `fill_input_buffer` call
+  right after finish now reads the stream, as libjpeg's does; the trailing
+  bytes it used to return first are in the window.
 - **Zero-sized raw-data rows from the classic C ABI's published geometry**
   (#736, P4-303; every published capi, 0.1.0-0.3.0, by reading the tag
   trees). The decompressor left `comp_info[].width_in_blocks` /
