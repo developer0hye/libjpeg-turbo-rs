@@ -4658,7 +4658,8 @@ fn native_high_precision_color_space(components: usize) -> c_int {
 ///
 /// A caller who writes the label itself back cannot be told from one who left
 /// it alone, so on an RGB-coded frame a caller-declared `JCS_YCbCr` still
-/// means RGB here, where upstream would take the caller at their word.
+/// means RGB here, and on a YCCK-coded frame a caller-declared `JCS_CMYK`
+/// still means YCCK, where upstream would take the caller at their word.
 fn source_color_space(c: &JpegDecompressPublic, priv_state: &DecompressPrivate) -> c_int {
     if c.jpeg_color_space == priv_state.header_color_space {
         priv_state.frame_color_space
@@ -4681,7 +4682,9 @@ fn source_color_space(c: &JpegDecompressPublic, priv_state: &DecompressPrivate) 
 ///
 /// The other RGB layouts (`JCS_EXT_BGR`, `JCS_EXT_RGBX`, ...) are refused
 /// here although upstream reorders RGB samples into them; honouring them is
-/// P4-98.
+/// P4-98. So is a caller's `jpeg_color_space` override on 12-bit data:
+/// `decompress_12bit` converts from the frame's own colour space whatever the
+/// caller declared, and this predicate does not yet refuse that.
 fn high_precision_decode_delivers(
     c: &JpegDecompressPublic,
     source: c_int,
