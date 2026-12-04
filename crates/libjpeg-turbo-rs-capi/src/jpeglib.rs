@@ -3663,6 +3663,11 @@ pub unsafe extern "C" fn jpeg_read_header(cinfo: *mut c_void, require_image: CBo
                 dct_table: std::ptr::null_mut(),
             });
         }
+        // P4-303 (#736) / P4-162: upstream publishes the frame geometry here,
+        // at the first SOS, not at master selection. libtiff's raw read sizes
+        // its rows from `width_in_blocks` without calling
+        // `jpeg_calc_output_dimensions`.
+        publish_initial_setup(c, &mut priv_state.comp_info_storage, priv_state.is_lossless);
         c.comp_info = if priv_state.comp_info_storage.is_empty() {
             std::ptr::null_mut()
         } else {
@@ -4522,10 +4527,14 @@ fn calc_output_dimensions(c: &mut JpegDecompressPublic, lossless: bool) {
     c.output_width = output_dimension(c.image_width, c.scale_num, c.scale_denom, lossless);
     c.output_height = output_dimension(c.image_height, c.scale_num, c.scale_denom, lossless);
 
-    // Compute max sampling factors and per-component downsampled sizes
-    // from the comp_info array populated by jpeg_read_header. wrppm /
-    // wrbmp don't read these but jpeg_start_decompress callers do.
-    if !c.comp_info.is_null() && c.num_components > 0 {
+    // `jdmaster.c` `jpeg_calc_output_dimensions` recomputes each lossy
+    // component's DCT scaled size and downsampled size (`:284-323`); the
+    // sampling maxima and block counts stay as `jpeg_read_header` published
+    // them (`publish_initial_setup`). A lossless frame keeps every value
+    // `initial_setup` published: "jdinput.c has already initialized
+    // DCT_scaled_size to DCTSIZE, and has computed unscaled
+    // downsampled_width and downsampled_height" (`:330-331`).
+    if !lossless && !c.comp_info.is_null() && c.num_components > 0 {
         let n: usize = c.num_components as usize;
         // SAFETY: `jpeg_read_header` points `comp_info` at
         // `DecompressPrivate::comp_info_storage`, which holds exactly
@@ -4534,33 +4543,31 @@ fn calc_output_dimensions(c: &mut JpegDecompressPublic, lossless: bool) {
         // makes `cinfo` (and so `comp_info`) valid and unaliased.
         let comps: &mut [JpegComponentInfoPublic] =
             unsafe { std::slice::from_raw_parts_mut(c.comp_info, n) };
-        let mut max_h: c_int = 1;
-        let mut max_v: c_int = 1;
-        for comp in comps.iter() {
-            max_h = max_h.max(comp.h_samp_factor);
-            max_v = max_v.max(comp.v_samp_factor);
-        }
-        c.max_h_samp_factor = max_h;
-        c.max_v_samp_factor = max_v;
-        c.min_DCT_h_scaled_size = 8;
-        c.min_DCT_v_scaled_size = 8;
+        // TODO(P4-307): upstream picks each component's IDCT scaled size from
+        // `scale_num / scale_denom` here (`jpeg_core_output_dimensions` and
+        // the `ssize` loop); the shim publishes the unscaled DCTSIZE, so a
+        // scaled request reads unscaled sizes. Identical at 1/1.
+        let block: c_int = DCTSIZE as c_int;
+        c.min_DCT_h_scaled_size = block;
+        c.min_DCT_v_scaled_size = block;
+        let max_h: u64 = c.max_h_samp_factor.max(1) as u64;
+        let max_v: u64 = c.max_v_samp_factor.max(1) as u64;
         for comp in comps.iter_mut() {
-            comp.dct_h_scaled_size = 8;
-            comp.dct_v_scaled_size = 8;
-            // downsampled = ceil(image_width * h_samp / (max_h * 8)) * 8
-            // (DCT block boundary). Kept block-aligned because our wrppm /
-            // wrbmp writer path reads this field as the row stride and
-            // relies on the 8-multiple; the strict C formula
-            // `ceil(image_width * h_samp / max_h)` triggers row-size
-            // mismatches in the downstream put_pixel_rows.
-            let denom_w: u64 = (max_h as u64) * 8;
-            let denom_h: u64 = (max_v as u64) * 8;
-            comp.downsampled_width = ((c.image_width as u64 * comp.h_samp_factor as u64)
-                .div_ceil(denom_w)
-                * 8) as JDimension;
-            comp.downsampled_height = ((c.image_height as u64 * comp.v_samp_factor as u64)
-                .div_ceil(denom_h)
-                * 8) as JDimension;
+            comp.dct_h_scaled_size = block;
+            comp.dct_v_scaled_size = block;
+            // `jdiv_round_up(image_width * (h_samp_factor * DCT_scaled_size),
+            // max_h_samp_factor * DCTSIZE)`. Unaligned: the samples the
+            // component really has, not its block extent (P4-303).
+            comp.downsampled_width = ceil_scaled(
+                c.image_width,
+                comp.h_samp_factor.max(0) as u64 * block as u64,
+                max_h * DCTSIZE as u64,
+            );
+            comp.downsampled_height = ceil_scaled(
+                c.image_height,
+                comp.v_samp_factor.max(0) as u64 * block as u64,
+                max_v * DCTSIZE as u64,
+            );
         }
     }
 
@@ -4571,6 +4578,80 @@ fn calc_output_dimensions(c: &mut JpegDecompressPublic, lossless: bool) {
         c.out_color_components
     };
     c.rec_outbuf_height = 1;
+}
+
+/// `jdinput.c` `initial_setup` (`:45-157`): the frame geometry upstream
+/// publishes when `jpeg_read_header` reaches the first SOS, before any
+/// `jpeg_calc_output_dimensions` or `jpeg_start_decompress`.
+///
+/// `libjpeg.txt` ("Raw data" section, `:2976-2981`) tells a raw-data caller
+/// to size its rows from `width_in_blocks` / `height_in_blocks`, and libtiff
+/// reads them, and `max_v_samp_factor`, straight after
+/// `jpeg_start_decompress` without the optional calc call. The shim used to
+/// leave every one of these at 0 until master selection, and the block counts
+/// at 0 for good (P4-303, #736; P4-162).
+///
+/// A lossless frame's data unit is one sample (`:50`), so its "blocks" are
+/// samples and its DCT sizes are 1. Of `initial_setup`'s other outputs,
+/// `lim_Se` is already 63 from `jpeg_CreateDecompress`, and `natural_order`
+/// stays NULL (P4-310).
+fn publish_initial_setup(
+    c: &mut JpegDecompressPublic,
+    comps: &mut [JpegComponentInfoPublic],
+    lossless: bool,
+) {
+    let data_unit: u64 = if lossless { 1 } else { DCTSIZE as u64 };
+    // `:79-92`: both maxima start at 1. The decoder has already refused a
+    // factor outside 1..=4 (`JERR_BAD_SAMPLING` upstream).
+    let max_h: c_int = comps
+        .iter()
+        .map(|comp| comp.h_samp_factor)
+        .fold(1, c_int::max);
+    let max_v: c_int = comps
+        .iter()
+        .map(|comp| comp.v_samp_factor)
+        .fold(1, c_int::max);
+    c.max_h_samp_factor = max_h;
+    c.max_v_samp_factor = max_v;
+    // `:95` and `:105`: `block_size` under `JPEG_LIB_VERSION >= 80`, and the
+    // minimum DCT sizes the transcoder and the raw-data path read.
+    c.block_size = data_unit as c_int;
+    c.min_DCT_h_scaled_size = data_unit as c_int;
+    c.min_DCT_v_scaled_size = data_unit as c_int;
+    for comp in comps.iter_mut() {
+        comp.dct_h_scaled_size = data_unit as c_int;
+        comp.dct_v_scaled_size = data_unit as c_int;
+        // `:119-124`: size in data units.
+        comp.width_in_blocks = ceil_scaled(
+            c.image_width,
+            comp.h_samp_factor.max(0) as u64,
+            max_h as u64 * data_unit,
+        );
+        comp.height_in_blocks = ceil_scaled(
+            c.image_height,
+            comp.v_samp_factor.max(0) as u64,
+            max_v as u64 * data_unit,
+        );
+        // `:135-140`: size in samples, not rounded to a block.
+        comp.downsampled_width = ceil_scaled(
+            c.image_width,
+            comp.h_samp_factor.max(0) as u64,
+            max_h as u64,
+        );
+        comp.downsampled_height = ceil_scaled(
+            c.image_height,
+            comp.v_samp_factor.max(0) as u64,
+            max_v as u64,
+        );
+    }
+    // `:148-150`: fully interleaved MCU rows.
+    c.total_iMCU_rows = ceil_scaled(c.image_height, 1, max_v as u64 * data_unit);
+}
+
+/// `jdiv_round_up(extent * numerator, denominator)` in `u64`, so no product
+/// of a `JDIMENSION` and a sampling factor can wrap.
+fn ceil_scaled(extent: JDimension, numerator: u64, denominator: u64) -> JDimension {
+    (u64::from(extent) * numerator).div_ceil(denominator.max(1)) as JDimension
 }
 
 /// One output dimension as [`jpeg_calc_output_dimensions`] publishes it.
@@ -5527,6 +5608,24 @@ pub unsafe extern "C" fn jpeg_read_coefficients(cinfo: *mut c_void) -> *mut c_vo
             None => return std::ptr::null_mut(),
         };
 
+        // `jdtrans.c:51-52`: a lossless frame has no DCT coefficients, and
+        // upstream refuses it before touching any state. The shim used to
+        // return NULL without `error_exit`, and transupp dereferenced that
+        // NULL. Every `jpegtran` transform of a lossless file crashed there,
+        // and since P4-303 published the frame geometry at
+        // `jpeg_read_header`, `-perfect` reaches it too instead of stopping
+        // at a "not perfect" check that had read zero MCU dimensions.
+        if priv_state.is_lossless {
+            raise_classic_error(
+                cinfo,
+                &mut priv_state.last_error,
+                "jpeg_read_coefficients: a lossless frame has no DCT coefficients",
+                JERR_NOTIMPL,
+                None,
+            );
+            return std::ptr::null_mut();
+        }
+
         // Fast-path: a previous successful `jpeg_read_coefficients` already
         // parsed and registered the array — return the same pointer so
         // repeated polls observe identical handles (matches libjpeg's
@@ -6021,11 +6120,11 @@ unsafe fn snapshot_src_for_copy(srcinfo: *mut c_void) -> Option<SrcCriticalSnaps
 /// the destination workspace for `jpegtran -rotate / -transpose / …`.
 /// We forward to `jpeg_calc_output_dimensions` because our shim does
 /// not model a separate pre-crop path (cropping is applied at
-/// scanline emission time), and that function already populates the
-/// per-component `width_in_blocks / height_in_blocks /
-/// downsampled_*` fields plus `max_h_samp_factor /
-/// max_v_samp_factor / min_DCT_*_scaled_size` that transupp reads via
-/// the `_min_DCT_*` accessors.
+/// scanline emission time). That function republishes the output size,
+/// `min_DCT_*_scaled_size` (which transupp reads through its `_min_DCT_*`
+/// accessors) and each component's DCT and downsampled sizes; the sampling
+/// maxima and `width_in_blocks / height_in_blocks` are `jpeg_read_header`'s
+/// (`publish_initial_setup`, P4-303).
 ///
 /// # Safety
 ///

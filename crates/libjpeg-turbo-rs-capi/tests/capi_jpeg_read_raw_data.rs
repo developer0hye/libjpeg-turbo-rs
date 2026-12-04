@@ -117,9 +117,6 @@ unsafe fn collect_raw_planes_via_capi(
         lib.get(b"jpeg_mem_src").expect("jpeg_mem_src");
     let jpeg_read_header: libloading::Symbol<unsafe extern "C" fn(*mut c_void, c_int) -> c_int> =
         lib.get(b"jpeg_read_header").expect("jpeg_read_header");
-    let jpeg_calc_output_dimensions: libloading::Symbol<unsafe extern "C" fn(*mut c_void)> = lib
-        .get(b"jpeg_calc_output_dimensions")
-        .expect("jpeg_calc_output_dimensions");
     let jpeg_start_decompress: libloading::Symbol<unsafe extern "C" fn(*mut c_void) -> c_int> = lib
         .get(b"jpeg_start_decompress")
         .expect("jpeg_start_decompress");
@@ -168,8 +165,11 @@ unsafe fn collect_raw_planes_via_capi(
         .cast::<c_int>()
         .write_unaligned(TRUE);
 
-    // Calculate output dimensions (updates max_v_samp_factor etc.).
-    jpeg_calc_output_dimensions(cinfo_ptr);
+    // No `jpeg_calc_output_dimensions`: the call is optional, and the
+    // sequence libtiff, ImageMagick and ffmpeg run reads
+    // `max_v_samp_factor` / `min_DCT_v_scaled_size` straight after
+    // `jpeg_start_decompress`, where upstream has published them since
+    // `jpeg_read_header` (P4-162, P4-303).
 
     // Start decompress.
     let rc: c_int = jpeg_start_decompress(cinfo_ptr);
@@ -190,7 +190,7 @@ unsafe fn collect_raw_planes_via_capi(
     );
     assert!(
         max_vsf > 0,
-        "max_v_samp_factor must be > 0 after jpeg_calc_output_dimensions"
+        "max_v_samp_factor must be > 0 after jpeg_start_decompress (P4-162)"
     );
 
     // Collect per-component v_samp_factor values.
@@ -211,8 +211,12 @@ unsafe fn collect_raw_planes_via_capi(
         comp_vsf.push(vsf.max(1) as usize);
     }
 
-    // Use min_DCT_v_scaled_size when available (>0), fall back to DCTSIZE=8.
-    let dct_size: usize = if min_dct_v > 0 { min_dct_v as usize } else { 8 };
+    // Stock publishes DCTSIZE here for an unscaled lossy decode (P4-162).
+    assert_eq!(
+        min_dct_v, 8,
+        "min_DCT_v_scaled_size after jpeg_start_decompress (P4-162)"
+    );
+    let dct_size: usize = min_dct_v as usize;
     let rows_per_imcu: usize = max_vsf as usize * dct_size;
 
     // -----------------------------------------------------------------------

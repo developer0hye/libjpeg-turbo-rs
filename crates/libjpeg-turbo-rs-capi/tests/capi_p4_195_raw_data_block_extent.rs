@@ -26,10 +26,11 @@
 //! sample inside the block-aligned extent, which must match byte for byte.
 //! The 12-bit cases need libjpeg-turbo 3.0 or later for that half.
 //!
-//! The shim does not yet publish `comp_info[].width_in_blocks` /
-//! `height_in_blocks` on the decompress side (P4-303), so the test computes
-//! them with upstream's formula (`jdinput.c`) and, where the oracle runs,
-//! checks them against the values stock publishes.
+//! The rows are sized from the `comp_info[].width_in_blocks` /
+//! `height_in_blocks` and `max_v_samp_factor` the shim publishes, read after
+//! `jpeg_start_decompress` with no `jpeg_calc_output_dimensions` call, the
+//! way the manual's caller and libtiff read them (P4-303, #736); where the
+//! oracle runs, they are checked against the values stock publishes.
 
 use std::ffi::{c_int, c_void};
 use std::path::{Path, PathBuf};
@@ -40,10 +41,9 @@ mod helpers;
 
 use libjpeg_turbo_rs::{PixelFormat, Subsampling};
 use libjpeg_turbo_rs_capi::jpeglib::{
-    jpeg12_read_raw_data, jpeg_CreateDecompress, jpeg_calc_output_dimensions,
-    jpeg_destroy_decompress, jpeg_finish_decompress, jpeg_mem_src, jpeg_read_header,
-    jpeg_read_raw_data, jpeg_start_decompress, jpeg_std_error, JpegComponentInfoPublic,
-    JpegDecompressPublic, JpegErrorMgr,
+    jpeg12_read_raw_data, jpeg_CreateDecompress, jpeg_destroy_decompress, jpeg_finish_decompress,
+    jpeg_mem_src, jpeg_read_header, jpeg_read_raw_data, jpeg_start_decompress, jpeg_std_error,
+    JpegComponentInfoPublic, JpegDecompressPublic, JpegErrorMgr,
 };
 
 /// `DCTSIZE`: the shim's raw path decodes unscaled 8x8 blocks.
@@ -152,12 +152,6 @@ struct ExtentRun {
     components: Vec<ComponentExtent>,
 }
 
-/// `jdinput.c` `initial_setup`: `jdiv_round_up(image_dim * samp,
-/// max_samp * DCTSIZE)`.
-fn blocks(image_dim: u32, samp: c_int, max_samp: c_int) -> usize {
-    (u64::from(image_dim) * samp as u64).div_ceil(max_samp as u64 * DCTSIZE as u64) as usize
-}
-
 /// Decode `jpeg` through the shim's raw-data entry point for `T`, the way
 /// the oracle drives stock libjpeg.
 fn read_through_shim<T: RawSample>(jpeg: &[u8]) -> ExtentRun {
@@ -185,26 +179,29 @@ fn read_through_shim<T: RawSample>(jpeg: &[u8]) -> ExtentRun {
         "fixture precision"
     );
     unsafe { (*c).raw_data_out = 1 };
-    // The 8-bit `jpeg_start_decompress` does not publish `max_v_samp_factor`
-    // yet, which the 8-bit read sizes its iMCU row from (P4-162); the
-    // optional `jpeg_calc_output_dimensions` call publishes it, as upstream's
-    // `jpeg_read_header` already has. The oracle needs no such call.
-    unsafe { jpeg_calc_output_dimensions(cinfo_ptr) };
+    // No `jpeg_calc_output_dimensions`: the oracle makes none, and every
+    // size below is read from what `jpeg_read_header` published (P4-303).
     assert_eq!(unsafe { jpeg_start_decompress(cinfo_ptr) }, 1);
 
     let num_components: usize = unsafe { (*c).num_components } as usize;
     let comp_info_ptr: *const JpegComponentInfoPublic = unsafe { (*c).comp_info };
     assert!(!comp_info_ptr.is_null() && num_components > 0);
-    let (image_width, image_height): (u32, u32) = unsafe { ((*c).image_width, (*c).image_height) };
     // Copied out: the entry points below take `cinfo` mutably.
-    let comp_info: Vec<(c_int, c_int)> = unsafe {
+    // `(h_samp_factor, v_samp_factor, width_in_blocks, height_in_blocks)`.
+    let comp_info: Vec<(c_int, c_int, usize, usize)> = unsafe {
         std::slice::from_raw_parts(comp_info_ptr, num_components)
             .iter()
-            .map(|comp: &JpegComponentInfoPublic| (comp.h_samp_factor, comp.v_samp_factor))
+            .map(|comp: &JpegComponentInfoPublic| {
+                (
+                    comp.h_samp_factor,
+                    comp.v_samp_factor,
+                    comp.width_in_blocks as usize,
+                    comp.height_in_blocks as usize,
+                )
+            })
             .collect()
     };
-    let max_h: c_int = comp_info.iter().map(|(h, _)| *h).max().expect("components");
-    let max_v: c_int = comp_info.iter().map(|(_, v)| *v).max().expect("components");
+    let max_v: c_int = unsafe { (*c).max_v_samp_factor };
     let lines_per_imcu: u32 = (max_v as usize * DCTSIZE) as u32;
 
     let mut components: Vec<ComponentExtent> = Vec::with_capacity(num_components);
@@ -212,23 +209,25 @@ fn read_through_shim<T: RawSample>(jpeg: &[u8]) -> ExtentRun {
     let mut rows_per_call: Vec<usize> = Vec::with_capacity(num_components);
     let mut plane_rows: Vec<usize> = Vec::with_capacity(num_components);
     let mut slabs: Vec<Vec<T>> = Vec::with_capacity(num_components);
-    for (h, v) in &comp_info {
-        let width_in_blocks: usize = blocks(image_width, *h, max_h);
-        let height_in_blocks: usize = blocks(image_height, *v, max_v);
+    for &(h, v, width_in_blocks, height_in_blocks) in &comp_info {
+        assert!(
+            width_in_blocks > 0 && height_in_blocks > 0,
+            "published block counts {width_in_blocks}x{height_in_blocks} (P4-303, #736)"
+        );
         row_samples.push(width_in_blocks * DCTSIZE);
-        rows_per_call.push(*v as usize * DCTSIZE);
+        rows_per_call.push(v as usize * DCTSIZE);
         plane_rows.push(height_in_blocks * DCTSIZE);
         slabs.push(vec![
             T::canary(0, 0, 0);
             (width_in_blocks * DCTSIZE + GUARD)
-                * *v as usize
+                * v as usize
                 * DCTSIZE
         ]);
         components.push(ComponentExtent {
             width_in_blocks,
             height_in_blocks,
-            h_samp_factor: *h,
-            v_samp_factor: *v,
+            h_samp_factor: h,
+            v_samp_factor: v,
             guard_intact: true,
             dummy_rows_intact: true,
             samples: vec![0; width_in_blocks * DCTSIZE * height_in_blocks * DCTSIZE],
