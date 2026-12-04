@@ -14,8 +14,10 @@ Prints the reason, or nothing if the directory is fit; exits 0 either way
            home folders deny-only entries).
 
 ACLs are asked of the OS, not of `ls`: Apple's `ls` shows an ACL it cannot
-read as none. macOS and Linux only; elsewhere every directory is refused.
-On Linux an NFSv4 mount, which reports an ACL for every file, is refused too.
+read as none. The ACL checks (`private`, `tree`) run on macOS and Linux only;
+elsewhere they refuse every directory. They trust the ACL the file system
+reports: a mount that reports none is judged by its mode bits, and on Linux an
+NFSv4 mount, which reports an ACL for every file, is refused.
 """
 
 import errno
@@ -120,7 +122,8 @@ def problem(kind, target, acl_entries=platform_acl_entries):
         return f"cannot be inspected (its ACL: {error.strerror})"
     if kind != "tree":
         return None
-    path = os.path.dirname(target)
+    # The walk needs an absolute path: dirname("logs") is "".
+    path = os.path.dirname(os.path.abspath(target))
     while True:
         try:
             above = os.lstat(path)

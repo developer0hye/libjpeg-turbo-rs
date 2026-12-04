@@ -48,9 +48,12 @@
 #
 # Requirements: `git`, `claude` (logged in), `gh` (authenticated with push access),
 # and `python3` (it reads each run's final message, and the --queue-file queue).
-# macOS or Linux, with the log dir on a local disk: the ACL check of guarantee 2
-# (scripts/issue_loop_private_dir.py) refuses every directory elsewhere, and on
-# an NFSv4 mount, which reports an ACL for every file.
+# macOS or Linux: elsewhere the ACL check of guarantee 2
+# (scripts/issue_loop_private_dir.py) refuses every log dir. Keep the log dir on
+# a local disk; the loop does not check the mount type. The check trusts the ACL
+# the file system reports, so a network mount that reports none is judged by its
+# mode bits alone, and an NFSv4 mount, which reports one for every file, is
+# refused.
 set -u
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

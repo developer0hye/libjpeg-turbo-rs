@@ -270,6 +270,18 @@ class PrivateDirCheckTest(unittest.TestCase):
         with unittest.mock.patch.object(self.module.sys, "platform", "freebsd14"):
             with self.assertRaises(OSError):
                 self.module.platform_acl_entries(str(self.dir))
+            for kind in ("private", "tree"):
+                self.assertIn("cannot be inspected", self.module.problem(kind, str(self.dir)))
+
+    def test_a_relative_path_is_walked_from_where_it_is(self):
+        previous = os.getcwd()
+        os.chdir(self.dir.parent)
+        try:
+            relative = self.module.problem("tree", "logs", acl_entries=lambda path: (0, 0))
+            absolute = self.module.problem("tree", str(self.dir), acl_entries=lambda path: (0, 0))
+        finally:
+            os.chdir(previous)
+        self.assertEqual(relative, absolute)
 
 
 class DriverTest(unittest.TestCase):
