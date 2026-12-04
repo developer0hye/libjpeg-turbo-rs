@@ -15902,7 +15902,7 @@ frees
 ([P4-301](#p4-301-tjgeterrorstr2null--tj3geterrorstrnull-return-a-pointer-into-a-process-global-string-the-next-no-handle-error-frees--closed-2026-12-05),
 #734), that `raise_classic_error` keeps a protected reference into the
 decompressor while `error_exit` runs
-([P4-302](#p4-302-raise_classic_error--raise_native_error-hold-a-protected-mut-into-the-decompressor-while-error_exit-runs--open),
+([P4-302](#p4-302-raise_classic_error--raise_native_error-hold-a-protected-mut-into-the-decompressor-while-error_exit-runs--closed-2026-12-05),
 #735; #732 adds 7 call sites to the 16 the two helpers have on `main`),
 and that a 9-15-bit lossless frame starts but can never be read
 ([P4-300](#p4-300-classic-1216-bit-scanline-reads-cannot-decode-a-lossless-frame-below-16-bits-and-return-0-without-error_exit--open)).
@@ -17632,7 +17632,7 @@ replacement. The review found
 handle error, NULL-handle rejection, `tjDestroy` call and `tj3Init` failure,
 and the shim still does not.
 
-## P4-302. `raise_classic_error` / `raise_native_error` Hold a Protected `&mut` Into the Decompressor While `error_exit` Runs — **OPEN**
+## P4-302. `raise_classic_error` / `raise_native_error` Hold a Protected `&mut` Into the Decompressor While `error_exit` Runs — **CLOSED 2026-12-05**
 
 **GitHub:** #735.
 
@@ -17665,6 +17665,59 @@ Acceptance:
 2. A Miri test fails before the fix and passes after: its `error_exit`
    destroys the decompressor before returning, reached through at least one
    `raise_classic_error` site and one `raise_native_error` site.
+
+**Status (2026-12-05): closed.** Every `error_exit` the shim raises itself
+now runs with no Rust reference live: no argument, no local borrow.
+Recording and raising are split. `record_classic_error` /
+`record_native_error` store the message and end their borrow, returning a
+`#[must_use]` `ClassicRaise`. The `extern "C"` entry point then calls
+`ClassicRaise::raise(cinfo)` with `cinfo` alone. `invoke_error_exit` writes
+`msg_code` through a raw place and copies the handler out, so it takes no
+reference into `err` either.
+
+There were 24 call sites on `main` `31f53991` (23 classic, 1 native), not
+the 23 counted above. The fix also covers the shim-raised members the
+issue did not list:
+
+- `drain_caller_source_mgr`'s 256 MiB cap and `finish_body_drain` now
+  return their failure to the entry point.
+- `dest_mgr_is_reusable` (`JERR_BUFFER_SIZE` from `jpeg_stdio_dest` /
+  `jpeg_mem_dest`) is now a predicate.
+- `raise_cant_suspend`, and the destination-error raise of the four
+  `run_*_and_flush` helpers and `jpeg_write_tables`, became
+  `finish_dest_flush`, which returns the failure.
+
+The Miri suite is `crates/libjpeg-turbo-rs-capi/tests/capi_error_exit_destroys.rs`.
+Its `error_exit` calls `jpeg_destroy` and returns, as stock `jerror.c`
+does before `exit`. It drives five paths:
+
+- `jpeg_read_header` in the wrong state (classic);
+- an undefined Huffman table in the scan (native);
+- `jpeg_finish_compress` before `jpeg_start_compress`;
+- `jpeg_stdio_dest` after `jpeg_mem_dest`;
+- a suspending destination during `jpeg_finish_compress`.
+
+Each test checks the code `error_exit` received (and its parameter where
+the shim sets one) and that the private state was freed. Proof:
+`cargo +nightly miri test --locked -p libjpeg-turbo-rs-capi --test capi_error_exit_destroys`
+(the capi Miri step in `.github/workflows/ci.yml`, x86_64; pinned by
+`tests/miri_coverage_gate.rs`).
+
+Results by Borrows model and commit:
+
+| Model | Commit | Result |
+|---|---|---|
+| Stacked | red test `92a5622b` | each test fails at the protected argument: `raise_classic_error`'s and `raise_native_error`'s `last_error`, `dest_mgr_is_reusable`'s `c`, `raise_cant_suspend`'s `priv_state` |
+| Tree | red test `92a5622b` | each test fails at the protected argument (same as Stacked) |
+| Stacked | fix | all five pass |
+| Tree | fix | all five pass |
+
+A mutant that raises inside `run_encoder_and_flush` again fails only the
+suspending test.
+
+Not covered by a test: the two 256 MiB caps (fixed by reading). On aarch64
+Miri the suspending test stops at a NEON intrinsic Miri does not support,
+so it runs on the x86_64 leg only.
 
 
 ## P4-303. Classic Decompress Publishes `comp_info` `width_in_blocks` / `height_in_blocks` as 0, So a `libjpeg.txt` Raw-Data Caller Sizes Its Rows to Zero — **CLOSED 2026-12-04**
