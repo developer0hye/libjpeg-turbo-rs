@@ -363,6 +363,25 @@ fn oracle() -> Option<PathBuf> {
 /// 12-bit API for a 12-bit libtiff read.
 const ORACLE_NO_12BIT_API: i32 = 3;
 
+/// Whether `jpeg`'s frame is one only libjpeg-turbo 3.0 and later reads: a
+/// lossless SOF, or a precision other than 8. Only those cases may take the
+/// oracle's "predates 3.0" exit; an 8-bit lossy header that a 2.x libjpeg
+/// refuses is a failure, not a skip.
+fn needs_libjpeg_turbo_3(jpeg: &[u8]) -> bool {
+    let mut at: usize = 2;
+    while at + 4 <= jpeg.len() && jpeg[at] == 0xFF {
+        let marker: u8 = jpeg[at + 1];
+        let length: usize = (usize::from(jpeg[at + 2]) << 8) | usize::from(jpeg[at + 3]);
+        let is_sof: bool = (0xC0..=0xCF).contains(&marker) && ![0xC4, 0xC8, 0xCC].contains(&marker);
+        if is_sof {
+            let is_lossless: bool = [0xC3, 0xC7, 0xCB, 0xCF].contains(&marker);
+            return is_lossless || jpeg.get(at + 4).is_some_and(|&precision| precision != 8);
+        }
+        at += 2 + length;
+    }
+    panic!("no SOF marker found in the test input");
+}
+
 /// Run `mode` on `jpeg` through stock libjpeg, or `None` where no stock
 /// development install exists (refused under `LIBJPEG_TURBO_PREFIX`).
 fn run_stock(oracle: Option<&Path>, jpeg: &[u8], mode: Mode) -> Option<Report> {
@@ -375,7 +394,10 @@ fn run_stock(oracle: Option<&Path>, jpeg: &[u8], mode: Mode) -> Option<Report> {
         .arg(mode.arg())
         .output()
         .unwrap_or_else(|e| panic!("failed to run {}: {e}", oracle.display()));
-    if output.status.code() == Some(ORACLE_NO_12BIT_API) && !helpers::oracle_is_required() {
+    if output.status.code() == Some(ORACLE_NO_12BIT_API)
+        && needs_libjpeg_turbo_3(jpeg)
+        && !helpers::oracle_is_required()
+    {
         eprintln!(
             "SKIP (C half of a 12-bit or lossless case): the stock libjpeg found predates \
              libjpeg-turbo 3.0; set LIBJPEG_TURBO_PREFIX to a 3.x install to make this a hard \
