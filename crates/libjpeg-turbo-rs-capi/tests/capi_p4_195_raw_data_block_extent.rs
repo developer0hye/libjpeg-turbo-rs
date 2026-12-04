@@ -202,6 +202,12 @@ fn read_through_shim<T: RawSample>(jpeg: &[u8]) -> ExtentRun {
             .collect()
     };
     let max_v: c_int = unsafe { (*c).max_v_samp_factor };
+    // A zero here would make every read ask for, and return, zero lines,
+    // and the loop below would never reach the last scanline.
+    assert!(
+        max_v > 0,
+        "published max_v_samp_factor {max_v} after jpeg_start_decompress (P4-162, P4-303)"
+    );
     let lines_per_imcu: u32 = (max_v as usize * DCTSIZE) as u32;
 
     let mut components: Vec<ComponentExtent> = Vec::with_capacity(num_components);
@@ -266,6 +272,11 @@ fn read_through_shim<T: RawSample>(jpeg: &[u8]) -> ExtentRun {
         // pointers per component, each into a live slab.
         let got: u32 = unsafe { T::read_raw(cinfo_ptr, image.as_mut_ptr(), lines_per_imcu) };
         assert_eq!(got, lines_per_imcu, "iMCU row {imcu_row}: lines returned");
+        let scanline_after: u32 = unsafe { (*c).output_scanline };
+        assert!(
+            scanline_after > scanline,
+            "iMCU row {imcu_row}: output_scanline stayed at {scanline}"
+        );
 
         for (ci, slab) in slabs.iter().enumerate() {
             let stride: usize = row_samples[ci] + GUARD;

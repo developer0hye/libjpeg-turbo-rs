@@ -232,6 +232,12 @@ unsafe fn libtiff_read(c: *mut JpegDecompressPublic, text: &mut String) -> Vec<V
     let cinfo_ptr: *mut c_void = c.cast();
     let precision: c_int = (*c).data_precision;
     let lines_per_call: u32 = (*c).max_v_samp_factor as u32 * DCTSIZE;
+    // Zero lines a call would spin the read loop instead of failing.
+    assert!(
+        lines_per_call > 0,
+        "published max_v_samp_factor {} after jpeg_start_decompress",
+        (*c).max_v_samp_factor
+    );
     let num_components: usize = (*c).num_components as usize;
     let mem: *const JpegMemoryMgr = (*c).mem.cast();
     let alloc_sarray = (*mem).alloc_sarray.expect("alloc_sarray in the vtable");
@@ -260,7 +266,8 @@ unsafe fn libtiff_read(c: *mut JpegDecompressPublic, text: &mut String) -> Vec<V
     // mutation clippy cannot see through the raw pointer, so this is a
     // `loop` with an explicit exit rather than a `while` on the fields.
     loop {
-        if (*c).output_scanline >= (*c).output_height {
+        let scanline_before: u32 = (*c).output_scanline;
+        if scanline_before >= (*c).output_height {
             break;
         }
         let got: u32 = if precision == 8 {
@@ -269,6 +276,10 @@ unsafe fn libtiff_read(c: *mut JpegDecompressPublic, text: &mut String) -> Vec<V
             jpeg12_read_raw_data(cinfo_ptr, image.as_mut_ptr().cast(), lines_per_call)
         };
         assert_eq!(got, lines_per_call, "read {calls}: lines returned");
+        assert!(
+            (*c).output_scanline > scanline_before,
+            "read {calls}: output_scanline stayed at {scanline_before}"
+        );
         for (ci, (row_samples, plane_rows, rows_per_call, rows)) in layouts.iter().enumerate() {
             let first: u32 = calls * rows_per_call;
             for row in 0..*rows_per_call {
