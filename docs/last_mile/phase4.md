@@ -17590,8 +17590,11 @@ Acceptance:
   "memory access failed: alloc… has been freed, so this pointer is dangling".
   The allocation was the `CString` built at `bufsize.rs:81` and freed at
   `:83` by the second error.
-- On a native build the same read returned reused bytes (`Utf8Error` at byte
-  0).
+- On a native build the first version of the test made the same read and got
+  reused bytes (`Utf8Error` at byte 0). The committed test never reads
+  through the held pointer natively, since a reused address would hide a
+  dangling one; there it checks the address, and fails on `d3fc9442` with
+  the pointer-equality assertion.
 - In the two-thread test, thread A read thread B's message.
 - A long load error came back at 342 bytes.
 
@@ -17601,7 +17604,10 @@ The message now lives in a `thread_local!` `UnsafeCell<[u8; 200]>`
 on a UTF-8 boundary, and always terminated (`crates/libjpeg-turbo-rs-capi/src/bufsize.rs`).
 `tj3GetErrorStr(NULL)` returns its address.
 
-1. The held pointer reads the second message from the same address.
+1. `tj3GetErrorStr(NULL)` keeps returning the same address, and under Miri
+   the held pointer reads the second message before the getter runs again,
+   so an implementation that updated the buffer only inside the getter fails
+   too (checked with such a mutant: native passes, Miri fails).
 2. The read passes under Miri with Stacked and Tree Borrows. The capi Miri
    step in `.github/workflows/ci.yml` selects the file, and
    `tests/miri_coverage_gate.rs` names `held_pointer_survives_a_second_no_handle_error`
@@ -17620,8 +17626,8 @@ capacity boundary, the terminator after a longer message and the interior-NUL
 replacement. The review found
 [P4-315](#p4-315-handle-errors-null-handle-rejections-and-tj3init-failures-never-reach-tj3geterrorstrnull--open)
 (#757): upstream writes the same per-thread string on every `THROW`-raised
-handle error, NULL-handle rejection and `tj3Init` failure, and the shim still
-does not.
+handle error, NULL-handle rejection, `tjDestroy` call and `tj3Init` failure,
+and the shim still does not.
 
 ## P4-302. `raise_classic_error` / `raise_native_error` Hold a Protected `&mut` Into the Decompressor While `error_exit` Runs — **OPEN**
 

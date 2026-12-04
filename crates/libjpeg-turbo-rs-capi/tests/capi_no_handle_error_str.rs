@@ -17,9 +17,9 @@
 //! The API is called through the rlib, not `dlopen`, so the whole file runs
 //! under Miri. The capi Miri step in `.github/workflows/ci.yml` names it. That
 //! is what reports a read of freed memory as such. A normal build cannot see
-//! that read, so there the held-pointer tests compare addresses before reading,
-//! and a regression fails the pointer-equality assertion without the test
-//! itself reading freed memory (`read_through_held`).
+//! that read, so there the held-pointer tests check the address only and never
+//! read through the held pointer; a regression fails the pointer-equality
+//! assertion (`read_through_held`).
 
 use std::ffi::{c_char, c_int, c_void, CStr};
 use std::sync::{Arc, Barrier};
@@ -58,32 +58,44 @@ fn no_handle_message() -> String {
 /// `tj3GetErrorStr(NULL)` returned on this thread, and check that it is still
 /// the buffer the call returns now.
 ///
-/// On regressed code `held` points at freed memory. Natively the address check
-/// comes first, so the test fails without reading it. Under Miri the read comes
-/// first: Miri interprets the read rather than executing it, and reports it as
-/// a read of freed memory, which names the defect better than an address
-/// mismatch does.
+/// On regressed code `held` points at freed memory, so only Miri reads through
+/// it. Miri interprets the read rather than executing it and reports a read of
+/// freed memory as such. The read comes before the getter runs again, so an
+/// implementation that brought the buffer up to date only inside
+/// `tj3GetErrorStr` would fail too.
+///
+/// A native build checks the address only, and reads through the pointer the
+/// getter returns now. Equal addresses do not prove `held` is still the same
+/// allocation, since a freed string's address can be reused, so the test never
+/// reads through `held` there, and only the Miri run catches the getter-only
+/// update.
 fn read_through_held(held: *const c_char) -> String {
+    let through_held: Option<String> = if cfg!(miri) {
+        // SAFETY: this is the property under test: upstream's pointer stays
+        // valid for the thread's lifetime. Only Miri runs it, and reports a
+        // dangling `held` instead of reading it.
+        Some(
+            unsafe { CStr::from_ptr(held) }
+                .to_str()
+                .expect("UTF-8")
+                .to_owned(),
+        )
+    } else {
+        None
+    };
     // SAFETY: NULL handle, as in `no_handle_message`.
     let current: *const c_char = unsafe { tj3GetErrorStr(std::ptr::null_mut()) };
-    if !cfg!(miri) {
-        assert_eq!(
-            current, held,
-            "tj3GetErrorStr(NULL) must keep returning the same per-thread buffer"
-        );
-    }
-    // SAFETY: this is the property under test: upstream's pointer stays valid
-    // for the thread's lifetime. Natively the assertion above has shown that
-    // `held` is the live buffer.
-    let through_held: String = unsafe { CStr::from_ptr(held) }
-        .to_str()
-        .expect("UTF-8")
-        .to_owned();
     assert_eq!(
         current, held,
         "tj3GetErrorStr(NULL) must keep returning the same per-thread buffer"
     );
-    through_held
+    // SAFETY: `current` is the string just returned, and nothing has run since.
+    through_held.unwrap_or_else(|| {
+        unsafe { CStr::from_ptr(current) }
+            .to_str()
+            .expect("UTF-8")
+            .to_owned()
+    })
 }
 
 /// Fail a no-handle call with a componentID that no subsampling has.
