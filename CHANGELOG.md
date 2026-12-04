@@ -10,6 +10,14 @@ and `git log` between tags.
 
 ### Fixed
 
+- `tj3Decompress8` (and `tjDecompress2`, which calls it) formed its Rust slice
+  over `pitch * height` bytes of the caller's destination, while upstream
+  addresses only `pitch * (height - 1) + width * pixelSize`: the last row's
+  padding is never written. A caller that allocated exactly that much, which
+  stock TurboJPEG accepts, got a reference over memory it had not allocated.
+  That is undefined behaviour even though no byte past the buffer was read or
+  written. The slice now covers exactly the pitched extent, as the 12- and
+  16-bit entry points already did (#612, P4-193).
 - The classic C ABI's `jpeg_read_raw_data` and `jpeg12_read_raw_data` wrote
   past the rows `libjpeg.txt` tells a raw-data caller to allocate. They copied
   the MCU-aligned plane width into rows sized to `width_in_blocks * DCTSIZE`,

@@ -8270,6 +8270,16 @@ What keeps P4-139 PARTIAL is criteria 1–2's final chunk, below.
   scalar-only capi build under Miri belongs to
   [P4-141](#p4-141-soundness-verification-program-mirisanitizerfuzz-coverage-gaps-and-an-unsafe-inventory-gate--partial-criteria-3-4-and-5-landed-and-gated-except-criterion-3s-callback-reentry-scenario-criterion-1-landed-except-the-pre-existing-integration-suites-criteria-2-6-and-7-open),
   not here.
+  **Resolved 2026-12-04 by
+  [P4-193](#p4-193-the-c-abi-destination-spans-do-not-use-imagelayoutstrided-so-a-decode-forms-a-slice-over-one-rows-padding--closed-2026-12-04)
+  (#612), without a scalar-only build.** The CI Miri job runs on x86_64,
+  where the dispatcher picks SSE2 kernels that Miri implements, so the whole
+  file interprets (eleven tests, about 40 seconds measured with `--target
+  x86_64-unknown-linux-gnu`); the capi Miri step now selects it and
+  `tests/miri_coverage_gate.rs` requires that. The aarch64 failure measured
+  above is a property of the host, not of the suite. One correction to the
+  paragraph above: ASan does **not** see this defect — the over-long slice
+  performs no access — so Miri is the only tool that can.
 
 **Also recorded: resource-limit defaults.** `DecodeLimits` currently defaults to
 roughly 2.1 billion pixels with `max_memory = None`. That is a compatibility
@@ -8573,7 +8583,7 @@ the harness first would only pin current behaviour.
   (`tj3LoadImage12/16`, `tj3SaveImage12/16`), added to
   [P4-191](#p4-191-sixty-nine-inventoried-unsafe-items-have-no-regression-test--partial-criteria-4-and-5-delivered)
   (#609) as criteria 6 and 7 rather than filed as a sibling; and one
-  two defects: [P4-193](#p4-193-the-c-abi-destination-spans-do-not-use-imagelayoutstrided-so-a-decode-forms-a-slice-over-one-rows-padding--open),
+  two defects: [P4-193](#p4-193-the-c-abi-destination-spans-do-not-use-imagelayoutstrided-so-a-decode-forms-a-slice-over-one-rows-padding--closed-2026-12-04),
   where a destination span is wider than the extent upstream touches, and
   [P4-194](#p4-194-the-memory-managers-alloc_sarray--alloc_barray-multiply-jdimensions-unchecked-where-upstream-guards-and-chunks--open),
   unchecked `JDIMENSION` products in the memory manager where upstream
@@ -8581,7 +8591,9 @@ the harness first would only pin current behaviour.
   refused the row's first draft, which had named `Layout::from_size_align`
   as the bound it is not. The
   document also records what *no* leg reaches: no TurboJPEG entry point runs
-  under Miri, `sanitizers.yml` is `--lib` so it sees only this crate's own
+  under Miri (true until 2026-12-04, when
+  [P4-193](#p4-193-the-c-abi-destination-spans-do-not-use-imagelayoutstrided-so-a-decode-forms-a-slice-over-one-rows-padding--closed-2026-12-04)
+  added `capi_layout_adoption` to the Miri job), `sanitizers.yml` is `--lib` so it sees only this crate's own
   unit tests, and none of the thirteen fuzz targets crosses the C ABI at all —
   which is criterion 3, restated as evidence instead of as a plan.
 - **Criterion 4 — 2026-09-09, the C-ABI crate's last file, and the
@@ -11474,6 +11486,13 @@ closed on 2026-09-09 (`tests/miri_once_init.rs` races the first initialisation
 and reaches the losing `compare_exchange` arm). That answer is the criterion's product,
 not a defect in it — a raw count could not have named one of them.
 
+**Progress (2026-12-04, P4-193 — #612).** The `tj3Decompress8` row leaves
+`**none**` (criterion 7). Counted over the table rows with `grep -c`,
+`docs/UNSAFE_INVENTORY_CAPI.md` had thirty-eight `**none**` rows on `main`
+before that landing — not the thirty-nine the note below last recorded — and
+has thirty-seven after it; with the root inventory's twenty, fifty-seven in
+all.
+
 **Progress (2026-10-07).** The P4-192 fix (#610) rewrote the four rows of
 criterion 3 — `prepare_ac_first_coeffs`, `prepare_ac_first_sse2`,
 `prepare_ac_refine_coeffs`, `prepare_ac_refine_sse2` — to name tests: the
@@ -11609,10 +11628,13 @@ sub-invariant or a CI leg, not an untested site) and are context.
    and are deliberately *not* included here: they exist for dyld resolution,
    `capi_libvips_compat.rs` proves that, and a test that calls them would
    assert only that a no-op is a no-op.
-7. **Eleven C-ABI rows name an untested sub-case**, each worth one small
-   test: a non-NULL `numScalingFactors` for `tj3GetScalingFactors`; a
+7. **Eleven C-ABI rows name an untested sub-case** (ten since 2026-12-04,
+   when P4-193 landed the `tj3Decompress8` test), each worth one small
+   test: a non-NULL `numScalingFactors` for `tj3GetScalingFactors`; ~~a
    destination allocated at exactly `pitch * (h - 1) + row_bytes` for
-   `tj3Decompress8` (see [P4-193](#p4-193-the-c-abi-destination-spans-do-not-use-imagelayoutstrided-so-a-decode-forms-a-slice-over-one-rows-padding--open));
+   `tj3Decompress8`~~ — done by
+   [P4-193](#p4-193-the-c-abi-destination-spans-do-not-use-imagelayoutstrided-so-a-decode-forms-a-slice-over-one-rows-padding--closed-2026-12-04), as
+   `tj3_decompress8_writes_only_the_pitched_extent`, which CI runs under Miri;
    a non-UTF-8 filename for `cstr_to_path`; a partially-NULL out-slot set for
    `tjDecompressHeader3`; a cross-thread move for `MemPool`'s
    `unsafe impl Send for Block`; an out-of-range window for
@@ -11761,7 +11783,7 @@ with its own C-parity contract and its own TDD cycle.
    see only scripts that passed it; `tests/scan_script_validation.rs` has no
    `cfg(target_arch)` and runs on every leg.
 
-## P4-193. The C-ABI Destination Spans Do Not Use `ImageLayout::strided`, So a Decode Forms a Slice Over One Row's Padding — **OPEN**
+## P4-193. The C-ABI Destination Spans Do Not Use `ImageLayout::strided`, So a Decode Forms a Slice Over One Row's Padding — **CLOSED 2026-12-04**
 
 **GitHub:** [#612](https://github.com/developer0hye/libjpeg-turbo-rs/issues/612) — found 2026-09-08 while writing the P4-141 criterion-4 inventory for the C-ABI crate.
 
@@ -11816,6 +11838,57 @@ narrow.
 **Why deferred.** Filed rather than fixed inside the P4-141 criterion-4 pull
 request, which is a documentation-and-gate change: this one edits a decode
 entry point and wants its own differential test against the C oracle.
+
+**Status (2026-12-04): closed.** Reproduced on `main` @ `cfe17cb7` before the
+fix, then fixed, criterion by criterion:
+
+1. `tj3Decompress8` (`crates/libjpeg-turbo-rs-capi/src/decompress.rs`) now
+   sizes its `from_raw_parts_mut` with `ImageLayout::strided(w, h, bpp,
+   pitch).total_bytes()` — `pitch * (h - 1) + w * bpp`. The short-pitch
+   refusal keeps its own message ahead of it, so an error from the layout can
+   only be the overflow. `tjDecompress2` calls this entry point and inherits
+   the fix.
+2. `tj3_decompress8_writes_only_the_pitched_extent`
+   (`crates/libjpeg-turbo-rs-capi/tests/capi_layout_adoption.rs`) decodes a
+   C-`cjpeg` 3x5 4:4:4 fixture into boxed slices of exactly that extent at
+   pitch `w * bpp + 7` — RGB, BGRX, and RGB bottom-up — and asserts every row
+   equals a dense decode, the inter-row padding is untouched, and the dense
+   RGB decode equals C `djpeg -rgb` byte for byte (skipped under Miri, which
+   cannot spawn it). Natively it passes on both the old and the new code,
+   since no write ever left the extent. Under `cargo +nightly miri test
+   --locked --target x86_64-unknown-linux-gnu -p libjpeg-turbo-rs-capi --test
+   capi_layout_adoption` it **failed on the old code** at `decompress.rs:149`
+   — "constructing invalid value of type &mut [u8]: encountered a dangling
+   reference (going beyond the bounds of its allocation)" — and all eleven
+   tests in the file pass on the fix in about 40 seconds. The target matters:
+   on x86_64 the dispatcher picks SSE2 kernels, which Miri implements; on an
+   aarch64 host Miri stops at the NEON IDCT (`llvm.aarch64.neon.rshrn.v4i16`)
+   before the slice is formed. ASan cannot see this defect at all — the
+   over-long slice performs no access — so Miri is the only discriminating
+   tool, and **CI now runs it**: the `ci.yml` Miri job's capi step selects
+   `--test capi_layout_adoption`, and `tests/miri_coverage_gate.rs` holds
+   that selection, and both pitched-destination tests un-ignored, as a named
+   surface. That also resolves P4-139's "Chunk 1 gap" for the 12-bit twin.
+3. The crate's other caller-pitched destinations were audited by reading
+   them: `tj3Decompress12` / `tj3Decompress16` were already tight
+   (`SampleGrid` wraps `ImageLayout::strided`); `tj3DecodeYUV8`,
+   `tj3DecodeYUVPlanes8`, `tj3EncodeYUVPlanes8` and
+   `tj3DecompressToYUVPlanes8` write row by row through raw pointers and form
+   no slice over a destination; the packed `tj3EncodeYUV8` /
+   `tj3DecompressToYUV8` buffers are sized by `tj3YUVBufSize`, which pads
+   every row including the last (`turbojpeg.c:1048`), a different contract
+   that the copies match; and the legacy decode aliases delegate. Each row's
+   *Invariant* cell in `docs/UNSAFE_INVENTORY_CAPI.md` now says so, and the
+   YUV `SAFETY` comments that claimed the caller owed `stride * height` now
+   state the tight extent.
+4. The `tj3Decompress8` row's `**none**` is replaced by the test above, its
+   *Tool coverage* names Miri, and P4-191 criterion 7's entry for it is
+   struck. The inventory's Miri vocabulary no longer says that no TurboJPEG
+   entry point runs under Miri.
+
+Proof: `cargo test --locked -p libjpeg-turbo-rs-capi --test
+capi_layout_adoption`, the Miri command above, `cargo test --locked --test
+miri_coverage_gate` and `cargo test --locked --test unsafe_inventory_gate`.
 ## P4-194. The Memory Manager's `alloc_sarray` / `alloc_barray` Multiply `JDIMENSION`s Unchecked, Where Upstream Guards and Chunks — **OPEN**
 
 **GitHub:** [#613](https://github.com/developer0hye/libjpeg-turbo-rs/issues/613) — found 2026-09-08 while writing the P4-141 criterion-4 inventory row for `alloc_sarray_impl`, and confirmed by the `codex review` of that landing, which corrected the row's first draft.
