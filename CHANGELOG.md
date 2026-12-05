@@ -24,7 +24,8 @@ and `git log` between tags.
   later error rewrites the text in place, and a successful call leaves it, so
   stock `tjbench` prints the error it took before querying a parameter. With
   no current error they return "No error", as before, now from a writable
-  per-thread array, as upstream's `char *` result is. `tj3Get` no longer
+  per-thread array, as upstream's `char *` result is, which `tjDestroy`
+  resets as upstream's does. `tj3Get` no longer
   resets the handle's error state, and returns -1 for an unknown parameter
   without recording an error, as upstream's does. A message longer than 199
   bytes is cut on a UTF-8 character boundary, as the no-handle string already

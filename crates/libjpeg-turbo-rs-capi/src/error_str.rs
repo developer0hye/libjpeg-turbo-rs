@@ -48,11 +48,13 @@ std::thread_local! {
     /// error for a pointer taken before the success, nor the no-handle array,
     /// whose text can differ (P4-330).
     ///
-    /// The library never writes it: it reads "No error" until a C caller
-    /// changes it, as upstream's thread array keeps a caller's edit. No
-    /// `Drop` and a `const` initializer, like `bufsize.rs`'s
-    /// `NO_HANDLE_ERROR`, so the address is the same on every call from one
-    /// thread and stays valid until the thread exits.
+    /// It reads "No error" until a C caller changes it, as upstream's thread
+    /// array keeps a caller's edit. The library writes it only in `tjDestroy`
+    /// ([`reset_no_current_error`]), as upstream's `tjDestroy` resets the
+    /// thread's `errStr` (`turbojpeg.c:668`), so an edit does not reach a
+    /// handle created after it. No `Drop` and a `const` initializer, like
+    /// `bufsize.rs`'s `NO_HANDLE_ERROR`, so the address is the same on every
+    /// call from one thread and stays valid until the thread exits.
     static NO_CURRENT_ERROR: UnsafeCell<[u8; JMSG_LENGTH_MAX]> =
         const { UnsafeCell::new(no_error_array()) };
 }
@@ -62,6 +64,23 @@ std::thread_local! {
 pub(crate) fn no_current_error_ptr() -> *const c_char {
     NO_CURRENT_ERROR
         .with(|cell: &UnsafeCell<[u8; JMSG_LENGTH_MAX]>| cell.get().cast::<c_char>().cast_const())
+}
+
+/// Rewrite the calling thread's `NO_CURRENT_ERROR` array to "No error", undoing
+/// a caller's edit, as upstream's `tjDestroy` does to the thread's `errStr`
+/// (`turbojpeg.c:668`).
+pub(crate) fn reset_no_current_error() {
+    NO_CURRENT_ERROR.with(|cell: &UnsafeCell<[u8; JMSG_LENGTH_MAX]>| {
+        // SAFETY: the array is this thread's, `JMSG_LENGTH_MAX` bytes, and
+        // lives until the thread exits. The crate forms no reference to it:
+        // `no_current_error_ptr` hands out the raw pointer, and this writes
+        // through the same raw pointer, so a pointer a caller holds stays
+        // valid. A caller on this thread is inside `tjDestroy`, so it is not
+        // reading; one that passed the pointer to another thread must not
+        // read it there during a call, as `tj3GetErrorStr` states and as
+        // upstream's `errStr` requires.
+        unsafe { write_message(cell.get().cast::<u8>(), NO_ERROR) };
+    });
 }
 
 /// Write `msg` into the `JMSG_LENGTH_MAX`-byte array at `buffer`, as

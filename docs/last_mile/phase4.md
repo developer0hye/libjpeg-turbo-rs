@@ -18264,9 +18264,9 @@ may understate, and `free_pool`'s "Miri reaches the function and not this
 site", which rests on "no `jpeg_read_coefficients`", may now be false.
 
 P4-331 added `capi_handle_error_str` to the same step on 2026-12-05 and
-re-read six rows against it (the four in `error_str.rs`, `tj3GetErrorStr`,
-`tjGetErrorStr2`). By reading, not measured, it also reaches `tj3Get` and
-`tj3GetErrorCode`, whose rows now name it, and `tj3Set`,
+re-read seven rows against it (the five in `error_str.rs`, `tj3GetErrorStr`,
+`tjGetErrorStr2`). By reading, not measured, it also reaches `tj3Get`,
+`tj3GetErrorCode` and `tjDestroy`, whose rows now name it, and `tj3Set`,
 `tj3DecompressHeader`, `cstr_to_path`, `tj3LoadImage8` and `tj3Destroy`,
 whose rows still say "not Miri".
 
@@ -18945,9 +18945,10 @@ a 200-byte block owned through a raw pointer and rewritten in place by
 shares. `TjInstance::last_error` holds one, and `tj3GetErrorStr(handle)`
 returns its address while `TjInstance::is_instance_error` (upstream's
 `isInstanceError`) is set. Otherwise it returns the calling thread's
-`NO_CURRENT_ERROR`, a writable "No error" array the library never writes,
-since upstream returns a writable `errStr` and declares the result `char *`
-(`turbojpeg.h:1305`). A successful call clears only the flag, as upstream's
+`NO_CURRENT_ERROR`, a writable "No error" array, since upstream returns a
+writable `errStr` and declares the result `char *` (`turbojpeg.h:1305`);
+`tjDestroy` resets it, as upstream's resets the thread's `errStr`
+(`turbojpeg.c:668`), so a caller's edit does not reach a later handle. A successful call clears only the flag, as upstream's
 `GET_INSTANCE` family does, so the text stays: stock `tjbench`'s `THROW_TJ`
 takes the string, calls `tj3Get(handle, TJPARAM_STOPONWARNING)`, then prints
 it (`tjbench.c:65-85`). For the same reason the shim's `tj3Get` no longer
@@ -18970,10 +18971,12 @@ borrow-model detail.
 4. Two handles do not share the array.
 5. `tj3Get`, with a valid id or an unknown one, leaves `tj3GetErrorCode` and
    the next `tj3GetErrorStr`, checked natively.
-6. With no current error the returned string is writable, as upstream's is.
+6. With no current error the returned string is writable, as upstream's is,
+   and `tjDestroy` undoes an edit to it.
 
 **Status (2026-12-05): closed.** `crates/libjpeg-turbo-rs-capi/tests/capi_handle_error_str.rs`
-(seven tests) passes natively and under Miri with Stacked and Tree Borrows
+(eight tests) passes natively, in debug and `--release`, and under Miri with
+Stacked and Tree Borrows
 (aarch64, locally), and the capi Miri step in `ci.yml` runs it on x86_64;
 `miri_coverage_gate` pins each of the four held-pointer tests there. Before
 the change the first version of the suite failed natively on the moving
@@ -18982,9 +18985,12 @@ Miri, so only the Miri step sees them: a `clear_error` that rewrites the text
 to "No error" fails `held_pointer_keeps_the_error_across_successful_calls`,
 and an address derived through a shared reference to the block fails
 `held_pointer_follows_later_errors_on_the_handle` (both borrow models for the
-second). Two more fail natively: a `tj3Get` that calls the flag-only
-`clear_error` fails `tj3_get_leaves_the_current_error`, and a read-only
-literal for the no-error string fails `no_error_string_is_writable`.
+second). Three more fail natively: a `tj3Get` that calls the flag-only
+`clear_error` fails `tj3_get_leaves_the_current_error`; a read-only literal
+for the no-error string crashes `no_error_string_is_writable` with SIGBUS,
+in `--release` too, since the test edits a byte rather than rewriting it
+unchanged; and a `tjDestroy` without the reset fails
+`tj_destroy_resets_an_edited_no_error_string`.
 `error_str::tests` cover the cut, the NUL replacement and the in-place
 rewrite. The suite asserts none of the shim's own wording, so it would hold
 against stock.

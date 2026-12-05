@@ -17,7 +17,7 @@
 //! the severity and the current error, for a valid id and an unknown one
 //! (`:925`). Two handles do not share the array. With no current error the
 //! result is the thread's writable `errStr`, as `char *` (`turbojpeg.h:1305`)
-//! allows a caller to edit.
+//! allows a caller to edit, and `tjDestroy` resets it (`:668`).
 //!
 //! The tests compare addresses only on the first `tj3GetErrorStr` after an
 //! error, and never require which text a getter returns once the handle has
@@ -36,7 +36,7 @@ use std::ffi::{c_char, c_int, c_void, CStr, CString};
 
 use libjpeg_turbo_rs_capi::{
     tj3DecompressHeader, tj3Destroy, tj3Get, tj3GetErrorCode, tj3GetErrorStr, tj3Init,
-    tj3LoadImage8, tj3Set, tjGetErrorStr2,
+    tj3LoadImage8, tj3Set, tjDestroy, tjGetErrorStr2,
 };
 
 /// `TJINIT_COMPRESS`.
@@ -230,20 +230,66 @@ fn tj3_get_leaves_the_current_error() {
     );
 }
 
+/// A byte other than `first`, so an edit is visible.
+fn edited(first: c_char) -> c_char {
+    if first == b'X' as c_char {
+        b'Y' as c_char
+    } else {
+        b'X' as c_char
+    }
+}
+
 /// With no current error, the result is still a writable string, as
 /// upstream's thread `errStr` is and its `char *` return type allows: a caller
-/// may edit it in place. Writing a byte back unchanged faults natively on a
-/// read-only literal, and Miri reports it.
+/// may edit it in place and reads the edit back. The edit changes the byte, so
+/// an optimiser cannot drop it as a dead store; on a read-only literal it
+/// faults natively, and Miri reports it. The byte is restored afterwards.
 #[test]
 fn no_error_string_is_writable() {
     let handle: Handle = Handle::new(TJINIT_COMPRESS);
     let (ptr, before): (*const c_char, String) = handle.error();
     let writable: *mut c_char = ptr.cast_mut();
-    // SAFETY: `ptr` was just returned and points at a terminated string of at
-    // least one byte; the byte is written back unchanged.
-    unsafe { writable.write(writable.read()) };
-    let (_, after): (*const c_char, String) = handle.error();
-    assert_eq!(after, before);
+    // SAFETY: `ptr` was just returned and points at a terminated string; only
+    // its first byte, which is not the terminator, is read and written.
+    let first: c_char = unsafe { writable.read() };
+    assert_ne!(first, 0, "the no-error string is not empty");
+    // SAFETY: as above.
+    unsafe { writable.write(edited(first)) };
+    let (again, after_edit): (*const c_char, String) = handle.error();
+    assert_eq!(again, ptr, "the same array while there is no error");
+    assert_eq!(after_edit.as_bytes()[0], edited(first) as u8);
+    // SAFETY: as above; restores the byte.
+    unsafe { writable.write(first) };
+    assert_eq!(handle.error().1, before);
+}
+
+/// `tjDestroy` resets the thread's string, as upstream's does
+/// (`turbojpeg.c:668`): a caller's edit to the no-error string does not reach
+/// a handle created afterwards.
+#[test]
+fn tj_destroy_resets_an_edited_no_error_string() {
+    let first_handle: *mut c_void = tj3Init(TJINIT_COMPRESS);
+    assert!(!first_handle.is_null(), "tj3Init failed");
+    // SAFETY: `first_handle` is live; the string is copied before any other
+    // call.
+    let ptr: *const c_char = unsafe { tj3GetErrorStr(first_handle) };
+    // SAFETY: as above.
+    let before: String = unsafe { CStr::from_ptr(ptr) }
+        .to_str()
+        .expect("UTF-8")
+        .to_owned();
+    let writable: *mut c_char = ptr.cast_mut();
+    // SAFETY: as in `no_error_string_is_writable`.
+    unsafe { writable.write(edited(writable.read())) };
+    // SAFETY: `first_handle` came from `tj3Init` and is destroyed once, here.
+    assert_eq!(unsafe { tjDestroy(first_handle) }, 0);
+
+    let second: Handle = Handle::new(TJINIT_COMPRESS);
+    assert_eq!(
+        second.error().1,
+        before,
+        "an edit made before tjDestroy must not reach a later handle"
+    );
 }
 
 /// `tjGetErrorStr2(handle)` is `tj3GetErrorStr(handle)` under another name

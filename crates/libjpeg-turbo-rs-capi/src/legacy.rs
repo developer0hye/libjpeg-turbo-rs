@@ -82,7 +82,12 @@ pub extern "C" fn tjInitTransform() -> *mut c_void {
     crate::unwind_guard!(std::ptr::null_mut(), { tj3Init(TJINIT_TRANSFORM) })
 }
 
-/// `tjDestroy(handle)` — identical to `tj3Destroy`.
+/// `tjDestroy(handle)` — `tj3Destroy`, after resetting the calling thread's
+/// "No error" string as upstream's resets the thread's `errStr`
+/// (`turbojpeg.c:668`), so a caller's edit to the string `tj3GetErrorStr`
+/// returned for a handle with no current error does not reach a later handle.
+/// The no-handle string is not reset yet, and `tjDestroy(NULL)` returns 0
+/// without an error, where upstream returns -1 (P4-315).
 ///
 /// # Safety
 ///
@@ -92,6 +97,9 @@ pub extern "C" fn tjInitTransform() -> *mut c_void {
 #[no_mangle]
 pub unsafe extern "C" fn tjDestroy(handle: *mut c_void) -> c_int {
     crate::unwind_guard!(-1, {
+        if !handle.is_null() {
+            crate::error_str::reset_no_current_error();
+        }
         // SAFETY: the caller's obligation, restated on this function and
         // discharged unchanged — `handle` is theirs, not one we constructed.
         unsafe { tj3Destroy(handle) };

@@ -446,8 +446,8 @@ pub unsafe extern "C" fn tj3Get(handle: *mut c_void, param: c_int) -> c_int {
 /// caller must not hold a `&CStr` over it across a call on the handle.
 ///
 /// A live handle with no current error returns the calling thread's writable
-/// "No error" array, which the library never writes, so a caller may edit it
-/// in place as upstream's `char *` allows. A handle has no current error
+/// "No error" array, so a caller may edit it in place as upstream's `char *`
+/// allows; `tjDestroy` resets it, as upstream's resets the thread's `errStr`. A handle has no current error
 /// before its first error and after a call that clears it. Upstream returns
 /// the instance array only on the first call after an instance error
 /// (`isInstanceError`, `:682-684`) and the thread's `errStr` otherwise, and
