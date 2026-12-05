@@ -6089,7 +6089,7 @@ pub unsafe extern "C" fn jpeg_read_coefficients(cinfo: *mut c_void) -> *mut c_vo
             for r in 0..blocks_y_u {
                 // SAFETY: row_array has `blocks_y` row pointers, each
                 // pointing to `blocks_x` JBlocks, allocated by
-                // `alloc_barray_impl`.
+                // `realize_virt_arrays_impl` through `barray_in_pool`.
                 let row_ptr: memmgr::JBlockRow = unsafe { *row_array.add(r) };
                 let row_blocks: &mut [memmgr::JBlock] =
                     unsafe { std::slice::from_raw_parts_mut(row_ptr, blocks_x_u) };
@@ -12382,8 +12382,9 @@ fn materialize_foreign_coef_arrays(
             // SAFETY: `access_virt_barray(start_row=0, num_rows=log_y)`
             // returned a contiguous run of `log_y` row pointers; each
             // row points at `full_x >= log_x` `JBlock`s (allocated by
-            // `alloc_barray_impl`). We only read the first `log_x`
-            // columns to stay inside what transupp initialised.
+            // `realize_virt_arrays_impl` through `barray_in_pool`). We only
+            // read the first `log_x` columns to stay inside what transupp
+            // initialised.
             let row_ptr: memmgr::JBlockRow = unsafe { *row_array.add(r) };
             let row_blocks: &[memmgr::JBlock] =
                 unsafe { std::slice::from_raw_parts(row_ptr, log_x as usize) };

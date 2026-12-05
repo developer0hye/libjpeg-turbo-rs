@@ -136,6 +136,17 @@ jobs:
       # a misdispatched destroy may crash the test binary instead, which
       # fails this step all the same).
       #
+      # P4-194 (#613): the memory manager's `alloc_sarray` / `alloc_barray`
+      # sized one block as `row_bytes * rows` with plain `*` over
+      # `JDIMENSION` arguments, which wraps here. A 12-bit row of 2^31 + 32
+      # samples wrapped to 64 bytes and was handed back, and a row of 2^25 + 1
+      # blocks wrapped to one block; capi_p4_194_array_guards asks for both.
+      # Its refused pairs are refused before anything is allocated and its
+      # allocated arrays are small, so its ten tests run here with the codes
+      # they expect on 64-bit hosts. Its stock-libjpeg comparison is a
+      # separate suite (capi_p4_194_array_guards_c_parity) that is not
+      # selected here and compiles to nothing on a 32-bit target.
+      #
       # Selected by name because a blanket capi test build would drag in
       # suites that compile C against a real libjpeg install; none of the
       # suites named here links an oracle at all. Three tests spawn a `djpeg`
@@ -143,7 +154,7 @@ jobs:
       # `tj3_decompress8_writes_only_the_pitched_extent` (P4-193) and the two
       # compressor `jpeg_abort` tests of capi_p4_196_common_dispatch. Their
       # other assertions, the dispatch ones included, run either way.
-      - name: Run C-ABI crate under qemu-arm (P4-139 spans, P4-196 dispatch)
+      - name: Run C-ABI crate under qemu-arm (P4-139 spans, P4-196 dispatch, P4-194 arrays)
         run: |
           set -euo pipefail
           cargo test --locked --release --target armv7-unknown-linux-gnueabihf --no-run \
@@ -151,6 +162,7 @@ jobs:
             -p libjpeg-turbo-rs-capi --lib \
             --test capi_layout_adoption --test capi_span_overflow_guards \
             --test capi_p4_196_common_dispatch --test capi_alloc_sarray_precision \
+            --test capi_p4_194_array_guards \
             | jq -r 'select(.executable != null) | .executable' \
             | while read -r binary; do
                 echo "=== $binary ==="
