@@ -264,31 +264,39 @@ fn no_error_string_is_writable() {
 }
 
 /// `tjDestroy` resets the thread's string, as upstream's does
-/// (`turbojpeg.c:668`): a caller's edit to the no-error string does not reach
-/// a handle created afterwards.
+/// (`turbojpeg.c:668`): a caller's edit to the no-error string does not
+/// outlive it. Another handle, created before the edit, sees the edit and then
+/// reads the reset straight after the `tjDestroy`, with no call in between,
+/// so the reset is pinned to `tjDestroy` itself.
 #[test]
 fn tj_destroy_resets_an_edited_no_error_string() {
-    let first_handle: *mut c_void = tj3Init(TJINIT_COMPRESS);
-    assert!(!first_handle.is_null(), "tj3Init failed");
-    // SAFETY: `first_handle` is live; the string is copied before any other
-    // call.
-    let ptr: *const c_char = unsafe { tj3GetErrorStr(first_handle) };
-    // SAFETY: as above.
-    let before: String = unsafe { CStr::from_ptr(ptr) }
-        .to_str()
-        .expect("UTF-8")
-        .to_owned();
-    let writable: *mut c_char = ptr.cast_mut();
-    // SAFETY: as in `no_error_string_is_writable`.
-    unsafe { writable.write(edited(writable.read())) };
-    // SAFETY: `first_handle` came from `tj3Init` and is destroyed once, here.
-    assert_eq!(unsafe { tjDestroy(first_handle) }, 0);
+    let observer: Handle = Handle::new(TJINIT_COMPRESS);
+    let (_, before): (*const c_char, String) = observer.error();
 
-    let second: Handle = Handle::new(TJINIT_COMPRESS);
+    let destroyed: *mut c_void = tj3Init(TJINIT_COMPRESS);
+    assert!(!destroyed.is_null(), "tj3Init failed");
+    // SAFETY: `destroyed` is live; only the first byte, not the terminator,
+    // is read and written.
+    let ptr: *const c_char = unsafe { tj3GetErrorStr(destroyed) };
+    let writable: *mut c_char = ptr.cast_mut();
+    // SAFETY: as above.
+    let first: c_char = unsafe { writable.read() };
+    assert_ne!(first, 0, "the no-error string is not empty");
+    // SAFETY: as above.
+    unsafe { writable.write(edited(first)) };
     assert_eq!(
-        second.error().1,
+        observer.error().1.as_bytes()[0],
+        edited(first) as u8,
+        "both handles read the thread's no-error string"
+    );
+
+    // SAFETY: `destroyed` came from `tj3Init` and is destroyed once, here; no
+    // reference to the no-error string is live.
+    assert_eq!(unsafe { tjDestroy(destroyed) }, 0);
+    assert_eq!(
+        observer.error().1,
         before,
-        "an edit made before tjDestroy must not reach a later handle"
+        "tjDestroy must undo the edit, as upstream's resets the thread's errStr"
     );
 }
 

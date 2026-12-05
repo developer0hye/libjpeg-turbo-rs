@@ -91,9 +91,14 @@ pub extern "C" fn tjInitTransform() -> *mut c_void {
 ///
 /// # Safety
 ///
-/// Forwards `handle` to [`tj3Destroy`] unchanged, so it carries exactly that
+/// Forwards `handle` to [`tj3Destroy`] unchanged, so it carries that
 /// function's obligation: NULL or a live handle from `tjInit*`/`tj3Init`,
 /// never one already destroyed, and no concurrent call using the same handle.
+/// For a non-NULL `handle` it also rewrites the calling thread's "No error"
+/// string, which `tj3GetErrorStr` returns for *every* handle on the thread
+/// with no current error. So no `&CStr` (or other Rust reference) to that
+/// string, from any handle, may be live across the call, and no other thread
+/// may read it during the call; `tj3GetErrorStr` states the same rule.
 #[no_mangle]
 pub unsafe extern "C" fn tjDestroy(handle: *mut c_void) -> c_int {
     crate::unwind_guard!(-1, {

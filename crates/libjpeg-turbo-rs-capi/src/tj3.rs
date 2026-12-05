@@ -447,8 +447,12 @@ pub unsafe extern "C" fn tj3Get(handle: *mut c_void, param: c_int) -> c_int {
 ///
 /// A live handle with no current error returns the calling thread's writable
 /// "No error" array, so a caller may edit it in place as upstream's `char *`
-/// allows; `tjDestroy` resets it, as upstream's resets the thread's `errStr`. A handle has no current error
-/// before its first error and after a call that clears it. Upstream returns
+/// allows. It is shared by every such handle on the thread, and `tjDestroy`
+/// of any handle on the thread resets it, as upstream's resets the thread's
+/// `errStr`: read it on another thread only while the owning thread is not
+/// in `tjDestroy`, and a Rust caller must not hold a `&CStr` over it across
+/// one. A handle has no current error before its first error and after a call
+/// that clears it. Upstream returns
 /// the instance array only on the first call after an instance error
 /// (`isInstanceError`, `:682-684`) and the thread's `errStr` otherwise, and
 /// every entry point but `tj3Get` and `tj3GetErrorCode` clears the flag. The
