@@ -108,8 +108,9 @@ fn compressor(
 /// The handle's current error string, as the C caller would read it.
 fn error_string(handle: *mut c_void) -> String {
     // SAFETY: `handle` is live; `tj3GetErrorStr` returns a NUL-terminated
-    // buffer the instance owns until `tj3Destroy`; a later call on the handle
-    // rewrites it in place, so it is copied out before any such call.
+    // buffer: the instance's own, readable until `tj3Destroy` and rewritten in
+    // place by a later error, or a per-thread "No error" array when the handle
+    // has no current error. It is copied out before any other call.
     let raw: *const c_char = unsafe { tj3GetErrorStr(handle) };
     assert!(!raw.is_null(), "tj3GetErrorStr returned NULL");
     // SAFETY: as above.

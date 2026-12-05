@@ -27,9 +27,9 @@
 //! * the C-ABI handle error-string tests (P4-331) are selected, each one
 //!   runnable, and their step carries no libtest filter — they read a pointer
 //!   `tj3GetErrorStr(handle)` or `tjGetErrorStr2(handle)` returned after later
-//!   failing or successful calls on that handle; the native legs check only
-//!   that the address stays put, and only an interpreter reads the held
-//!   pointer;
+//!   failing or successful calls on that handle, or a failing call on another;
+//!   the native legs check only that the address stays put, and only an
+//!   interpreter reads the held pointer;
 //! * the C-ABI destroying-`error_exit` tests (P4-302, #735) are selected, each
 //!   one runnable, and their step carries no libtest filter — in four of the
 //!   six the defect is a free under a protected reference argument that

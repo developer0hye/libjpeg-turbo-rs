@@ -18559,10 +18559,12 @@ The shim writes the thread's string only from the handle-less sizing calls
 `tjSaveImage`, which copy any error of their temporary handle
 (`copy_handle_error_to_no_handle_slot`). `tj3Init(-1)` returns NULL and leaves
 it unchanged, `with_handle` returns `None` for a NULL handle without writing
-it, and `tj3GetErrorStr(h)` always returns the handle's own message. A caller
-that diagnoses a failed `tj3Init` through `tj3GetErrorStr(NULL)` gets
-"No error". Upstream's own tools do that: `tjbench.c:199-200` (`THROW_TJG`,
-`:60-63`) and `tjunittest.c:432-433` (`THROW_TJ(NULL)`).
+it, and `tj3GetErrorStr(h)` never returns the thread's string: it returns the
+handle's own message while the handle has a current error, and a separate
+per-thread "No error" array otherwise (P4-331, P4-330). A caller that
+diagnoses a failed `tj3Init` through `tj3GetErrorStr(NULL)` gets "No error".
+Upstream's own tools do that: `tjbench.c:199-200` (`THROW_TJG`, `:60-63`) and
+`tjunittest.c:432-433` (`THROW_TJ(NULL)`).
 
 Acceptance:
 
@@ -18875,11 +18877,11 @@ only while `this->isInstanceError` is set, and clears the flag as it returns
 (`turbojpeg.c:678-687`); any other call returns the calling thread's `errStr`.
 Instance errors set the flag (`THROW_UNIX`, `THROWRV`/`THROW`, `THROWI`,
 `:259-291`; the progressive scan limit, `:174-181`), and so do libjpeg's own
-errors and warnings, through `my_output_message` (`:148-156`; errors reach it
+errors and warnings, through `my_output_message` (`:148-158`; errors reach it
 from `my_error_exit`, `:80-86`), which writes only the instance array. The
 entry points that take the instance through `GET_INSTANCE` and its variants
 clear it on entry (`:300-345`), as `tj3Destroy` does (`:635-645`);
-`tj3Get` (`:865`) and `tj3GetErrorCode` (`:701-707`) leave it, so stock
+`tj3Get` (`:865`) and `tj3GetErrorCode` (`:703-709`) leave it, so stock
 `tjdecomp` can read the severity before the message. Upstream never resets
 the instance array to "No error" (only `tj3InitVersion` writes that, `:596`);
 `tjDestroy` resets the thread's (`:668`).
@@ -18993,7 +18995,7 @@ against stock.
 
 **Motivation.** Upstream's `tj3GetErrorCode` returns `TJERR_WARNING` only
 while `this->jerr.warning` is set, and `TJERR_FATAL` otherwise, a NULL handle
-included (`turbojpeg.c:701-707`). A new instance starts with `warning` clear,
+included (`turbojpeg.c:703-709`). A new instance starts with `warning` clear,
 and every entry point the `GET_INSTANCE` family covers clears it on entry
 (`:300-345`, `:644`), so a fresh handle, or one whose last call succeeded,
 reads `TJERR_FATAL`. The shim returns `TjInstance::last_error_code`, which is

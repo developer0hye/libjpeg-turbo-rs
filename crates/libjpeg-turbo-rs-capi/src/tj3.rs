@@ -150,9 +150,8 @@ pub(crate) fn require_lossy_compress_params(inst: &mut TjInstance, function: &st
 }
 
 // TJ_NUMERR matches libjpeg-turbo: 0 = warning (non-fatal), 1 = fatal.
-// `TJERR_WARNING = 0` is reserved for future non-fatal paths; kept here to
-// document the contract even though no caller currently selects it.
-#[allow(dead_code)]
+// `TJERR_WARNING = 0` marks a non-fatal result; `tj3GetICCProfile` records it
+// when the image has no ICC profile.
 pub(crate) const TJERR_WARNING: c_int = 0;
 pub(crate) const TJERR_FATAL: c_int = 1;
 

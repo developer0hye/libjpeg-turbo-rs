@@ -50,7 +50,7 @@ const TJPARAM_QUALITY: c_int = 3;
 /// No `TJPARAM` has this id, so `tj3Set` fails and `tj3Get` returns -1.
 const UNKNOWN_PARAM: c_int = 9999;
 /// `TJERR_FATAL`: upstream's `tj3GetErrorCode` after an error that is not a
-/// libjpeg warning, such as `tj3Set`'s invalid parameter (`turbojpeg.c:701-707`).
+/// libjpeg warning, such as `tj3Set`'s invalid parameter (`turbojpeg.c:703-709`).
 const TJERR_FATAL: c_int = 1;
 /// `TJPF_UNKNOWN`: let the loader pick the file's own format.
 const TJPF_UNKNOWN: c_int = -1;
