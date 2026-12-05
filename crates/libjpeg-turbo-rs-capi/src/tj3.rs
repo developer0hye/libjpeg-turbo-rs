@@ -19,8 +19,10 @@ use libjpeg_turbo_rs::tj3::{TjHandle, TjParam};
 
 use crate::error_str::InstanceErrorStr;
 
-/// What `tj3GetErrorStr(handle)` returns while the handle has no current error.
-const NO_ERROR_C: &CStr = c"No error";
+/// What [`TjInstance::current_error`] reads while the handle has no current
+/// error. `tj3GetErrorStr` returns a writable copy instead; see
+/// [`crate::error_str::no_current_error_ptr`].
+static NO_ERROR_C: &CStr = c"No error";
 
 /// Internal allocation for a TJ3 handle.
 ///
@@ -34,15 +36,15 @@ pub(crate) struct TjInstance {
     // Recorded for future use by transform/compress/decompress selection.
     #[allow(dead_code)]
     pub(crate) init_type: c_int,
-    pub(crate) last_error: InstanceErrorStr,
-    pub(crate) last_error_code: c_int,
+    last_error: InstanceErrorStr,
+    last_error_code: c_int,
     /// Whether `last_error` holds the current error, upstream's
     /// `isInstanceError` (`turbojpeg.c:110`). [`TjInstance::clear_error`]
     /// clears it and leaves the text alone, as upstream's `GET_INSTANCE`
     /// family does (`:300-345`): a pointer to the text taken before a later
     /// successful call still reads it, which stock `tjbench`'s `THROW_TJ`
     /// relies on (`tjbench.c:65-85`).
-    pub(crate) is_instance_error: bool,
+    is_instance_error: bool,
     /// Upstream registers marker processors on the handle's shared dinfo the
     /// first time a transform batch saves markers (`jcopy_markers_setup`,
     /// `turbojpeg.c:2991-2994`), and there is no unregister API — the
@@ -79,6 +81,7 @@ impl TjInstance {
     /// Record that the handle has no current error. The text stays in
     /// `last_error`, unchanged, as upstream never rewrites `this->errStr` on
     /// success; `tj3GetErrorStr` reads "No error" until the next error.
+    /// `tj3Get` and the image I/O functions do not call it (P4-330).
     pub(crate) fn clear_error(&mut self) {
         self.is_instance_error = false;
         self.last_error_code = 0;
@@ -379,7 +382,9 @@ pub unsafe extern "C" fn tj3Set(handle: *mut c_void, param: c_int, value: c_int)
 
 /// `tj3Get(handle, param)` — read a TJ3 parameter.
 ///
-/// Returns the parameter value, or -1 on error.
+/// Returns the parameter value, or -1 for a NULL handle or an unknown
+/// `param`. Like upstream's (`turbojpeg.c:865-925`), it only reads: it records
+/// no error and leaves the handle's error state as it was.
 ///
 /// # Safety
 ///
@@ -397,12 +402,10 @@ pub unsafe extern "C" fn tj3Get(handle: *mut c_void, param: c_int) -> c_int {
                 // Upstream's `tj3Get` only reads (`turbojpeg.c:865`): it
                 // leaves the error state, so `tjbench`'s `THROW_TJ` can query
                 // `TJPARAM_STOPONWARNING` between taking the error and
-                // printing it (`tjbench.c:65-85`).
+                // printing it (`tjbench.c:65-85`). An unknown id returns -1
+                // the same way (`:925`).
                 Some(p) => inst.inner.get(p),
-                None => {
-                    inst.set_error(format!("unknown TJPARAM id {param}"), TJERR_FATAL);
-                    -1
-                }
+                None => -1,
             }
         };
 
@@ -443,11 +446,16 @@ pub unsafe extern "C" fn tj3Get(handle: *mut c_void, param: c_int) -> c_int {
 /// another thread only while no call on the handle is running, and a Rust
 /// caller must not hold a `&CStr` over it across a call on the handle.
 ///
-/// A live handle with no current error (none yet, or a successful call since)
-/// returns a static "No error". Upstream returns the instance array only on
-/// the first call after an instance error (`isInstanceError`, `:682-684`) and
-/// the thread's `errStr` otherwise; the shim returns the handle's message on
-/// every call until a success, then "No error" (P4-325).
+/// A live handle with no current error returns the calling thread's writable
+/// "No error" array, which the library never writes, so a caller may edit it
+/// in place as upstream's `char *` allows. A handle has no current error
+/// before its first error and after a call that clears it. Upstream returns
+/// the instance array only on the first call after an instance error
+/// (`isInstanceError`, `:682-684`) and the thread's `errStr` otherwise, and
+/// every entry point but `tj3Get` and `tj3GetErrorCode` clears the flag. The
+/// shim returns the handle's message on every call until a clearing call,
+/// and `tj3Get`, `tj3GetErrorCode` and the image I/O functions do not clear
+/// it (P4-330).
 ///
 /// # Safety
 ///
@@ -459,26 +467,31 @@ pub unsafe extern "C" fn tj3Get(handle: *mut c_void, param: c_int) -> c_int {
 /// error value rather than dereferenced.
 #[no_mangle]
 pub unsafe extern "C" fn tj3GetErrorStr(handle: *mut c_void) -> *const c_char {
-    crate::unwind_guard!(NO_ERROR_C.as_ptr(), {
+    crate::unwind_guard!(crate::error_str::no_current_error_ptr(), {
         if handle.is_null() {
             return crate::bufsize::no_handle_error_ptr();
         }
+        // SAFETY: a non-NULL `handle` is a live `TjInstance` from `tj3Init`,
+        // per the pointer contract above. The reference is used only to read
+        // the flag and copy out the block's pointer.
         let inst: &mut TjInstance = unsafe { &mut *(handle as *mut TjInstance) };
         if inst.is_instance_error {
             // The block's own pointer, not one derived from `inst`: see
             // `InstanceErrorStr`.
             inst.last_error.as_ptr()
         } else {
-            NO_ERROR_C.as_ptr()
+            crate::error_str::no_current_error_ptr()
         }
     })
 }
 
 /// `tj3GetErrorCode(handle)` — return the last error severity.
 ///
-/// Returns `TJERR_WARNING=0` when the last operation succeeded or raised
-/// only a warning, `TJERR_FATAL=1` on failure. A NULL handle is treated
-/// as fatal.
+/// Returns `TJERR_FATAL=1` after a failure and `TJERR_WARNING=0` after a
+/// warning. With no current error (a fresh handle, or after a call that
+/// clears the error state) it returns 0, where upstream returns
+/// `TJERR_FATAL` (P4-332). `tj3Get` leaves the value. A NULL handle is
+/// treated as fatal.
 ///
 /// # Safety
 ///

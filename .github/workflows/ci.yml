@@ -380,7 +380,7 @@ jobs:
       # replaced it is upstream's `errStr`. One test opens a missing file for a
       # long load error, so isolation stays off.
       #
-      # P4-326: `capi_handle_error_str` does the same for a live handle: it
+      # P4-331: `capi_handle_error_str` does the same for a live handle: it
       # holds `tj3GetErrorStr(handle)` across later failing and successful
       # calls on that handle and reads it. Upstream's string is a fixed array
       # in the instance, readable until `tj3Destroy` and left alone by a

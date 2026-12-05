@@ -72,19 +72,6 @@ fn pad_up(value: usize, alignment: usize) -> usize {
 /// `JMSG_LENGTH_MAX` (`jpeglib.h:792`): the size of upstream's `errStr`.
 const NO_HANDLE_ERROR_CAPACITY: usize = crate::error_str::JMSG_LENGTH_MAX;
 
-/// Upstream's initial `errStr`, which a thread that has not failed reads.
-const NO_ERROR: &[u8] = crate::error_str::NO_ERROR.as_bytes();
-
-const fn initial_no_handle_error() -> [u8; NO_HANDLE_ERROR_CAPACITY] {
-    let mut buffer: [u8; NO_HANDLE_ERROR_CAPACITY] = [0; NO_HANDLE_ERROR_CAPACITY];
-    let mut index: usize = 0;
-    while index < NO_ERROR.len() {
-        buffer[index] = NO_ERROR[index];
-        index += 1;
-    }
-    buffer
-}
-
 std::thread_local! {
     /// Upstream's `static THREAD_LOCAL char errStr[JMSG_LENGTH_MAX] =
     /// "No error"` (`turbojpeg.c:63`).
@@ -104,7 +91,7 @@ std::thread_local! {
     /// `&mut` to the array would claim it exclusively and could invalidate
     /// the pointer a caller holds.
     static NO_HANDLE_ERROR: UnsafeCell<[u8; NO_HANDLE_ERROR_CAPACITY]> =
-        const { UnsafeCell::new(initial_no_handle_error()) };
+        const { UnsafeCell::new(crate::error_str::no_error_array()) };
 }
 
 /// Record `msg` as the calling thread's no-handle error, cut and terminated

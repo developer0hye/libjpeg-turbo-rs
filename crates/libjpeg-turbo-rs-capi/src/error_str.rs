@@ -9,7 +9,10 @@
 //!
 //! [`write_message`] is that `SNPRINTF`. [`InstanceErrorStr`] is the instance
 //! array. The per-thread array is `bufsize.rs`'s `NO_HANDLE_ERROR`.
+//! [`no_current_error_ptr`] is what a live handle with no current error
+//! returns.
 
+use std::cell::UnsafeCell;
 use std::ffi::{c_char, CStr};
 use std::ptr::NonNull;
 
@@ -19,6 +22,47 @@ pub(crate) const JMSG_LENGTH_MAX: usize = 200;
 
 /// Upstream's message before anything has failed.
 pub(crate) const NO_ERROR: &str = "No error";
+
+/// A `JMSG_LENGTH_MAX` array holding [`NO_ERROR`] and its terminator: what
+/// upstream's `errStr` arrays start as.
+pub(crate) const fn no_error_array() -> [u8; JMSG_LENGTH_MAX] {
+    let bytes: &[u8] = NO_ERROR.as_bytes();
+    let mut array: [u8; JMSG_LENGTH_MAX] = [0; JMSG_LENGTH_MAX];
+    let mut index: usize = 0;
+    while index < bytes.len() {
+        array[index] = bytes[index];
+        index += 1;
+    }
+    array
+}
+
+std::thread_local! {
+    /// What `tj3GetErrorStr(handle)` returns while the handle has no current
+    /// error: a writable "No error", one per thread.
+    ///
+    /// Upstream returns the calling thread's `errStr` there (`turbojpeg.c:63`,
+    /// `:686`), a writable `char[JMSG_LENGTH_MAX]`, and declares the result
+    /// `char *` (`turbojpeg.h:1305`), so a C caller may edit the string in
+    /// place, for example to cut a trailing newline. A string literal would
+    /// fault on that. It is not the handle's own array, which keeps the last
+    /// error for a pointer taken before the success, nor the no-handle array,
+    /// whose text can differ (P4-330).
+    ///
+    /// The library never writes it: it reads "No error" until a C caller
+    /// changes it, as upstream's thread array keeps a caller's edit. No
+    /// `Drop` and a `const` initializer, like `bufsize.rs`'s
+    /// `NO_HANDLE_ERROR`, so the address is the same on every call from one
+    /// thread and stays valid until the thread exits.
+    static NO_CURRENT_ERROR: UnsafeCell<[u8; JMSG_LENGTH_MAX]> =
+        const { UnsafeCell::new(no_error_array()) };
+}
+
+/// The calling thread's `NO_CURRENT_ERROR` array: what `tj3GetErrorStr`
+/// returns for a live handle with no current error, and on a caught panic.
+pub(crate) fn no_current_error_ptr() -> *const c_char {
+    NO_CURRENT_ERROR
+        .with(|cell: &UnsafeCell<[u8; JMSG_LENGTH_MAX]>| cell.get().cast::<c_char>().cast_const())
+}
 
 /// Write `msg` into the `JMSG_LENGTH_MAX`-byte array at `buffer`, as
 /// `SNPRINTF(buffer, JMSG_LENGTH_MAX, "%s", msg)` does.
@@ -81,12 +125,10 @@ pub(crate) struct InstanceErrorStr {
 impl InstanceErrorStr {
     /// A string that reads "No error".
     pub(crate) fn new() -> Self {
-        let block: Box<[u8; JMSG_LENGTH_MAX]> = Box::new([0; JMSG_LENGTH_MAX]);
-        let mut error_str: Self = Self {
+        let block: Box<[u8; JMSG_LENGTH_MAX]> = Box::new(no_error_array());
+        Self {
             buffer: NonNull::from(Box::leak(block)),
-        };
-        error_str.set(NO_ERROR);
-        error_str
+        }
     }
 
     /// Record `msg`, cut and terminated as [`write_message`] does.
@@ -108,8 +150,8 @@ impl InstanceErrorStr {
     /// The current message.
     pub(crate) fn message(&self) -> &CStr {
         // SAFETY: the block lives as long as `self`, and always holds a
-        // terminator: `write_message` writes one at or before index 199, and
-        // `new` writes "No error" before the value is returned. Writing needs
+        // terminator: `new` starts it as `no_error_array()`, and
+        // `write_message` writes one at or before index 199. Writing needs
         // `&mut self`, so nothing writes while the returned borrow lives.
         unsafe { CStr::from_ptr(self.as_ptr()) }
     }

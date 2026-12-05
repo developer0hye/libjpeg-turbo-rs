@@ -13,14 +13,18 @@
 //! `tj3Destroy`, holds at most 199 bytes, and still reads the error after a
 //! later successful call. Stock `tjbench` relies on that last part: its
 //! `THROW_TJ` takes the string, calls `tj3Get(handle, TJPARAM_STOPONWARNING)`,
-//! then prints the string it took (`tjbench.c:65-85`). Two handles do not
-//! share the array.
+//! then prints the string it took (`tjbench.c:65-85`). `tj3Get` also leaves
+//! the severity and the current error, for a valid id and an unknown one
+//! (`:925`). Two handles do not share the array. With no current error the
+//! result is the thread's writable `errStr`, as `char *` (`turbojpeg.h:1305`)
+//! allows a caller to edit.
 //!
 //! The tests compare addresses only on the first `tj3GetErrorStr` after an
-//! error, and never require which string a getter returns once the handle has
+//! error, and never require which text a getter returns once the handle has
 //! no current error: upstream returns the thread's `errStr` there, and the
-//! shim a static "No error" (P4-325). They check the shim's own wording
-//! nowhere, so the same assertions would hold against stock.
+//! shim its own per-thread "No error" (P4-330). They check the shim's own
+//! wording nowhere, comparing with the same failure on a fresh handle
+//! instead, so the same assertions would hold against stock.
 //!
 //! The API is called through the rlib, so the whole file runs under Miri, and
 //! the capi Miri step in `.github/workflows/ci.yml` names it. Only Miri reads
@@ -31,8 +35,8 @@
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 
 use libjpeg_turbo_rs_capi::{
-    tj3DecompressHeader, tj3Destroy, tj3Get, tj3GetErrorStr, tj3Init, tj3LoadImage8, tj3Set,
-    tjGetErrorStr2,
+    tj3DecompressHeader, tj3Destroy, tj3Get, tj3GetErrorCode, tj3GetErrorStr, tj3Init,
+    tj3LoadImage8, tj3Set, tjGetErrorStr2,
 };
 
 /// `TJINIT_COMPRESS`.
@@ -43,8 +47,11 @@ const TJINIT_DECOMPRESS: c_int = 1;
 const TJPARAM_STOPONWARNING: c_int = 0;
 /// `TJPARAM_QUALITY`, settable on a compressor.
 const TJPARAM_QUALITY: c_int = 3;
-/// No `TJPARAM` has this id, so `tj3Set` fails.
+/// No `TJPARAM` has this id, so `tj3Set` fails and `tj3Get` returns -1.
 const UNKNOWN_PARAM: c_int = 9999;
+/// `TJERR_FATAL`: upstream's `tj3GetErrorCode` after an error that is not a
+/// libjpeg warning, such as `tj3Set`'s invalid parameter (`turbojpeg.c:701-707`).
+const TJERR_FATAL: c_int = 1;
 /// `TJPF_UNKNOWN`: let the loader pick the file's own format.
 const TJPF_UNKNOWN: c_int = -1;
 /// `JMSG_LENGTH_MAX` (`jpeglib.h:792`): the size of upstream's `errStr`, so
@@ -73,6 +80,12 @@ impl Handle {
             .expect("UTF-8")
             .to_owned();
         (ptr, text)
+    }
+
+    /// `tj3GetErrorCode` on this handle.
+    fn error_code(&self) -> c_int {
+        // SAFETY: `self.0` is a live handle.
+        unsafe { tj3GetErrorCode(self.0) }
     }
 
     /// Fail `tj3Set` with an id no parameter has.
@@ -185,6 +198,54 @@ fn held_pointer_keeps_the_error_across_successful_calls() {
     );
 }
 
+/// `tj3Get` leaves the handle's current error, for a valid id and an unknown
+/// one, as upstream's only reads (`turbojpeg.c:865-925`): the severity stays,
+/// and the first `tj3GetErrorStr` afterwards still reports the failure, as it
+/// does upstream, where nothing has cleared `isInstanceError` yet. Native, so
+/// it sees a `tj3Get` that clears the error state even when the text stays.
+#[test]
+fn tj3_get_leaves_the_current_error() {
+    let reference: Handle = Handle::new(TJINIT_COMPRESS);
+    reference.fail_set();
+    let (_, expected): (*const c_char, String) = reference.error();
+
+    let handle: Handle = Handle::new(TJINIT_COMPRESS);
+    handle.fail_set();
+    assert_eq!(handle.error_code(), TJERR_FATAL);
+    // SAFETY: `handle.0` is a live handle.
+    let stop_on_warning: c_int = unsafe { tj3Get(handle.0, TJPARAM_STOPONWARNING) };
+    assert!(stop_on_warning == 0 || stop_on_warning == 1);
+    // SAFETY: as above.
+    assert_eq!(unsafe { tj3Get(handle.0, UNKNOWN_PARAM) }, -1);
+
+    assert_eq!(
+        handle.error_code(),
+        TJERR_FATAL,
+        "tj3Get must leave the severity"
+    );
+    let (_, after): (*const c_char, String) = handle.error();
+    assert_eq!(
+        after, expected,
+        "tj3Get must leave the current error for the next tj3GetErrorStr"
+    );
+}
+
+/// With no current error, the result is still a writable string, as
+/// upstream's thread `errStr` is and its `char *` return type allows: a caller
+/// may edit it in place. Writing a byte back unchanged faults natively on a
+/// read-only literal, and Miri reports it.
+#[test]
+fn no_error_string_is_writable() {
+    let handle: Handle = Handle::new(TJINIT_COMPRESS);
+    let (ptr, before): (*const c_char, String) = handle.error();
+    let writable: *mut c_char = ptr.cast_mut();
+    // SAFETY: `ptr` was just returned and points at a terminated string of at
+    // least one byte; the byte is written back unchanged.
+    unsafe { writable.write(writable.read()) };
+    let (_, after): (*const c_char, String) = handle.error();
+    assert_eq!(after, before);
+}
+
 /// `tjGetErrorStr2(handle)` is `tj3GetErrorStr(handle)` under another name
 /// (`turbojpeg.c:690-693`): the same array, which a later error rewrites.
 #[test]
@@ -238,7 +299,8 @@ fn each_handle_keeps_its_own_message() {
 }
 
 /// A handle message never exceeds upstream's buffer, and a shorter message
-/// written after a longer one ends at its own terminator.
+/// written after a longer one ends at its own terminator: it reads the same
+/// as that failure on a fresh handle.
 ///
 /// The shim's load error quotes the path, so the long missing path makes the
 /// message longer than the buffer and this checks the cut through the public
@@ -285,8 +347,11 @@ fn long_handle_message_fits_the_buffer() {
     handle.fail_set();
     let (short_ptr, short_text): (*const c_char, String) = handle.error();
     assert_eq!(short_ptr, long_ptr);
-    assert!(
-        !short_text.contains(&path_component),
-        "the shorter message must end at its own terminator, got {short_text:?}"
+    let fresh: Handle = Handle::new(TJINIT_COMPRESS);
+    fresh.fail_set();
+    let (_, fresh_text): (*const c_char, String) = fresh.error();
+    assert_eq!(
+        short_text, fresh_text,
+        "the shorter message must end at its own terminator"
     );
 }

@@ -24,7 +24,7 @@
 //!   runnable, and its step carries no libtest filter — it reads a pointer
 //!   `tj3GetErrorStr(NULL)` returned after a second error, and only an
 //!   interpreter reports a read of freed memory as one;
-//! * the C-ABI handle error-string tests (P4-326) are selected, each one
+//! * the C-ABI handle error-string tests (P4-331) are selected, each one
 //!   runnable, and their step carries no libtest filter — they read a pointer
 //!   `tj3GetErrorStr(handle)` or `tjGetErrorStr2(handle)` returned after later
 //!   failing or successful calls on that handle; the native legs check only
@@ -221,7 +221,7 @@ const CAPI_NO_HANDLE_ERROR_STR: &str =
     "crates/libjpeg-turbo-rs-capi/tests/capi_no_handle_error_str.rs";
 const CAPI_NO_HANDLE_ERROR_STR_SELECTION: &str = "--test capi_no_handle_error_str";
 
-/// A live handle's error string (P4-326): a pointer `tj3GetErrorStr(handle)`
+/// A live handle's error string (P4-331): a pointer `tj3GetErrorStr(handle)`
 /// returned is read after later failing and successful calls on that handle.
 /// The native legs check only that the address stays put; an interpreter also
 /// reads the held pointer, which is the only leg that sees a pointer that was
@@ -230,26 +230,32 @@ const CAPI_NO_HANDLE_ERROR_STR_SELECTION: &str = "--test capi_no_handle_error_st
 ///
 /// One surface per test, as with the pitched destinations: each reads the held
 /// pointer after a different kind of call (a later error, a successful
-/// `tj3Get` and `tj3Set`, the legacy getter's name), and a shared surface would
-/// let all but one be ignored.
-const HANDLE_ERROR_STRINGS: [Surface; 3] = [
+/// `tj3Get` and `tj3Set`, the legacy getter's name, an error on another
+/// handle), and a shared surface would let all but one be ignored.
+const HANDLE_ERROR_STRINGS: [Surface; 4] = [
     Surface {
-        named: "C-ABI handle error string after a later error on the handle (P4-326)",
+        named: "C-ABI handle error string after a later error on the handle (P4-331)",
         suite: CAPI_HANDLE_ERROR_STR,
         selection: CAPI_HANDLE_ERROR_STR_SELECTION,
         tests: &["held_pointer_follows_later_errors_on_the_handle"],
     },
     Surface {
-        named: "C-ABI handle error string across successful calls, tjbench's sequence (P4-326)",
+        named: "C-ABI handle error string across successful calls, tjbench's sequence (P4-331)",
         suite: CAPI_HANDLE_ERROR_STR,
         selection: CAPI_HANDLE_ERROR_STR_SELECTION,
         tests: &["held_pointer_keeps_the_error_across_successful_calls"],
     },
     Surface {
-        named: "C-ABI handle error string through tjGetErrorStr2 (P4-326)",
+        named: "C-ABI handle error string through tjGetErrorStr2 (P4-331)",
         suite: CAPI_HANDLE_ERROR_STR,
         selection: CAPI_HANDLE_ERROR_STR_SELECTION,
         tests: &["tj_get_error_str2_returns_the_handle_buffer"],
+    },
+    Surface {
+        named: "C-ABI handle error string after an error on another handle (P4-331)",
+        suite: CAPI_HANDLE_ERROR_STR,
+        selection: CAPI_HANDLE_ERROR_STR_SELECTION,
+        tests: &["each_handle_keeps_its_own_message"],
     },
 ];
 
@@ -1341,7 +1347,7 @@ fn the_rules_reject_each_way_the_job_can_go_stale() {
          be reported"
     );
 
-    // The same two checks for the handle error-string suite (P4-326): dropped
+    // The same two checks for the handle error-string suite (P4-331): dropped
     // from the job, and narrowed by a filter in a step of its own.
     let without_handle_error: String =
         healthy_job().replace("\n          --test capi_handle_error_str", "");
