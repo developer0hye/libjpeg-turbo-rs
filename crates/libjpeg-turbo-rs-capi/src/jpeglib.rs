@@ -638,14 +638,59 @@ struct OwnedMarker {
     payload: Box<[u8]>,
 }
 
+/// A heap value whose address the library publishes to C, as `cinfo->src`
+/// or `cinfo->dest`, owned through the one raw pointer `Box::leak` returned.
+///
+/// Upstream allocates those managers once, in the permanent pool, and writes
+/// them only through the pointer it published (`jdatasrc.c:258-289`,
+/// `jdatadst.c:251-291`), so a copy a caller holds stays usable until
+/// `jpeg_destroy`. A `Box` field would not keep that promise under Rust's
+/// aliasing rules: a write through the `Box`, or a `&mut` taken from it even
+/// to compare addresses, takes the published pointer's permission away, and
+/// the caller's next read through its copy is undefined behaviour (P4-335).
+/// So the library reads and writes the value only through [`as_ptr`], with
+/// raw place expressions that form no reference covering the whole value, the
+/// same pointer C holds. The `&mut` a caller of this crate holds on the
+/// owning private state covers only this struct's pointer field.
+///
+/// The raw pointer makes this type, and so the private states, neither `Send`
+/// nor `Sync`; nothing needs either.
+///
+/// [`as_ptr`]: PublishedBox::as_ptr
+struct PublishedBox<T> {
+    value: std::ptr::NonNull<T>,
+}
+
+impl<T> PublishedBox<T> {
+    fn new(value: T) -> Self {
+        Self {
+            value: std::ptr::NonNull::from(Box::leak(Box::new(value))),
+        }
+    }
+
+    /// The value's address, the same for its whole life: what the library
+    /// publishes, and the only path it uses to the value.
+    fn as_ptr(&self) -> *mut T {
+        self.value.as_ptr()
+    }
+}
+
+impl<T> Drop for PublishedBox<T> {
+    fn drop(&mut self) {
+        // SAFETY: `self.value` came from `Box::leak` in `new`, and only this
+        // `drop` frees it, once.
+        drop(unsafe { Box::from_raw(self.value.as_ptr()) });
+    }
+}
+
 /// Rust-side private state, boxed behind `JpegDecompressPublic::master`.
 /// Freed in `jpeg_destroy_decompress`.
 struct DecompressPrivate {
     source: JpegSource,
-    /// Owned storage backing the caller-visible `JpegSourceMgr`. We keep
-    /// a pointer to it in `public.src` and mutate `bytes_in_buffer`/
-    /// `next_input_byte` via the public field.
-    source_mgr: Option<Box<JpegSourceMgr>>,
+    /// Owned storage backing the caller-visible `JpegSourceMgr`. Its
+    /// [`PublishedBox::as_ptr`] is what `public.src` holds, and the library
+    /// reads and writes the manager only through that pointer (P4-335).
+    source_mgr: Option<PublishedBox<JpegSourceMgr>>,
     /// Last error message for debugging. Held here because libjpeg's
     /// `format_message` callback expects it.
     last_error: CString,
@@ -2590,11 +2635,11 @@ pub unsafe extern "C" fn jpeg_mem_src(
         // upstream's `init_source` comparison without the fn-pointer-ICF
         // hazard. P4-109, #469.
         if !c.src.is_null() {
+            // An address comparison only: no reference to the manager.
             let ours: bool = priv_state
                 .source_mgr
-                .as_mut()
-                .map(|b| std::ptr::eq(b.as_mut() as *mut JpegSourceMgr, c.src))
-                .unwrap_or(false);
+                .as_ref()
+                .is_some_and(|mgr: &PublishedBox<JpegSourceMgr>| std::ptr::eq(mgr.as_ptr(), c.src));
             if !ours || priv_state.source_mgr_kind != ShimSourceKind::Mem {
                 invoke_error_exit(cinfo, JERR_BUFFER_SIZE);
                 return;
@@ -2609,9 +2654,14 @@ pub unsafe extern "C" fn jpeg_mem_src(
         // held the stdio family's (unreachable today — the guard above
         // refuses cross-installs — but the invariant is cheap to keep
         // local).
-        if let Some(mgr) = priv_state.source_mgr.as_mut() {
-            mgr.init_source = Some(noop_init_source);
-            mgr.fill_input_buffer = Some(default_fill_input_buffer);
+        if let Some(mgr) = priv_state.source_mgr.as_ref() {
+            let mgr: *mut JpegSourceMgr = mgr.as_ptr();
+            // SAFETY: the live manager `install_source_mgr` just published;
+            // written through the published pointer itself (P4-335).
+            unsafe {
+                (*mgr).init_source = Some(noop_init_source);
+                (*mgr).fill_input_buffer = Some(default_fill_input_buffer);
+            }
         }
     })
 }
@@ -2668,11 +2718,11 @@ pub unsafe extern "C" fn jpeg_stdio_src(cinfo: *mut c_void, infile: *mut c_void)
         // the stdio family did not create is foreign (oracle m5: installing
         // stdio over mem raises `JERR_BUFFER_SIZE` on stock). P4-109, #469.
         if !c.src.is_null() {
+            // An address comparison only: no reference to the manager.
             let ours: bool = priv_state
                 .source_mgr
-                .as_mut()
-                .map(|b| std::ptr::eq(b.as_mut() as *mut JpegSourceMgr, c.src))
-                .unwrap_or(false);
+                .as_ref()
+                .is_some_and(|mgr: &PublishedBox<JpegSourceMgr>| std::ptr::eq(mgr.as_ptr(), c.src));
             if !ours || priv_state.source_mgr_kind != ShimSourceKind::Stdio {
                 invoke_error_exit(cinfo, JERR_BUFFER_SIZE);
                 return;
@@ -2702,9 +2752,13 @@ pub unsafe extern "C" fn jpeg_stdio_src(cinfo: *mut c_void, infile: *mut c_void)
         priv_state.source_mgr_kind = ShimSourceKind::Stdio;
         install_source_mgr(c, priv_state, std::ptr::null(), 0);
         // Swap in the stdio family's callbacks (identity + fread fill).
-        if let Some(mgr) = priv_state.source_mgr.as_mut() {
-            mgr.init_source = Some(stdio_init_source);
-            mgr.fill_input_buffer = Some(stdio_fill_input_buffer);
+        if let Some(mgr) = priv_state.source_mgr.as_ref() {
+            let mgr: *mut JpegSourceMgr = mgr.as_ptr();
+            // SAFETY: as in `jpeg_mem_src`.
+            unsafe {
+                (*mgr).init_source = Some(stdio_init_source);
+                (*mgr).fill_input_buffer = Some(stdio_fill_input_buffer);
+            }
         }
     })
 }
@@ -2828,25 +2882,33 @@ fn install_source_mgr(
     ptr: *const u8,
     len: usize,
 ) {
-    if let Some(mgr) = priv_state.source_mgr.as_mut() {
-        mgr.next_input_byte = ptr;
-        mgr.bytes_in_buffer = len;
-    } else {
-        priv_state.source_mgr = Some(Box::new(JpegSourceMgr {
-            next_input_byte: ptr,
-            bytes_in_buffer: len,
-            init_source: Some(noop_init_source),
-            fill_input_buffer: Some(default_fill_input_buffer),
-            skip_input_data: Some(noop_skip_input_data),
-            resync_to_restart: Some(default_resync_to_restart),
-            term_source: Some(noop_term_source),
-        }));
-    }
-    c.src = priv_state
-        .source_mgr
-        .as_mut()
-        .map(|b| b.as_mut() as *mut JpegSourceMgr)
-        .unwrap_or(std::ptr::null_mut());
+    let mgr: *mut JpegSourceMgr = match priv_state.source_mgr.as_ref() {
+        Some(existing) => {
+            let mgr: *mut JpegSourceMgr = existing.as_ptr();
+            // SAFETY: the live manager this object published; rewritten in
+            // place through that same pointer, as upstream's second
+            // `jpeg_mem_src` rewrites its permanent manager, so a copy of
+            // `cinfo->src` a caller holds stays usable (P4-335).
+            unsafe {
+                (*mgr).next_input_byte = ptr;
+                (*mgr).bytes_in_buffer = len;
+            }
+            mgr
+        }
+        None => priv_state
+            .source_mgr
+            .insert(PublishedBox::new(JpegSourceMgr {
+                next_input_byte: ptr,
+                bytes_in_buffer: len,
+                init_source: Some(noop_init_source),
+                fill_input_buffer: Some(default_fill_input_buffer),
+                skip_input_data: Some(noop_skip_input_data),
+                resync_to_restart: Some(default_resync_to_restart),
+                term_source: Some(noop_term_source),
+            }))
+            .as_ptr(),
+    };
+    c.src = mgr;
 }
 
 /// Whether the shim manager's published window lies over the `Owned`
@@ -2858,13 +2920,15 @@ fn window_over_owned_source(priv_state: &DecompressPrivate) -> bool {
         JpegSource::Owned(v) if v.capacity() != 0 => (v.as_ptr() as usize, v.len()),
         _ => return false,
     };
-    match priv_state.source_mgr.as_deref() {
-        Some(mgr) => window_within(
-            start,
-            len,
-            mgr.next_input_byte as usize,
-            mgr.bytes_in_buffer,
-        ),
+    match priv_state.source_mgr.as_ref() {
+        Some(mgr) => {
+            let mgr: *const JpegSourceMgr = mgr.as_ptr();
+            // SAFETY: the live published manager, read through its own
+            // pointer; no callback is running.
+            let (at, available): (*const u8, usize) =
+                unsafe { ((*mgr).next_input_byte, (*mgr).bytes_in_buffer) };
+            window_within(start, len, at as usize, available)
+        }
         None => false,
     }
 }
@@ -2884,10 +2948,14 @@ fn window_within(start: usize, len: usize, at: usize, available: usize) -> bool 
 /// Publish the shim manager's window over the whole `Owned` source buffer:
 /// the stdio drain's datastream, which the decode reads in place.
 fn publish_window_over_owned_source(priv_state: &mut DecompressPrivate) {
-    if let (Some(mgr), JpegSource::Owned(v)) = (priv_state.source_mgr.as_mut(), &priv_state.source)
+    if let (Some(mgr), JpegSource::Owned(v)) = (priv_state.source_mgr.as_ref(), &priv_state.source)
     {
-        mgr.next_input_byte = v.as_ptr();
-        mgr.bytes_in_buffer = v.len();
+        let mgr: *mut JpegSourceMgr = mgr.as_ptr();
+        // SAFETY: the live published manager, written through its own pointer.
+        unsafe {
+            (*mgr).next_input_byte = v.as_ptr();
+            (*mgr).bytes_in_buffer = v.len();
+        }
     }
 }
 
@@ -2925,9 +2993,13 @@ fn retire_window_over_owned_source(priv_state: &mut DecompressPrivate) {
         priv_state.stdio_remainder.drain(..n);
         (backing as *const u8, n)
     };
-    if let Some(mgr) = priv_state.source_mgr.as_mut() {
-        mgr.next_input_byte = ptr;
-        mgr.bytes_in_buffer = served;
+    if let Some(mgr) = priv_state.source_mgr.as_ref() {
+        let mgr: *mut JpegSourceMgr = mgr.as_ptr();
+        // SAFETY: the live published manager, written through its own pointer.
+        unsafe {
+            (*mgr).next_input_byte = ptr;
+            (*mgr).bytes_in_buffer = served;
+        }
     }
 }
 
@@ -2945,9 +3017,14 @@ fn take_unconsumed_stdio_input(priv_state: &mut DecompressPrivate) -> Vec<u8> {
     acc.extend_from_slice(window);
     acc.append(&mut priv_state.stdio_remainder);
     if taken != 0 {
-        if let Some(mgr) = priv_state.source_mgr.as_mut() {
-            mgr.next_input_byte = mgr.next_input_byte.wrapping_add(taken);
-            mgr.bytes_in_buffer = 0;
+        if let Some(mgr) = priv_state.source_mgr.as_ref() {
+            let mgr: *mut JpegSourceMgr = mgr.as_ptr();
+            // SAFETY: the live published manager, read and written through
+            // its own pointer.
+            unsafe {
+                (*mgr).next_input_byte = (*mgr).next_input_byte.wrapping_add(taken);
+                (*mgr).bytes_in_buffer = 0;
+            }
         }
     }
     acc
@@ -2963,12 +3040,14 @@ fn take_unconsumed_stdio_input(priv_state: &mut DecompressPrivate) -> Vec<u8> {
 /// nothing.
 fn unconsumed_stdio_window(priv_state: &DecompressPrivate) -> &[u8] {
     let backing: *mut u8 = priv_state.stdio_fill_backing;
-    let Some(mgr) = priv_state.source_mgr.as_deref() else {
+    let Some(mgr) = priv_state.source_mgr.as_ref() else {
         return &[];
     };
-    let len: usize = mgr.bytes_in_buffer;
+    let mgr: *const JpegSourceMgr = mgr.as_ptr();
+    // SAFETY: the live published manager, read through its own pointer.
+    let (len, at): (usize, usize) =
+        unsafe { ((*mgr).bytes_in_buffer, (*mgr).next_input_byte as usize) };
     let base: usize = backing as usize;
-    let at: usize = mgr.next_input_byte as usize;
     if backing.is_null()
         || len == 0
         || at < base
@@ -8078,8 +8157,10 @@ pub unsafe extern "C" fn jpeg_abort_compress(cinfo: *mut c_void) {
             // `jpeg_mem_dest` (jdatadst.c:211-213). Keep it — but clear any
             // failure it recorded, or the aborted image's I/O error would be
             // reported against the next one.
-            if let Some(ref mut mgr) = p.dest_mgr {
-                mgr.pending_error = None;
+            if let Some(mgr) = p.dest_mgr.as_ref() {
+                // SAFETY: the live published manager, written through its own
+                // pointer; no destination callback is running.
+                unsafe { (*mgr.as_ptr()).pending_error = None };
             }
         }
         c.global_state = CSTATE_START;
@@ -8707,8 +8788,10 @@ enum JpegDest {
 struct CompressPrivate {
     /// The library-provided destination manager, if one is installed, together
     /// with the private state its callbacks need. Deliberately *not* split
-    /// into separate `CompressPrivate` fields — see `OwnedDestMgr`.
-    dest_mgr: Option<Box<OwnedDestMgr>>,
+    /// into separate `CompressPrivate` fields — see `OwnedDestMgr`. Its
+    /// [`PublishedBox::as_ptr`] is what `cinfo->dest` holds, and the library
+    /// reaches the manager only through that pointer (P4-335).
+    dest_mgr: Option<PublishedBox<OwnedDestMgr>>,
     /// Accumulated scanlines (8-bit depth). Laid out row-major
     /// `image_width * input_components` bytes per row.
     pixels_u8: Vec<u8>,
@@ -9431,13 +9514,17 @@ fn write_c_file(file: *mut c_void, bytes: &[u8]) -> usize {
 
 /// Whether `cinfo->dest` is the manager this module installed.
 fn dest_mgr_is_ours(c: &JpegCompressPublic, priv_state: &CompressPrivate) -> bool {
-    match priv_state.dest_mgr {
-        Some(ref mgr) => std::ptr::eq(
-            c.dest as *const JpegDestinationMgr,
-            &mgr.pub_mgr as *const JpegDestinationMgr,
-        ),
-        None => false,
-    }
+    // An address comparison only: `pub_mgr` is the first field of the
+    // `#[repr(C)]` manager, so the two share an address.
+    priv_state
+        .dest_mgr
+        .as_ref()
+        .is_some_and(|mgr: &PublishedBox<OwnedDestMgr>| {
+            std::ptr::eq(
+                c.dest as *const JpegDestinationMgr,
+                mgr.as_ptr() as *const JpegDestinationMgr,
+            )
+        })
 }
 
 /// Reject reusing a destination manager this function did not create.
@@ -9466,7 +9553,13 @@ fn dest_mgr_is_reusable(
         && priv_state
             .dest_mgr
             .as_ref()
-            .is_some_and(|mgr| matches!(mgr.kind, JpegDest::Mem(_)) == want_mem)
+            .is_some_and(|mgr: &PublishedBox<OwnedDestMgr>| {
+                let mgr: *const OwnedDestMgr = mgr.as_ptr();
+                // SAFETY: the live published manager; a shared borrow of the
+                // one field, ended before this returns.
+                let is_mem: bool = unsafe { matches!(&(*mgr).kind, JpegDest::Mem(_)) };
+                is_mem == want_mem
+            })
 }
 
 /// Install a destination manager that streams bytes into a `FILE *`.
@@ -9597,11 +9690,17 @@ pub unsafe extern "C" fn jpeg_mem_dest(
             mem_empty_output_buffer,
             mem_term_destination,
         );
-        if let Some(ref mut mgr) = priv_state.dest_mgr {
-            // Upstream publishes the write cursor from `jpeg_mem_dest` itself,
-            // not from `init_destination` (jdatadst.c:289-290).
-            mgr.pub_mgr.next_output_byte = buffer;
-            mgr.pub_mgr.free_in_buffer = bufsize;
+        // Upstream publishes the write cursor from `jpeg_mem_dest` itself, not
+        // from `init_destination` (jdatadst.c:289-290). Written through the
+        // pointer `install_dest_mgr` just published, so that pointer, and any
+        // copy of it a caller takes, stays usable (P4-335).
+        let dest: *mut JpegDestinationMgr = c.dest;
+        if !dest.is_null() {
+            // SAFETY: `dest` is the live manager `install_dest_mgr` published.
+            unsafe {
+                (*dest).next_output_byte = buffer;
+                (*dest).free_in_buffer = bufsize;
+            }
         }
     })
 }
@@ -9620,28 +9719,37 @@ fn install_dest_mgr(
     empty_output_buffer: unsafe extern "C" fn(*mut c_void) -> CBoolean,
     term_destination: unsafe extern "C" fn(*mut c_void),
 ) {
-    match priv_state.dest_mgr {
-        Some(ref mut mgr) => {
-            mgr.pub_mgr.init_destination = Some(init_destination);
-            mgr.pub_mgr.empty_output_buffer = Some(empty_output_buffer);
-            mgr.pub_mgr.term_destination = Some(term_destination);
-            mgr.kind = kind;
-            mgr.pending_error = None;
+    let mgr: *mut OwnedDestMgr = match priv_state.dest_mgr.as_ref() {
+        Some(existing) => {
+            let mgr: *mut OwnedDestMgr = existing.as_ptr();
+            // SAFETY: the live manager this object published; rewritten in
+            // place through that same pointer, as upstream's second
+            // `jpeg_mem_dest` / `jpeg_stdio_dest` rewrites its permanent
+            // manager, so a copy of `cinfo->dest` a caller holds stays usable
+            // (P4-335). No destination callback is running.
+            unsafe {
+                (*mgr).pub_mgr.init_destination = Some(init_destination);
+                (*mgr).pub_mgr.empty_output_buffer = Some(empty_output_buffer);
+                (*mgr).pub_mgr.term_destination = Some(term_destination);
+                (*mgr).kind = kind;
+                (*mgr).pending_error = None;
+            }
+            mgr
         }
-        None => {
-            priv_state.dest_mgr = Some(Box::new(OwnedDestMgr::new(
+        None => priv_state
+            .dest_mgr
+            .insert(PublishedBox::new(OwnedDestMgr::new(
                 kind,
                 init_destination,
                 empty_output_buffer,
                 term_destination,
-            )));
-        }
-    }
-    c.dest = priv_state
-        .dest_mgr
-        .as_mut()
-        .map(|mgr| &mut mgr.pub_mgr as *mut JpegDestinationMgr)
-        .unwrap_or(std::ptr::null_mut());
+            )))
+            .as_ptr(),
+    };
+    // The whole manager's pointer, cast to its first field: the callbacks cast
+    // `cinfo->dest` back to `OwnedDestMgr`, so it must carry the whole
+    // allocation, not only `pub_mgr`.
+    c.dest = mgr.cast::<JpegDestinationMgr>();
 }
 
 /// Propagate `comp_info[]` defaults for the current `jpeg_color_space`.
@@ -10440,10 +10548,10 @@ fn push_bytes_through_dest_mgr(
 /// callback is running at this point — see the `OwnedDestMgr` note on why the
 /// callbacks themselves must not take this route.
 fn take_pending_dest_error(priv_state: &mut CompressPrivate) -> Option<(c_int, Option<c_int>)> {
-    priv_state
-        .dest_mgr
-        .as_mut()
-        .and_then(|mgr| mgr.pending_error.take())
+    let mgr: *mut OwnedDestMgr = priv_state.dest_mgr.as_ref()?.as_ptr();
+    // SAFETY: the live published manager; a `&mut` to the one field, ended
+    // before this returns, with no callback running.
+    unsafe { (*mgr).pending_error.take() }
 }
 
 /// Close out a `push_bytes_through_dest_mgr` call: record whatever the
@@ -13949,7 +14057,7 @@ mod stdio_window_tests {
         let mut state: DecompressPrivate = DecompressPrivate::default();
         // `Drop` frees the backing with the same `Box` type.
         state.stdio_fill_backing = Box::into_raw(backing) as *mut u8;
-        state.source_mgr = Some(Box::new(JpegSourceMgr {
+        state.source_mgr = Some(PublishedBox::new(JpegSourceMgr {
             next_input_byte: state.stdio_fill_backing as *const u8,
             bytes_in_buffer: window.len(),
             init_source: None,
@@ -13976,10 +14084,13 @@ mod stdio_window_tests {
             take_unconsumed_stdio_input(&mut state),
             [window, remainder].concat()
         );
-        let mgr: &JpegSourceMgr = state.source_mgr.as_deref().expect("manager");
-        assert_eq!(mgr.bytes_in_buffer, 0, "the window is consumed");
+        let mgr: *const JpegSourceMgr = state.source_mgr.as_ref().expect("manager").as_ptr();
+        // SAFETY: the manager `private_with_window` installed, still live.
+        let (bytes_in_buffer, next_input_byte): (usize, *const u8) =
+            unsafe { ((*mgr).bytes_in_buffer, (*mgr).next_input_byte) };
+        assert_eq!(bytes_in_buffer, 0, "the window is consumed");
         assert_eq!(
-            mgr.next_input_byte,
+            next_input_byte,
             state.stdio_fill_backing.wrapping_add(window.len()) as *const u8,
             "past the bytes taken, as a reader that consumed them leaves it"
         );
