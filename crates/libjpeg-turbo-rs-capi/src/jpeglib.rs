@@ -130,8 +130,8 @@ pub struct JQuantTblPublic {
     pub sent_table: CBoolean,
 }
 
-/// `JHUFF_TBL` from `jpeglib.h`. `UINT8 bits[17]` + `UINT8 huffval[256]`
-/// + `boolean sent_table`. Total size: 280 bytes (273, padded to 276 for the
+/// `JHUFF_TBL` from `jpeglib.h`: `UINT8 bits[17]`, `UINT8 huffval[256]` and
+/// `boolean sent_table`. Total size: 280 bytes (273, padded to 276 for the
 /// `int` flag, plus the flag).
 #[repr(C)]
 pub struct JHuffTblPublic {
