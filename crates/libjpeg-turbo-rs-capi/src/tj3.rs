@@ -13,18 +13,22 @@
 //!   twelve lines below and the `0..TJ_NUMINIT` range the code accepts.
 //! - `TJPARAM_*` numeric IDs follow the C header order.
 
-use std::ffi::{c_char, c_int, c_void};
+use std::ffi::{c_char, c_int, c_void, CStr};
 
 use libjpeg_turbo_rs::tj3::{TjHandle, TjParam};
 
 use crate::error_str::InstanceErrorStr;
+
+/// What `tj3GetErrorStr(handle)` returns while the handle has no current error.
+const NO_ERROR_C: &CStr = c"No error";
 
 /// Internal allocation for a TJ3 handle.
 ///
 /// Wraps the Rust-side `TjHandle`, the requested `initType`, and the last
 /// error message. The message lives in a fixed array, as upstream's
 /// `this->errStr` (`turbojpeg.c:109`), so the pointer `tj3GetErrorStr`
-/// returns keeps its address until `tj3Destroy`; see [`InstanceErrorStr`].
+/// returns for it keeps its address until `tj3Destroy`; see
+/// [`InstanceErrorStr`].
 pub(crate) struct TjInstance {
     pub(crate) inner: TjHandle,
     // Recorded for future use by transform/compress/decompress selection.
@@ -32,6 +36,13 @@ pub(crate) struct TjInstance {
     pub(crate) init_type: c_int,
     pub(crate) last_error: InstanceErrorStr,
     pub(crate) last_error_code: c_int,
+    /// Whether `last_error` holds the current error, upstream's
+    /// `isInstanceError` (`turbojpeg.c:110`). [`TjInstance::clear_error`]
+    /// clears it and leaves the text alone, as upstream's `GET_INSTANCE`
+    /// family does (`:300-345`): a pointer to the text taken before a later
+    /// successful call still reads it, which stock `tjbench`'s `THROW_TJ`
+    /// relies on (`tjbench.c:65-85`).
+    pub(crate) is_instance_error: bool,
     /// Upstream registers marker processors on the handle's shared dinfo the
     /// first time a transform batch saves markers (`jcopy_markers_setup`,
     /// `turbojpeg.c:2991-2994`), and there is no unregister API — the
@@ -51,6 +62,7 @@ impl TjInstance {
             init_type,
             last_error: InstanceErrorStr::new(),
             last_error_code: 0,
+            is_instance_error: false,
             transform_markers_registered: false,
         }
     }
@@ -60,12 +72,26 @@ impl TjInstance {
     /// JMSG_LENGTH_MAX, ...)`, the message is cut to 199 bytes.
     pub(crate) fn set_error(&mut self, msg: impl AsRef<str>, code: c_int) {
         self.last_error.set(msg.as_ref());
+        self.is_instance_error = true;
         self.last_error_code = code;
     }
 
+    /// Record that the handle has no current error. The text stays in
+    /// `last_error`, unchanged, as upstream never rewrites `this->errStr` on
+    /// success; `tj3GetErrorStr` reads "No error" until the next error.
     pub(crate) fn clear_error(&mut self) {
-        self.last_error.clear();
+        self.is_instance_error = false;
         self.last_error_code = 0;
+    }
+
+    /// The handle's current error message, or "No error" when it has none:
+    /// what `tj3GetErrorStr(handle)` reads.
+    pub(crate) fn current_error(&self) -> &CStr {
+        if self.is_instance_error {
+            self.last_error.message()
+        } else {
+            NO_ERROR_C
+        }
     }
 
     /// True if `TJPARAM_BOTTOMUP` is set on this handle. Used by the
@@ -368,10 +394,11 @@ pub unsafe extern "C" fn tj3Get(handle: *mut c_void, param: c_int) -> c_int {
     crate::unwind_guard!(-1, {
         let body = |inst: &mut TjInstance| -> c_int {
             match param_from_c(param) {
-                Some(p) => {
-                    inst.clear_error();
-                    inst.inner.get(p)
-                }
+                // Upstream's `tj3Get` only reads (`turbojpeg.c:865`): it
+                // leaves the error state, so `tjbench`'s `THROW_TJ` can query
+                // `TJPARAM_STOPONWARNING` between taking the error and
+                // printing it (`tjbench.c:65-85`).
+                Some(p) => inst.inner.get(p),
                 None => {
                     inst.set_error(format!("unknown TJPARAM id {param}"), TJERR_FATAL);
                     -1
@@ -406,16 +433,21 @@ pub unsafe extern "C" fn tj3Get(handle: *mut c_void, param: c_int) -> c_int {
 /// Rust caller must not hold a `&CStr` over it across any call into the
 /// library on the owning thread.
 ///
-/// A live handle returns the handle's own message. It is kept in a fixed
-/// `JMSG_LENGTH_MAX` array, as upstream's `this->errStr` (`turbojpeg.c:109`),
-/// so the address is the same on every call for that handle and stays
-/// readable until `tj3Destroy`; a later message, or the reset to "No error",
-/// rewrites it in place, cut to 199 bytes. The same thread rule applies: read
-/// it on another thread only while no call on the handle is running, and a
-/// Rust caller must not hold a `&CStr` over it across a call on the handle. Upstream
-/// returns the instance array only on the first call after an instance error
-/// (`isInstanceError`, `:682-684`) and the thread's `errStr` otherwise; the
-/// shim returns the handle's message every time (P4-325).
+/// A live handle with a current error returns the handle's own message. It is
+/// kept in a fixed `JMSG_LENGTH_MAX` array, as upstream's `this->errStr`
+/// (`turbojpeg.c:109`), so the address is the same for every error on that
+/// handle and stays readable until `tj3Destroy`. A later error rewrites the
+/// text in place, cut to 199 bytes; a successful call leaves it, so a pointer
+/// taken before the success still reads the error, as stock `tjbench`
+/// expects (`tjbench.c:65-85`). The same thread rule applies: read it on
+/// another thread only while no call on the handle is running, and a Rust
+/// caller must not hold a `&CStr` over it across a call on the handle.
+///
+/// A live handle with no current error (none yet, or a successful call since)
+/// returns a static "No error". Upstream returns the instance array only on
+/// the first call after an instance error (`isInstanceError`, `:682-684`) and
+/// the thread's `errStr` otherwise; the shim returns the handle's message on
+/// every call until a success, then "No error" (P4-325).
 ///
 /// # Safety
 ///
@@ -427,13 +459,18 @@ pub unsafe extern "C" fn tj3Get(handle: *mut c_void, param: c_int) -> c_int {
 /// error value rather than dereferenced.
 #[no_mangle]
 pub unsafe extern "C" fn tj3GetErrorStr(handle: *mut c_void) -> *const c_char {
-    static GLOBAL_NO_ERROR: &[u8] = b"No error\0";
-    crate::unwind_guard!(GLOBAL_NO_ERROR.as_ptr() as *const c_char, {
+    crate::unwind_guard!(NO_ERROR_C.as_ptr(), {
         if handle.is_null() {
             return crate::bufsize::no_handle_error_ptr();
         }
         let inst: &mut TjInstance = unsafe { &mut *(handle as *mut TjInstance) };
-        inst.last_error.as_ptr()
+        if inst.is_instance_error {
+            // The block's own pointer, not one derived from `inst`: see
+            // `InstanceErrorStr`.
+            inst.last_error.as_ptr()
+        } else {
+            NO_ERROR_C.as_ptr()
+        }
     })
 }
 

@@ -18186,9 +18186,9 @@ site", which rests on "no `jpeg_read_coefficients`", may now be false.
 
 P4-326 added `capi_handle_error_str` to the same step on 2026-12-05 and
 re-read six rows against it (the four in `error_str.rs`, `tj3GetErrorStr`,
-`tjGetErrorStr2`). By reading, not measured, it also reaches `tj3Set`,
-`tj3DecompressHeader`, `cstr_to_path`, `tj3LoadImage8` and `tj3Destroy`,
-whose rows still say "not Miri".
+`tjGetErrorStr2`). By reading, not measured, it also reaches `tj3Get`,
+`tj3Set`, `tj3DecompressHeader`, `cstr_to_path`, `tj3LoadImage8` and
+`tj3Destroy`, whose rows still say "not Miri".
 
 **Acceptance criteria.**
 
@@ -18728,15 +18728,19 @@ only while `this->isInstanceError` is set, and clears the flag as it returns
 Instance errors set the flag (`THROW_UNIX`, `THROWRV`/`THROW`, `THROWI`,
 `:259-291`; the progressive scan limit, `:174-181`), and so do libjpeg's own
 errors and warnings, through `my_output_message` (`:148-156`; errors reach it
-from `my_error_exit`, `:80-86`), which writes only the instance array. Every
-entry point clears it on entry (`GET_INSTANCE` and its variants, `:300-345`;
-`tj3Destroy`, `:635-645`). Upstream never resets the instance array to "No
-error" (only `tj3InitVersion` writes that, `:596`); `tjDestroy` resets the
-thread's (`:668`).
+from `my_error_exit`, `:80-86`), which writes only the instance array. The
+entry points that take the instance through `GET_INSTANCE` and its variants
+clear it on entry (`:300-345`), as `tj3Destroy` does (`:635-645`);
+`tj3Get` (`:865`) and `tj3GetErrorCode` (`:701-707`) leave it, so stock
+`tjdecomp` can read the severity before the message. Upstream never resets
+the instance array to "No error" (only `tj3InitVersion` writes that, `:596`);
+`tjDestroy` resets the thread's (`:668`).
 
-The shim keeps no flag. It returns the handle's message on every read, and the
-calls that end in `TjInstance::clear_error` reset that message to "No error".
-So, by reading upstream (not measured against a stock build):
+Since P4-326 the shim keeps the flag as `TjInstance::is_instance_error`, but
+no read clears it: only the calls that end in `TjInstance::clear_error` do,
+and `tj3Get` leaves it. It returns the handle's message on every read until
+then, and a static "No error" after. So, by reading upstream (not measured
+against a stock build):
 
 - a second read after one failure gets the same text from a different array
   upstream (the thread's `errStr`, which the same `THROW` wrote), and the
@@ -18753,8 +18757,10 @@ flag in place.
 
 1. `tj3GetErrorStr(handle)` follows upstream's flag: the instance array on the
    first read after an instance error or warning, the thread's string
-   otherwise; every entry point clears the flag on entry.
-2. The three cases above are compared with a stock `libturbojpeg` build.
+   otherwise. The entry points `GET_INSTANCE` covers clear the flag on entry;
+   `tj3Get` and `tj3GetErrorCode` leave it.
+2. The three cases above, and `tjdecomp`'s severity-then-message read, are
+   compared with a stock `libturbojpeg` build.
 3. It lands with or after P4-315, so the thread's string holds what
    upstream's holds.
 
@@ -18781,24 +18787,39 @@ bytes. The per-thread string had the same two differences until P4-301.
 a 200-byte block owned through a raw pointer and rewritten in place by
 `write_message`, the cut-and-terminate writer the per-thread string now
 shares. `TjInstance::last_error` holds one, and `tj3GetErrorStr(handle)`
-returns its address. It is a separate block, not an array inside `TjInstance`,
-because the `&mut TjInstance` each entry point forms would cover an inline
-array; the type's doc gives the borrow-model detail.
+returns its address while `TjInstance::is_instance_error` (upstream's
+`isInstanceError`) is set, and a static "No error" otherwise. A successful
+call clears only the flag, as upstream's `GET_INSTANCE` family does, so the
+text stays: stock `tjbench`'s `THROW_TJ` takes the string, calls
+`tj3Get(handle, TJPARAM_STOPONWARNING)`, then prints it (`tjbench.c:65-85`).
+For the same reason the shim's `tj3Get` no longer resets the error state;
+upstream's only reads (`turbojpeg.c:865`). The block is separate, not an
+array inside `TjInstance`, because the `&mut TjInstance` each entry point
+forms would cover an inline array; the type's doc gives the borrow-model
+detail.
 
 **Acceptance criteria.**
 
-1. A pointer from `tj3GetErrorStr(handle)` or `tjGetErrorStr2(handle)` is the
-   same on every call and reads the handle's latest message after later
-   failing and successful calls, checked under Miri.
-2. A handle message longer than 199 bytes is cut as the per-thread string's
-   is, and a shorter one after it ends at its own terminator.
-3. Two handles do not share the array.
+1. A pointer from `tj3GetErrorStr(handle)` or `tjGetErrorStr2(handle)` for an
+   error is the array the next error on the handle is written to, and reads
+   it, checked under Miri.
+2. It still reads the error after a successful `tj3Get` and `tj3Set`
+   (`tjbench`'s sequence), checked under Miri.
+3. A handle message never exceeds 199 bytes, and a shorter one after a longer
+   one ends at its own terminator; the exact cut matches the per-thread
+   string's.
+4. Two handles do not share the array.
 
 **Status (2026-12-05): closed.** `crates/libjpeg-turbo-rs-capi/tests/capi_handle_error_str.rs`
-(four tests) passes natively and under Miri with Stacked and Tree Borrows
+(five tests) passes natively and under Miri with Stacked and Tree Borrows
 (aarch64, locally), and the capi Miri step in `ci.yml` runs it on x86_64;
-`miri_coverage_gate` pins it there. Before the change it failed natively on
-the moving address and the 346-byte message. A mutant that derives the address
-through a shared reference to the block fails the held-pointer test under both
-borrow models while the native run passes, so only the Miri step sees that
-class. `error_str::tests` cover the cut, the NUL replacement and the reset.
+`miri_coverage_gate` pins each held-pointer test there. Before the change the
+first version of the suite failed natively on the moving address and the
+346-byte message. Two mutants pass natively and fail under Miri, so only the
+Miri step sees them: a `clear_error` that rewrites the text to "No error"
+fails `held_pointer_keeps_the_error_across_successful_calls`, and an address
+derived through a shared reference to the block fails
+`held_pointer_follows_later_errors_on_the_handle` (both borrow models for the
+second). `error_str::tests` cover the cut, the NUL replacement and the
+in-place rewrite. The suite asserts none of the shim's own wording, so it
+would hold against stock.

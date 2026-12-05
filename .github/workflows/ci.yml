@@ -383,10 +383,12 @@ jobs:
       # P4-326: `capi_handle_error_str` does the same for a live handle: it
       # holds `tj3GetErrorStr(handle)` across later failing and successful
       # calls on that handle and reads it. Upstream's string is a fixed array
-      # in the instance, readable until `tj3Destroy`; the shim's, a separate
-      # fixed block. A native run checks only that the address stays put; Miri
-      # also checks the held pointer was never invalidated. One test opens a
-      # missing file for a long load error.
+      # in the instance, readable until `tj3Destroy` and left alone by a
+      # successful call (stock `tjbench` reads it after `tj3Get`); the shim's,
+      # a separate fixed block. A native run checks only that the address
+      # stays put; only Miri reads the held pointer, so only it sees a pointer
+      # that was invalidated or text a successful call rewrote. One test opens
+      # a missing file for a long load error.
       #
       # P4-302 (#735): `capi_error_exit_destroys` installs an `error_exit` that
       # calls `jpeg_destroy` and returns, as upstream's default handler does

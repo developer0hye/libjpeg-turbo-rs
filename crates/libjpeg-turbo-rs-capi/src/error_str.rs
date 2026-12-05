@@ -51,10 +51,11 @@ pub(crate) unsafe fn write_message(buffer: *mut u8, msg: &str) {
 /// A TurboJPEG instance's error string: upstream's
 /// `char errStr[JMSG_LENGTH_MAX]` inside `tjinstance` (`turbojpeg.c:109`).
 ///
-/// `tj3GetErrorStr(handle)` returns [`InstanceErrorStr::as_ptr`]. That address
-/// is the same for the handle's whole life, and it stays readable until
-/// `tj3Destroy`: a later message, or the reset to "No error", rewrites the
-/// bytes in place, as upstream's `SNPRINTF(this->errStr, ...)` does.
+/// `tj3GetErrorStr(handle)` returns [`InstanceErrorStr::as_ptr`] while the
+/// handle has a current error. That address is the same for the handle's
+/// whole life, and it stays readable until `tj3Destroy`: a later message
+/// rewrites the bytes in place, as upstream's `SNPRINTF(this->errStr, ...)`
+/// does, and nothing else writes them.
 ///
 /// The array is its own heap block, owned through a raw pointer, not an array
 /// inside `TjInstance`. Every entry point rebuilds a `&mut TjInstance` from
@@ -97,11 +98,6 @@ impl InstanceErrorStr {
         // is inside a call on the handle; `tj3GetErrorStr` states that, as
         // upstream's `errStr` has the same rule.
         unsafe { write_message(self.buffer.as_ptr().cast::<u8>(), msg) };
-    }
-
-    /// Reset to "No error", as a successful operation does.
-    pub(crate) fn clear(&mut self) {
-        self.set(NO_ERROR);
     }
 
     /// The array's address, the same for this value's whole life.
@@ -152,16 +148,18 @@ mod tests {
         assert_eq!(error_str.message().to_str(), Ok("bad?byte"));
     }
 
-    /// A new value and a cleared one both read upstream's initial "No error",
-    /// and clearing keeps the address.
+    /// A new value reads upstream's initial "No error", and a later message is
+    /// written at the same address.
     #[test]
-    fn clear_restores_no_error_in_place() {
+    fn set_rewrites_in_place() {
         let mut error_str: InstanceErrorStr = InstanceErrorStr::new();
         assert_eq!(error_str.message().to_str(), Ok("No error"));
         let address: *const std::ffi::c_char = error_str.as_ptr();
         error_str.set("tj3Compress8(): something failed");
-        error_str.clear();
-        assert_eq!(error_str.message().to_str(), Ok("No error"));
+        assert_eq!(
+            error_str.message().to_str(),
+            Ok("tj3Compress8(): something failed")
+        );
         assert_eq!(error_str.as_ptr(), address);
     }
 }

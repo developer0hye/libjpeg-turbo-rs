@@ -20,9 +20,13 @@ and `git log` between tags.
 ### Fixed
 - `tj3GetErrorStr(handle)` and `tjGetErrorStr2(handle)` keep the handle's
   message in a fixed 200-byte array, as upstream's `errStr` (P4-326). The
-  pointer they return keeps its address until `tj3Destroy`, and later calls on
-  the handle rewrite the text in place. A message longer than 199 bytes is cut
-  on a UTF-8 character boundary, as the no-handle string already was.
+  pointer they return for an error keeps its address until `tj3Destroy`; a
+  later error rewrites the text in place, and a successful call leaves it, so
+  stock `tjbench` prints the error it took before querying a parameter. With
+  no current error they return a static "No error", as before. `tj3Get` no
+  longer resets the handle's error state, as upstream's does not. A message
+  longer than 199 bytes is cut on a UTF-8 character boundary, as the no-handle
+  string already was.
 
 ### Security
 

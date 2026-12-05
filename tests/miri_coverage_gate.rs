@@ -24,12 +24,12 @@
 //!   runnable, and its step carries no libtest filter — it reads a pointer
 //!   `tj3GetErrorStr(NULL)` returned after a second error, and only an
 //!   interpreter reports a read of freed memory as one;
-//! * the C-ABI handle error-string tests (P4-326) are selected, at least one of
-//!   the two runnable, and their step carries no libtest filter — they read a
-//!   pointer `tj3GetErrorStr(handle)` or `tjGetErrorStr2(handle)` returned
-//!   after later calls on that handle; the native legs check only that the
-//!   address stays put, and only an interpreter checks the pointer was never
-//!   invalidated;
+//! * the C-ABI handle error-string tests (P4-326) are selected, each one
+//!   runnable, and their step carries no libtest filter — they read a pointer
+//!   `tj3GetErrorStr(handle)` or `tjGetErrorStr2(handle)` returned after later
+//!   failing or successful calls on that handle; the native legs check only
+//!   that the address stays put, and only an interpreter reads the held
+//!   pointer;
 //! * the C-ABI destroying-`error_exit` tests (P4-302, #735) are selected, each
 //!   one runnable, and their step carries no libtest filter — in four of the
 //!   six the defect is a free under a protected reference argument that
@@ -224,18 +224,34 @@ const CAPI_NO_HANDLE_ERROR_STR_SELECTION: &str = "--test capi_no_handle_error_st
 /// A live handle's error string (P4-326): a pointer `tj3GetErrorStr(handle)`
 /// returned is read after later failing and successful calls on that handle.
 /// The native legs check only that the address stays put; an interpreter also
-/// checks the pointer was never invalidated, which a pointer derived through a
-/// reference to the block fails under both borrow models while the native
-/// legs pass. Pinned like the no-handle string above.
-const HANDLE_ERROR_STRING: Surface = Surface {
-    named: "C-ABI handle error string stays readable across calls on the handle (P4-326)",
-    suite: CAPI_HANDLE_ERROR_STR,
-    selection: CAPI_HANDLE_ERROR_STR_SELECTION,
-    tests: &[
-        "held_pointer_follows_later_calls_on_the_handle",
-        "tj_get_error_str2_returns_the_handle_buffer",
-    ],
-};
+/// reads the held pointer, which is the only leg that sees a pointer that was
+/// invalidated (a mutant deriving it through a reference to the block) or text
+/// a successful call rewrote (`tjbench`'s sequence).
+///
+/// One surface per test, as with the pitched destinations: each reads the held
+/// pointer after a different kind of call (a later error, a successful
+/// `tj3Get` and `tj3Set`, the legacy getter's name), and a shared surface would
+/// let all but one be ignored.
+const HANDLE_ERROR_STRINGS: [Surface; 3] = [
+    Surface {
+        named: "C-ABI handle error string after a later error on the handle (P4-326)",
+        suite: CAPI_HANDLE_ERROR_STR,
+        selection: CAPI_HANDLE_ERROR_STR_SELECTION,
+        tests: &["held_pointer_follows_later_errors_on_the_handle"],
+    },
+    Surface {
+        named: "C-ABI handle error string across successful calls, tjbench's sequence (P4-326)",
+        suite: CAPI_HANDLE_ERROR_STR,
+        selection: CAPI_HANDLE_ERROR_STR_SELECTION,
+        tests: &["held_pointer_keeps_the_error_across_successful_calls"],
+    },
+    Surface {
+        named: "C-ABI handle error string through tjGetErrorStr2 (P4-326)",
+        suite: CAPI_HANDLE_ERROR_STR,
+        selection: CAPI_HANDLE_ERROR_STR_SELECTION,
+        tests: &["tj_get_error_str2_returns_the_handle_buffer"],
+    },
+];
 
 const CAPI_HANDLE_ERROR_STR: &str = "crates/libjpeg-turbo-rs-capi/tests/capi_handle_error_str.rs";
 const CAPI_HANDLE_ERROR_STR_SELECTION: &str = "--test capi_handle_error_str";
@@ -1118,7 +1134,7 @@ fn the_miri_job_selects_every_surface_criterion_1_names() {
         .chain([&CONCURRENCY])
         .chain(PITCHED_DESTINATIONS.iter())
         .chain([&NO_HANDLE_ERROR_STRING])
-        .chain([&HANDLE_ERROR_STRING])
+        .chain(HANDLE_ERROR_STRINGS.iter())
         .chain(ERROR_EXIT_DESTROYS.iter())
         .collect();
     let problems: Vec<String> = selection_problems(&workflow, &surfaces);
@@ -1144,7 +1160,7 @@ fn every_named_test_exists_and_at_least_one_runs_per_surface() {
         .chain([&CONCURRENCY])
         .chain(PITCHED_DESTINATIONS.iter())
         .chain([&NO_HANDLE_ERROR_STRING])
-        .chain([&HANDLE_ERROR_STRING])
+        .chain(HANDLE_ERROR_STRINGS.iter())
         .chain(ERROR_EXIT_DESTROYS.iter())
     {
         let source: String = suite_text(surface.suite);
@@ -1251,7 +1267,7 @@ fn the_rules_reject_each_way_the_job_can_go_stale() {
         .chain([&CONCURRENCY])
         .chain(PITCHED_DESTINATIONS.iter())
         .chain([&NO_HANDLE_ERROR_STRING])
-        .chain([&HANDLE_ERROR_STRING])
+        .chain(HANDLE_ERROR_STRINGS.iter())
         .chain(ERROR_EXIT_DESTROYS.iter())
         .collect();
     assert_eq!(
@@ -1529,7 +1545,7 @@ fn dropping_a_selection_from_the_real_workflow_is_reported() {
         .chain([&CONCURRENCY])
         .chain(PITCHED_DESTINATIONS.iter())
         .chain([&NO_HANDLE_ERROR_STRING])
-        .chain([&HANDLE_ERROR_STRING])
+        .chain(HANDLE_ERROR_STRINGS.iter())
         .chain(ERROR_EXIT_DESTROYS.iter())
         .collect();
     let real: String = workflow_text();
@@ -1861,7 +1877,7 @@ fn the_cfg_rule_rejects_every_way_a_suite_can_leave_the_interpreter() {
         .chain([&CONCURRENCY])
         .chain(PITCHED_DESTINATIONS.iter())
         .chain([&NO_HANDLE_ERROR_STRING])
-        .chain([&HANDLE_ERROR_STRING])
+        .chain(HANDLE_ERROR_STRINGS.iter())
         .chain(ERROR_EXIT_DESTROYS.iter())
     {
         if audited.insert(surface.suite) {

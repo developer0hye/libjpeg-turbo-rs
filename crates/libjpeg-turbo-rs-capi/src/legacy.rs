@@ -953,7 +953,7 @@ fn copy_handle_error_to_no_handle_slot(handle: *mut c_void) {
     }
     // SAFETY: handle is non-NULL and was returned by tj3Init above.
     let inst: &crate::tj3::TjInstance = unsafe { &*(handle as *const crate::tj3::TjInstance) };
-    if let Ok(s) = inst.last_error.message().to_str() {
+    if let Ok(s) = inst.current_error().to_str() {
         crate::bufsize::set_no_handle_error(s);
     }
 }
