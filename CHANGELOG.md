@@ -50,9 +50,9 @@ and `git log` between tags.
   64-bit targets were not affected, and capi 0.1.0-0.1.2 do not build for a
   32-bit target.
 - **Use-after-free read of the classic stdio source window** (#742, P4-164
-  gap 1; every published capi, 0.1.0-0.3.0, by reading the tag trees, and
-  reproduced under ASan on code unchanged since 0.3.0; the 0.10.1
-  release-prep commit, `3b674a92`, does not contain the fix). After
+  gap 1; every published capi, 0.1.0-0.3.1, by reading the tag trees, and
+  reproduced under ASan on code unchanged since 0.3.0; capi 0.3.1 was
+  tagged at `3b674a92`, before the fix merged). After
   `jpeg_finish_decompress` or `jpeg_abort_decompress`, and since 0.1.1 after
   a tables-only `jpeg_read_header`, `cinfo->src->next_input_byte` and
   `bytes_in_buffer` still described the shim's copy of the datastream, which

@@ -18586,7 +18586,7 @@ is a write the shim must make under the same condition.
    changed and which function it names, for every writer and control above.
    Message wording is not part of this item.
 
-## P4-316. `AFFECTED_VERSIONS.md` Still Calls capi 0.3.1 Conditional for P4-164 Gap 1 — **OPEN**
+## P4-316. `AFFECTED_VERSIONS.md` Still Calls capi 0.3.1 Conditional for P4-164 Gap 1 — **CLOSED 2026-12-05**
 
 **GitHub:** #758.
 
@@ -18607,6 +18607,12 @@ Acceptance:
    or the "neither tagged nor published" sentence.
 2. Note 13 says the same.
 3. If a private advisory for P4-164 exists, its affected range matches.
+
+**Status (2026-12-05): closed.** #760 removes the condition from the P4-164
+gap 1 row and note 13, and the Unreleased changelog entry says 0.1.0-0.3.1.
+The published capi 0.3.1 crate's `src/` was diffed against the `v0.10.1`
+tree (0 differences; its `.cargo_vcs_info.json` names `3b674a92`). The
+private advisory for P4-164 gap 1 names `<= 0.3.1`.
 
 ## P4-317. `tjLoadImage` Creates a `TJINIT_TRANSFORM` Handle Labelled DECOMPRESS; Upstream Uses `TJINIT_COMPRESS` — **OPEN**
 
