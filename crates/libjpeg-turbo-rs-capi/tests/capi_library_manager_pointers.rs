@@ -30,9 +30,9 @@
 //! every Miri target.
 
 use std::cell::Cell;
-use std::ffi::{c_char, c_int, c_void, CStr, CString};
+use std::ffi::{c_int, c_void, CStr};
 use std::os::raw::c_ulong;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
 
 use libjpeg_turbo_rs_capi::jpeglib::{
@@ -50,8 +50,54 @@ mod oracle_prefix;
 extern "C" {
     /// `jpeg_mem_dest` may hand back a `malloc`ed buffer the caller frees.
     fn free(ptr: *mut c_void);
-    fn fopen(path: *const c_char, mode: *const c_char) -> *mut c_void;
     fn fclose(file: *mut c_void) -> c_int;
+}
+
+/// `fopen` on the path's native bytes, so a valid non-UTF-8 temporary
+/// directory still opens.
+#[cfg(unix)]
+fn open_c_stream(path: &Path, mode: &CStr) -> *mut c_void {
+    use std::os::unix::ffi::OsStrExt;
+    let c_path: std::ffi::CString =
+        std::ffi::CString::new(path.as_os_str().as_bytes()).expect("no NUL in the temporary path");
+    // SAFETY: both arguments are NUL-terminated strings that outlive the call.
+    unsafe { narrow_fopen(c_path.as_ptr(), mode.as_ptr()) }
+}
+
+/// Elsewhere only a UTF-8 path can be spelled for narrow `fopen`.
+#[cfg(not(any(unix, windows)))]
+fn open_c_stream(path: &Path, mode: &CStr) -> *mut c_void {
+    let c_path: std::ffi::CString =
+        std::ffi::CString::new(path.to_str().expect("a UTF-8 temporary path"))
+            .expect("no NUL in the temporary path");
+    // SAFETY: both arguments are NUL-terminated strings that outlive the call.
+    unsafe { narrow_fopen(c_path.as_ptr(), mode.as_ptr()) }
+}
+
+#[cfg(not(windows))]
+extern "C" {
+    #[link_name = "fopen"]
+    fn narrow_fopen(path: *const std::ffi::c_char, mode: *const std::ffi::c_char) -> *mut c_void;
+}
+
+/// `_wfopen` on the path's UTF-16, since narrow `fopen` reads its argument in
+/// the active code page and can miss a file under a non-ASCII profile.
+#[cfg(windows)]
+fn open_c_stream(path: &Path, mode: &CStr) -> *mut c_void {
+    use std::os::windows::ffi::OsStrExt;
+    extern "C" {
+        fn _wfopen(path: *const u16, mode: *const u16) -> *mut c_void;
+    }
+    let wide_path: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let wide_mode: Vec<u16> = mode
+        .to_bytes()
+        .iter()
+        .map(|byte: &u8| u16::from(*byte))
+        .chain(Some(0))
+        .collect();
+    // SAFETY: both arguments are NUL-terminated UTF-16 strings that outlive
+    // the call.
+    unsafe { _wfopen(wide_path.as_ptr(), wide_mode.as_ptr()) }
 }
 
 /// The version the create guard expects (P4-110).
@@ -460,10 +506,7 @@ impl StdioStream {
         let dir: tempfile::TempDir = tempfile::tempdir().expect("tempdir");
         let path: PathBuf = dir.path().join("stream.jpg");
         std::fs::write(&path, b"").expect("create the stream's file");
-        let c_path: CString =
-            CString::new(path.to_str().expect("UTF-8 temp path")).expect("no NUL in the path");
-        // SAFETY: both arguments are NUL-terminated strings that outlive the call.
-        let file: *mut c_void = unsafe { fopen(c_path.as_ptr(), mode.as_ptr()) };
+        let file: *mut c_void = open_c_stream(&path, mode);
         assert!(!file.is_null(), "fopen failed on {}", path.display());
         Self {
             file,

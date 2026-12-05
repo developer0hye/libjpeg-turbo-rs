@@ -18158,8 +18158,9 @@ resolves a pinned oracle as `prefix.join("bin").join(name)` and checks
 `LIBJPEG_TURBO_PREFIX` set on Windows every caller gets `None`. The prefix is
 exclusive by design, so nothing falls back. Each caller then applies its own
 missing-tool rule: some SKIP, and `capi_layout_adoption`'s 8-bit
-pitched-extent test and `capi_p4_267` fail on a pinned prefix with no tool,
-which here would be a false failure. Two suites carry their own copy of the
+pitched-extent test, `capi_p4_267` and (since P4-335)
+`capi_library_manager_pointers`' `djpeg` cross-check fail on a pinned prefix
+with no tool, which here would be a false failure. Two suites carry their own copy of the
 same lookup, with the same gap: `capi_classic_lifecycle_pathological.rs`
 (`find_c_tool_under`) and `capi_thread_affinity.rs` (`find_c_tool`), both
 `prefix.join("bin").join(name)` with `is_file()`.
@@ -19110,4 +19111,35 @@ locally. Every suite the capi Miri step selects passes under both models with
 the change: six on the aarch64 host, and `capi_layout_adoption`, whose 12-bit
 TurboJPEG tests reach a NEON kernel Miri cannot interpret on aarch64,
 interpreted for `x86_64-unknown-linux-gnu`, the target CI runs it on.
+
+## P4-336. Five C-ABI Test Suites Import Helpers From Outside the Crate, So the Published Crate's Tests Do Not Build — **OPEN**
+
+**GitHub:** none; found 2026-12-05 by codex review of the P4-335 change.
+
+**What it is.** `cargo package --list -p libjpeg-turbo-rs-capi` ships the
+crate's `tests/*.rs` and its own `tests/helpers/mod.rs`, but five suites pull a
+module from the workspace root with `#[path = "../../../tests/helpers/..."]`:
+`capi_jpeglib_encode.rs` (`tests/helpers/mod.rs`), and
+`capi_layout_adoption.rs`, `capi_p4_196_common_dispatch.rs`,
+`capi_p4_267_high_precision_row_bounds.rs` and (since P4-335)
+`capi_library_manager_pointers.rs` (`tests/helpers/oracle_prefix.rs`). Neither
+root file is in the package, so `cargo test` from the unpacked crate fails to
+compile those five binaries, including their tests that never use the helper.
+The crate's own `tests/helpers/mod.rs` builds TurboJPEG C oracles and has no C
+tool lookup to use instead.
+
+**Why deferred.** Not reached by CI: the *cargo package every publishable
+member* step runs `cargo package --no-verify`, and nothing builds the packaged
+crate's tests. It bites a packager that runs `cargo test` on the published
+`.crate`.
+
+**Acceptance criteria.**
+
+1. No suite under `crates/libjpeg-turbo-rs-capi/tests/` reaches outside the
+   crate: the shared lookup lives in, or is copied into, a module the package
+   ships, with one source of truth (for example the root helper `include!`s
+   the crate's copy, not the other way round).
+2. A CI step builds the tests of the packaged `.crate` (`cargo package` with
+   verification, or `cargo test --no-run` in the unpacked directory), so a new
+   `#[path]` outside the crate fails it.
 
