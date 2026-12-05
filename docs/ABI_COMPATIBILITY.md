@@ -136,7 +136,7 @@ Our `libturbojpeg.so.0` cdylib exports the full **TurboJPEG 3** API (`tj3*`) and
 | `tjEncodeYUV(...)` | `tjEncodeYUV3(...)` (wired) → `tj3EncodeYUV8(...)` | The v3 form is wired in `legacy.rs`. |
 | `tjEncodeYUV2(...)` | `tjEncodeYUV3(...)` (wired) → `tj3EncodeYUV8(...)` | Same as `tjEncodeYUV`. |
 | `tjEncodeYUVPlanes(...)` | `tj3EncodeYUVPlanes8(...)` | Planar variant. |
-| `tjGetErrorCode(tjhandle h)` | `tj3GetErrorCode(tjhandle h)` | Signature compatible; return codes match `TJERR_*` enum. |
+| `tjGetErrorCode(tjhandle h)` | `tj3GetErrorCode(tjhandle h)` | Signature compatible; return codes match `TJERR_*` enum. With no current error (a fresh handle, or after a call that clears it) the shim returns `TJERR_WARNING` where upstream returns `TJERR_FATAL` (P4-332). |
 | `tjGetErrorStr(void)` (no-handle) | `tj3GetErrorStr(NULL)` (no-handle form) | TJ3 wraps the no-handle form behind a NULL-handle convention. |
 | `tjGetScalingFactors(int *numFactors)` | `tj3GetScalingFactors(int *numFactors)` | Identical signature; return value is the same `tjscalingfactor *` array. |
 
