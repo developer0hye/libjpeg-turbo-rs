@@ -70,20 +70,7 @@ fn pad_up(value: usize, alignment: usize) -> usize {
 // ---------------------------------------------------------------------------
 
 /// `JMSG_LENGTH_MAX` (`jpeglib.h:792`): the size of upstream's `errStr`.
-const NO_HANDLE_ERROR_CAPACITY: usize = 200;
-
-/// Upstream's initial `errStr`, which a thread that has not failed reads.
-const NO_ERROR: &[u8] = b"No error";
-
-const fn initial_no_handle_error() -> [u8; NO_HANDLE_ERROR_CAPACITY] {
-    let mut buffer: [u8; NO_HANDLE_ERROR_CAPACITY] = [0; NO_HANDLE_ERROR_CAPACITY];
-    let mut index: usize = 0;
-    while index < NO_ERROR.len() {
-        buffer[index] = NO_ERROR[index];
-        index += 1;
-    }
-    buffer
-}
+const NO_HANDLE_ERROR_CAPACITY: usize = crate::error_str::JMSG_LENGTH_MAX;
 
 std::thread_local! {
     /// Upstream's `static THREAD_LOCAL char errStr[JMSG_LENGTH_MAX] =
@@ -104,38 +91,24 @@ std::thread_local! {
     /// `&mut` to the array would claim it exclusively and could invalidate
     /// the pointer a caller holds.
     static NO_HANDLE_ERROR: UnsafeCell<[u8; NO_HANDLE_ERROR_CAPACITY]> =
-        const { UnsafeCell::new(initial_no_handle_error()) };
+        const { UnsafeCell::new(crate::error_str::no_error_array()) };
 }
 
-/// Record `msg` as the calling thread's no-handle error.
-///
-/// Like upstream's `SNPRINTF(errStr, JMSG_LENGTH_MAX, ...)`, the message is cut
-/// to `JMSG_LENGTH_MAX - 1` bytes and always terminated. The cut falls on a
-/// UTF-8 character boundary, so the string stays valid UTF-8; upstream cuts at
-/// the byte. An interior NUL becomes `?`, so the message is not cut short
-/// there.
+/// Record `msg` as the calling thread's no-handle error, cut and terminated
+/// as upstream's `SNPRINTF(errStr, JMSG_LENGTH_MAX, ...)` does
+/// ([`crate::error_str::write_message`]).
 pub(crate) fn set_no_handle_error(msg: &str) {
-    let mut length: usize = msg.len().min(NO_HANDLE_ERROR_CAPACITY - 1);
-    while !msg.is_char_boundary(length) {
-        length -= 1;
-    }
     NO_HANDLE_ERROR.with(|cell: &UnsafeCell<[u8; NO_HANDLE_ERROR_CAPACITY]>| {
-        let buffer: *mut u8 = cell.get().cast::<u8>();
-        for (index, &byte) in msg.as_bytes()[..length].iter().enumerate() {
-            let byte: u8 = if byte == 0 { b'?' } else { byte };
-            // SAFETY: `index < length < NO_HANDLE_ERROR_CAPACITY`, so the write
-            // is inside this thread's array. The crate never forms a `&mut` to
-            // the array, and no shared reference to its bytes outlives the call
-            // that formed it: this function writes through the raw pointer, and
-            // `no_handle_error_ptr` hands out a raw pointer. A caller on this
-            // thread is inside this call, so it is not reading. A caller that
-            // passed the pointer to another thread must not read it there while
-            // this thread records an error; that is the caller's obligation,
-            // stated on `tj3GetErrorStr`, as it is upstream's.
-            unsafe { buffer.add(index).write(byte) };
-        }
-        // SAFETY: `length <= NO_HANDLE_ERROR_CAPACITY - 1`; as above.
-        unsafe { buffer.add(length).write(0) };
+        // SAFETY: the array is this thread's, `NO_HANDLE_ERROR_CAPACITY`
+        // (`JMSG_LENGTH_MAX`) bytes, and lives until the thread exits. The
+        // crate never forms a `&mut` to the array, and no shared reference to
+        // its bytes outlives the call that formed it: `write_message` writes
+        // through the raw pointer, and `no_handle_error_ptr` hands out a raw
+        // pointer. A caller on this thread is inside this call, so it is not
+        // reading. A caller that passed the pointer to another thread must not
+        // read it there while this thread records an error; that is the
+        // caller's obligation, stated on `tj3GetErrorStr`, as it is upstream's.
+        unsafe { crate::error_str::write_message(cell.get().cast::<u8>(), msg) };
     });
 }
 
