@@ -30,6 +30,22 @@ and `git log` between tags.
 
 ### Security
 
+- **The memory manager's array slots returned undersized arrays** (#613,
+  P4-194; capi 0.2.0-0.3.1 on 32-bit targets by reading the tag trees, and
+  reproduced under Miri for `armv7-unknown-linux-gnueabihf` on `main`; on
+  64-bit targets only through direct arguments no frame produces).
+  `alloc_sarray` and `alloc_barray` sized each array as one block of
+  `row_bytes * rows` with plain `*` over their `JDIMENSION` arguments. When
+  the product wrapped, the slot allocated a small block and handed back row
+  pointers past its end. They now follow `jmemmgr.c`: a row wider than
+  `MAX_ALLOC_CHUNK` samples raises `JERR_OUT_OF_MEMORY` (case 9), a row that
+  cannot fit one `MAX_ALLOC_CHUNK` allocation raises `JERR_WIDTH_OVERFLOW`,
+  an oversized row-pointer array raises `JERR_OUT_OF_MEMORY` (case 7 or 1),
+  and an unknown pool raises `JERR_BAD_POOL_ID`, each through the caller's
+  `error_exit` with upstream's code; stock libjpeg was compared case by
+  case. Every other array is allocated in chunks of at most
+  `MAX_ALLOC_CHUNK` bytes, as upstream does, so rows are contiguous within a
+  chunk but not across chunks.
 - **32-bit targets tore objects down as the wrong kind** (#616, P4-196; capi
   0.2.0-0.3.1 on 32-bit targets only, by reading the tag trees, and
   reproduced under Miri for `armv7-unknown-linux-gnueabihf` on `main`).
@@ -45,9 +61,9 @@ and `git log` between tags.
   64-bit targets were not affected, and capi 0.1.0-0.1.2 do not build for a
   32-bit target.
 - **Use-after-free read of the classic stdio source window** (#742, P4-164
-  gap 1; every published capi, 0.1.0-0.3.0, by reading the tag trees, and
-  reproduced under ASan on code unchanged since 0.3.0; the 0.10.1
-  release-prep commit, `3b674a92`, does not contain the fix). After
+  gap 1; every published capi, 0.1.0-0.3.1, by reading the tag trees, and
+  reproduced under ASan on code unchanged since 0.3.0; capi 0.3.1 was
+  tagged at `3b674a92`, before the fix merged). After
   `jpeg_finish_decompress` or `jpeg_abort_decompress`, and since 0.1.1 after
   a tables-only `jpeg_read_header`, `cinfo->src->next_input_byte` and
   `bytes_in_buffer` still described the shim's copy of the datastream, which
