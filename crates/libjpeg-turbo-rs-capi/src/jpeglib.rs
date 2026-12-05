@@ -130,8 +130,9 @@ pub struct JQuantTblPublic {
     pub sent_table: CBoolean,
 }
 
-/// `JHUFF_TBL` from `jpeglib.h`. `UINT8 bits[17]` + `UINT8 huffval[256]`
-/// + `boolean sent_table`. Total size: 276 bytes on most targets.
+/// `JHUFF_TBL` from `jpeglib.h`: `UINT8 bits[17]`, `UINT8 huffval[256]` and
+/// `boolean sent_table`. Total size: 280 bytes (273, padded to 276 for the
+/// `int` flag, plus the flag).
 #[repr(C)]
 pub struct JHuffTblPublic {
     pub bits: [u8; 17],
@@ -8350,31 +8351,38 @@ pub unsafe extern "C" fn jpeg_destroy(cinfo: *mut c_void) {
 // ---------------------------------------------------------------------------
 // Allocation helpers (P0-3 follow-on / P0-4 prep).
 //
-// Stock `transupp.c` and any caller that builds quant/huff tables on
-// the fly resolves these. They allocate a zero-initialised
-// `JQUANT_TBL` / `JHUFF_TBL` from the cinfo's memory manager. We
-// allocate via libc malloc tagged with the same SAFETY contract
-// memmgr uses elsewhere — caller must release via the same memory
-// manager (`jpeg_destroy_*` will clean up if registered).
+// Any caller that builds quant/huff tables on the fly resolves these;
+// stock `jpegtran` reaches `jpeg_alloc_quant_table` through
+// `jpeg_copy_critical_parameters`. They allocate a zero-initialised
+// `JQUANT_TBL` / `JHUFF_TBL` from the permanent pool of the cinfo's
+// memory manager, which `jpeg_destroy_*` releases; the global-allocator
+// fallback is documented on `alloc_through_memmgr_or_heap`.
 // ---------------------------------------------------------------------------
 
 /// Allocate `size` zero-initialised bytes through `cinfo->mem->alloc_small`
 /// in the permanent pool, so `jpeg_destroy_*` can free the storage by
-/// releasing the pool. Falls back to the global allocator only when
-/// `cinfo` is NULL or the memory manager isn't installed (pre-create
-/// callers); the leak there is documented.
+/// releasing the pool. Falls back to the global allocator when `cinfo` is
+/// NULL or the memory manager isn't installed (pre-create callers), and
+/// also when the manager has no `alloc_small` or it returns NULL (the
+/// shim's own does on failure, P4-323); the leak there is documented.
 ///
-/// Both `j_compress_ptr` and `j_decompress_ptr` carry `mem` at offset
-/// `1 * sizeof(*void)` of the common prefix, so this function works
-/// for either side.
+/// Both `j_compress_ptr` and `j_decompress_ptr` carry `mem` at
+/// [`COMMON_MEM_OFFSET`] of the common prefix, so this function works for
+/// either side. It was a literal 8 until P4-333, right on 64-bit targets
+/// only: on a 32-bit one that byte is `progress`.
 unsafe fn alloc_through_memmgr_or_heap(cinfo: *mut c_void, size: usize) -> *mut u8 {
     if !cinfo.is_null() {
         // SAFETY: caller asserts `cinfo` points to a libjpeg cinfo
         // whose common prefix matches our `JpegDecompressPublic` /
-        // `JpegCompressPublic` mirrors. `mem` lives at offset
-        // `1 * sizeof(*void)` (immediately after `err`).
-        let mem_field: *const *mut c_void =
-            unsafe { (cinfo as *const u8).add(8).cast::<*mut c_void>() };
+        // `JpegCompressPublic` mirrors. `mem` lives at
+        // `COMMON_MEM_OFFSET`, `size_of::<*mut c_void>()` (immediately after
+        // `err`), which the `const` block beside it checks for both mirrors
+        // at every pointer width.
+        let mem_field: *const *mut c_void = unsafe {
+            (cinfo as *const u8)
+                .add(COMMON_MEM_OFFSET)
+                .cast::<*mut c_void>()
+        };
         let mem_ptr: *mut c_void = unsafe { *mem_field };
         if !mem_ptr.is_null() {
             // SAFETY: mem_ptr is a `JpegMemoryMgr` per our

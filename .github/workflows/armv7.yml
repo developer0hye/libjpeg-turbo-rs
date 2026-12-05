@@ -147,6 +147,16 @@ jobs:
       # separate suite (capi_p4_194_array_guards_c_parity) that is not
       # selected here and compiles to nothing on a 32-bit target.
       #
+      # P4-333: `jpeg_alloc_quant_table` / `jpeg_alloc_huff_table` found
+      # `cinfo->mem` at a literal byte 8, which is `progress` on this target,
+      # so tables did not come from the object's permanent pool.
+      # capi_alloc_table_pool records `mem->alloc_small` and checks both
+      # tables on both kinds of object come from it, with and without a
+      # progress monitor. Under the literal, on this target, all five of its
+      # tests fail: four on their assertions and the monitor case on a Miri
+      # error (measured under Miri for armv7-unknown-linux-gnueabihf; run
+      # natively, that case may crash the test binary instead).
+      #
       # Selected by name because a blanket capi test build would drag in
       # suites that compile C against a real libjpeg install; none of the
       # suites named here links an oracle at all. Three tests spawn a `djpeg`
@@ -154,7 +164,7 @@ jobs:
       # `tj3_decompress8_writes_only_the_pitched_extent` (P4-193) and the two
       # compressor `jpeg_abort` tests of capi_p4_196_common_dispatch. Their
       # other assertions, the dispatch ones included, run either way.
-      - name: Run C-ABI crate under qemu-arm (P4-139 spans, P4-196 dispatch, P4-194 arrays)
+      - name: Run C-ABI crate under qemu-arm (P4-139 spans, P4-196 dispatch, P4-194 arrays, P4-333 tables)
         run: |
           set -euo pipefail
           cargo test --locked --release --target armv7-unknown-linux-gnueabihf --no-run \
@@ -162,7 +172,7 @@ jobs:
             -p libjpeg-turbo-rs-capi --lib \
             --test capi_layout_adoption --test capi_span_overflow_guards \
             --test capi_p4_196_common_dispatch --test capi_alloc_sarray_precision \
-            --test capi_p4_194_array_guards \
+            --test capi_p4_194_array_guards --test capi_alloc_table_pool \
             | jq -r 'select(.executable != null) | .executable' \
             | while read -r binary; do
                 echo "=== $binary ==="

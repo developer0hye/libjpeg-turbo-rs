@@ -11719,6 +11719,14 @@ closed on 2026-09-09 (`tests/miri_once_init.rs` races the first initialisation
 and reaches the losing `compare_exchange` arm). That answer is the criterion's product,
 not a defect in it — a raw count could not have named one of them.
 
+**Progress (2026-12-05, P4-333).** Two C-ABI rows leave `**none**`:
+`jpeg_alloc_huff_table`'s allocation (criterion 8) and
+`alloc_through_memmgr_or_heap`'s zero-fill (criterion 10), both now asserted by
+`capi_alloc_table_pool`, which Integration Tests and `armv7.yml` run. Its
+recorder fills each block with a non-zero byte before the shim sees it, so a
+missing fill fails natively on both legs. The same count gives thirty-four C-ABI rows and,
+with the root inventory's twenty, fifty-four in all.
+
 **Progress (2026-12-05, P4-196 — #616).** The `jpeg_abort` row leaves
 `**none**`: its 32-bit dispatch now has `capi_p4_196_common_dispatch`, which
 `armv7.yml` runs. The same count gives thirty-six C-ABI rows and, with the
@@ -11895,7 +11903,9 @@ sub-invariant or a CI leg, not an untested site) and are context.
    no-op — two-pass colour quantisation is unimplemented — that
    `symbol_inventory` resolves and nothing calls), `jpeg_alloc_huff_table`
    (no in-workspace caller, and no stock-tool path either: upstream's callers
-   of that symbol are all *library* sources this shim replaces) and
+   of that symbol are all *library* sources this shim replaces; delivered
+   2026-12-05 by P4-333's `capi_alloc_table_pool`, which runs it on the
+   Integration Tests and ARMv7 legs) and
    `jpeg_set_linear_quality` (a thin wrapper over `jpeg_add_quant_table`
    whose delegate is covered). Each test is a few lines.
 9. **Four installed source-manager callbacks are never invoked**, also
@@ -11919,7 +11929,10 @@ sub-invariant or a CI leg, not an untested site) and are context.
    replaced the clamp with upstream's refusals, each tested in
    `capi_p4_267_high_precision_row_bounds.rs`); the zero-fill in
    `alloc_through_memmgr_or_heap`, i.e. that a table from
-   `jpeg_alloc_quant_table` arrives with `sent_table == 0`;
+   `jpeg_alloc_quant_table` arrives with `sent_table == 0` (asserted since
+   2026-12-05 by `capi_alloc_table_pool`, for both table kinds, over a block
+   its recorder filled with a non-zero byte, so a missing fill fails
+   natively; no test checks the other bytes);
    `jpeg_default_qtables`, whose executed call is the guard case so the
    live-compressor path is unexercised; and `jpeg_set_marker_processor`,
    which runs but whose *retention* — the thing the row claims, since this
@@ -18856,6 +18869,14 @@ without one), so a NULL is dereferenced in the caller, the same class as
    `alloc_sarray` / `alloc_barray` have the same gap and are tested with it.
 4. The `alloc_small_impl` / `alloc_large_impl` rows in
    `docs/UNSAFE_INVENTORY_CAPI.md` cite those tests.
+5. `alloc_through_memmgr_or_heap` (`jpeglib.rs`, behind
+   `jpeg_alloc_quant_table` / `jpeg_alloc_huff_table`) no longer turns a NULL
+   from `alloc_small` into a table from the global heap, which `jpeg_destroy`
+   never frees: once the shim's slot raises, that branch is reachable only
+   through a caller-installed `alloc_small` that returns NULL, where
+   upstream's allocators write through the result (`jcomapi.c:229`, `:241`),
+   and the branch's answer there is decided and documented. Found by the
+   P4-333 docs audit, 2026-12-05.
 
 ## P4-324. `request_virt_sarray` / `request_virt_barray` Accept Any Pool Id, Where `jmemmgr.c` Allows Only `JPOOL_IMAGE` — **OPEN**
 
@@ -19034,6 +19055,96 @@ documentation says to, sees the same value from both.
 string; it changes a value existing tests pin, and pairs with P4-330's work
 on the same flag state.
 
+## P4-333. `jpeg_alloc_quant_table` / `jpeg_alloc_huff_table` Found `cinfo->mem` at Its 64-bit Offset on 32-bit Targets — **CLOSED 2026-12-05**
+
+**GitHub:** none; filed and closed in the PR that fixes it.
+
+**Motivation.** Upstream allocates both tables with
+`(*cinfo->mem->alloc_small) (cinfo, JPOOL_PERMANENT, sizeof(...))`
+(`jcomapi.c:222-243`), so a table lives in the permanent pool and
+`jpeg_destroy` frees it with the pool. The shim's
+`alloc_through_memmgr_or_heap` (`jpeglib.rs`) found `mem` at a literal byte 8
+of the `jpeg_common_fields` prefix. `mem` follows one pointer
+(`jpeglib.h:318-324`), so 8 is right on 64-bit targets only; on a 32-bit
+target byte 8 is `progress`, so the table did not come from the object's
+memory manager: with no progress monitor installed it came from the global
+heap, which `jpeg_destroy` never frees. `jpeg_copy_critical_parameters`
+reaches the same allocation for each quantization table it copies into an
+empty destination slot, so `jpegtran`-shaped programs on 32-bit targets go
+through it. Same class as P4-196 (a 64-bit offset into the common prefix), a
+different field. `COMMON_MEM_OFFSET` dates from P4-110; P4-196's fix pinned
+it to one pointer width for both mirrors but left this site.
+
+**Fix.** Read `mem` at `COMMON_MEM_OFFSET`, which the `const` block beside it
+ties to `size_of::<*mut c_void>()` for both mirrors at every pointer width. A
+search of `crates/libjpeg-turbo-rs-capi/src` found no other read of the
+prefix at a literal byte offset: `err` is read at offset 0; `mem` through
+`COMMON_MEM_OFFSET` or `offset_of!` (`common_mem_is_null`,
+`create_abi_guards_pass`) and, in `memmgr.rs`, as pointer index 1
+(`(cinfo as *mut *mut JpegMemoryMgr).add(1)`), which scales with the pointer
+width; `is_decompressor` through `COMMON_IS_DECOMPRESSOR_OFFSET`.
+
+**Acceptance criteria.**
+
+1. Both functions take their table from `cinfo->mem->alloc_small` in the
+   permanent pool, with the size `jpeglib.h` gives the struct and
+   `sent_table` FALSE, on a compressor and a decompressor, with and without a
+   progress monitor installed.
+2. The check runs on a 32-bit target in CI.
+
+**Status (2026-12-05): closed.** `crates/libjpeg-turbo-rs-capi/tests/capi_alloc_table_pool.rs`
+(five tests) records `mem->alloc_small` and passes natively (aarch64), under
+Miri on the host, and under Miri for `armv7-unknown-linux-gnueabihf`. On
+unmodified main, under Miri for armv7, all five failed: the four without a
+monitor on their assertions and the monitor case on a Miri error. A 64-bit
+host passes before and after. `armv7.yml` now runs the suite under
+`qemu-arm`. The expected sizes are pinned from `jpeglib.h` as this crate's
+installed headers define it (132 and 280 bytes), not taken from the Rust
+mirrors; stock Windows headers differ (P4-334, filed here). The recorder
+fills each block with a non-zero byte, and a table allocator without its
+zero-fill fails `sent_table` natively (checked by removing the fill). It also
+delivers two P4-191 members (items 8 and 10, annotated there).
+
+## P4-334. Windows: Stock libjpeg-turbo's `boolean` Is `unsigned char`; the Shim's Is `int` — **OPEN**
+
+**GitHub:** none yet. Found 2026-12-05 by codex review of P4-333's test, not by
+a failing consumer.
+
+**Motivation.** Upstream's `src/jconfig.h.in:37-45`, under `_WIN32`, defines
+`typedef unsigned char boolean` and `HAVE_BOOLEAN`, so `jmorecfg.h:203-205`'s
+`int` applies only elsewhere; upstream's build generates `jconfig.h` from that
+template (`CMakeLists.txt:716`). The shim's mirrors use `CBoolean = c_int`
+(`jpeglib.rs:31-33`) on every target, and the `jconfig.h` that
+`scripts/install_capi.sh:596-617` generates has no `_WIN32` block. A consumer
+built against the bundle's headers therefore agrees with the shim's DLL. A
+consumer built against stock Windows headers (an upstream or vcpkg build) and
+run on the shim's `jpeg8.dll` does not. Each of the twenty `CBoolean` fields
+in the `jpeglib.rs` mirrors is one byte there instead of four, and every
+callback declared to return `boolean` (`fill_input_buffer`,
+`empty_output_buffer`, `resync_to_restart`, marker processors) has a
+different return type. Whether a field after a `boolean` moves depends on
+the alignment that follows it: `JHUFF_TBL.sent_table` itself moves (273
+instead of 276, after the 273 bytes of tables), while `JQUANT_TBL.sent_table`
+stays at 128; the structs are 274 / 130 bytes instead of 280 / 132. No
+offset table for the cinfo structs under stock's Windows configuration has
+been computed (criterion 2 asks for one), so which of their fields move is
+not known yet. `docs/ABI_COMPATIBILITY.md`'s Windows
+section does not mention it.
+
+**Acceptance criteria.**
+
+1. Decide: match stock on Windows (a one-byte `CBoolean` under `cfg(windows)`
+   and the `_WIN32` block in the generated `jconfig.h`), or record the
+   difference in `docs/ABI_COMPATIBILITY.md`'s Windows section as a limit of
+   the shipped DLL, naming the consumers it breaks.
+2. If matched: *CAPI ABI Checks* on Windows compares the mirrors' offsets and
+   sizes with a probe compiled against headers generated the way upstream's
+   CMake generates them, not only against the bundle's own headers.
+3. `capi_alloc_table_pool`'s `JQUANT_TBL_SIZE` / `JHUFF_TBL_SIZE` follow the
+   decision.
+
+**Why deferred.** An ABI change on one platform, outside P4-333's scope.
+
 ## P4-335. The Library Source and Destination Managers Were Written Through Their Owning `Box` After `cinfo->src` / `cinfo->dest` Was Published — **CLOSED 2026-12-05**
 
 **GitHub:** none; filed and closed in the PR that fixes it.
@@ -19142,4 +19253,3 @@ crate's tests. It bites a packager that runs `cargo test` on the published
 2. A CI step builds the tests of the packaged `.crate` (`cargo package` with
    verification, or `cargo test --no-run` in the unpacked directory), so a new
    `#[path]` outside the crate fails it.
-
