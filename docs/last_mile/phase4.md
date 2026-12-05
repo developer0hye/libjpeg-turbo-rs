@@ -19184,8 +19184,9 @@ the owning state is a raw place read or write through it, or a borrow of a
 single field that ends within the function, so none forms a reference to a
 whole manager. The installed callbacks that do form one, the destination
 callbacks through `owned_dest_mut` and `noop_skip_input_data`, derive it from
-`cinfo->dest` / `cinfo->src`, the same pointer. The `&mut` an entry point holds on the private state covers only the
-pointer field. The same pattern as P4-331's `InstanceErrorStr`.
+`cinfo->dest` / `cinfo->src`, the same pointer. The `&mut` an entry point
+holds on the private state covers only the pointer field. The same pattern as
+P4-331's `InstanceErrorStr`.
 
 **Acceptance criteria.**
 
@@ -19193,7 +19194,8 @@ pointer field. The same pattern as P4-331's `InstanceErrorStr`.
    after a full encode or decode, and through a copy held across a second
    `jpeg_mem_src` / `jpeg_mem_dest` / `jpeg_stdio_src` / `jpeg_stdio_dest`
    or a `jpeg_abort_compress`, under Stacked and Tree Borrows.
-2. The check runs under Miri in CI.
+2. The check runs under Miri in CI. CI interprets with Stacked Borrows only,
+   as every Miri step in `ci.yml` does; Tree Borrows is a local run.
 
 **Status (2026-12-05): closed.**
 `crates/libjpeg-turbo-rs-capi/tests/capi_library_manager_pointers.rs` (six
@@ -19203,25 +19205,26 @@ across a second install of each of the four managers, and across
 `jpeg_abort_compress`. The stdio tests open a real stream natively; under
 Miri, which cannot call `fopen`, they pass a placeholder `FILE *` that is
 never dereferenced: neither install nor destroy touches the file (only the
-fill and empty callbacks do, and these tests run none). With the fix all six pass under both models and
-natively, where `djpeg` decodes the stream to the same pixels. Against
-unmodified main's `jpeglib.rs`, all six fail under both models: the
-second-install tests right after the second install, the encode/decode test
-and the abort test at their first read after `jpeg_mem_dest` (so the abort
-test does not isolate the abort's own write; it pins that the manager and its
-cursor survive an abort, as upstream's do). A mutant that publishes
-`cinfo->dest` from `&mut (*mgr).pub_mgr` again fails both `jpeg_mem_dest`
-tests under Miri and passes natively. The capi Miri step in `ci.yml` selects
-the suite, with a surface per test in `tests/miri_coverage_gate.rs`. A stdio
-decode cannot run under Miri (its drain reads the C `FILE *` through `fread`),
-so the window helpers it reaches (`window_over_owned_source`,
-`publish_window_over_owned_source`, `retire_window_over_owned_source`) share
-the fix by construction; `stdio_window_tests`, which reaches
-`take_unconsumed_stdio_input` and `unconsumed_stdio_window`, passed under Miri
-locally. Every suite the capi Miri step selects passes under both models with
-the change: six on the aarch64 host, and `capi_layout_adoption`, whose 12-bit
-TurboJPEG tests reach a NEON kernel Miri cannot interpret on aarch64,
-interpreted for `x86_64-unknown-linux-gnu`, the target CI runs it on.
+fill and empty callbacks do, and these tests run none). With the fix all six
+pass under both models and natively, where `djpeg` decodes the stream to the
+same pixels. Against unmodified main's `jpeglib.rs`, all six fail under both
+models: the second-install tests right after the second install, the
+encode/decode test and the abort test at their first read after
+`jpeg_mem_dest` (so the abort test does not isolate the abort's own write; it
+pins that the manager and its cursor survive an abort, as upstream's do). A
+mutant that publishes `cinfo->dest` from `&mut (*mgr).pub_mgr` again fails
+both `jpeg_mem_dest` tests under Miri and passes natively. The capi Miri step
+in `ci.yml` selects the suite, with a surface per test in
+`tests/miri_coverage_gate.rs`. A stdio decode cannot run under Miri (its drain
+reads the C `FILE *` through `fread`), so the window helpers it reaches
+(`window_over_owned_source`, `publish_window_over_owned_source`,
+`retire_window_over_owned_source`) share the fix by construction;
+`stdio_window_tests`, which reaches `take_unconsumed_stdio_input` and
+`unconsumed_stdio_window`, passed under Miri locally. Every suite the capi
+Miri step selects passes under both models with the change: six on the aarch64
+host, and `capi_layout_adoption`, whose 12-bit TurboJPEG tests reach a NEON
+kernel Miri cannot interpret on aarch64, interpreted for
+`x86_64-unknown-linux-gnu`, the target CI runs it on.
 
 ## P4-336. Five C-ABI Test Suites Import Helpers From Outside the Crate, So the Published Crate's Tests Do Not Build — **OPEN**
 

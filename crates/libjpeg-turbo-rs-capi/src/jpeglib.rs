@@ -657,8 +657,9 @@ struct OwnedMarker {
 /// `cinfo->src`, that same pointer. The `&mut` an entry point holds on the
 /// owning private state covers only this struct's pointer field.
 ///
-/// The raw pointer makes this type, and so the private states, neither `Send`
-/// nor `Sync`; nothing needs either.
+/// The raw pointer makes this type neither `Send` nor `Sync`. The private
+/// states already were neither (they hold other raw pointers), and nothing
+/// needs either.
 ///
 /// [`as_ptr`]: PublishedBox::as_ptr
 struct PublishedBox<T> {

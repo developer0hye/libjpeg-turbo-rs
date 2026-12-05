@@ -249,7 +249,8 @@ fn compress_to_memory(pixels: &[u8]) -> Vec<u8> {
     // calls, as it keeps a C caller's `&outbuffer` / `&outsize`. The test
     // reads the slots only through the same pointers: reading them by name
     // would be an access the kept pointers do not know about, which Tree
-    // Borrows reports at the shim's next write.
+    // Borrows reports at the shim's next write (a local run; CI interprets
+    // with Stacked Borrows, which does not).
     let out_buffer: *mut *mut u8 = std::ptr::addr_of_mut!(out_buffer_slot);
     let out_size: *mut c_ulong = std::ptr::addr_of_mut!(out_size_slot);
     // SAFETY: `object` is a live compressor; `out_buffer` / `out_size` outlive
