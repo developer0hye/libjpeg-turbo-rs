@@ -18270,6 +18270,16 @@ re-read seven rows against it (the five in `error_str.rs`, `tj3GetErrorStr`,
 `tj3DecompressHeader`, `cstr_to_path`, `tj3LoadImage8` and `tj3Destroy`,
 whose rows still say "not Miri".
 
+P4-335 added `capi_library_manager_pointers` to the same step on 2026-12-05;
+the rows it wrote or re-read name it (`drop`, `jpeg_mem_src`,
+`jpeg_stdio_src`, `install_source_mgr`, `jpeg_abort_compress`,
+`dest_mgr_is_reusable`, `jpeg_mem_dest`, `jpeg_stdio_dest`,
+`install_dest_mgr`, `take_pending_dest_error`). By reading, not measured, it
+also reaches the classic lossless encode path (`jpeg_set_defaults`,
+`jpeg_enable_lossless`, `jpeg_start_compress`, `jpeg_write_scanlines`,
+`jpeg_finish_compress`, `push_bytes_through_dest_mgr`, `owned_dest_mut` and
+the three mem destination callbacks), whose rows do not mention Miri.
+
 **Acceptance criteria.**
 
 1. Which `unsafe` sites the Miri selection reaches is **measured**, not read
@@ -19022,3 +19032,81 @@ documentation says to, sees the same value from both.
 **Why deferred.** Found while closing P4-331, whose scope is the message
 string; it changes a value existing tests pin, and pairs with P4-330's work
 on the same flag state.
+
+## P4-335. The Library Source and Destination Managers Were Written Through Their Owning `Box` After `cinfo->src` / `cinfo->dest` Was Published — **CLOSED 2026-12-05**
+
+**GitHub:** none; filed and closed in the PR that fixes it.
+
+**Motivation.** Upstream allocates the `jpeg_mem_src` / `jpeg_stdio_src` and
+`jpeg_mem_dest` / `jpeg_stdio_dest` managers once, in the permanent pool, and
+reaches them only through the pointer it stores in `cinfo->src` /
+`cinfo->dest` (`jdatasrc.c:213-249, 258-289`, `jdatadst.c:207-233, 251-291`).
+A caller may read the manager at any point, and a copy of the pointer taken
+before a second install names the same manager afterwards.
+
+The shim kept each manager in a `Box` field of the private state, published a
+raw pointer derived from it, and then kept reaching the manager through the
+`Box`. Under Rust's aliasing rules each such access takes the published
+pointer's permission away, so the next read through `cinfo->src` /
+`cinfo->dest`, by the shim or by the caller, is undefined behaviour. The
+writers:
+
+- `jpeg_mem_dest`'s initial cursor (`next_output_byte`, `free_in_buffer`),
+  written right after `install_dest_mgr` published the pointer, so every
+  compress to memory reached it in `jpeg_start_compress`;
+- `install_dest_mgr` / `install_source_mgr` on a second install;
+- `jpeg_mem_src` / `jpeg_stdio_src`'s callback slots after the install;
+- the stdio window updates (`publish_window_over_owned_source`,
+  `retire_window_over_owned_source`, `take_unconsumed_stdio_input`);
+- the "is this manager ours" checks in `jpeg_mem_src` / `jpeg_stdio_src`,
+  which took a `&mut` to the whole manager only to compare addresses.
+
+`cinfo->dest` was also derived from `&mut mgr.pub_mgr`, the first field only,
+while the destination callbacks cast it back to the whole `OwnedDestMgr`.
+
+**Fix.** Both managers live in a `PublishedBox<T>` (`jpeglib.rs`), owned
+through the one raw pointer `Box::leak` returned and freed in its `Drop`.
+`cinfo->src` / `cinfo->dest` is that pointer (for the destination, the whole
+manager's pointer cast to its first field), and every library access from
+the owning state is a raw place read or write through it, or a borrow of a
+single field that ends within the function, so none forms a reference to a
+whole manager. The installed callbacks that do form one, the destination
+callbacks through `owned_dest_mut` and `noop_skip_input_data`, derive it from
+`cinfo->dest` / `cinfo->src`, the same pointer. The `&mut` an entry point holds on the private state covers only the
+pointer field. The same pattern as P4-331's `InstanceErrorStr`.
+
+**Acceptance criteria.**
+
+1. A caller can read `cinfo->src` / `cinfo->dest` right after the install,
+   after a full encode or decode, and through a copy held across a second
+   `jpeg_mem_src` / `jpeg_mem_dest` / `jpeg_stdio_src` / `jpeg_stdio_dest`
+   or a `jpeg_abort_compress`, under Stacked and Tree Borrows.
+2. The check runs under Miri in CI.
+
+**Status (2026-12-05): closed.**
+`crates/libjpeg-turbo-rs-capi/tests/capi_library_manager_pointers.rs` (six
+Miri tests and a native `djpeg` cross-check) reads the published pointers that
+way: through a lossless encode that outgrows the first buffer and a decode,
+across a second install of each of the four managers, and across
+`jpeg_abort_compress`. The stdio tests pass a placeholder `FILE *`; neither
+install nor destroy touches the file (only the fill and empty callbacks do,
+and these tests run none). With the fix all six pass under both models and
+natively, where `djpeg` decodes the stream to the same pixels. Against
+unmodified main's `jpeglib.rs`, all six fail under both models: the
+second-install tests right after the second install, the encode/decode test
+and the abort test at their first read after `jpeg_mem_dest` (so the abort
+test does not isolate the abort's own write; it pins that the manager and its
+cursor survive an abort, as upstream's do). A mutant that publishes
+`cinfo->dest` from `&mut (*mgr).pub_mgr` again fails both `jpeg_mem_dest`
+tests under Miri and passes natively. The capi Miri step in `ci.yml` selects
+the suite, with a surface per test in `tests/miri_coverage_gate.rs`. A stdio
+decode cannot run under Miri (its drain reads the C `FILE *` through `fread`),
+so the window helpers it reaches (`window_over_owned_source`,
+`publish_window_over_owned_source`, `retire_window_over_owned_source`) share
+the fix by construction; `stdio_window_tests`, which reaches
+`take_unconsumed_stdio_input` and `unconsumed_stdio_window`, passed under Miri
+locally. Every suite the capi Miri step selects passes under both models with
+the change: six on the aarch64 host, and `capi_layout_adoption`, whose 12-bit
+TurboJPEG tests reach a NEON kernel Miri cannot interpret on aarch64,
+interpreted for `x86_64-unknown-linux-gnu`, the target CI runs it on.
+

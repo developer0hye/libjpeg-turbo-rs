@@ -7,17 +7,25 @@
 //! `cinfo->src` / `cinfo->dest` at any point, and a copy taken before a second
 //! `jpeg_mem_src` / `jpeg_mem_dest` names the same manager afterwards.
 //!
+//! `jpeg_stdio_src` / `jpeg_stdio_dest` do the same (`jdatasrc.c:213-249`,
+//! `jdatadst.c:207-233`), and `jpeg_abort_compress` frees only the image pool,
+//! so the manager and its cursor survive it.
+//!
 //! The shim keeps each manager in a heap block it owns. These tests read the
 //! published pointer the way a C caller does: right after the install, after a
-//! full encode or decode, and through a copy held across a second install.
+//! full encode or decode, and through a copy held across a second install or
+//! an abort. The stdio tests pass a placeholder `FILE *`: neither install nor
+//! destroy touches the file (only the fill and empty callbacks do, and these
+//! tests run none), so they interpret under Miri too.
 //! Natively they check addresses and the values upstream's install leaves.
 //! Under Miri they also check that the published pointer still has permission
 //! to read the manager: a write the library makes to the manager through a
 //! different path than that pointer would take that permission away, and Miri
 //! reports the next read through the pointer.
 //!
-//! Everything runs lossless (no DCT), so no SIMD kernel is reached and the
-//! whole file interprets on every Miri target.
+//! Everything runs lossless (no DCT), so no SIMD kernel is reached and every
+//! test but the `djpeg` cross-check, which spawns a process, interprets on
+//! every Miri target.
 
 use std::cell::Cell;
 use std::ffi::{c_int, c_void};
@@ -25,11 +33,12 @@ use std::os::raw::c_ulong;
 use std::ptr::NonNull;
 
 use libjpeg_turbo_rs_capi::jpeglib::{
-    jpeg_CreateCompress, jpeg_CreateDecompress, jpeg_destroy_compress, jpeg_destroy_decompress,
-    jpeg_enable_lossless, jpeg_finish_compress, jpeg_finish_decompress, jpeg_mem_dest,
-    jpeg_mem_src, jpeg_read_header, jpeg_read_scanlines, jpeg_set_defaults, jpeg_start_compress,
-    jpeg_start_decompress, jpeg_std_error, jpeg_write_scanlines, JpegCompressPublic,
-    JpegDecompressPublic, JpegDestinationMgr, JpegErrorMgr, JpegSourceMgr,
+    jpeg_CreateCompress, jpeg_CreateDecompress, jpeg_abort_compress, jpeg_destroy_compress,
+    jpeg_destroy_decompress, jpeg_enable_lossless, jpeg_finish_compress, jpeg_finish_decompress,
+    jpeg_mem_dest, jpeg_mem_src, jpeg_read_header, jpeg_read_scanlines, jpeg_set_defaults,
+    jpeg_start_compress, jpeg_start_decompress, jpeg_std_error, jpeg_stdio_dest, jpeg_stdio_src,
+    jpeg_write_scanlines, JpegCompressPublic, JpegDecompressPublic, JpegDestinationMgr,
+    JpegErrorMgr, JpegSourceMgr,
 };
 
 extern "C" {
@@ -296,7 +305,7 @@ fn decompress_from_memory(stream: &[u8]) -> Vec<u8> {
 
 /// Compress to memory and decompress from memory, reading each manager
 /// through the pointer its install published, and check the lossless round
-/// trip; natively, `djpeg` must decode the stream to the same pixels.
+/// trip.
 #[test]
 fn published_managers_stay_usable_through_an_encode_and_a_decode() {
     let pixels: Vec<u8> = noise_image();
@@ -307,12 +316,19 @@ fn published_managers_stay_usable_through_an_encode_and_a_decode() {
         decompress_from_memory(&stream) == pixels,
         "the lossless round trip changed pixels"
     );
-    #[cfg(not(miri))]
+}
+
+/// Stock `djpeg` decodes the stream `jpeg_mem_dest` produced to the same
+/// pixels (lossless, so exactly): the C cross-check for the encode above.
+#[test]
+#[cfg_attr(miri, ignore = "Miri cannot spawn a process")]
+fn djpeg_decodes_the_mem_dest_stream_exactly() {
+    let pixels: Vec<u8> = noise_image();
+    let stream: Vec<u8> = compress_to_memory(&pixels);
     djpeg_decodes_to(&stream, &pixels);
 }
 
 /// Stock `djpeg` decodes the stream to `pixels` (lossless, so exactly).
-#[cfg(not(miri))]
 fn djpeg_decodes_to(stream: &[u8], pixels: &[u8]) {
     let djpeg: std::path::PathBuf = match [
         "/opt/homebrew/bin/djpeg",
@@ -361,7 +377,7 @@ fn djpeg_decodes_to(stream: &[u8], pixels: &[u8]) {
 
 /// A copy of `cinfo->dest` taken after one `jpeg_mem_dest` names the manager
 /// after a second, which rewrites it in place over the new buffer, as
-/// upstream's does (`jdatadst.c:258-290`).
+/// upstream's does (`jdatadst.c:259-290`).
 #[test]
 fn dest_pointer_held_across_a_second_jpeg_mem_dest() {
     let object: Object<JpegCompressPublic> = new_compress();
@@ -417,6 +433,107 @@ fn src_pointer_held_across_a_second_jpeg_mem_src() {
         assert_eq!((*held).next_input_byte, second.as_ptr());
         assert_eq!((*held).bytes_in_buffer, second.len());
         assert!((*held).fill_input_buffer.is_some(), "no fill_input_buffer");
+    }
+    drop(object);
+}
+
+/// A `FILE *` the shim stores but, in these tests, never passes to libc: the
+/// installs and destroy do not touch the file.
+fn placeholder_file() -> *mut c_void {
+    NonNull::<u64>::dangling().as_ptr().cast::<c_void>()
+}
+
+/// A copy of `cinfo->src` taken after one `jpeg_stdio_src` names the manager
+/// after a second, which upstream also lets reuse its manager
+/// (`jdatasrc.c:222-240`).
+#[test]
+fn src_pointer_held_across_a_second_jpeg_stdio_src() {
+    let object: Object<JpegDecompressPublic> = new_decompress();
+    let cinfo: *mut JpegDecompressPublic = object.cinfo.as_ptr();
+    // SAFETY: `object` is a live decompressor; the file is never read.
+    unsafe {
+        jpeg_stdio_src(object.cv(), placeholder_file());
+        assert_eq!(take_raised(), None, "jpeg_stdio_src raised");
+        let held: *mut JpegSourceMgr = (*cinfo).src;
+        assert!(!held.is_null(), "jpeg_stdio_src installed no manager");
+        assert_eq!(
+            (*held).bytes_in_buffer,
+            0,
+            "a fresh stdio window is not empty"
+        );
+
+        jpeg_stdio_src(object.cv(), placeholder_file());
+        assert_eq!(take_raised(), None, "a second jpeg_stdio_src raised");
+        assert_eq!((*cinfo).src, held, "the manager moved");
+        assert!(
+            (*held).next_input_byte.is_null(),
+            "the window was not reset"
+        );
+        assert_eq!((*held).bytes_in_buffer, 0, "the window was not reset");
+        assert!((*held).init_source.is_some(), "no init_source");
+        assert!((*held).fill_input_buffer.is_some(), "no fill_input_buffer");
+    }
+    drop(object);
+}
+
+/// A copy of `cinfo->dest` taken after one `jpeg_stdio_dest` names the
+/// manager after a second, which upstream also lets reuse its manager
+/// (`jdatadst.c:214-228`).
+#[test]
+fn dest_pointer_held_across_a_second_jpeg_stdio_dest() {
+    let object: Object<JpegCompressPublic> = new_compress();
+    let cinfo: *mut JpegCompressPublic = object.cinfo.as_ptr();
+    // SAFETY: `object` is a live compressor; the file is never written.
+    unsafe {
+        jpeg_stdio_dest(object.cv(), placeholder_file());
+        assert_eq!(take_raised(), None, "jpeg_stdio_dest raised");
+        let held: *mut JpegDestinationMgr = (*cinfo).dest;
+        assert!(!held.is_null(), "jpeg_stdio_dest installed no manager");
+        assert!((*held).init_destination.is_some(), "no init_destination");
+
+        jpeg_stdio_dest(object.cv(), placeholder_file());
+        assert_eq!(take_raised(), None, "a second jpeg_stdio_dest raised");
+        assert_eq!((*cinfo).dest, held, "the manager moved");
+        assert!((*held).init_destination.is_some(), "no init_destination");
+        assert!(
+            (*held).empty_output_buffer.is_some(),
+            "no empty_output_buffer"
+        );
+        assert!((*held).term_destination.is_some(), "no term_destination");
+    }
+    drop(object);
+}
+
+/// A copy of `cinfo->dest` taken after `jpeg_mem_dest` still reads the
+/// manager after `jpeg_abort_compress`. Upstream's abort frees only the image
+/// pool (`jcomapi.c:47-48`), so the permanent manager and the cursor
+/// `jpeg_mem_dest` set stay as they were.
+#[test]
+fn dest_pointer_held_across_jpeg_abort_compress() {
+    let object: Object<JpegCompressPublic> = new_compress();
+    let cinfo: *mut JpegCompressPublic = object.cinfo.as_ptr();
+    let mut caller_buffer: Vec<u8> = vec![0; 1024];
+    let mut buffer_slot: *mut u8 = caller_buffer.as_mut_ptr();
+    let mut size_slot: c_ulong = caller_buffer.len() as c_ulong;
+    // Read only through these, as in `compress_to_memory`.
+    let buffer: *mut *mut u8 = std::ptr::addr_of_mut!(buffer_slot);
+    let size: *mut c_ulong = std::ptr::addr_of_mut!(size_slot);
+    // SAFETY: `object` is a live compressor; the buffer and size outlive it.
+    unsafe {
+        jpeg_mem_dest(object.cv(), buffer, size);
+        let held: *mut JpegDestinationMgr = (*cinfo).dest;
+        assert_eq!((*held).next_output_byte, caller_buffer.as_mut_ptr());
+
+        jpeg_abort_compress(object.cv());
+        assert_eq!(take_raised(), None, "jpeg_abort_compress raised");
+        assert_eq!((*cinfo).dest, held, "the manager moved");
+        assert_eq!((*held).next_output_byte, caller_buffer.as_mut_ptr());
+        assert_eq!((*held).free_in_buffer, caller_buffer.len());
+        assert!(
+            (*held).empty_output_buffer.is_some(),
+            "no empty_output_buffer"
+        );
+        assert_eq!(*buffer, caller_buffer.as_mut_ptr(), "the out-pointer moved");
     }
     drop(object);
 }

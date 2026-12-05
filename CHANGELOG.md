@@ -30,6 +30,12 @@ and `git log` between tags.
   without recording an error, as upstream's does. A message longer than 199
   bytes is cut on a UTF-8 character boundary, as the no-handle string already
   was.
+- `cinfo->src` and `cinfo->dest`, as `jpeg_mem_src` / `jpeg_stdio_src` and
+  `jpeg_mem_dest` / `jpeg_stdio_dest` publish them, stay usable for as long
+  as upstream's do (P4-335): the library now writes those managers only
+  through the pointer it published, so a caller may read the manager at any
+  point, and a copy of the pointer taken before a second install still names
+  it afterwards, as with upstream's permanent-pool managers.
 
 ### Security
 

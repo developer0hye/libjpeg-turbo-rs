@@ -642,15 +642,18 @@ struct OwnedMarker {
 /// or `cinfo->dest`, owned through the one raw pointer `Box::leak` returned.
 ///
 /// Upstream allocates those managers once, in the permanent pool, and writes
-/// them only through the pointer it published (`jdatasrc.c:258-289`,
-/// `jdatadst.c:251-291`), so a copy a caller holds stays usable until
+/// them only through the pointer it published (`jdatasrc.c:213-249, 258-289`,
+/// `jdatadst.c:207-233, 251-291`), so a copy a caller holds stays usable until
 /// `jpeg_destroy`. A `Box` field would not keep that promise under Rust's
 /// aliasing rules: a write through the `Box`, or a `&mut` taken from it even
 /// to compare addresses, takes the published pointer's permission away, and
 /// the caller's next read through its copy is undefined behaviour (P4-335).
-/// So the library reads and writes the value only through [`as_ptr`], with
-/// raw place expressions that form no reference covering the whole value, the
-/// same pointer C holds. The `&mut` a caller of this crate holds on the
+/// So the library reads and writes the value only through [`as_ptr`], the
+/// same pointer C holds. Its accesses from the owning state are raw place
+/// expressions that form no reference covering the whole value; the installed
+/// callbacks that do form one, the destination callbacks through
+/// `owned_dest_mut` and `noop_skip_input_data`, derive it from `cinfo->dest` /
+/// `cinfo->src`, that same pointer. The `&mut` an entry point holds on the
 /// owning private state covers only this struct's pointer field.
 ///
 /// The raw pointer makes this type, and so the private states, neither `Send`
@@ -9244,9 +9247,11 @@ pub unsafe extern "C" fn jpeg_destroy_compress(cinfo: *mut c_void) {
 
 /// Our destination manager plus the private state its callbacks need.
 ///
-/// `pub_mgr` **must** stay the first field: `cinfo->dest` points at it and the
-/// callbacks cast straight back, mirroring upstream's `struct
-/// jpeg_destination_mgr pub` first member (jdatadst.c:33, 47).
+/// `pub_mgr` **must** stay the first field: `cinfo->dest` holds this whole
+/// struct's pointer cast to its first field, and the callbacks cast straight
+/// back, mirroring upstream's `struct jpeg_destination_mgr pub` first member
+/// (jdatadst.c:33, 47). Because the published pointer is the whole struct's
+/// (`install_dest_mgr`), that cast stays inside its provenance (P4-335).
 #[repr(C)]
 struct OwnedDestMgr {
     pub_mgr: JpegDestinationMgr,
@@ -9298,9 +9303,10 @@ impl OwnedDestMgr {
 /// # Safety
 ///
 /// Only valid from a callback this module installed. Reaching such a callback
-/// means `cinfo->dest` is the `pub_mgr` field of an `OwnedDestMgr` we own — a
-/// caller cannot invoke it through a foreign manager without having first
-/// copied our function pointers into it, which no libjpeg contract permits.
+/// means `cinfo->dest` is the pointer to an `OwnedDestMgr` we own, cast to its
+/// first field `pub_mgr` — a caller cannot invoke it through a foreign manager
+/// without having first copied our function pointers into it, which no libjpeg
+/// contract permits.
 unsafe fn owned_dest_mut<'a>(cinfo: *mut c_void) -> Option<&'a mut OwnedDestMgr> {
     let c: &mut JpegCompressPublic = unsafe { cinfo_compress_mut(cinfo) }?;
     let dest: *mut JpegDestinationMgr = c.dest;
@@ -9308,7 +9314,9 @@ unsafe fn owned_dest_mut<'a>(cinfo: *mut c_void) -> Option<&'a mut OwnedDestMgr>
         return None;
     }
     // SAFETY: `pub_mgr` is the first field of a `#[repr(C)]` struct, so the
-    // manager pointer and the owning struct share an address.
+    // manager pointer and the owning struct share an address, and
+    // `install_dest_mgr` publishes the whole manager's `PublishedBox` pointer,
+    // so `dest` carries the provenance of every field, not only `pub_mgr`.
     Some(unsafe { &mut *(dest as *mut OwnedDestMgr) })
 }
 
@@ -9705,8 +9713,8 @@ pub unsafe extern "C" fn jpeg_mem_dest(
     })
 }
 
-/// Create-or-reuse the `OwnedDestMgr` and point `cinfo.dest` at its public
-/// part.
+/// Create-or-reuse the `OwnedDestMgr` and set `cinfo.dest` to the whole
+/// manager's pointer, cast to its public part.
 ///
 /// Upstream keeps the manager in the permanent pool so it survives
 /// `jpeg_abort` and multi-image reuse; our equivalent is the box owned by

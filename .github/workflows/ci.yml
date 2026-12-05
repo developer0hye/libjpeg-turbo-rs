@@ -405,6 +405,20 @@ jobs:
       # freed memory holds). Its flush case encodes lossless, so no SIMD
       # kernel runs: all six interpret here (x86_64) and on aarch64.
       #
+      # P4-335: `capi_library_manager_pointers` reads `cinfo->src` /
+      # `cinfo->dest` through the pointer the library's managers published:
+      # right after `jpeg_mem_src` / `jpeg_mem_dest`, after a lossless encode
+      # and decode, and through a copy held across a second `jpeg_mem_*` or
+      # `jpeg_stdio_*` install or a `jpeg_abort_compress`. Upstream's managers
+      # stay at that address and are written only through it. The shim used
+      # to write its own through the `Box` that owned them, which takes the
+      # published pointer's permission away; a native run reads the same
+      # bytes either way, so only Miri sees it. The stdio tests pass a
+      # placeholder `FILE *` that neither install nor destroy touches.
+      # Lossless throughout, so its six Miri tests interpret here (x86_64)
+      # and on aarch64; the seventh, the `djpeg` cross-check, spawns a process
+      # and is ignored under Miri.
+      #
       # Its own `env`/`timeout-minutes`: a step's settings belong to the step
       # above them in YAML, so appending a bare `run` here would have silently
       # taken both from the library run.
@@ -416,6 +430,7 @@ jobs:
           --test capi_no_handle_error_str
           --test capi_handle_error_str
           --test capi_error_exit_destroys
+          --test capi_library_manager_pointers
         env:
           MIRIFLAGS: -Zmiri-disable-isolation
         timeout-minutes: 25
