@@ -24,6 +24,12 @@
 //!   runnable, and its step carries no libtest filter — it reads a pointer
 //!   `tj3GetErrorStr(NULL)` returned after a second error, and only an
 //!   interpreter reports a read of freed memory as one;
+//! * the C-ABI handle error-string tests (P4-326) are selected, at least one of
+//!   the two runnable, and their step carries no libtest filter — they read a
+//!   pointer `tj3GetErrorStr(handle)` or `tjGetErrorStr2(handle)` returned
+//!   after later calls on that handle; the native legs check only that the
+//!   address stays put, and only an interpreter checks the pointer was never
+//!   invalidated;
 //! * the C-ABI destroying-`error_exit` tests (P4-302, #735) are selected, each
 //!   one runnable, and their step carries no libtest filter — in four of the
 //!   six the defect is a free under a protected reference argument that
@@ -69,7 +75,7 @@
 //!   hold that to citing an issue.
 //!
 //! Isolation is required only of the steps whose suites read files (the `--lib`
-//! run and the four C-ABI suites). Requiring it everywhere would report a step
+//! run and the five C-ABI suites). Requiring it everywhere would report a step
 //! that runs *with* isolation — a stronger configuration — as a problem.
 //!
 //! What it cannot check is that a selected suite *asserts* anything; that is a
@@ -335,8 +341,9 @@ const DOCTESTS: &str = "--doc";
 /// The root `--lib` run stats fixtures; two C-ABI suites read a JPEG from disk,
 /// `capi_layout_adoption` writes and reloads PPM files in a temporary
 /// directory, and `capi_no_handle_error_str` and `capi_handle_error_str` open a
-/// missing file to get a long load error. The three `miri_*` suites synthesise every byte they use, so
-/// they do not appear here — and are not required to disable isolation.
+/// missing file to get a long load error. The three `miri_*` suites synthesise
+/// every byte they use, so they do not appear here — and are not required to
+/// disable isolation.
 const NEEDS_ISOLATION_OFF: [&str; 6] = [
     "--lib",
     "--test capi_create_abi_guards",

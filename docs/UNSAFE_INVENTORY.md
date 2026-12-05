@@ -82,7 +82,7 @@ The legs, as configured on 2026-09-09 (`.github/workflows/`):
   `cargo miri test` steps — `--lib -- --skip simd::`; the two C-ABI suites
   (`-p libjpeg-turbo-rs-capi`, see `UNSAFE_INVENTORY_CAPI.md`), three since
   `capi_layout_adoption` joined on 2026-12-04 (P4-193), four since
-  `capi_no_handle_error_str` joined the same day (P4-301) and five since
+  `capi_no_handle_error_str` joined the same day (P4-301), five since
   `capi_error_exit_destroys` joined on 2026-12-05 (P4-302) and six since
   `capi_handle_error_str` joined the same day (P4-326); `--test
   miri_public_api --test miri_alloc_failure`; `--test miri_once_init` under

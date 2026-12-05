@@ -18184,6 +18184,12 @@ object. So `memmgr.rs` rows that say "Not Miri" (`pool_from_cinfo`,
 may understate, and `free_pool`'s "Miri reaches the function and not this
 site", which rests on "no `jpeg_read_coefficients`", may now be false.
 
+P4-326 added `capi_handle_error_str` to the same step on 2026-12-05 and
+re-read six rows against it (the four in `error_str.rs`, `tj3GetErrorStr`,
+`tjGetErrorStr2`). By reading, not measured, it also reaches `tj3Set`,
+`tj3DecompressHeader`, `cstr_to_path`, `tj3LoadImage8` and `tj3Destroy`,
+whose rows still say "not Miri".
+
 **Acceptance criteria.**
 
 1. Which `unsafe` sites the Miri selection reaches is **measured**, not read
@@ -18500,8 +18506,9 @@ is a write the shim must make under the same condition.
    destroyed at `:435`; `:522`, `:534`, `:612` for saving), so `tjLoadImage`
    / `tjSaveImage` leave the thread's string unchanged there while the shim
    copies it.
-6. `tj3GetErrorStr(handle)` follows `isInstanceError`: the instance message
-   once after an error, the thread's string otherwise.
+6. `tj3GetErrorStr(handle)` follows `isInstanceError`: tracked, with the
+   upstream analysis, as [P4-325](#p4-325-tj3geterrorstrhandle-returns-the-handles-message-on-every-call-upstream-returns-it-once-per-instance-error--open), which lands with or after this
+   item.
 7. A differential test against stock libturbojpeg (for example a
    `cabi_misuse_harness` case) compares, call by call, whether each string
    changed and which function it names, for every writer and control above.
@@ -18719,11 +18726,13 @@ reads the counter between an abort and the next start.
 only while `this->isInstanceError` is set, and clears the flag as it returns
 (`turbojpeg.c:678-687`); any other call returns the calling thread's `errStr`.
 Instance errors set the flag (`THROW_UNIX`, `THROWRV`/`THROW`, `THROWI`,
-`:259-291`; the progressive scan limit, `:176-181`), and so do libjpeg
-warnings, through `my_output_message` (`:148-156`), which writes only the
-instance array. Every entry point clears it on entry (`GET_INSTANCE` and its
-variants, `:300-346`; `tj3Destroy`, `:635-645`). Upstream never resets the
-instance array to "No error"; `tjDestroy` resets the thread's (`:668`).
+`:259-291`; the progressive scan limit, `:174-181`), and so do libjpeg's own
+errors and warnings, through `my_output_message` (`:148-156`; errors reach it
+from `my_error_exit`, `:80-86`), which writes only the instance array. Every
+entry point clears it on entry (`GET_INSTANCE` and its variants, `:300-345`;
+`tj3Destroy`, `:635-645`). Upstream never resets the instance array to "No
+error" (only `tj3InitVersion` writes that, `:596`); `tjDestroy` resets the
+thread's (`:668`).
 
 The shim keeps no flag. It returns the handle's message on every read, and the
 calls that end in `TjInstance::clear_error` reset that message to "No error".

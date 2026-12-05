@@ -73,7 +73,7 @@ fn pad_up(value: usize, alignment: usize) -> usize {
 const NO_HANDLE_ERROR_CAPACITY: usize = crate::error_str::JMSG_LENGTH_MAX;
 
 /// Upstream's initial `errStr`, which a thread that has not failed reads.
-const NO_ERROR: &[u8] = b"No error";
+const NO_ERROR: &[u8] = crate::error_str::NO_ERROR.as_bytes();
 
 const fn initial_no_handle_error() -> [u8; NO_HANDLE_ERROR_CAPACITY] {
     let mut buffer: [u8; NO_HANDLE_ERROR_CAPACITY] = [0; NO_HANDLE_ERROR_CAPACITY];

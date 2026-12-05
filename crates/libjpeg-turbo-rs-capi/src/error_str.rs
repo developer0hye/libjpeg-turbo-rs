@@ -18,7 +18,7 @@ use std::ptr::NonNull;
 pub(crate) const JMSG_LENGTH_MAX: usize = 200;
 
 /// Upstream's message before anything has failed.
-const NO_ERROR: &str = "No error";
+pub(crate) const NO_ERROR: &str = "No error";
 
 /// Write `msg` into the `JMSG_LENGTH_MAX`-byte array at `buffer`, as
 /// `SNPRINTF(buffer, JMSG_LENGTH_MAX, "%s", msg)` does.
@@ -63,9 +63,14 @@ pub(crate) unsafe fn write_message(buffer: *mut u8, msg: &str) {
 /// before such a call, is not usable after it under Stacked Borrows (Miri's
 /// default model; Tree Borrows accepts it), and the aliasing rules are not
 /// settled enough to rely on the difference. The `&mut TjInstance` covers
-/// only this struct's pointer field, not the block it points to. The crate writes the block only through that
-/// pointer, and forms a shared reference to it only in [`message`], whose
-/// borrow of `self` rules out a write while it lives.
+/// only this struct's pointer field, not the block it points to. The crate
+/// writes the block only through that pointer, and forms a shared reference to
+/// it only in [`message`], whose borrow of `self` rules out a write while it
+/// lives.
+///
+/// The raw pointer makes this type, and so `TjInstance`, neither `Send` nor
+/// `Sync`. Nothing needs either: a handle crosses threads only as the C
+/// caller's `*mut c_void`, under the rules `tj3GetErrorStr` states.
 ///
 /// [`message`]: InstanceErrorStr::message
 pub(crate) struct InstanceErrorStr {

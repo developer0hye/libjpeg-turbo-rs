@@ -58,9 +58,8 @@ impl TjInstance {
     /// Stash an error message + code, to be retrieved via `tj3GetErrorStr` /
     /// `tj3GetErrorCode`. Like upstream's `SNPRINTF(this->errStr,
     /// JMSG_LENGTH_MAX, ...)`, the message is cut to 199 bytes.
-    pub(crate) fn set_error(&mut self, msg: impl Into<String>, code: c_int) {
-        let message: String = msg.into();
-        self.last_error.set(&message);
+    pub(crate) fn set_error(&mut self, msg: impl AsRef<str>, code: c_int) {
+        self.last_error.set(msg.as_ref());
         self.last_error_code = code;
     }
 
@@ -412,7 +411,8 @@ pub unsafe extern "C" fn tj3Get(handle: *mut c_void, param: c_int) -> c_int {
 /// so the address is the same on every call for that handle and stays
 /// readable until `tj3Destroy`; a later message, or the reset to "No error",
 /// rewrites it in place, cut to 199 bytes. The same thread rule applies: read
-/// it on another thread only while no call on the handle is running. Upstream
+/// it on another thread only while no call on the handle is running, and a
+/// Rust caller must not hold a `&CStr` over it across a call on the handle. Upstream
 /// returns the instance array only on the first call after an instance error
 /// (`isInstanceError`, `:682-684`) and the thread's `errStr` otherwise; the
 /// shim returns the handle's message every time (P4-325).

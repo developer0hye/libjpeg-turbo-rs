@@ -228,12 +228,12 @@ fn no_handle_errors_stay_on_the_thread_that_raised_them() {
 /// afterwards ends at its own terminator rather than running into the tail of
 /// the long one.
 ///
-/// The shim's load error names the path, so today the long missing path below
-/// makes a handle message longer than the buffer, and this test sees the cut
-/// through the public API. It does not require that: upstream's handle message
-/// is itself at most `JMSG_LENGTH_MAX - 1` bytes (`turbojpeg.c:109`), so for a
-/// handle that matches stock the copy is whole. The cut rules are pinned by the
-/// unit tests in `bufsize.rs` (`message_at_the_capacity_boundary`,
+/// The shim's load error names the path, so the long missing path below makes
+/// a message longer than the buffer. Since P4-326 the handle's own message is
+/// cut to `JMSG_LENGTH_MAX - 1` bytes when it is written, as upstream's is
+/// (`turbojpeg.c:109`), so the copy is whole: this test sees the cut on the
+/// handle, not in the copy. The copy's cut rules are pinned by the unit tests
+/// in `bufsize.rs` (`message_at_the_capacity_boundary`,
 /// `long_message_is_cut_on_a_character_boundary`), which supply long input
 /// directly.
 #[test]
@@ -251,7 +251,8 @@ fn long_message_is_cut_to_the_buffer_and_a_shorter_one_is_terminated() {
     let mut height: c_int = 0;
     let mut pixel_format: c_int = TJPF_UNKNOWN;
 
-    // The full message, from a handle the test owns.
+    // The handle's message, already cut to the buffer (P4-326), from a handle
+    // the test owns.
     let handle: *mut c_void = tj3Init(TJINIT_COMPRESS);
     assert!(!handle.is_null());
     // SAFETY: `handle` is live, the path is NUL-terminated, the out-params are

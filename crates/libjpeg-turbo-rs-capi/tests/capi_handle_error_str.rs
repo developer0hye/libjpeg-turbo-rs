@@ -3,11 +3,12 @@
 //!
 //! Upstream keeps each instance's message in `char errStr[JMSG_LENGTH_MAX]`
 //! inside the instance (`turbojpeg.c:109`). Every write goes through
-//! `SNPRINTF(this->errStr, JMSG_LENGTH_MAX, ...)` (`THROW`, `:240-246`), and
-//! `tj3GetErrorStr` returns that array (`:678-687`). So the pointer a caller
-//! gets is the same on every call for one handle, stays readable until
-//! `tj3Destroy`, and reads the handle's latest message, which is at most 199
-//! bytes. Two handles do not share it.
+//! `SNPRINTF(this->errStr, JMSG_LENGTH_MAX, ...)` (`THROW`, `:279-283`) or
+//! libjpeg's `format_message` (`:155`), which also stops at
+//! `JMSG_LENGTH_MAX`, and `tj3GetErrorStr` returns that array (`:678-687`).
+//! So the pointer a caller gets is the same on every call for one handle,
+//! stays readable until `tj3Destroy`, and reads the handle's latest message,
+//! which is at most 199 bytes. Two handles do not share it.
 //!
 //! The shim used to store the message as a `CString` rebuilt on every update,
 //! so the address moved with each call on the handle, and a message was not
@@ -164,6 +165,10 @@ fn held_pointer_follows_later_calls_on_the_handle() {
     assert_eq!(unsafe { tj3Set(handle.0, TJPARAM_QUALITY, 75) }, 0);
     let after_success: String = read_through_held(&handle, held);
     assert_eq!(after_success, handle.message());
+    assert_ne!(
+        after_success, after_second_error,
+        "the held pointer should read the text the successful call left"
+    );
 }
 
 /// `tjGetErrorStr2(handle)` is `tj3GetErrorStr(handle)` under another name
