@@ -55,7 +55,8 @@
 //!   the job lets it run, fail and report green — the same withdrawal from the
 //!   other side, and one line either way;
 //! * no step selecting a `miri_*` suite, `capi_layout_adoption`,
-//!   `capi_no_handle_error_str` or `capi_error_exit_destroys` passes a libtest
+//!   `capi_no_handle_error_str`, `capi_handle_error_str` or
+//!   `capi_error_exit_destroys` passes a libtest
 //!   filter after `--`,
 //!   which would narrow the suite to a subset while every selection above still
 //!   sees its name (the `--lib` step's `--skip simd::` is required, so filters
@@ -214,6 +215,25 @@ const CAPI_NO_HANDLE_ERROR_STR: &str =
     "crates/libjpeg-turbo-rs-capi/tests/capi_no_handle_error_str.rs";
 const CAPI_NO_HANDLE_ERROR_STR_SELECTION: &str = "--test capi_no_handle_error_str";
 
+/// A live handle's error string (P4-326): a pointer `tj3GetErrorStr(handle)`
+/// returned is read after later failing and successful calls on that handle.
+/// The native legs check only that the address stays put; an interpreter also
+/// checks the pointer was never invalidated, which a pointer derived through a
+/// reference to the block fails under both borrow models while the native
+/// legs pass. Pinned like the no-handle string above.
+const HANDLE_ERROR_STRING: Surface = Surface {
+    named: "C-ABI handle error string stays readable across calls on the handle (P4-326)",
+    suite: CAPI_HANDLE_ERROR_STR,
+    selection: CAPI_HANDLE_ERROR_STR_SELECTION,
+    tests: &[
+        "held_pointer_follows_later_calls_on_the_handle",
+        "tj_get_error_str2_returns_the_handle_buffer",
+    ],
+};
+
+const CAPI_HANDLE_ERROR_STR: &str = "crates/libjpeg-turbo-rs-capi/tests/capi_handle_error_str.rs";
+const CAPI_HANDLE_ERROR_STR_SELECTION: &str = "--test capi_handle_error_str";
+
 /// An `error_exit` that destroys the object before it leaves (P4-302, #735):
 /// upstream's default handler calls `jpeg_destroy`, which frees the shim's
 /// private state while the raising shim frames are still on the stack. A
@@ -278,15 +298,17 @@ const CAPI_ERROR_EXIT_DESTROYS: &str =
 const CAPI_ERROR_EXIT_DESTROYS_SELECTION: &str = "--test capi_error_exit_destroys";
 
 /// Selections whose step may carry no libtest filter: the `miri_*` suites, and
-/// `capi_layout_adoption`, `capi_no_handle_error_str` and
-/// `capi_error_exit_destroys`, whose discriminating tests a `-- --skip` would
+/// `capi_layout_adoption`, `capi_no_handle_error_str`,
+/// `capi_handle_error_str` and `capi_error_exit_destroys`, whose
+/// discriminating tests a `-- --skip` would
 /// remove while the selection check above still saw the suite's name (codex
 /// review, 2026-12-04). The `--lib` run is not here: its `--skip simd::` is a
 /// filter this job requires.
-const UNFILTERED_SELECTIONS: [&str; 4] = [
+const UNFILTERED_SELECTIONS: [&str; 5] = [
     "--test miri_",
     CAPI_LAYOUT_ADOPTION_SELECTION,
     CAPI_NO_HANDLE_ERROR_STR_SELECTION,
+    CAPI_HANDLE_ERROR_STR_SELECTION,
     CAPI_ERROR_EXIT_DESTROYS_SELECTION,
 ];
 
@@ -312,15 +334,16 @@ const DOCTESTS: &str = "--doc";
 /// Selections whose suites read files, and therefore need Miri's isolation off.
 /// The root `--lib` run stats fixtures; two C-ABI suites read a JPEG from disk,
 /// `capi_layout_adoption` writes and reloads PPM files in a temporary
-/// directory, and `capi_no_handle_error_str` opens a missing file to get a long
-/// load error. The three `miri_*` suites synthesise every byte they use, so
+/// directory, and `capi_no_handle_error_str` and `capi_handle_error_str` open a
+/// missing file to get a long load error. The three `miri_*` suites synthesise every byte they use, so
 /// they do not appear here — and are not required to disable isolation.
-const NEEDS_ISOLATION_OFF: [&str; 5] = [
+const NEEDS_ISOLATION_OFF: [&str; 6] = [
     "--lib",
     "--test capi_create_abi_guards",
     "--test capi_thread_affinity",
     CAPI_LAYOUT_ADOPTION_SELECTION,
     CAPI_NO_HANDLE_ERROR_STR_SELECTION,
+    CAPI_HANDLE_ERROR_STR_SELECTION,
 ];
 
 // ---------------------------------------------------------------------------
@@ -1088,6 +1111,7 @@ fn the_miri_job_selects_every_surface_criterion_1_names() {
         .chain([&CONCURRENCY])
         .chain(PITCHED_DESTINATIONS.iter())
         .chain([&NO_HANDLE_ERROR_STRING])
+        .chain([&HANDLE_ERROR_STRING])
         .chain(ERROR_EXIT_DESTROYS.iter())
         .collect();
     let problems: Vec<String> = selection_problems(&workflow, &surfaces);
@@ -1113,6 +1137,7 @@ fn every_named_test_exists_and_at_least_one_runs_per_surface() {
         .chain([&CONCURRENCY])
         .chain(PITCHED_DESTINATIONS.iter())
         .chain([&NO_HANDLE_ERROR_STRING])
+        .chain([&HANDLE_ERROR_STRING])
         .chain(ERROR_EXIT_DESTROYS.iter())
     {
         let source: String = suite_text(surface.suite);
@@ -1188,6 +1213,7 @@ fn healthy_job() -> String {
           --test capi_thread_affinity
           --test capi_layout_adoption
           --test capi_no_handle_error_str
+          --test capi_handle_error_str
           --test capi_error_exit_destroys
         env:
           MIRIFLAGS: -Zmiri-disable-isolation
@@ -1218,6 +1244,7 @@ fn the_rules_reject_each_way_the_job_can_go_stale() {
         .chain([&CONCURRENCY])
         .chain(PITCHED_DESTINATIONS.iter())
         .chain([&NO_HANDLE_ERROR_STRING])
+        .chain([&HANDLE_ERROR_STRING])
         .chain(ERROR_EXIT_DESTROYS.iter())
         .collect();
     assert_eq!(
@@ -1289,6 +1316,43 @@ fn the_rules_reject_each_way_the_job_can_go_stale() {
         .any(|problem| problem.contains("--skip")),
         "narrowing the no-handle error-string step with a libtest filter must \
          be reported"
+    );
+
+    // The same two checks for the handle error-string suite (P4-326): dropped
+    // from the job, and narrowed by a filter in a step of its own.
+    let without_handle_error: String =
+        healthy_job().replace("\n          --test capi_handle_error_str", "");
+    assert!(
+        selection_problems(&without_handle_error, &surfaces)
+            .iter()
+            .any(|problem| problem.contains(CAPI_HANDLE_ERROR_STR_SELECTION)),
+        "dropping the handle error-string suite from the job must be reported"
+    );
+    let handle_own_step = |selection_args: &str| -> String {
+        healthy_job()
+            .replace("\n          --test capi_handle_error_str", "")
+            .replace(
+                doc_step,
+                &format!(
+                    "      - run: \"cargo miri test -p libjpeg-turbo-rs-capi {selection_args}\"\n        \
+                     env:\n          MIRIFLAGS: -Zmiri-disable-isolation\n{doc_step}"
+                ),
+            )
+    };
+    assert_eq!(
+        selection_problems(&handle_own_step("--test capi_handle_error_str"), &surfaces),
+        Vec::<String>::new(),
+        "the handle suite in a step of its own, unfiltered, satisfies every rule"
+    );
+    assert!(
+        selection_problems(
+            &handle_own_step("--test capi_handle_error_str -- --skip held"),
+            &surfaces
+        )
+        .iter()
+        .any(|problem| problem.contains("--skip")),
+        "narrowing the handle error-string step with a libtest filter must be \
+         reported"
     );
 
     // A dropped doctest step.
@@ -1458,6 +1522,7 @@ fn dropping_a_selection_from_the_real_workflow_is_reported() {
         .chain([&CONCURRENCY])
         .chain(PITCHED_DESTINATIONS.iter())
         .chain([&NO_HANDLE_ERROR_STRING])
+        .chain([&HANDLE_ERROR_STRING])
         .chain(ERROR_EXIT_DESTROYS.iter())
         .collect();
     let real: String = workflow_text();
@@ -1789,6 +1854,7 @@ fn the_cfg_rule_rejects_every_way_a_suite_can_leave_the_interpreter() {
         .chain([&CONCURRENCY])
         .chain(PITCHED_DESTINATIONS.iter())
         .chain([&NO_HANDLE_ERROR_STRING])
+        .chain([&HANDLE_ERROR_STRING])
         .chain(ERROR_EXIT_DESTROYS.iter())
     {
         if audited.insert(surface.suite) {

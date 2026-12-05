@@ -18710,3 +18710,86 @@ reads the counter between an abort and the next start.
    value, and `jpeg_start_compress` still rewinds it.
 2. `capi_classic_lifecycle_state`'s abort case records `next_scanline` after
    the abort and compares it with stock.
+
+## P4-325. `tj3GetErrorStr(handle)` Returns the Handle's Message on Every Call; Upstream Returns It Once per Instance Error — **OPEN**
+
+**GitHub:** none yet. Filed 2026-12-05 while fixing [P4-326](#p4-326-tj3geterrorstrhandle-kept-the-handles-message-in-a-cstring-not-a-fixed-errstr-array--closed-2026-12-05).
+
+**Motivation.** Upstream's `tj3GetErrorStr(handle)` returns `this->errStr`
+only while `this->isInstanceError` is set, and clears the flag as it returns
+(`turbojpeg.c:678-687`); any other call returns the calling thread's `errStr`.
+Instance errors set the flag (`THROW_UNIX`, `THROWRV`/`THROW`, `THROWI`,
+`:259-291`; the progressive scan limit, `:176-181`), and so do libjpeg
+warnings, through `my_output_message` (`:148-156`), which writes only the
+instance array. Every entry point clears it on entry (`GET_INSTANCE` and its
+variants, `:300-346`; `tj3Destroy`, `:635-645`). Upstream never resets the
+instance array to "No error"; `tjDestroy` resets the thread's (`:668`).
+
+The shim keeps no flag. It returns the handle's message on every read, and the
+calls that end in `TjInstance::clear_error` reset that message to "No error".
+So, by reading upstream (not measured against a stock build):
+
+- a second read after one failure gets the same text from a different array
+  upstream (the thread's `errStr`, which the same `THROW` wrote), and the
+  instance array again in the shim;
+- a read after a call that succeeds gets the thread's last message upstream,
+  often an earlier failure's text, and "No error" in the shim;
+- a warning reaches the caller once upstream, and on every read in the shim.
+
+It pairs with P4-315 (#757): the shim's handle errors do not write the
+thread's string yet, so upstream's fallback reads would differ even with the
+flag in place.
+
+**Acceptance criteria.**
+
+1. `tj3GetErrorStr(handle)` follows upstream's flag: the instance array on the
+   first read after an instance error or warning, the thread's string
+   otherwise; every entry point clears the flag on entry.
+2. The three cases above are compared with a stock `libturbojpeg` build.
+3. It lands with or after P4-315, so the thread's string holds what
+   upstream's holds.
+
+**Why deferred.** It changes what existing callers read after a success ("No
+error" today), and the right fallback depends on P4-315. P4-326 kept the
+shim's choice of string and changed only where the handle's message is kept.
+
+## P4-326. `tj3GetErrorStr(handle)` Kept the Handle's Message in a `CString`, Not a Fixed `errStr` Array — **CLOSED 2026-12-05**
+
+**GitHub:** none; filed and closed in the PR that fixes it.
+
+**Motivation.** Upstream keeps each instance's message in
+`char errStr[JMSG_LENGTH_MAX]` inside the instance (`turbojpeg.c:109`), written
+only through `SNPRINTF(this->errStr, JMSG_LENGTH_MAX, ...)` or
+`format_message`, and `tj3GetErrorStr` returns that array (`:678-687`). So the
+address a caller gets for a handle never changes and stays readable until
+`tj3Destroy`, and a message is at most 199 bytes. The shim kept
+`last_error: CString` in `TjInstance` and replaced it on every `set_error` /
+`clear_error`. The address changed with each call on the handle, and a message
+had no cap: a `tj3LoadImage8` failure on a 279-byte missing path gave 346
+bytes. The per-thread string had the same two differences until P4-301.
+
+**Fix.** `crates/libjpeg-turbo-rs-capi/src/error_str.rs`: `InstanceErrorStr`,
+a 200-byte block owned through a raw pointer and rewritten in place by
+`write_message`, the cut-and-terminate writer the per-thread string now
+shares. `TjInstance::last_error` holds one, and `tj3GetErrorStr(handle)`
+returns its address. It is a separate block, not an array inside `TjInstance`,
+because the `&mut TjInstance` each entry point forms would cover an inline
+array; the type's doc gives the borrow-model detail.
+
+**Acceptance criteria.**
+
+1. A pointer from `tj3GetErrorStr(handle)` or `tjGetErrorStr2(handle)` is the
+   same on every call and reads the handle's latest message after later
+   failing and successful calls, checked under Miri.
+2. A handle message longer than 199 bytes is cut as the per-thread string's
+   is, and a shorter one after it ends at its own terminator.
+3. Two handles do not share the array.
+
+**Status (2026-12-05): closed.** `crates/libjpeg-turbo-rs-capi/tests/capi_handle_error_str.rs`
+(four tests) passes natively and under Miri with Stacked and Tree Borrows
+(aarch64, locally), and the capi Miri step in `ci.yml` runs it on x86_64;
+`miri_coverage_gate` pins it there. Before the change it failed natively on
+the moving address and the 346-byte message. A mutant that derives the address
+through a shared reference to the block fails the held-pointer test under both
+borrow models while the native run passes, so only the Miri step sees that
+class. `error_str::tests` cover the cut, the NUL replacement and the reset.

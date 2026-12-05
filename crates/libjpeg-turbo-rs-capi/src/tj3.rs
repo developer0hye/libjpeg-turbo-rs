@@ -13,22 +13,24 @@
 //!   twelve lines below and the `0..TJ_NUMINIT` range the code accepts.
 //! - `TJPARAM_*` numeric IDs follow the C header order.
 
-use std::ffi::{c_char, c_int, c_void, CString};
+use std::ffi::{c_char, c_int, c_void};
 
 use libjpeg_turbo_rs::tj3::{TjHandle, TjParam};
+
+use crate::error_str::InstanceErrorStr;
 
 /// Internal allocation for a TJ3 handle.
 ///
 /// Wraps the Rust-side `TjHandle`, the requested `initType`, and the last
-/// error message. The error message is owned by this struct so that the
-/// pointer returned by `tj3GetErrorStr` stays valid until the next call
-/// mutates it (matching libjpeg-turbo's semantics).
+/// error message. The message lives in a fixed array, as upstream's
+/// `this->errStr` (`turbojpeg.c:109`), so the pointer `tj3GetErrorStr`
+/// returns keeps its address until `tj3Destroy`; see [`InstanceErrorStr`].
 pub(crate) struct TjInstance {
     pub(crate) inner: TjHandle,
     // Recorded for future use by transform/compress/decompress selection.
     #[allow(dead_code)]
     pub(crate) init_type: c_int,
-    pub(crate) last_error: CString,
+    pub(crate) last_error: InstanceErrorStr,
     pub(crate) last_error_code: c_int,
     /// Upstream registers marker processors on the handle's shared dinfo the
     /// first time a transform batch saves markers (`jcopy_markers_setup`,
@@ -47,25 +49,23 @@ impl TjInstance {
         Self {
             inner: TjHandle::new(),
             init_type,
-            last_error: CString::new("No error").expect("static string"),
+            last_error: InstanceErrorStr::new(),
             last_error_code: 0,
             transform_markers_registered: false,
         }
     }
 
     /// Stash an error message + code, to be retrieved via `tj3GetErrorStr` /
-    /// `tj3GetErrorCode`.
+    /// `tj3GetErrorCode`. Like upstream's `SNPRINTF(this->errStr,
+    /// JMSG_LENGTH_MAX, ...)`, the message is cut to 199 bytes.
     pub(crate) fn set_error(&mut self, msg: impl Into<String>, code: c_int) {
-        let s: String = msg.into();
-        // Strip interior NULs that would break CString construction.
-        let sanitized: String = s.replace('\0', "?");
-        self.last_error = CString::new(sanitized)
-            .unwrap_or_else(|_| CString::new("internal error formatting message").expect("static"));
+        let message: String = msg.into();
+        self.last_error.set(&message);
         self.last_error_code = code;
     }
 
     pub(crate) fn clear_error(&mut self) {
-        self.last_error = CString::new("No error").expect("static string");
+        self.last_error.clear();
         self.last_error_code = 0;
     }
 
@@ -406,6 +406,16 @@ pub unsafe extern "C" fn tj3Get(handle: *mut c_void, param: c_int) -> c_int {
 /// library until the read is done; upstream's `errStr` has the same rule. A
 /// Rust caller must not hold a `&CStr` over it across any call into the
 /// library on the owning thread.
+///
+/// A live handle returns the handle's own message. It is kept in a fixed
+/// `JMSG_LENGTH_MAX` array, as upstream's `this->errStr` (`turbojpeg.c:109`),
+/// so the address is the same on every call for that handle and stays
+/// readable until `tj3Destroy`; a later message, or the reset to "No error",
+/// rewrites it in place, cut to 199 bytes. The same thread rule applies: read
+/// it on another thread only while no call on the handle is running. Upstream
+/// returns the instance array only on the first call after an instance error
+/// (`isInstanceError`, `:682-684`) and the thread's `errStr` otherwise; the
+/// shim returns the handle's message every time (P4-325).
 ///
 /// # Safety
 ///

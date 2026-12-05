@@ -17,6 +17,13 @@ and `git log` between tags.
   workflow line written outside the YAML subset its reader follows.
   `release.yml` defaults to read-only `permissions`.
 
+### Fixed
+- `tj3GetErrorStr(handle)` and `tjGetErrorStr2(handle)` keep the handle's
+  message in a fixed 200-byte array, as upstream's `errStr` (P4-326). The
+  pointer they return keeps its address until `tj3Destroy`, and later calls on
+  the handle rewrite the text in place. A message longer than 199 bytes is cut
+  on a UTF-8 character boundary, as the no-handle string already was.
+
 ### Security
 
 - **32-bit targets tore objects down as the wrong kind** (#616, P4-196; capi
