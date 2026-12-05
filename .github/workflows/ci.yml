@@ -413,8 +413,9 @@ jobs:
       # stay at that address and are written only through it. The shim used
       # to write its own through the `Box` that owned them, which takes the
       # published pointer's permission away; a native run reads the same
-      # bytes either way, so only Miri sees it. The stdio tests pass a
-      # placeholder `FILE *` that neither install nor destroy touches.
+      # bytes either way, so only Miri sees it. Under Miri, which cannot call
+      # `fopen`, the stdio tests pass a placeholder `FILE *` that neither
+      # install nor destroy touches.
       # Lossless throughout, so its six Miri tests interpret here (x86_64)
       # and on aarch64; the seventh, the `djpeg` cross-check, spawns a process
       # and is ignored under Miri.

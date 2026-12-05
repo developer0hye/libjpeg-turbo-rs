@@ -14,9 +14,11 @@
 //! The shim keeps each manager in a heap block it owns. These tests read the
 //! published pointer the way a C caller does: right after the install, after a
 //! full encode or decode, and through a copy held across a second install or
-//! an abort. The stdio tests pass a placeholder `FILE *`: neither install nor
+//! an abort. The stdio tests open a real stream natively, as the setters'
+//! contract requires; Miri cannot call `fopen`, so there they pass a
+//! placeholder `FILE *` that is never dereferenced: neither install nor
 //! destroy touches the file (only the fill and empty callbacks do, and these
-//! tests run none), so they interpret under Miri too.
+//! tests run none).
 //! Natively they check addresses and the values upstream's install leaves.
 //! Under Miri they also check that the published pointer still has permission
 //! to read the manager: a write the library makes to the manager through a
@@ -28,8 +30,9 @@
 //! every Miri target.
 
 use std::cell::Cell;
-use std::ffi::{c_int, c_void};
+use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::os::raw::c_ulong;
+use std::path::PathBuf;
 use std::ptr::NonNull;
 
 use libjpeg_turbo_rs_capi::jpeglib::{
@@ -41,9 +44,14 @@ use libjpeg_turbo_rs_capi::jpeglib::{
     JpegErrorMgr, JpegSourceMgr,
 };
 
+#[path = "../../../tests/helpers/oracle_prefix.rs"]
+mod oracle_prefix;
+
 extern "C" {
     /// `jpeg_mem_dest` may hand back a `malloc`ed buffer the caller frees.
     fn free(ptr: *mut c_void);
+    fn fopen(path: *const c_char, mode: *const c_char) -> *mut c_void;
+    fn fclose(file: *mut c_void) -> c_int;
 }
 
 /// The version the create guard expects (P4-110).
@@ -328,36 +336,26 @@ fn djpeg_decodes_the_mem_dest_stream_exactly() {
     djpeg_decodes_to(&stream, &pixels);
 }
 
-/// Stock `djpeg` decodes the stream to `pixels` (lossless, so exactly).
+/// The pinned oracle's `djpeg` (`LIBJPEG_TURBO_PREFIX`, exclusive when set)
+/// decodes the stream to `pixels` (lossless, so exactly).
 fn djpeg_decodes_to(stream: &[u8], pixels: &[u8]) {
-    let djpeg: std::path::PathBuf = match [
-        "/opt/homebrew/bin/djpeg",
-        "/usr/local/bin/djpeg",
-        "/usr/bin/djpeg",
-    ]
-    .iter()
-    .map(std::path::PathBuf::from)
-    .find(|path: &std::path::PathBuf| path.is_file())
-    {
-        Some(path) => path,
-        None => {
-            eprintln!("SKIP: djpeg not found");
-            return;
-        }
+    let oracle_is_provisioned: bool = std::env::var_os("LIBJPEG_TURBO_PREFIX").is_some();
+    let Some(djpeg) = oracle_prefix::c_tool_path("djpeg") else {
+        assert!(
+            !oracle_is_provisioned,
+            "LIBJPEG_TURBO_PREFIX is set but has no djpeg"
+        );
+        eprintln!("SKIP: C oracle `djpeg` not found");
+        return;
     };
-    let dir: std::path::PathBuf = std::env::temp_dir().join(format!(
-        "capi_library_manager_pointers_{}",
-        std::process::id()
-    ));
-    std::fs::create_dir_all(&dir).expect("temp dir");
-    let input: std::path::PathBuf = dir.join("noise.jpg");
+    let dir: tempfile::TempDir = tempfile::tempdir().expect("tempdir");
+    let input: PathBuf = dir.path().join("noise.jpg");
     std::fs::write(&input, stream).expect("write the stream");
     let output: std::process::Output = std::process::Command::new(&djpeg)
         .arg("-pnm")
         .arg(&input)
         .output()
         .expect("run djpeg");
-    std::fs::remove_dir_all(&dir).ok();
     assert!(
         output.status.success(),
         "djpeg failed: {}",
@@ -437,10 +435,50 @@ fn src_pointer_held_across_a_second_jpeg_mem_src() {
     drop(object);
 }
 
-/// A `FILE *` the shim stores but, in these tests, never passes to libc: the
-/// installs and destroy do not touch the file.
-fn placeholder_file() -> *mut c_void {
-    NonNull::<u64>::dangling().as_ptr().cast::<c_void>()
+/// A `FILE *` for the stdio installs, closed on drop; drop it after the
+/// object that holds it, since the setters' contract keeps the stream live
+/// until the object is destroyed.
+///
+/// Natively it is a real stream on an empty file in its own temporary
+/// directory. Miri cannot call `fopen`, so there it is a placeholder that is
+/// never dereferenced: neither install nor destroy touches the file (only the
+/// fill and empty callbacks do, and these tests run none), the shape
+/// `capi_error_exit_destroys` uses for `jpeg_stdio_dest`.
+struct StdioStream {
+    file: *mut c_void,
+    _dir: Option<tempfile::TempDir>,
+}
+
+impl StdioStream {
+    fn open(mode: &CStr) -> Self {
+        if cfg!(miri) {
+            return Self {
+                file: NonNull::<u64>::dangling().as_ptr().cast::<c_void>(),
+                _dir: None,
+            };
+        }
+        let dir: tempfile::TempDir = tempfile::tempdir().expect("tempdir");
+        let path: PathBuf = dir.path().join("stream.jpg");
+        std::fs::write(&path, b"").expect("create the stream's file");
+        let c_path: CString =
+            CString::new(path.to_str().expect("UTF-8 temp path")).expect("no NUL in the path");
+        // SAFETY: both arguments are NUL-terminated strings that outlive the call.
+        let file: *mut c_void = unsafe { fopen(c_path.as_ptr(), mode.as_ptr()) };
+        assert!(!file.is_null(), "fopen failed on {}", path.display());
+        Self {
+            file,
+            _dir: Some(dir),
+        }
+    }
+}
+
+impl Drop for StdioStream {
+    fn drop(&mut self) {
+        if !cfg!(miri) {
+            // SAFETY: `file` came from `fopen` and is closed once, here.
+            unsafe { fclose(self.file) };
+        }
+    }
 }
 
 /// A copy of `cinfo->src` taken after one `jpeg_stdio_src` names the manager
@@ -448,11 +486,13 @@ fn placeholder_file() -> *mut c_void {
 /// (`jdatasrc.c:222-240`).
 #[test]
 fn src_pointer_held_across_a_second_jpeg_stdio_src() {
+    let first: StdioStream = StdioStream::open(c"rb");
+    let second: StdioStream = StdioStream::open(c"rb");
     let object: Object<JpegDecompressPublic> = new_decompress();
     let cinfo: *mut JpegDecompressPublic = object.cinfo.as_ptr();
-    // SAFETY: `object` is a live decompressor; the file is never read.
+    // SAFETY: `object` is a live decompressor; both streams outlive it.
     unsafe {
-        jpeg_stdio_src(object.cv(), placeholder_file());
+        jpeg_stdio_src(object.cv(), first.file);
         assert_eq!(take_raised(), None, "jpeg_stdio_src raised");
         let held: *mut JpegSourceMgr = (*cinfo).src;
         assert!(!held.is_null(), "jpeg_stdio_src installed no manager");
@@ -462,7 +502,7 @@ fn src_pointer_held_across_a_second_jpeg_stdio_src() {
             "a fresh stdio window is not empty"
         );
 
-        jpeg_stdio_src(object.cv(), placeholder_file());
+        jpeg_stdio_src(object.cv(), second.file);
         assert_eq!(take_raised(), None, "a second jpeg_stdio_src raised");
         assert_eq!((*cinfo).src, held, "the manager moved");
         assert!(
@@ -481,17 +521,19 @@ fn src_pointer_held_across_a_second_jpeg_stdio_src() {
 /// (`jdatadst.c:214-228`).
 #[test]
 fn dest_pointer_held_across_a_second_jpeg_stdio_dest() {
+    let first: StdioStream = StdioStream::open(c"wb");
+    let second: StdioStream = StdioStream::open(c"wb");
     let object: Object<JpegCompressPublic> = new_compress();
     let cinfo: *mut JpegCompressPublic = object.cinfo.as_ptr();
-    // SAFETY: `object` is a live compressor; the file is never written.
+    // SAFETY: `object` is a live compressor; both streams outlive it.
     unsafe {
-        jpeg_stdio_dest(object.cv(), placeholder_file());
+        jpeg_stdio_dest(object.cv(), first.file);
         assert_eq!(take_raised(), None, "jpeg_stdio_dest raised");
         let held: *mut JpegDestinationMgr = (*cinfo).dest;
         assert!(!held.is_null(), "jpeg_stdio_dest installed no manager");
         assert!((*held).init_destination.is_some(), "no init_destination");
 
-        jpeg_stdio_dest(object.cv(), placeholder_file());
+        jpeg_stdio_dest(object.cv(), second.file);
         assert_eq!(take_raised(), None, "a second jpeg_stdio_dest raised");
         assert_eq!((*cinfo).dest, held, "the manager moved");
         assert!((*held).init_destination.is_some(), "no init_destination");

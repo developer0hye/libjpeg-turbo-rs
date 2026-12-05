@@ -19088,9 +19088,10 @@ pointer field. The same pattern as P4-331's `InstanceErrorStr`.
 Miri tests and a native `djpeg` cross-check) reads the published pointers that
 way: through a lossless encode that outgrows the first buffer and a decode,
 across a second install of each of the four managers, and across
-`jpeg_abort_compress`. The stdio tests pass a placeholder `FILE *`; neither
-install nor destroy touches the file (only the fill and empty callbacks do,
-and these tests run none). With the fix all six pass under both models and
+`jpeg_abort_compress`. The stdio tests open a real stream natively; under
+Miri, which cannot call `fopen`, they pass a placeholder `FILE *` that is
+never dereferenced: neither install nor destroy touches the file (only the
+fill and empty callbacks do, and these tests run none). With the fix all six pass under both models and
 natively, where `djpeg` decodes the stream to the same pixels. Against
 unmodified main's `jpeglib.rs`, all six fail under both models: the
 second-install tests right after the second install, the encode/decode test
