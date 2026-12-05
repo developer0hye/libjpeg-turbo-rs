@@ -2446,6 +2446,12 @@ guarantee across the layers: the encode helpers raise destination-manager and
 suspension failures themselves, so finish must be able to tell "already
 reported" from "failed silently".
 
+*Since 2026-12-05 (P4-302):* the two helpers are `record_classic_error` /
+`record_native_error`, which record the message and return a `ClassicRaise`
+for the `extern "C"` entry point to raise. `error_reported` is gone: the
+`run_*_and_flush` helpers return their failure as
+`Result<(), ClassicRaise>`, and `jpeg_finish_compress` raises it once.
+
 `tests/capi_classic_error_codes.rs` asks the C compiler for every `JERR_*` the
 shim defines — value *and* message text — and fails if the shim adds one the
 table does not cover. That is worth its own test: `jerror.h`'s enum is
@@ -8638,8 +8644,8 @@ the harness first would only pin current behaviour.
   (#615, closed 2026-12-04), where `jpeg_read_raw_data` copied an MCU-aligned plane width into
   a buffer `libjpeg.txt` sizes to DCT blocks — eight bytes past every row of
   the manual's own 101x101 4:2:0 example, sixteen in the 12-bit twin — and
-  [P4-196](#p4-196-jpeg_abort--jpeg_destroy-and-the-memory-managers-precision-probe-hardcode-is_decompressor-at-byte-32-which-is-an-lp64-only-offset--open)
-  (#616), a literal `.add(32)` for `is_decompressor` that is the LP64 offset
+  [P4-196](#p4-196-jpeg_abort--jpeg_destroy-and-the-memory-managers-precision-probe-hardcode-is_decompressor-at-byte-32-which-is-an-lp64-only-offset--closed-2026-12-05)
+  (#616, closed 2026-12-05), a literal `.add(32)` for `is_decompressor` that is the LP64 offset
   only, with the `const _` pinning it gated to 64-bit so it compiles out
   exactly where it is wrong. And a coverage
   fact the document recorded per site: **no sanitizer executes a single
@@ -10681,7 +10687,7 @@ verification honest.
 
 ---
 
-## P4-170. Classic Source-Manager Parity Fails in `--release` and Passes in Debug, So CI Never Sees It — **OPEN**
+## P4-170. Classic Source-Manager Parity Fails in `--release` and Passes in Debug, So CI Never Sees It — **CLOSED 2026-12-05**
 
 **Motivation.** Filed 2026-08-17 while running the live gate's own command
 (`cargo test --workspace --release`) to re-measure test counts for the
@@ -10760,6 +10766,119 @@ crate branches on `debug_assertions`, which leaves undefined behavior the
 optimizer exploits (an aliasing or lifetime violation in the shim's
 source-manager or decode path) as the leading explanation for acceptance
 criterion 1.
+
+**Resolution (2026-12-05, #743): undefined behaviour in the test harness, not
+in the shim.** Both earlier hypotheses were wrong about *where* the cause was.
+It was not the shim-encoded fixture (2026-12-04), and it was not the shim's
+source manager or decode path (2026-11-12). The suite's own helper
+`decode_fully(p: *mut c_void, c: &mut JpegDecompressPublic)` took the same
+decompressor twice: as the raw pointer the C-ABI entry points write through,
+and as a `&mut` reference. A `&mut` argument is `noalias`. In the release
+build of `capi_classic_source_mgr` (macOS aarch64, `main` `2a454ea0`), LLVM
+promoted that argument to the two fields the loop reads. The disassembly shows
+`decode_fully` receiving `output_scanline` and `output_height` by value: every
+caller loads `+0xa8` and `+0x8c` right after `jpeg_mem_src` or
+`jpeg_stdio_src` and passes them in `w2` and `w1`, so both are read before
+`jpeg_read_header` runs. The callee compares them once
+(`cmp w19, w22; b.hs`), never reloads them, and returns the stale
+`output_scanline` as the row count. On a zeroed decompressor that is `0 >= 0`:
+the loop never runs, and `jpeg_finish_decompress` correctly raises
+`JERR_TOO_LITTLE_DATA` (69) for an application that read no scanlines. The
+earlier observations all fit this cause:
+
+- It follows the optimiser, not LTO or `debug_assertions` (2026-11-12).
+- The failing rows are exactly the ones that decode through `decode_fully`:
+  `m4`, `f1`, `f2` and `stdio_trailing_bytes_are_the_window_after_decode`.
+  `stdio_fill_mid_decode_serves_the_read_ahead_first` and
+  `capi_p4_164_source_window` do not call it, and they pass. That is why the
+  fixture looked guilty (2026-12-04). Read correctly, it decodes to 64 rows,
+  as stock does.
+
+The fix (`29eeaf54`) is in the test alone. `decode_fully` takes only `p` and
+reads both fields through it after each call. The fixed release build loads
+them from the struct on every iteration. No shim source changed.
+
+Evidence that this was the whole cause:
+
+| Run (macOS aarch64, stock libjpeg-turbo oracle via `helpers::build_classic_oracle`) | Before fix | After fix |
+| --- | --- | --- |
+| `cargo test --locked --release -p libjpeg-turbo-rs-capi --test capi_classic_source_mgr` | 2 of 3 fail (69) | 3 pass |
+| same, debug | 3 pass | 3 pass |
+| same, release, `RUSTFLAGS=-Zsanitizer=address cargo +nightly … --target aarch64-apple-darwin -- --test-threads=1` (with `capi_p4_164_source_window` after the fix) | 2 of 3 fail (69); **no ASan report** | 5 pass; no ASan report |
+
+The ASan row shows that the failure is not a memory error. ASan sees nothing
+while the failure still occurs, and that is the signature of a value the
+optimiser cached. **Miri was not run.** The suite needs C stdio `FILE *` calls
+and a C oracle subprocess, which Miri cannot interpret. The disassembly is the
+direct evidence instead.
+
+**What this does not establish.** It explains this divergence. It does not
+show that the classic source manager is free of UB. That remains the job of
+[P4-141](#p4-141-soundness-verification-program-mirisanitizerfuzz-coverage-gaps-and-an-unsafe-inventory-gate--partial-criteria-3-4-and-5-landed-and-gated-except-criterion-3s-callback-reentry-scenario-criterion-1-landed-except-the-pre-existing-integration-suites-criteria-2-6-and-7-open)'s
+coverage program, and P4-164 gaps 3 and 4 stay open. Because the UB was in a
+test, no published library version is affected (`docs/security/AFFECTED_VERSIONS.md`
+§10).
+
+**The rest of the class.** "A test helper holds a Rust reference to the cinfo
+mirror across a C-ABI call that writes it through a raw pointer." Every helper
+in the capi tests that takes a raw decompressor pointer was checked:
+
+- `capi_input_complete_contract.rs`'s
+  `drain_all_scanlines(p, &mut Harness)` reads the geometry before any call,
+  and reaches the struct through a `Box` field, which `noalias` on the outer
+  reference does not cover.
+- `capi_p4_164_source_window.rs`'s `Case::decode` reads through the same kind
+  of `Box` field.
+- `capi_p4_303_header_block_geometry.rs`'s `geometry_block` holds a
+  `&JpegDecompressPublic` across no C call.
+
+None was affected. The review of #764 found the same class in latent form
+elsewhere: writes through the owning `Box` after the raw pointer is derived,
+a `&mut` local held across a writing call, and a Tree-Borrows-only read. None
+of these reaches LLVM as `noalias`, and they are tracked as
+[P4-319](#p4-319-c-abi-test-harnesses-alias-the-cinfo-mirror-across-c-abi-calls--open)
+(#765).
+
+**CI (criterion 3).** The Integration Tests job (Linux x86_64, the pinned
+3.2.0 submodule build at `/tmp/ljt8/prefix`) gains
+`Classic C-ABI state transitions, release profile (P4-170)`. It runs the seven
+suites of the debug P4-104 step, `capi_classic_source_mgr` included, with
+`--release --no-fail-fast`: six differential traces against stock, and
+`capi_input_complete_contract`, which states its contract directly. The guard
+landed first, alone, in `3346f4b2`, so that CI would show the Linux red before
+the fix. It did: in run 47407921823 the
+release build took 51.5 s, `capi_classic_source_mgr` failed 2 of 3 with 69
+(`m4`, `f1`, `f2` against stock's 64 rows), and the other six suites passed.
+With the fix, in run 47411705913 on `d82eb731`, the step passes on Linux
+x86_64: 7 suites, 22 tests, `capi_classic_source_mgr` 3 of 3, built in 42.3 s.
+`tests/oracle_version_pins.rs`'s
+`the_classic_trace_suites_run_in_the_release_profile_on_the_baseline_leg`
+pins the step, and it fails closed. It requires:
+
+- the exact command, with no `#` line cutting the folded `run: >`;
+- a step env that holds only the oracle prefix;
+- workflow- and job-level env keys only from an allowlist (`CARGO_TERM_COLOR`,
+  `RUST_BACKTRACE`), read decoded. That refuses profile, flag and
+  target-runner overrides however they are spelled;
+- no `$GITHUB_ENV`, no `${{ … }}` expression and no YAML escape in the job.
+
+Dropping `--release` from the step fails it. The pin reads YAML, not shell, so
+a script that computes the env file's name or writes Cargo configuration is
+beyond it. Five review rounds (codex) shaped these refusals, and
+`release_trace_pin_rejects_a_debug_build_and_a_deoptimised_one` covers each
+one.
+
+**Status (2026-12-05): closed.**
+
+- Criterion 1: the cause is above.
+- Criterion 2: the commands in the table pass on macOS aarch64. On Linux
+  x86_64 the new release step (run 47411705913) and the existing debug steps
+  pass on #764.
+- Criterion 3: the new step.
+- Criterion 4: the live-gate row in `docs/LAST_MILE.md` is re-measured. The
+  run was `cargo test --locked --workspace --release --no-fail-fast` at
+  `29eeaf54` on macOS aarch64: 3159 passed, 0 failed, 8 ignored across 357
+  sections, cargo exit 0.
 
 ## P4-171. 8-Bit Lossy JPEG Cannot Be Decompressed to 12-Bit Output (3.2 beta1 note 8) — **OPEN**
 
@@ -11600,6 +11719,11 @@ closed on 2026-09-09 (`tests/miri_once_init.rs` races the first initialisation
 and reaches the losing `compare_exchange` arm). That answer is the criterion's product,
 not a defect in it — a raw count could not have named one of them.
 
+**Progress (2026-12-05, P4-196 — #616).** The `jpeg_abort` row leaves
+`**none**`: its 32-bit dispatch now has `capi_p4_196_common_dispatch`, which
+`armv7.yml` runs. The same count gives thirty-six C-ABI rows and, with the
+root inventory's twenty, fifty-six in all.
+
 **Progress (2026-12-04, P4-193 — #612).** The `tj3Decompress8` row leaves
 `**none**` (criterion 7). Counted over the item rows with
 ``grep -c '^| `.*\*\*none\*\*'``, which skips the column-key row that also
@@ -12081,8 +12205,9 @@ saturating counters and bound checks, not these.
    pair whose product overflows `usize` and asserts that the caller's
    `error_exit` ran with the expected code — not that NULL came back and not
    that a wrapped allocation succeeded — on a 64-bit host and on the 32-bit
-   ARMv7 leg (`capi_layout_adoption` and `capi_span_overflow_guards` are the
-   two suites ARMv7 already runs, so it belongs in one of them).
+   ARMv7 leg (`capi_layout_adoption`, `capi_span_overflow_guards`,
+   `capi_p4_196_common_dispatch` and `capi_alloc_sarray_precision` are the
+   suites ARMv7 runs, so it belongs in one of them).
    `capi_alloc_failure_injection.rs` is the shape to copy for observing an
    `error_exit` from a test.
 4. The `alloc_sarray_impl` / `alloc_barray_impl` rows in
@@ -12197,7 +12322,7 @@ Both changed the same day: #736 publishes the block counts and the maxima at
 `jpeg_read_header`, which closed P4-303 and left P4-162 partial.
 The raw reads still ignore scaling and block smoothing (P4-102, P4-249).
 
-## P4-196. `jpeg_abort` / `jpeg_destroy` and the Memory Manager's Precision Probe Hardcode `is_decompressor` at Byte 32, Which Is an LP64-Only Offset — **OPEN**
+## P4-196. `jpeg_abort` / `jpeg_destroy` and the Memory Manager's Precision Probe Hardcode `is_decompressor` at Byte 32, Which Is an LP64-Only Offset — **CLOSED 2026-12-05**
 
 **GitHub:** [#616](https://github.com/developer0hye/libjpeg-turbo-rs/issues/616) — found 2026-09-09 by the P4-141 criterion-4 `jpeglib.rs` inventory; under the [#481](https://github.com/developer0hye/libjpeg-turbo-rs/issues/481) umbrella.
 
@@ -12255,6 +12380,53 @@ line — the offset, not the value.
 request, which is a documentation-and-gate change: the fix touches three call
 sites plus a CI leg, and criterion 3 of it is a workflow edit whose value is
 that it *runs*, which a documentation PR cannot demonstrate.
+
+**Status (2026-12-05): closed.** Each criterion as written:
+
+1. All three sites read the flag at `COMMON_IS_DECOMPRESSOR_OFFSET`, a
+   `pub(crate)` constant in `jpeglib.rs` defined as
+   `offset_of!(JpegDecompressPublic, is_decompressor)` beside
+   `COMMON_MEM_OFFSET`; `memmgr.rs`'s probe uses the same constant.
+2. An ungated `const _` next to the two constants asserts that both mirrors
+   agree on the `is_decompressor` and `mem` offsets, and that they are one
+   and four pointer widths. It compiles on every target; the LP64 `== 32`
+   pins stay gated as before.
+3. `armv7.yml`'s C-ABI step runs two more suites under `qemu-arm`.
+   `capi_p4_196_common_dispatch` creates a compressor and a decompressor and
+   tears each down through `jpeg_abort` and through `jpeg_destroy`, the
+   dispatching entry points. It uses the two objects the literal
+   misdispatched on 32-bit targets: a compressor mid-image, whose
+   `image_height` is set, and a decompressor suspended inside its header,
+   whose `image_height` is still 0. It adds a companion on the other side of
+   each. `capi_alloc_sarray_precision` gains compressor twins of its
+   12/16/8-bit row-size tests. The criterion asked for a compressor through
+   `jpeg_destroy` and a decompressor through `jpeg_abort`. On 32-bit the
+   compressor pairing takes the right branch by accident until
+   `image_height` is set, and the decompressor pairing once a header has been
+   read, so the suite runs both entry points on both objects in both states.
+4. `docs/UNSAFE_INVENTORY_CAPI.md`'s `jpeg_abort`, `jpeg_destroy` and
+   `sarray_sample_size` rows state the derived offset and the new tests.
+
+Proof that the tests can fail: under
+`cargo +nightly miri test --locked --target armv7-unknown-linux-gnueabihf
+-p libjpeg-turbo-rs-capi --test capi_p4_196_common_dispatch --test
+capi_alloc_sarray_precision --no-fail-fast` with `main`'s two source files
+(`MIRIFLAGS=-Zmiri-disable-stacked-borrows`), four of the eight dispatch
+tests and four of the six sarray tests fail; the companions and the 8-bit
+cases pass. The abort cases report state 200 for the compressor and 100 for
+the decompressor; the destroy cases leave the private state behind `master`.
+With the fix all fourteen pass there. Natively on aarch64 macOS they pass
+before and after, because 32 is the right offset on a 64-bit target. The qemu-arm leg runs
+`--release`, natively. There a misdispatched destroy may crash the binary
+rather than fail an assertion, and that fails the step too.
+
+Not covered: no 32-bit target other than armv7 runs these suites (i686 and
+32-bit Windows were not built), and the published-version scope is in
+`docs/security/AFFECTED_VERSIONS.md`. Found along the way and filed:
+[P4-321](#p4-321-the-memmgr-unit-tests-cinfomock-is-smaller-than-the-mirror-the-sarray-precision-probe-reads-on-32-bit-targets--open)
+(#767) and
+[P4-322](#p4-322-jpeg_abort_compress-rewinds-next_scanline-which-stock-leaves-for-jpeg_start_compress--open)
+(#768).
 
 ## P4-197. A Cropping Region Whose Left Boundary Exceeds the Scaled Width Decodes to Zero Columns and Trips a False `debug_assert!` — **CLOSED 2026-10-07**
 
@@ -15902,7 +16074,7 @@ frees
 ([P4-301](#p4-301-tjgeterrorstr2null--tj3geterrorstrnull-return-a-pointer-into-a-process-global-string-the-next-no-handle-error-frees--closed-2026-12-05),
 #734), that `raise_classic_error` keeps a protected reference into the
 decompressor while `error_exit` runs
-([P4-302](#p4-302-raise_classic_error--raise_native_error-hold-a-protected-mut-into-the-decompressor-while-error_exit-runs--open),
+([P4-302](#p4-302-raise_classic_error--raise_native_error-hold-a-protected-mut-into-the-decompressor-while-error_exit-runs--closed-2026-12-05),
 #735; #732 adds 7 call sites to the 16 the two helpers have on `main`),
 and that a 9-15-bit lossless frame starts but can never be read
 ([P4-300](#p4-300-classic-1216-bit-scanline-reads-cannot-decode-a-lossless-frame-below-16-bits-and-return-0-without-error_exit--open)).
@@ -17632,7 +17804,7 @@ replacement. The review found
 handle error, NULL-handle rejection, `tjDestroy` call and `tj3Init` failure,
 and the shim still does not.
 
-## P4-302. `raise_classic_error` / `raise_native_error` Hold a Protected `&mut` Into the Decompressor While `error_exit` Runs — **OPEN**
+## P4-302. `raise_classic_error` / `raise_native_error` Hold a Protected `&mut` Into the Decompressor While `error_exit` Runs — **CLOSED 2026-12-05**
 
 **GitHub:** #735.
 
@@ -17666,6 +17838,106 @@ Acceptance:
    destroys the decompressor before returning, reached through at least one
    `raise_classic_error` site and one `raise_native_error` site.
 
+**Status (2026-12-05): closed** by PR #763. Every `error_exit` the shim
+raises itself now runs with no Rust reference into `cinfo` or the private
+state live. No
+reference argument holds one, and no local borrow is used after the call.
+Recording and raising are split. `record_classic_error` /
+`record_native_error` store the message and end their borrow, returning a
+`#[must_use]` `ClassicRaise`. The `extern "C"` entry point then calls
+`ClassicRaise::raise(cinfo)` with `cinfo` alone and returns. `invoke_error_exit`
+writes `msg_code` through a raw place and copies the handler out, so it takes
+no reference into `err` either.
+
+There were 24 call sites on `main` `31f53991` (23 classic, 1 native), not
+the 23 counted above. The fix also covers the shim-raised members the
+issue did not list:
+
+- `drain_caller_source_mgr`'s 256 MiB cap and `finish_body_drain` now
+  return their failure to the entry point. The cap frees its accumulator
+  before it allocates the message.
+- `dest_mgr_is_reusable` (`JERR_BUFFER_SIZE` from `jpeg_stdio_dest` /
+  `jpeg_mem_dest`) is now a predicate.
+- `raise_cant_suspend` was folded into `finish_dest_flush`, the
+  destination-error raise of the four `run_*_and_flush` helpers and
+  `jpeg_write_tables`, which now returns `Result<(), ClassicRaise>` instead
+  of raising.
+- `jpeg_read_coefficients` calls `cinfo->mem->realize_virt_arrays`, whose
+  shim implementation raises `JERR_NO_BACKING_STORE` / `JERR_OUT_OF_MEMORY`
+  (P4-14). The entry point used to read its borrowed coefficients after
+  that call. Under a handler that destroyed the object and returned, Miri
+  reported a use-after-free at the copy loop. Natively, the call returned a
+  non-null array built from freed state. The input copy is now dropped
+  before the call, and everything after it is re-derived from `cinfo`. A
+  destroyed object returns NULL untouched.
+
+The Miri suite is `crates/libjpeg-turbo-rs-capi/tests/capi_error_exit_destroys.rs`.
+Its `error_exit` calls `jpeg_destroy` and returns, as stock `jerror.c`
+does before `exit`. It drives six paths:
+
+- `jpeg_read_header` in the wrong state (classic);
+- an undefined Huffman table in the scan (native);
+- `jpeg_finish_compress` before `jpeg_start_compress`;
+- `jpeg_stdio_dest` after `jpeg_mem_dest`;
+- a suspending destination during a lossless `jpeg_finish_compress`;
+- `jpeg_read_coefficients` over a 1-byte `max_memory_to_use`, on a 1x100
+  frame that stock libjpeg-turbo refuses at that budget too (Homebrew
+  `libjpeg.8.dylib`, `JERR_NO_BACKING_STORE`; measured locally, not in
+  CI). Stock accepts the 1x1 fixture there, so that frame would lean on the
+  shim's stricter budget. The test asserts the geometry behind stock's
+  refusal: some coefficient array is taller than its `v_samp_factor`-row
+  access window, five windows for a progressive frame (`jdcoefct.c:897-909`,
+  `jmemmgr.c:793-800`). Swapping the 1x1 fixture back fails that
+  assertion.
+
+Each test checks the code and parameter `error_exit` received, and that
+the private state was freed. Where the error carries no parameter, the
+test seeds `msg_parm` with a sentinel and checks that it survived, as
+stock's `ERREXIT` leaves it. The flush case encodes lossless, so it reaches
+no SIMD kernel, and all six interpret on x86_64 and aarch64 Miri (no
+other target was tried). Proof:
+`cargo +nightly miri test --locked -p libjpeg-turbo-rs-capi --test capi_error_exit_destroys`
+(the capi Miri step in `.github/workflows/ci.yml`; pinned by
+`tests/miri_coverage_gate.rs`).
+
+Results by Borrows model and commit:
+
+| Model | Commit | Result |
+|---|---|---|
+| Stacked | pre-fix source `31f53991` | the first five fail at the protected argument: `raise_classic_error`'s and `raise_native_error`'s `last_error`, `dest_mgr_is_reusable`'s `c`, `raise_cant_suspend`'s `priv_state`; the budget case fails with a use-after-free |
+| Tree | pre-fix source `31f53991` | same failures as Stacked |
+| Stacked | fix | all six pass, on aarch64 and x86_64 |
+| Tree | fix | all six pass, on aarch64 and x86_64 |
+
+Natively on `31f53991` (aarch64 macOS, debug), four cases pass, because
+nothing reads the memory after the free. The other two read freed state
+once the handler returns. The suspending case crashes with SIGSEGV: the old
+`jpeg_finish_compress` read `error_reported` after the helper had raised.
+The budget case returns a non-NULL array. By reading, a third path did the
+same from capi 0.2.0: after the 256 MiB no-EOI cap in
+`drain_caller_source_mgr` raised, `jpeg_read_header` went on to read
+`bridge_partial`. Today it returns at once (below).
+
+A mutant that raises inside `run_encoder_and_flush` again fails only the
+suspending test. That run was on x86_64 with the DCT encode the test used
+before it switched to lossless; both encodes reach `run_encoder_and_flush`.
+
+Covered by reading only, under a destroying handler: the other three
+`run_*_and_flush` helpers; `jpeg_write_tables`; the library-destination
+branch of `finish_dest_flush` (`JERR_FILE_WRITE` and the OOM cases); the two
+256 MiB caps; the `record_*` sites the six tests do not reach; and every
+direct `invoke_error_exit*` call. Those 32 direct calls (30 in
+`jpeglib.rs`, 2 in `memmgr.rs`) were audited on 2026-12-05. Each is
+followed by a `return`, or falls through to one, without touching `cinfo`'s
+private state. The two raw-pointer helpers that raise
+(`create_abi_guards_pass`, `write_scanlines_highprec`) hold no reference
+argument, and their callers return at once.
+
+One change is visible to a handler that returns, which libjpeg.txt does not allow:
+the header-drain cap now returns `JPEG_SUSPENDED` straight away. The old
+code went on to overwrite `last_error` with "no JPEG source attached" and
+set `DSTATE_INHEADER` first. The code, parameter and return value are
+unchanged.
 
 ## P4-303. Classic Decompress Publishes `comp_info` `width_in_blocks` / `height_in_blocks` as 0, So a `libjpeg.txt` Raw-Data Caller Sizes Its Rows to Zero — **CLOSED 2026-12-04**
 
@@ -17900,6 +18172,17 @@ P4-301 (#734) added `capi_no_handle_error_str` to the same Miri step on
 `copy_handle_error_to_no_handle_slot`, `tjLoadImage`, `tjGetErrorStr2`,
 `tj3GetErrorStr`). It also reaches `cstr_to_path`, `tj3LoadImage8` and
 `tj3Destroy`, whose rows still say "not Miri".
+
+P4-302 (#735) added `capi_error_exit_destroys` to the same step on
+2026-12-05 and re-read three rows (`invoke_error_exit`,
+`jpeg_start_decompress`, `jpeg_read_coefficients`). By reading, not
+measured: its coefficient-budget test calls `jpeg_read_coefficients`, which
+allocates through the memory manager (`alloc_small`, `request_virt_barray`,
+then `realize_virt_arrays`'s budget check) before the handler destroys the
+object. So `memmgr.rs` rows that say "Not Miri" (`pool_from_cinfo`,
+`alloc_small_impl`, `request_virt_barray_impl`, `realize_virt_arrays_impl`)
+may understate, and `free_pool`'s "Miri reaches the function and not this
+site", which rests on "no `jpeg_read_coefficients`", may now be false.
 
 **Acceptance criteria.**
 
@@ -18279,3 +18562,157 @@ Acceptance:
    one passes.
 3. Named constants replace the bare integers.
 
+
+## P4-318. `jpeg_start_decompress` Raises `error_exit` With a Copy of the Whole Input Still a Live Local — **OPEN**
+
+**GitHub:** #762 — found 2026-12-05 by the code review of the
+[P4-302](#p4-302-raise_classic_error--raise_native_error-hold-a-protected-mut-into-the-decompressor-while-error_exit-runs--closed-2026-12-05)
+(#735) pull request.
+
+**What it is.** `jpeg_start_decompress` copies the datastream into a local
+`bytes: Vec<u8>` and raises through `error_exit` with that copy still in
+scope at two sites:
+
+- the `max_memory_to_use` refusal (`JERR_NO_BACKING_STORE`, after
+  `classic_budget_refuses_start`);
+- a native decode failure from `run_decoder_for_start`, where the
+  `JpegError` value is live as well.
+
+A conforming `error_exit` ends in `longjmp` or `exit` and runs no Rust
+destructor on the frames it leaves. A stack-owned `Vec` is out of
+`jpeg_destroy_decompress`'s reach, so a `setjmp`/`longjmp` caller leaks one
+input-sized allocation per stream rejected at either site. This is the
+hazard the [P4-104](#p4-104-classic-decompressor-state-constants-transitions-and-finish-lifecycle-diverge--closed-2026-08-14)
+section states for the 256 MiB header-drain cap: "Any raise site with a
+live local allocation has this problem". The 12/16-bit start path raises its
+refusal before the copy is made, and since P4-302
+`jpeg_read_coefficients` drops its copy before `realize_virt_arrays` can
+raise. By reading; not measured.
+
+**Acceptance criteria.**
+
+1. No heap-owning local is live when `jpeg_start_decompress` raises.
+2. Every other `ClassicRaise::raise` / `invoke_error_exit*` site in
+   `jpeglib.rs` is audited for the same shape and listed as clean or fixed.
+3. A test pins it without relying on a leak checker that native CI does
+   not run (for example an allocation counter across a raise whose handler
+   does not return into the frame).
+
+## P4-319. C-ABI Test Harnesses Alias the cinfo Mirror Across C-ABI Calls — **OPEN**
+
+**Motivation.** Filed 2026-12-05 (#765) from the review of
+[P4-170](#p4-170-classic-source-manager-parity-fails-in---release-and-passes-in-debug-so-ci-never-sees-it--closed-2026-12-05)'s
+fix (#764). P4-170 was a test helper holding a `&mut JpegDecompressPublic`
+argument while the C-ABI calls wrote the same struct through a raw pointer.
+LLVM used the argument's `noalias` to cache two fields. The same class, a
+harness aliasing the cinfo mirror around C-ABI calls, has three more shapes
+under `crates/libjpeg-turbo-rs-capi/tests/`. None fails today, because no
+`noalias` reaches LLVM for a local. All are undefined behaviour under the
+aliasing model, and a refactor that moves one into a helper argument
+reproduces P4-170.
+
+1. **Write through the owning `Box` after deriving the raw pointer.**
+   `let cinfo_ptr: *mut c_void = &mut *cinfo as ...;` (or `let p = h.ptr();`)
+   is followed by `cinfo.err = ...` / `cinfo.image_width = ...` through the
+   `Box`, and the pointer is used afterwards. Stacked Borrows removes the
+   pointer's permission and Tree Borrows disables its tag. Seen in eleven
+   suites (derivation → owner write, lines at `67563f7b`; found by grep, so a
+   lower bound): `capi_classic_source_mgr.rs` (`make_source`, 93 → 99),
+   `capi_classic_lifecycle_state.rs` (138 → 144, 236 → 239),
+   `capi_classic_decode_budget.rs` (102 → 108, 157 → 166, 279 → 285),
+   `capi_alloc_failure_injection.rs` (81 → 86),
+   `capi_p4_258_short_segment.rs` (82 → 89),
+   `capi_classic_compress_precision.rs` (72 → 90, 205 → 213),
+   `capi_p4_267_high_precision_row_bounds.rs` (1181 → 1183; 196-197 derives
+   after its write and is clean), `capi_consume_input_states.rs` (57 → 63),
+   `capi_preload_resume.rs` (167 → 173, 361 → 368),
+   `capi_suspended_body_cap.rs` (182 → 189, 300 → 307) and
+   `capi_input_complete_contract.rs` (172 → 175, then 187).
+2. **A `&mut` held across a call that writes the struct.**
+   `capi_jpeglib_encode.rs` (around lines 300-310) makes
+   `state: &mut JpegCompressPrefix` from `cinfo_ptr`, keeps it live across
+   `jpeg_calc_jpeg_dimensions(cinfo_ptr)`, and reads `state.jpeg_width`
+   afterwards. This is P4-170's shape with a local instead of an argument.
+3. **Tree Borrows only.** In `capi_p4_164_source_window.rs`, `Case::decode`
+   reads `output_*` through `self.cinfo` between calls that write through
+   `p`. That freezes `p`'s tag, and the next write through it is UB under
+   Tree Borrows. Stacked Borrows accepts it.
+
+**Acceptance criteria.**
+
+1. Each site does every access through one raw pointer derived after the
+   last write through the owner, as `decode_fully` does since #764.
+2. A grep-level or Miri-level check stops the shape from returning, or this
+   section records why none is practical. Most of these suites need C stdio
+   and oracle subprocesses, which Miri cannot interpret.
+
+**Why deferred.** Test-only and latent: no shim or library code is involved,
+and no build currently miscompiles these sites. P4-170 was scoped to the
+failing helper.
+
+## P4-320. `LAST_MILE.md`'s Stage 0 List Repeats the P4-139 and P4-141 Bullets — **OPEN**
+
+**Motivation.** Filed 2026-12-05 (#766) by the docs-drift audit of #764,
+which does not touch these lines. On `main` (`2a454ea0`) the Stage 0
+soundness list in `docs/LAST_MILE.md` has two bullets each for P4-139 and
+P4-141. `P4-139 — PARTIAL as of 2026-08-14` comes before
+`P4-139 — PARTIAL as of 2026-10-07`, and the first is the superseded state.
+The `P4-141 — PARTIAL as of 2026-09-09` bullet appears twice with the same
+text. The index is the gate's single source of truth, so a reader can take
+the stale P4-139 state.
+
+**Acceptance criteria.**
+
+1. One bullet each for P4-139 and P4-141, each matching its phase-file
+   section.
+2. Nothing else in the Stage 0 list is duplicated or older than its section.
+
+## P4-321. The `memmgr` Unit Tests' `CinfoMock` Is Smaller Than the Mirror the `sarray` Precision Probe Reads on 32-Bit Targets — **OPEN**
+
+**GitHub:** [#767](https://github.com/developer0hye/libjpeg-turbo-rs/issues/767) — filed 2026-12-05 by the code review of the [P4-196](#p4-196-jpeg_abort--jpeg_destroy-and-the-memory-managers-precision-probe-hardcode-is_decompressor-at-byte-32-which-is-an-lp64-only-offset--closed-2026-12-05) fix (#616), which does not cause it.
+
+**Motivation.** `crates/libjpeg-turbo-rs-capi/src/memmgr.rs`'s `#[cfg(test)]`
+mock is `err` + `mem` + `[usize; 14]`: 128 bytes on a 64-bit target and
+64 bytes on a 32-bit one. Its tests (`mm3_sarray_read_write` and the two
+`realize_virt_arrays` tests) reach `sarray_sample_size`, which finds
+`is_decompressor == 0` in the mock and reads `JpegCompressPublic::data_precision`.
+That field is at byte 88 on LP64, inside the mock, and at byte 72 on armhf,
+past its end. `armv7.yml` runs the C-ABI `--lib` tests under `qemu-arm`, so
+the 4-byte out-of-bounds stack read already executes there, silently. With
+P4-196's old literal offset the flag read also fell inside the mock's tail
+and was 0, so the read was the same before the fix. Test-only: the mock never
+reaches the library. Found by reading, not reproduced.
+
+**Acceptance criteria.**
+
+1. The mock is at least as large, and at least as aligned, as the mirror
+   the probe reads, at every pointer width. A tail sized from
+   `size_of::<JpegCompressPublic>()` is not enough on its own: on armhf the
+   pointer-and-`usize` mock is 4-byte aligned and the mirror, which holds
+   the `f64` `input_gamma`, is 8-byte aligned. A zeroed `JpegCompressPublic`
+   as the mock meets both.
+2. A `const` assertion fails if the mock is smaller or less aligned than
+   that mirror again.
+
+## P4-322. `jpeg_abort_compress` Rewinds `next_scanline`, Which Stock Leaves for `jpeg_start_compress` — **OPEN**
+
+**GitHub:** [#768](https://github.com/developer0hye/libjpeg-turbo-rs/issues/768) — filed 2026-12-05 by `codex review` of the [P4-196](#p4-196-jpeg_abort--jpeg_destroy-and-the-memory-managers-precision-probe-hardcode-is_decompressor-at-byte-32-which-is-an-lp64-only-offset--closed-2026-12-05) fix (#616).
+
+**Motivation.** The shim's `jpeg_abort_compress` ends with
+`c.next_scanline = 0`. Upstream's is just `jpeg_abort`
+(`jcapimin.c:133-136`), which resets `global_state` and frees the image pools
+(`jcomapi.c:35-61`) but leaves `next_scanline`. The next
+`jpeg_start_compress` rewinds it (`jcapistd.c:62`). So a compressor aborted
+after 24 of 48 rows reports `next_scanline == 24` under stock and 0 under the
+shim, through `jpeg_abort_compress` and the generic `jpeg_abort` alike. This
+is by reading the upstream source, not measured against a stock build. The
+P4-196 suite first asserted the shim's value and was changed to assert only
+the state, so it pins neither behaviour. Impact is small: a caller rarely
+reads the counter between an abort and the next start.
+
+**Acceptance criteria.**
+
+1. After `jpeg_abort_compress` / `jpeg_abort`, `next_scanline` keeps its
+   value, and `jpeg_start_compress` still rewinds it.
+2. `capi_classic_lifecycle_state`'s abort case records `next_scanline` after
+   the abort and compares it with stock.

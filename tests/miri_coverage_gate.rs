@@ -24,6 +24,11 @@
 //!   runnable, and its step carries no libtest filter — it reads a pointer
 //!   `tj3GetErrorStr(NULL)` returned after a second error, and only an
 //!   interpreter reports a read of freed memory as one;
+//! * the C-ABI destroying-`error_exit` tests (P4-302, #735) are selected, each
+//!   one runnable, and their step carries no libtest filter — in four of the
+//!   six the defect is a free under a protected reference argument that
+//!   nothing reads afterwards, so the native legs pass either way and only an
+//!   interpreter reports it;
 //! * every surface's named test sits at the top level of its file with no
 //!   `#[cfg(...)]` of its own, and the file carries no inner `cfg` or `cfg_attr`
 //!   (`#![...]` at any indent, a helper `mod`'s included) but the wasm32
@@ -49,8 +54,9 @@
 //! * no interpreting step is *forgiven*: `continue-on-error:` on the step or on
 //!   the job lets it run, fail and report green — the same withdrawal from the
 //!   other side, and one line either way;
-//! * no step selecting a `miri_*` suite, `capi_layout_adoption` or
-//!   `capi_no_handle_error_str` passes a libtest filter after `--`,
+//! * no step selecting a `miri_*` suite, `capi_layout_adoption`,
+//!   `capi_no_handle_error_str` or `capi_error_exit_destroys` passes a libtest
+//!   filter after `--`,
 //!   which would narrow the suite to a subset while every selection above still
 //!   sees its name (the `--lib` step's `--skip simd::` is required, so filters
 //!   are judged per step);
@@ -208,15 +214,80 @@ const CAPI_NO_HANDLE_ERROR_STR: &str =
     "crates/libjpeg-turbo-rs-capi/tests/capi_no_handle_error_str.rs";
 const CAPI_NO_HANDLE_ERROR_STR_SELECTION: &str = "--test capi_no_handle_error_str";
 
+/// An `error_exit` that destroys the object before it leaves (P4-302, #735):
+/// upstream's default handler calls `jpeg_destroy`, which frees the shim's
+/// private state while the raising shim frames are still on the stack. A
+/// reference argument into that state is protected for its whole call, so the
+/// free is undefined behaviour even when nothing reads the memory afterwards.
+/// In four of the six tests nothing does: the native legs cannot tell the
+/// fixed code from the broken code, and an interpreter reports the
+/// deallocation itself. The encode-and-flush and budget tests also read the
+/// freed state once the handler returned (the budget test through a borrowed
+/// local, not an argument, which Miri reports as a use-after-free), and on
+/// aarch64 macOS the old code fails them natively too.
+///
+/// One surface per test, as with the pitched destinations: each test reaches a
+/// different raising frame (the classic and native decompress helpers, the
+/// compress-side classic helper, the destination-reuse check, the encode-and-
+/// flush helpers, the memory manager's `realize_virt_arrays` under
+/// `jpeg_read_coefficients`), and a shared surface would let all but one be
+/// ignored.
+const ERROR_EXIT_DESTROYS: [Surface; 6] = [
+    Surface {
+        named: "C-ABI classic decompress raise under a destroying error_exit (P4-302)",
+        suite: CAPI_ERROR_EXIT_DESTROYS,
+        selection: CAPI_ERROR_EXIT_DESTROYS_SELECTION,
+        tests: &["bad_state_raise_survives_an_error_exit_that_destroys_the_decompressor"],
+    },
+    Surface {
+        named: "C-ABI native decode raise under a destroying error_exit (P4-302)",
+        suite: CAPI_ERROR_EXIT_DESTROYS,
+        selection: CAPI_ERROR_EXIT_DESTROYS_SELECTION,
+        tests: &["native_decode_raise_survives_an_error_exit_that_destroys_the_decompressor"],
+    },
+    Surface {
+        named: "C-ABI classic compress raise under a destroying error_exit (P4-302)",
+        suite: CAPI_ERROR_EXIT_DESTROYS,
+        selection: CAPI_ERROR_EXIT_DESTROYS_SELECTION,
+        tests: &["finish_without_start_raise_survives_an_error_exit_that_destroys_the_compressor"],
+    },
+    Surface {
+        named: "C-ABI destination-reuse refusal under a destroying error_exit (P4-302)",
+        suite: CAPI_ERROR_EXIT_DESTROYS,
+        selection: CAPI_ERROR_EXIT_DESTROYS_SELECTION,
+        tests: &["destination_refusal_survives_an_error_exit_that_destroys_the_compressor"],
+    },
+    Surface {
+        named: "C-ABI encode-and-flush raise under a destroying error_exit (P4-302)",
+        suite: CAPI_ERROR_EXIT_DESTROYS,
+        selection: CAPI_ERROR_EXIT_DESTROYS_SELECTION,
+        tests: &[
+            "suspending_destination_raise_survives_an_error_exit_that_destroys_the_compressor",
+        ],
+    },
+    Surface {
+        named: "C-ABI memory-manager budget raise under a destroying error_exit (P4-302)",
+        suite: CAPI_ERROR_EXIT_DESTROYS,
+        selection: CAPI_ERROR_EXIT_DESTROYS_SELECTION,
+        tests: &["coefficient_budget_raise_survives_an_error_exit_that_destroys_the_decompressor"],
+    },
+];
+
+const CAPI_ERROR_EXIT_DESTROYS: &str =
+    "crates/libjpeg-turbo-rs-capi/tests/capi_error_exit_destroys.rs";
+const CAPI_ERROR_EXIT_DESTROYS_SELECTION: &str = "--test capi_error_exit_destroys";
+
 /// Selections whose step may carry no libtest filter: the `miri_*` suites, and
-/// `capi_layout_adoption` and `capi_no_handle_error_str`, whose discriminating
-/// tests a `-- --skip` would remove while the selection check above still saw
-/// the suite's name (codex review, 2026-12-04). The `--lib` run is not here:
-/// its `--skip simd::` is a filter this job requires.
-const UNFILTERED_SELECTIONS: [&str; 3] = [
+/// `capi_layout_adoption`, `capi_no_handle_error_str` and
+/// `capi_error_exit_destroys`, whose discriminating tests a `-- --skip` would
+/// remove while the selection check above still saw the suite's name (codex
+/// review, 2026-12-04). The `--lib` run is not here: its `--skip simd::` is a
+/// filter this job requires.
+const UNFILTERED_SELECTIONS: [&str; 4] = [
     "--test miri_",
     CAPI_LAYOUT_ADOPTION_SELECTION,
     CAPI_NO_HANDLE_ERROR_STR_SELECTION,
+    CAPI_ERROR_EXIT_DESTROYS_SELECTION,
 ];
 
 const MANY_SEEDS: &str = "-Zmiri-many-seeds";
@@ -1017,6 +1088,7 @@ fn the_miri_job_selects_every_surface_criterion_1_names() {
         .chain([&CONCURRENCY])
         .chain(PITCHED_DESTINATIONS.iter())
         .chain([&NO_HANDLE_ERROR_STRING])
+        .chain(ERROR_EXIT_DESTROYS.iter())
         .collect();
     let problems: Vec<String> = selection_problems(&workflow, &surfaces);
     assert!(
@@ -1041,6 +1113,7 @@ fn every_named_test_exists_and_at_least_one_runs_per_surface() {
         .chain([&CONCURRENCY])
         .chain(PITCHED_DESTINATIONS.iter())
         .chain([&NO_HANDLE_ERROR_STRING])
+        .chain(ERROR_EXIT_DESTROYS.iter())
     {
         let source: String = suite_text(surface.suite);
         problems.extend(suite_problems(&source, surface));
@@ -1115,6 +1188,7 @@ fn healthy_job() -> String {
           --test capi_thread_affinity
           --test capi_layout_adoption
           --test capi_no_handle_error_str
+          --test capi_error_exit_destroys
         env:
           MIRIFLAGS: -Zmiri-disable-isolation
       - run: |
@@ -1144,6 +1218,7 @@ fn the_rules_reject_each_way_the_job_can_go_stale() {
         .chain([&CONCURRENCY])
         .chain(PITCHED_DESTINATIONS.iter())
         .chain([&NO_HANDLE_ERROR_STRING])
+        .chain(ERROR_EXIT_DESTROYS.iter())
         .collect();
     assert_eq!(
         selection_problems(&healthy_job(), &surfaces),
@@ -1170,6 +1245,17 @@ fn the_rules_reject_each_way_the_job_can_go_stale() {
             .iter()
             .any(|problem| problem.contains("--test capi_layout_adoption")),
         "dropping the pitched-destination suite from the job must be reported"
+    );
+
+    // The destroying-`error_exit` suite dropped: only the surface list knows
+    // it is wanted (P4-302).
+    let without_error_exit: String =
+        healthy_job().replace("\n          --test capi_error_exit_destroys", "");
+    assert!(
+        selection_problems(&without_error_exit, &surfaces)
+            .iter()
+            .any(|problem| problem.contains(CAPI_ERROR_EXIT_DESTROYS_SELECTION)),
+        "dropping the destroying-error_exit suite from the job must be reported"
     );
 
     // The no-handle error-string suite moved to a step of its own: clean
@@ -1372,6 +1458,7 @@ fn dropping_a_selection_from_the_real_workflow_is_reported() {
         .chain([&CONCURRENCY])
         .chain(PITCHED_DESTINATIONS.iter())
         .chain([&NO_HANDLE_ERROR_STRING])
+        .chain(ERROR_EXIT_DESTROYS.iter())
         .collect();
     let real: String = workflow_text();
     assert_eq!(
@@ -1425,6 +1512,27 @@ fn dropping_a_selection_from_the_real_workflow_is_reported() {
             .iter()
             .any(|problem| problem.contains("--skip")),
         "narrowing the real capi_layout_adoption step with a libtest filter \
+         must be reported"
+    );
+
+    let without_error_exit: String = real.replace(CAPI_ERROR_EXIT_DESTROYS_SELECTION, "");
+    assert!(
+        selection_problems(&without_error_exit, &surfaces)
+            .iter()
+            .any(|problem| problem.contains(CAPI_ERROR_EXIT_DESTROYS_SELECTION)),
+        "dropping the destroying-error_exit suite from the real workflow must \
+         be reported"
+    );
+
+    let error_exit_skip: String = real.replace(
+        CAPI_ERROR_EXIT_DESTROYS_SELECTION,
+        "--test capi_error_exit_destroys -- --skip suspending",
+    );
+    assert!(
+        selection_problems(&error_exit_skip, &surfaces)
+            .iter()
+            .any(|problem| problem.contains("--skip")),
+        "narrowing the real capi_error_exit_destroys step with a libtest filter \
          must be reported"
     );
 
@@ -1681,6 +1789,7 @@ fn the_cfg_rule_rejects_every_way_a_suite_can_leave_the_interpreter() {
         .chain([&CONCURRENCY])
         .chain(PITCHED_DESTINATIONS.iter())
         .chain([&NO_HANDLE_ERROR_STRING])
+        .chain(ERROR_EXIT_DESTROYS.iter())
     {
         if audited.insert(surface.suite) {
             let source: String = suite_text(surface.suite);

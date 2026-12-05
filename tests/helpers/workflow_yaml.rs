@@ -462,7 +462,7 @@ fn leading_scalar(text: &str) -> Scalar<'_> {
 /// The first key of a block-style line and its value text, if the line has
 /// one. `Err(())` when the line starts with a quoted scalar this reader
 /// cannot decode, whether or not a `:` follows it.
-fn block_key(code: &str) -> Result<Option<(String, &str)>, ()> {
+pub fn block_key(code: &str) -> Result<Option<(String, &str)>, ()> {
     let mut rest: &str = code.trim_start_matches(is_yaml_space);
     // Sequence entry indicators.
     loop {

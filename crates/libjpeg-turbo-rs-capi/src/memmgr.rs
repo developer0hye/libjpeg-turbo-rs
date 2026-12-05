@@ -483,9 +483,14 @@ unsafe fn sarray_sample_size(cinfo: *mut c_void) -> usize {
     if cinfo.is_null() {
         return 1;
     }
-    // Both public struct prefixes carry `is_decompressor` at offset 32
-    // (same dispatch as `jpeg_abort` / `jpeg_destroy` in jpeglib.rs).
-    let is_decompressor: CBoolean = unsafe { *(cinfo as *const u8).add(32).cast::<CBoolean>() };
+    // Both public struct prefixes carry `is_decompressor` at the same offset,
+    // 32 on 64-bit targets and 16 on 32-bit ones (same dispatch as
+    // `jpeg_abort` / `jpeg_destroy` in jpeglib.rs, P4-196).
+    let is_decompressor: CBoolean = unsafe {
+        *(cinfo as *const u8)
+            .add(crate::jpeglib::COMMON_IS_DECOMPRESSOR_OFFSET)
+            .cast::<CBoolean>()
+    };
     let data_precision: c_int = if is_decompressor != 0 {
         unsafe { (*(cinfo as *const crate::jpeglib::JpegDecompressPublic)).data_precision }
     } else {

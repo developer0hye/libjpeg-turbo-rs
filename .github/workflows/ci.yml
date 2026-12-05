@@ -380,6 +380,21 @@ jobs:
       # replaced it is upstream's `errStr`. One test opens a missing file for a
       # long load error, so isolation stays off.
       #
+      # P4-302 (#735): `capi_error_exit_destroys` installs an `error_exit` that
+      # calls `jpeg_destroy` and returns, as upstream's default handler does
+      # before `exit`. In five cases the shim used to raise with a reference
+      # argument into the private state that destroy frees, which is undefined
+      # behaviour even when nothing reads the memory afterwards; Miri reports
+      # the deallocation under a protector. In the sixth,
+      # `jpeg_read_coefficients` read its borrowed coefficients after the
+      # memory manager's raise, which Miri reports as a use-after-free. Four
+      # cases read nothing afterwards, so their native legs pass either way;
+      # the suspending-destination and coefficient-budget cases read the
+      # freed state once the handler returned, and on aarch64 macOS the old
+      # code fails them natively too (the suspending case depends on what the
+      # freed memory holds). Its flush case encodes lossless, so no SIMD
+      # kernel runs: all six interpret here (x86_64) and on aarch64.
+      #
       # Its own `env`/`timeout-minutes`: a step's settings belong to the step
       # above them in YAML, so appending a bare `run` here would have silently
       # taken both from the library run.
@@ -389,6 +404,7 @@ jobs:
           --test capi_thread_affinity
           --test capi_layout_adoption
           --test capi_no_handle_error_str
+          --test capi_error_exit_destroys
         env:
           MIRIFLAGS: -Zmiri-disable-isolation
         timeout-minutes: 25
@@ -735,6 +751,32 @@ jobs:
           # soft-skip, which is exactly the vacuous green this step exists
           # to prevent.
           LIBJPEG_TURBO_PREFIX: /tmp/ljt8/prefix
+
+      # P4-170 (#743): the same seven suites, built with the release
+      # profile users ship (opt-level 3, fat LTO). Undefined behaviour is
+      # whatever the optimiser makes of it, so a debug-only run cannot see
+      # it: capi_classic_source_mgr passed every debug run from P4-109's
+      # landing on, while its release build raised JERR_TOO_LITTLE_DATA
+      # where stock decodes all 64 rows. This is the C-ABI parity leg that runs
+      # optimised. --no-fail-fast so one failing suite does not hide the
+      # rest. The build took 42 and 52 s on this runner (#764) and 43 s
+      # clean on macOS aarch64; the bound leaves room for a cold cache.
+      # tests/oracle_version_pins.rs pins this command and its env, and
+      # fails closed on the whole job: no workflow- or job-level env outside
+      # its allowlist, no GITHUB_ENV, expression or YAML escape in any step.
+      - name: Classic C-ABI state transitions, release profile (P4-170)
+        run: >
+          cargo test --locked --release --no-fail-fast -p libjpeg-turbo-rs-capi
+          --test capi_input_complete_contract
+          --test capi_consume_input_states
+          --test capi_preload_resume
+          --test capi_classic_lifecycle_state
+          --test capi_classic_source_mgr
+          --test capi_p4_164_source_window
+          --test capi_resync_suspend -- --nocapture
+        env:
+          LIBJPEG_TURBO_PREFIX: /tmp/ljt8/prefix
+        timeout-minutes: 15
 
       - name: Classic destination ownership + stdio I/O parity (P4-108)
         env:
