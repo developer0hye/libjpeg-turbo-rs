@@ -19256,3 +19256,33 @@ crate's tests. It bites a packager that runs `cargo test` on the published
 2. A CI step builds the tests of the packaged `.crate` (`cargo package` with
    verification, or `cargo test --no-run` in the unpacked directory), so a new
    `#[path]` outside the crate fails it.
+
+## P4-337. `jpeg_write_tables` Hands `init_destination` the Parent `cinfo` While Holding a `&mut` It Uses Afterwards — **OPEN**
+
+**GitHub:** none; found 2026-12-05 by the Rust review of the P4-335 change.
+
+**What it is.** `jpeg_write_tables` holds `c: &mut JpegCompressPublic`, calls
+the destination's `init_destination` with its parent `cinfo` parameter, and
+then pushes the tables stream through `c`. A destination callback finds its
+state through the pointer it is given (`my_dest_ptr dest = (my_dest_ptr)
+cinfo->dest;` opens each callback in `jdatadst.c`). Under Stacked Borrows that
+read through the parent invalidates `c`, so the entry point's next use of `c`
+is undefined behaviour. `jpeg_finish_decompress` already writes the rule down
+before its `term_source` call: a callback receives a pointer derived from the
+live `&mut`, not the parent. A native build reads the same bytes either way;
+only an interpreter sees it.
+
+**Members** (audit 2026-12-05, every call of a caller-installable callback
+with the parent `cinfo` while a `&mut` from it is live):
+
+- `jpeg_write_tables`: uses `c` after the call. The live member.
+- `jpeg_start_compress` and `jpeg_write_coefficients`: the same
+  `init_destination(cinfo)` call, with no use of `c` after it today. Latent.
+
+**Acceptance criteria.**
+
+1. All three pass `init_destination` a `cinfo` derived from `c`.
+2. A Miri-runnable test drives `jpeg_write_tables` through an application
+   destination manager whose callbacks read `cinfo->dest`, checks the stream
+   against `jpeg_mem_dest`'s, fails on `main` under Stacked Borrows, and runs
+   in CI's capi Miri step with a `miri_coverage_gate` surface.
