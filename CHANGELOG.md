@@ -17,6 +17,14 @@ and `git log` between tags.
   workflow line written outside the YAML subset its reader follows.
   `release.yml` defaults to read-only `permissions`.
 
+### Fixed
+- On 32-bit targets, `jpeg_alloc_quant_table` and `jpeg_alloc_huff_table`
+  (and `jpeg_copy_critical_parameters`, which calls the first) found
+  `cinfo->mem` at its 64-bit offset, where `cinfo->progress` sits (P4-333).
+  They now read it where it is at every pointer width, so tables come from
+  the object's permanent pool, as upstream's do, and `jpeg_destroy` frees
+  them.
+
 ### Security
 
 - **The memory manager's array slots returned undersized arrays** (#613,
