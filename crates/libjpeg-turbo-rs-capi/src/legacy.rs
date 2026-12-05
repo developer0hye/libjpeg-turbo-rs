@@ -82,16 +82,29 @@ pub extern "C" fn tjInitTransform() -> *mut c_void {
     crate::unwind_guard!(std::ptr::null_mut(), { tj3Init(TJINIT_TRANSFORM) })
 }
 
-/// `tjDestroy(handle)` — identical to `tj3Destroy`.
+/// `tjDestroy(handle)` — `tj3Destroy`, after resetting the calling thread's
+/// "No error" string as upstream's resets the thread's `errStr`
+/// (`turbojpeg.c:668`), so a caller's edit to the string `tj3GetErrorStr`
+/// returned for a handle with no current error does not reach a later handle.
+/// The no-handle string is not reset yet, and `tjDestroy(NULL)` returns 0
+/// without an error, where upstream returns -1 (P4-315).
 ///
 /// # Safety
 ///
-/// Forwards `handle` to [`tj3Destroy`] unchanged, so it carries exactly that
+/// Forwards `handle` to [`tj3Destroy`] unchanged, so it carries that
 /// function's obligation: NULL or a live handle from `tjInit*`/`tj3Init`,
 /// never one already destroyed, and no concurrent call using the same handle.
+/// For a non-NULL `handle` it also rewrites the calling thread's "No error"
+/// string, which `tj3GetErrorStr` returns for *every* handle on the thread
+/// with no current error. So no `&CStr` (or other Rust reference) to that
+/// string, from any handle, may be live across the call, and no other thread
+/// may read it during the call; `tj3GetErrorStr` states the same rule.
 #[no_mangle]
 pub unsafe extern "C" fn tjDestroy(handle: *mut c_void) -> c_int {
     crate::unwind_guard!(-1, {
+        if !handle.is_null() {
+            crate::error_str::reset_no_current_error();
+        }
         // SAFETY: the caller's obligation, restated on this function and
         // discharged unchanged — `handle` is theirs, not one we constructed.
         unsafe { tj3Destroy(handle) };
@@ -953,7 +966,7 @@ fn copy_handle_error_to_no_handle_slot(handle: *mut c_void) {
     }
     // SAFETY: handle is non-NULL and was returned by tj3Init above.
     let inst: &crate::tj3::TjInstance = unsafe { &*(handle as *const crate::tj3::TjInstance) };
-    if let Ok(s) = inst.last_error.to_str() {
+    if let Ok(s) = inst.current_error().to_str() {
         crate::bufsize::set_no_handle_error(s);
     }
 }
