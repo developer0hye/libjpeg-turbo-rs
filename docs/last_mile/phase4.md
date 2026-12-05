@@ -19107,12 +19107,17 @@ template (`CMakeLists.txt:716`). The shim's mirrors use `CBoolean = c_int`
 `scripts/install_capi.sh:596-617` generates has no `_WIN32` block. A consumer
 built against the bundle's headers therefore agrees with the shim's DLL. A
 consumer built against stock Windows headers (an upstream or vcpkg build) and
-run on the shim's `jpeg8.dll` does not: each of the twenty `CBoolean` fields
-in the `jpeglib.rs` mirrors, and every field after one in the same struct,
-sits at a different offset, `JQUANT_TBL` / `JHUFF_TBL` are 130 / 274 bytes
-instead of 132 / 280, and every callback declared to return `boolean`
-(`fill_input_buffer`, `empty_output_buffer`, `resync_to_restart`, marker
-processors) has a different return type. `docs/ABI_COMPATIBILITY.md`'s Windows
+run on the shim's `jpeg8.dll` does not. Each of the twenty `CBoolean` fields
+in the `jpeglib.rs` mirrors is one byte there instead of four, and every
+callback declared to return `boolean` (`fill_input_buffer`,
+`empty_output_buffer`, `resync_to_restart`, marker processors) has a
+different return type. Whether a field after a `boolean` moves depends on
+the alignment that follows it: `JHUFF_TBL.sent_table` itself moves (273
+instead of 276, after the 273 bytes of tables), while `JQUANT_TBL.sent_table`
+stays at 128; the structs are 274 / 130 bytes instead of 280 / 132. No
+offset table for the cinfo structs under stock's Windows configuration has
+been computed (criterion 2 asks for one), so which of their fields move is
+not known yet. `docs/ABI_COMPATIBILITY.md`'s Windows
 section does not mention it.
 
 **Acceptance criteria.**
