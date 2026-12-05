@@ -36,6 +36,12 @@ and `git log` between tags.
   They now read it where it is at every pointer width, so tables come from
   the object's permanent pool, as upstream's do, and `jpeg_destroy` frees
   them.
+- `cinfo->src` and `cinfo->dest`, as `jpeg_mem_src` / `jpeg_stdio_src` and
+  `jpeg_mem_dest` / `jpeg_stdio_dest` publish them, stay usable for as long
+  as upstream's do (P4-335): the library now writes those managers only
+  through the pointer it published, so a caller may read the manager at any
+  point, and a copy of the pointer taken before a second install still names
+  it afterwards, as with upstream's permanent-pool managers.
 
 ### Security
 

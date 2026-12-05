@@ -18171,8 +18171,9 @@ resolves a pinned oracle as `prefix.join("bin").join(name)` and checks
 `LIBJPEG_TURBO_PREFIX` set on Windows every caller gets `None`. The prefix is
 exclusive by design, so nothing falls back. Each caller then applies its own
 missing-tool rule: some SKIP, and `capi_layout_adoption`'s 8-bit
-pitched-extent test and `capi_p4_267` fail on a pinned prefix with no tool,
-which here would be a false failure. Two suites carry their own copy of the
+pitched-extent test, `capi_p4_267` and (since P4-335)
+`capi_library_manager_pointers`' `djpeg` cross-check fail on a pinned prefix
+with no tool, which here would be a false failure. Two suites carry their own copy of the
 same lookup, with the same gap: `capi_classic_lifecycle_pathological.rs`
 (`find_c_tool_under`) and `capi_thread_affinity.rs` (`find_c_tool`), both
 `prefix.join("bin").join(name)` with `is_file()`.
@@ -18282,6 +18283,16 @@ re-read seven rows against it (the five in `error_str.rs`, `tj3GetErrorStr`,
 `tj3GetErrorCode` and `tjDestroy`, whose rows now name it, and `tj3Set`,
 `tj3DecompressHeader`, `cstr_to_path`, `tj3LoadImage8` and `tj3Destroy`,
 whose rows still say "not Miri".
+
+P4-335 added `capi_library_manager_pointers` to the same step on 2026-12-05;
+the rows it wrote or re-read name it (`drop`, `jpeg_mem_src`,
+`jpeg_stdio_src`, `install_source_mgr`, `jpeg_abort_compress`,
+`dest_mgr_is_reusable`, `jpeg_mem_dest`, `jpeg_stdio_dest`,
+`install_dest_mgr`, `take_pending_dest_error`). By reading, not measured, it
+also reaches the classic lossless encode path (`jpeg_set_defaults`,
+`jpeg_enable_lossless`, `jpeg_start_compress`, `jpeg_write_scanlines`,
+`jpeg_finish_compress`, `push_bytes_through_dest_mgr`, `owned_dest_mut` and
+the three mem destination callbacks), whose rows do not mention Miri.
 
 **Acceptance criteria.**
 
@@ -19133,3 +19144,145 @@ section does not mention it.
    decision.
 
 **Why deferred.** An ABI change on one platform, outside P4-333's scope.
+
+## P4-335. The Library Source and Destination Managers Were Written Through Their Owning `Box` After `cinfo->src` / `cinfo->dest` Was Published — **CLOSED 2026-12-05**
+
+**GitHub:** none; filed and closed in the PR that fixes it.
+
+**Motivation.** Upstream allocates the `jpeg_mem_src` / `jpeg_stdio_src` and
+`jpeg_mem_dest` / `jpeg_stdio_dest` managers once, in the permanent pool, and
+reaches them only through the pointer it stores in `cinfo->src` /
+`cinfo->dest` (`jdatasrc.c:213-249, 258-289`, `jdatadst.c:207-233, 251-291`).
+A caller may read the manager at any point, and a copy of the pointer taken
+before a second install names the same manager afterwards.
+
+The shim kept each manager in a `Box` field of the private state, published a
+raw pointer derived from it, and then kept reaching the manager through the
+`Box`. Under Rust's aliasing rules each such access takes the published
+pointer's permission away, so the next read through `cinfo->src` /
+`cinfo->dest`, by the shim or by the caller, is undefined behaviour. The
+writers:
+
+- `jpeg_mem_dest`'s initial cursor (`next_output_byte`, `free_in_buffer`),
+  written right after `install_dest_mgr` published the pointer, so every
+  compress to memory reached it in `jpeg_start_compress`;
+- `install_dest_mgr` / `install_source_mgr` on a second install;
+- `jpeg_mem_src` / `jpeg_stdio_src`'s callback slots after the install;
+- the stdio window updates (`publish_window_over_owned_source`,
+  `retire_window_over_owned_source`, `take_unconsumed_stdio_input`);
+- the "is this manager ours" checks in `jpeg_mem_src` / `jpeg_stdio_src`,
+  which took a `&mut` to the whole manager only to compare addresses.
+
+`cinfo->dest` was also derived from `&mut mgr.pub_mgr`, the first field only,
+while the destination callbacks cast it back to the whole `OwnedDestMgr`.
+
+**Fix.** Both managers live in a `PublishedBox<T>` (`jpeglib.rs`), owned
+through the one raw pointer `Box::leak` returned and freed in its `Drop`.
+`cinfo->src` / `cinfo->dest` is that pointer (for the destination, the whole
+manager's pointer cast to its first field), and every library access from
+the owning state is a raw place read or write through it, or a borrow of a
+single field that ends within the function, so none forms a reference to a
+whole manager. The installed callbacks that do form one, the destination
+callbacks through `owned_dest_mut` and `noop_skip_input_data`, derive it from
+`cinfo->dest` / `cinfo->src`, the same pointer. The `&mut` an entry point
+holds on the private state covers only the pointer field. The same pattern as
+P4-331's `InstanceErrorStr`.
+
+**Acceptance criteria.**
+
+1. A caller can read `cinfo->src` / `cinfo->dest` right after the install,
+   after a full encode or decode, and through a copy held across a second
+   `jpeg_mem_src` / `jpeg_mem_dest` / `jpeg_stdio_src` / `jpeg_stdio_dest`
+   or a `jpeg_abort_compress`, under Stacked and Tree Borrows.
+2. The check runs under Miri in CI. CI interprets with Stacked Borrows only,
+   as every Miri step in `ci.yml` does; Tree Borrows is a local run.
+
+**Status (2026-12-05): closed.**
+`crates/libjpeg-turbo-rs-capi/tests/capi_library_manager_pointers.rs` (six
+Miri tests and a native `djpeg` cross-check) reads the published pointers that
+way: through a lossless encode that outgrows the first buffer and a decode,
+across a second install of each of the four managers, and across
+`jpeg_abort_compress`. The stdio tests open a real stream natively; under
+Miri, which cannot call `fopen`, they pass a placeholder `FILE *` that is
+never dereferenced: neither install nor destroy touches the file (only the
+fill and empty callbacks do, and these tests run none). With the fix all six
+pass under both models and natively, where `djpeg` decodes the stream to the
+same pixels. Against unmodified main's `jpeglib.rs`, all six fail under both
+models: the second-install tests right after the second install, the
+encode/decode test and the abort test at their first read after
+`jpeg_mem_dest` (so the abort test does not isolate the abort's own write; it
+pins that the manager and its cursor survive an abort, as upstream's do). A
+mutant that publishes `cinfo->dest` from `&mut (*mgr).pub_mgr` again fails
+both `jpeg_mem_dest` tests under Miri and passes natively. The capi Miri step
+in `ci.yml` selects the suite, with a surface per test in
+`tests/miri_coverage_gate.rs`. A stdio decode cannot run under Miri (its drain
+reads the C `FILE *` through `fread`), so the window helpers it reaches
+(`window_over_owned_source`, `publish_window_over_owned_source`,
+`retire_window_over_owned_source`) share the fix by construction;
+`stdio_window_tests`, which reaches `take_unconsumed_stdio_input` and
+`unconsumed_stdio_window`, passed under Miri locally. Every suite the capi
+Miri step selects passes under both models with the change: six on the aarch64
+host, and `capi_layout_adoption`, whose 12-bit TurboJPEG tests reach a NEON
+kernel Miri cannot interpret on aarch64, interpreted for
+`x86_64-unknown-linux-gnu`, the target CI runs it on.
+
+## P4-336. Five C-ABI Test Suites Import Helpers From Outside the Crate, So the Published Crate's Tests Do Not Build — **OPEN**
+
+**GitHub:** none; found 2026-12-05 by codex review of the P4-335 change.
+
+**What it is.** `cargo package --list -p libjpeg-turbo-rs-capi` ships the
+crate's `tests/*.rs` and its own `tests/helpers/mod.rs`, but five suites pull a
+module from the workspace root with `#[path = "../../../tests/helpers/..."]`:
+`capi_jpeglib_encode.rs` (`tests/helpers/mod.rs`), and
+`capi_layout_adoption.rs`, `capi_p4_196_common_dispatch.rs`,
+`capi_p4_267_high_precision_row_bounds.rs` and (since P4-335)
+`capi_library_manager_pointers.rs` (`tests/helpers/oracle_prefix.rs`). Neither
+root file is in the package, so `cargo test` from the unpacked crate fails to
+compile those five binaries, including their tests that never use the helper.
+The crate's own `tests/helpers/mod.rs` builds TurboJPEG C oracles and has no C
+tool lookup to use instead.
+
+**Why deferred.** Not reached by CI: the *cargo package every publishable
+member* step runs `cargo package --no-verify`, and nothing builds the packaged
+crate's tests. It bites a packager that runs `cargo test` on the published
+`.crate`.
+
+**Acceptance criteria.**
+
+1. No suite under `crates/libjpeg-turbo-rs-capi/tests/` reaches outside the
+   crate: the shared lookup lives in, or is copied into, a module the package
+   ships, with one source of truth (for example the root helper `include!`s
+   the crate's copy, not the other way round).
+2. A CI step builds the tests of the packaged `.crate` (`cargo package` with
+   verification, or `cargo test --no-run` in the unpacked directory), so a new
+   `#[path]` outside the crate fails it.
+
+## P4-337. `jpeg_write_tables` Hands `init_destination` the Parent `cinfo` While Holding a `&mut` It Uses Afterwards — **OPEN**
+
+**GitHub:** none; found 2026-12-05 by the Rust review of the P4-335 change.
+
+**What it is.** `jpeg_write_tables` holds `c: &mut JpegCompressPublic`, calls
+the destination's `init_destination` with its parent `cinfo` parameter, and
+then pushes the tables stream through `c`. A destination callback finds its
+state through the pointer it is given (`my_dest_ptr dest = (my_dest_ptr)
+cinfo->dest;` opens each callback in `jdatadst.c`). Under Stacked Borrows that
+read through the parent invalidates `c`, so the entry point's next use of `c`
+is undefined behaviour. `jpeg_finish_decompress` already writes the rule down
+before its `term_source` call: a callback receives a pointer derived from the
+live `&mut`, not the parent. A native build reads the same bytes either way;
+only an interpreter sees it.
+
+**Members** (audit 2026-12-05, every call of a caller-installable callback
+with the parent `cinfo` while a `&mut` from it is live):
+
+- `jpeg_write_tables`: uses `c` after the call. The live member.
+- `jpeg_start_compress` and `jpeg_write_coefficients`: the same
+  `init_destination(cinfo)` call, with no use of `c` after it today. Latent.
+
+**Acceptance criteria.**
+
+1. All three pass `init_destination` a `cinfo` derived from `c`.
+2. A Miri-runnable test drives `jpeg_write_tables` through an application
+   destination manager whose callbacks read `cinfo->dest`, checks the stream
+   against `jpeg_mem_dest`'s, fails on `main` under Stacked Borrows, and runs
+   in CI's capi Miri step with a `miri_coverage_gate` surface.
