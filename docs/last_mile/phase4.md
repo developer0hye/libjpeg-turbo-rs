@@ -8605,7 +8605,7 @@ the harness first would only pin current behaviour.
   (#609) as criteria 6 and 7 rather than filed as a sibling; and one
   two defects: [P4-193](#p4-193-the-c-abi-destination-spans-do-not-use-imagelayoutstrided-so-a-decode-forms-a-slice-over-one-rows-padding--closed-2026-12-04),
   where a destination span is wider than the extent upstream touches, and
-  [P4-194](#p4-194-the-memory-managers-alloc_sarray--alloc_barray-multiply-jdimensions-unchecked-where-upstream-guards-and-chunks--open),
+  [P4-194](#p4-194-the-memory-managers-alloc_sarray--alloc_barray-multiply-jdimensions-unchecked-where-upstream-guards-and-chunks--closed-2026-12-05),
   unchecked `JDIMENSION` products in the memory manager where upstream
   guards and chunks — the second surfaced only because `codex review`
   refused the row's first draft, which had named `Layout::from_size_align`
@@ -12140,7 +12140,7 @@ Proof: `cargo test --locked -p libjpeg-turbo-rs-capi --test
 capi_layout_adoption`, the Miri command above, `cargo test --locked --test
 miri_coverage_gate` and `cargo test --locked --test unsafe_inventory_gate`.
 
-## P4-194. The Memory Manager's `alloc_sarray` / `alloc_barray` Multiply `JDIMENSION`s Unchecked, Where Upstream Guards and Chunks — **OPEN**
+## P4-194. The Memory Manager's `alloc_sarray` / `alloc_barray` Multiply `JDIMENSION`s Unchecked, Where Upstream Guards and Chunks — **CLOSED 2026-12-05**
 
 **GitHub:** [#613](https://github.com/developer0hye/libjpeg-turbo-rs/issues/613) — found 2026-09-08 while writing the P4-141 criterion-4 inventory row for `alloc_sarray_impl`, and confirmed by the `codex review` of that landing, which corrected the row's first draft.
 
@@ -12218,6 +12218,85 @@ saturating counters and bound checks, not these.
 request, which is a documentation-and-gate change: this edits the memory
 manager two stock tools allocate through, and wants its own differential run
 against the stock-tool link gate.
+
+**Status (2026-12-05): closed.** Reproduced on `main` at `83438c76` before
+the fix. Under Miri for `armv7-unknown-linux-gnueabihf`,
+`alloc_sarray(65536, 65537)` at 8 bits wrapped `row_bytes * rows` to one
+row's worth and the shim's own row-pointer loop then offset past the block
+(`memmgr.rs:542`, "attempting to offset pointer by 131072 bytes, but got
+... only 65536 bytes from the end of the allocation"); a 12-bit row of
+`2^31 + 32` samples is `2^32 + 64` bytes, which wrapped to 64-byte rows that
+the slot returned. On aarch64 the barray pair `(u32::MAX, u32::MAX)`
+overflowed `row_bytes * rows` and a debug build aborted inside the
+`extern "C"` slot (`memmgr.rs:576`); no request raised anything.
+
+The fix ports upstream's structure (`jmemmgr.c:435-595`) rather than
+refusing large totals, because `realize_virt_arrays` allocates full-height
+coefficient arrays and refusing them would turn away large `jpegtran`
+inputs stock accepts:
+
+- `samplesperrow > MAX_ALLOC_CHUNK` is `out_of_memory(cinfo, 9)` before any
+  product is formed (`:462-466`).
+- Rows are padded and sized with checked arithmetic; a row that cannot share
+  one `MAX_ALLOC_CHUNK` block with its pool header, or does not fit a
+  `usize`, is `JERR_WIDTH_OVERFLOW` (`:471-474`, `:567-570`).
+- The row-pointer array follows `alloc_small`'s checks: over
+  `MAX_ALLOC_CHUNK` bytes is case 7 (`:281-285`), over it once the header and
+  slack are added is case 1 (`:289-291`). A product past `usize` is case 7.
+  Upstream's own `numrows * sizeof(JSAMPROW)` wraps on a 32-bit target, so
+  there is no stock answer to match there.
+- An unknown pool is `JERR_BAD_POOL_ID` with the id (`:294-295`), not a NULL.
+- The rows are allocated in chunks of at most `MAX_ALLOC_CHUNK` bytes, as
+  upstream's are (`:487-495`), so `max_alloc_chunk` is now enforced, not only
+  advertised. Rows are contiguous within a chunk, not across chunks; every
+  in-crate consumer already indexes through the row pointers.
+- An allocator refusal raises case 2 for the pointer array and case 4 for a
+  chunk (`:323`, `:395-396`).
+- Each refusal is raised through the caller's `error_exit` from the
+  outermost frame, after the pool borrow has ended (P4-302).
+  `realize_virt_arrays` raises the same codes for the arrays it realizes.
+
+Proof, per criterion:
+
+1. `crates/libjpeg-turbo-rs-capi/tests/capi_p4_194_array_guards.rs` (ten
+   tests) calls both vtable slots on a decompressor and a compressor at 8,
+   12 and 16 bits and asserts the code and `msg_parm.i[0]` the caller's
+   `error_exit` saw. Its harness also asserts the handler ran once and that
+   the slot then returned NULL. One test requests a virtual array too wide
+   for one chunk and realizes it, which raises `JERR_WIDTH_OVERFLOW` from
+   inside `realize_virt_arrays`. `capi_p4_194_array_guards_c_parity.rs` makes
+   26 requests, every refused geometry the suite pins plus three small
+   arrays, on both kinds of object through
+   `examples/memmgr_array_guard_oracle.c` linked to stock libjpeg, and the
+   52 outcomes are equal. Measured locally against Homebrew libjpeg-turbo
+   3.2.0; CI runs it in Integration Tests' complete C-ABI inventory step,
+   against the pinned 3.2.0 v8 build, whose prefix makes the oracle
+   mandatory.
+2. `mm5_sarray_rows_are_chunked_under_the_limit` and
+   `mm6_barray_rows_are_chunked_under_the_limit` (src/memmgr.rs) inject a
+   4 KiB chunk limit and assert the pool's block sizes (one pointer block,
+   then chunks of 15/15/10 and 10/10/5 rows). Each test writes and reads back
+   every byte of every row. `mm7_one_row_per_chunk_is_the_width_limit` pins
+   the width boundary, and `mm8_allocate_rows_refuses_a_plan_it_cannot_honour`
+   pins the allocator's own checks.
+3. The suite's pairs include `(u32::MAX, u32::MAX)` on both slots, and
+   `armv7.yml` runs it under `qemu-arm` with `-C overflow-checks=on`. Under
+   Miri for armv7, locally, the ten tests and `mm5`..`mm8` pass after the
+   fix; CI's Miri job does not run them.
+4. The `allocate_rows`, `sarray_in_pool`, `barray_in_pool`,
+   `alloc_sarray_impl` and `alloc_barray_impl` rows in
+   `docs/UNSAFE_INVENTORY_CAPI.md` cite these tests.
+
+Not covered:
+
+- The allocator-refusal cases (2 and 4) are implemented but not executed by
+  any test, because `push_block` has no failure hook. That is criterion 3 of
+  [P4-323](#p4-323-the-memory-managers-alloc_small--alloc_large-return-null-where-jmemmgrc-raises--open)
+  (#771), filed from this fix for the same NULL-return gap in
+  `alloc_small` / `alloc_large`.
+- Chunking at the real 1e9-byte limit is exercised only through the injected
+  limit; no test allocates a gigabyte-scale array.
+- The stock comparison is 64-bit only.
 
 
 ## P4-195. `jpeg_read_raw_data` Copies MCU-Aligned Plane Widths Into Caller Buffers `libjpeg.txt` Sizes to DCT Blocks — **CLOSED 2026-12-04**
@@ -18710,3 +18789,65 @@ reads the counter between an abort and the next start.
    value, and `jpeg_start_compress` still rewinds it.
 2. `capi_classic_lifecycle_state`'s abort case records `next_scanline` after
    the abort and compares it with stock.
+
+## P4-323. The Memory Manager's `alloc_small` / `alloc_large` Return NULL Where `jmemmgr.c` Raises — **OPEN**
+
+**GitHub:** [#771](https://github.com/developer0hye/libjpeg-turbo-rs/issues/771) — found 2026-12-05 while fixing [P4-194](#p4-194-the-memory-managers-alloc_sarray--alloc_barray-multiply-jdimensions-unchecked-where-upstream-guards-and-chunks--closed-2026-12-05) (#613), which covers only `alloc_sarray` / `alloc_barray`.
+
+**Motivation.** `crates/libjpeg-turbo-rs-capi/src/memmgr.rs`'s
+`alloc_small_impl` and `alloc_large_impl` return NULL on every failure: a
+pool id other than `JPOOL_PERMANENT` / `JPOOL_IMAGE` (`push_block` refuses
+it), a request `Layout::from_size_align` refuses, and an allocator refusal.
+`align_up(sizeofobject.max(1), 32)` also overflows for a request within 31
+bytes of `usize::MAX`: a debug build panics inside the `extern "C"` fn and
+aborts, and a release build wraps to 0, which `push_block` refuses. By
+reading, no request yields a non-NULL block smaller than asked; the failure
+is the NULL itself. Upstream never returns NULL from these slots
+(`jmemmgr.c:51-53`). In order, it raises `out_of_memory` case 7 / 8 for a
+request over `MAX_ALLOC_CHUNK` (`:281-285`, `:376-380`), case 1 / 3 when the
+pool header and alignment slack push it over (`:289-291`, `:384-386`),
+`JERR_BAD_POOL_ID` with the id (`:294-295`, `:389-390`), and case 2 / 4 for
+an allocator refusal (`:323`, `:395-396`). Stock modules do not check these
+slots for NULL (`wrppm.c:331-333` writes through `alloc_small`'s result
+without one), so a NULL is dereferenced in the caller, the same class as
+[P4-311](#p4-311-jpeg_read_coefficients-returns-null-without-error_exit-when-the-native-read-fails-so-jpegtran-dereferences-null--open)
+(#748).
+
+**Acceptance criteria.**
+
+1. Both slots raise what `jmemmgr.c` raises, with its codes and case
+   numbers, in its order, through `error_exit`, and never return NULL. The
+   raise happens with no borrow of the pool live (P4-302).
+2. A test calls both slots directly with `usize::MAX`, `MAX_ALLOC_CHUNK + 1`,
+   a size that passes the first check and fails the header check, and a bad
+   pool id, and asserts the code `error_exit` saw, compared with stock
+   libjpeg through a C oracle. `examples/memmgr_array_guard_oracle.c` from
+   P4-194 can grow a `small` / `large` mode.
+3. The allocator-refusal cases (2 and 4) are reachable from a test:
+   `push_block` gains an injection hook like P4-120's
+   `fail_nth_allocation_for_tests`. P4-194's own cases 2 and 4 in
+   `alloc_sarray` / `alloc_barray` have the same gap and are tested with it.
+4. The `alloc_small_impl` / `alloc_large_impl` rows in
+   `docs/UNSAFE_INVENTORY_CAPI.md` cite those tests.
+
+## P4-324. `request_virt_sarray` / `request_virt_barray` Accept Any Pool Id, Where `jmemmgr.c` Allows Only `JPOOL_IMAGE` — **OPEN**
+
+**GitHub:** [#772](https://github.com/developer0hye/libjpeg-turbo-rs/issues/772) — found 2026-12-05 while fixing [P4-194](#p4-194-the-memory-managers-alloc_sarray--alloc_barray-multiply-jdimensions-unchecked-where-upstream-guards-and-chunks--closed-2026-12-05) (#613).
+
+**Motivation.** `crates/libjpeg-turbo-rs-capi/src/memmgr.rs`'s
+`request_virt_sarray_impl` and `request_virt_barray_impl` take `_pool_id` and
+ignore it: every request is recorded and the array is freed with the IMAGE
+pool. Upstream supports only IMAGE-lifetime virtual arrays and raises
+`ERREXIT1(cinfo, JERR_BAD_POOL_ID, pool_id)` for any other pool
+(`jmemmgr.c:644-646`, `:674-676`). So a caller that asks for a
+`JPOOL_PERMANENT` virtual array gets an error from stock and, from the shim,
+an array that dies with the image pool. By reading; not measured.
+
+**Acceptance criteria.**
+
+1. Both slots raise `JERR_BAD_POOL_ID` with the id through `error_exit` for
+   any pool other than `JPOOL_IMAGE`, before recording the request, with no
+   borrow of the pool live (P4-302).
+2. A test calls both slots with `JPOOL_PERMANENT`, 2 and -1 and compares the
+   code and parameter with stock libjpeg. `examples/memmgr_array_guard_oracle.c`
+   from P4-194 can take a mode for it.

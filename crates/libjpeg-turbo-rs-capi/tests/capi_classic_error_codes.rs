@@ -42,6 +42,10 @@ const EXPECTED: &[(&str, i32, &str)] = &[
         13,
         "Wrong JPEG library version: library is %d, caller expects %d",
     ),
+    // Added with P4-194: what `alloc_sarray` / `alloc_barray` raise for a
+    // pool id other than `JPOOL_PERMANENT` / `JPOOL_IMAGE`
+    // (`jmemmgr.c:294-295`), defined in `memmgr.rs`.
+    ("JERR_BAD_POOL_ID", 15, "Invalid memory pool code %d"),
     (
         "JERR_BAD_PRECISION",
         16,
@@ -435,7 +439,7 @@ fn classic_error_codes_match_upstream() {
 }
 
 /// The **whole** generated message table must match upstream's, entry for
-/// entry — not just the 18 codes `EXPECTED` names.
+/// entry — not just the codes `EXPECTED` names.
 ///
 /// This is what pins `message_table.rs` against a submodule bump. The table is
 /// indexed by `msg_code`, so an entry that shifts does not go missing: every

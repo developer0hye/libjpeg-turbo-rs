@@ -61,10 +61,37 @@ pub const JPOOL_IMAGE: c_int = 1;
 /// libjpeg's `JPOOL_NUMPOOLS`.
 pub const JPOOL_NUMPOOLS: usize = 2;
 
-/// Largest single `alloc_large` request libjpeg-turbo guarantees to
-/// honor. `jmorecfg.h` defines this as `INT_MAX - 100`; we mirror the
-/// value so the `max_alloc_chunk` vtable field matches upstream.
+/// Largest single allocation libjpeg-turbo's memory manager makes:
+/// `jmemsys.h:62` (`#define MAX_ALLOC_CHUNK 1000000000L`). Published in the
+/// `max_alloc_chunk` vtable field, and the bound `alloc_sarray_impl` /
+/// `alloc_barray_impl` chunk their rows under (P4-194).
 const MAX_ALLOC_CHUNK: c_long = 1_000_000_000;
+/// [`MAX_ALLOC_CHUNK`] as a byte count. 1e9 fits a 32-bit `usize`.
+const MAX_ALLOC_CHUNK_BYTES: usize = MAX_ALLOC_CHUNK as usize;
+
+/// `ALIGN_SIZE` in a `WITH_SIMD` build (`jmemmgr.c:84-92`), the alignment
+/// `push_block` gives every block.
+const ALIGN_SIZE: usize = 32;
+
+/// `sizeof(small_pool_hdr)` and `sizeof(large_pool_hdr)`, which are the same
+/// struct (`jmemmgr.c:103-117`): a pointer and two `size_t`s, no padding.
+/// Upstream subtracts it from `MAX_ALLOC_CHUNK` when it decides how many rows
+/// one chunk holds, so the same widths are refused here as there.
+const POOL_HDR_SIZE: usize = std::mem::size_of::<*mut c_void>() + 2 * std::mem::size_of::<usize>();
+
+// Why a planned chunk never trips `alloc_large`'s own "request exceeds
+// malloc's ability" check (`jmemmgr.c:384-386`, case 3), which this port
+// therefore does not repeat: every row is a multiple of `2 * ALIGN_SIZE`
+// bytes (a sample row by its padding, a block row because a `JBLOCK` is —
+// upstream checks the weaker `ALIGN_SIZE` multiple, case 6, `:563-564`), so a
+// chunk at most `MAX_ALLOC_CHUNK - POOL_HDR_SIZE` long is at most
+// `MAX_ALLOC_CHUNK - 2 * ALIGN_SIZE` long, and the header plus alignment slack
+// fit in the remaining `2 * ALIGN_SIZE`.
+const _: () = assert!(
+    MAX_ALLOC_CHUNK_BYTES.is_multiple_of(2 * ALIGN_SIZE)
+        && std::mem::size_of::<JBlock>().is_multiple_of(2 * ALIGN_SIZE)
+        && POOL_HDR_SIZE + ALIGN_SIZE - 1 <= 2 * ALIGN_SIZE
+);
 
 /// `max_memory_to_use`'s default: **0, meaning unlimited**.
 ///
@@ -183,9 +210,10 @@ pub struct JpegMemoryMgr {
     /// (`jpeglib.rs::classic_budget_refuses_start`, P4-14). Both weigh the
     /// whole-image coefficient arrays only, as `realize_virt_arrays` does.
     pub max_memory_to_use: c_long,
-    /// Maximum single `alloc_large` request. Pinned at
-    /// `MAX_ALLOC_CHUNK` so libjpeg-turbo modules that read this field
-    /// (e.g. huffman tables) see the canonical upstream value.
+    /// `MAX_ALLOC_CHUNK`, upstream's value (`jmemmgr.c:1246-1247`), for
+    /// modules that size their own requests from it. `alloc_sarray` and
+    /// `alloc_barray` allocate their rows in chunks no larger than this, as
+    /// upstream's do (P4-194).
     pub max_alloc_chunk: c_long,
 }
 
@@ -461,16 +489,6 @@ unsafe extern "C" fn alloc_large_impl(
     pool.push_block(pool_id, size) as *mut c_void
 }
 
-/// `alloc_sarray(cinfo, pool_id, samplesperrow, numrows)`.
-///
-/// Layout: one "small" allocation for the row-pointer array, plus one
-/// "large" allocation per row. Matches upstream's
-/// `alloc_sarray`/`alloc_barray` output so callers can index
-/// `row_ptrs[r]` and get a pointer to `samplesperrow` bytes.
-///
-/// # Safety
-/// Same contract as [`alloc_small_impl`]. Returned `JSAMPARRAY` is
-/// valid until the pool is freed.
 /// Bytes per sample for an `alloc_sarray` request, mirroring upstream
 /// `jmemmgr.c::alloc_sarray`: rows are `J16SAMPLE`/`J12SAMPLE` (2 bytes)
 /// when the consumer's `data_precision` exceeds 8, else `JSAMPLE`
@@ -503,6 +521,297 @@ unsafe fn sarray_sample_size(cinfo: *mut c_void) -> usize {
     }
 }
 
+/// `jerror.h` — "Invalid memory pool code %d".
+const JERR_BAD_POOL_ID: c_int = 15;
+/// `jerror.h` — "Image too wide for this implementation".
+const JERR_WIDTH_OVERFLOW: c_int = 72;
+
+/// `out_of_memory` case numbers from `jmemmgr.c` — the `%d` of
+/// `JERR_OUT_OF_MEMORY`'s "Insufficient memory (case %d)" — for the failures
+/// `alloc_sarray` / `alloc_barray` can hit, directly or through the
+/// `alloc_small` and `alloc_large` calls upstream makes for them.
+mod oom_case {
+    use std::ffi::c_int;
+
+    /// `alloc_small` (`:289-291`): the request plus its pool header and
+    /// alignment slack exceeds `MAX_ALLOC_CHUNK`.
+    pub(super) const SMALL_UNSATISFIABLE: c_int = 1;
+    /// `alloc_small` (`:323`): the allocator refused the pool.
+    pub(super) const SMALL_FAILED: c_int = 2;
+    /// `alloc_large` (`:384-386`): the request plus its pool header and
+    /// alignment slack exceeds `MAX_ALLOC_CHUNK`.
+    pub(super) const LARGE_UNSATISFIABLE: c_int = 3;
+    /// `alloc_large` (`:395-396`): the allocator refused the block.
+    pub(super) const LARGE_FAILED: c_int = 4;
+    /// `alloc_small` (`:281-285`): the request exceeds `MAX_ALLOC_CHUNK`.
+    pub(super) const SMALL_OVER_MAX_ALLOC_CHUNK: c_int = 7;
+    /// `alloc_sarray` (`:462-466`): more than `MAX_ALLOC_CHUNK` samples per
+    /// row.
+    pub(super) const SARRAY_TOO_WIDE: c_int = 9;
+}
+
+/// Why an `alloc_sarray` / `alloc_barray` request failed, in the terms
+/// upstream raises it in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ArrayRefusal {
+    /// `JERR_OUT_OF_MEMORY` with a [`oom_case`] number.
+    OutOfMemory(c_int),
+    /// `JERR_WIDTH_OVERFLOW`: one row cannot fit one allocation chunk.
+    WidthOverflow,
+    /// `JERR_BAD_POOL_ID` with the pool id the caller passed.
+    BadPoolId(c_int),
+}
+
+/// Raise `refusal` through the caller's `error_exit`, as `ERREXIT` /
+/// `ERREXIT1` do upstream.
+///
+/// Called only from the outermost frame of a vtable slot, after every borrow
+/// of the pool has ended: a handler may destroy the object, and with it the
+/// pool, before it longjmps (P4-302).
+fn raise_array_refusal(cinfo: *mut c_void, refusal: ArrayRefusal) {
+    match refusal {
+        ArrayRefusal::OutOfMemory(case) => {
+            crate::jpeglib::invoke_error_exit_parm(cinfo, JERR_OUT_OF_MEMORY, case)
+        }
+        ArrayRefusal::WidthOverflow => {
+            crate::jpeglib::invoke_error_exit(cinfo, JERR_WIDTH_OVERFLOW)
+        }
+        ArrayRefusal::BadPoolId(pool_id) => {
+            crate::jpeglib::invoke_error_exit_parm(cinfo, JERR_BAD_POOL_ID, pool_id)
+        }
+    }
+}
+
+/// Bytes in one `alloc_sarray` row: `samplesperrow` samples of `sample_size`
+/// bytes, padded to `2 * ALIGN_SIZE` so a SIMD upsampler can write past a
+/// row's end without reaching the next row (upstream rounds `samplesperrow`
+/// to the same boundary, `jmemmgr.c:467-468`). `None` when it does not fit a
+/// `usize`.
+fn sarray_row_bytes(samplesperrow: JDimension, sample_size: usize) -> Option<usize> {
+    (samplesperrow as usize)
+        .checked_mul(sample_size)?
+        .checked_next_multiple_of(2 * ALIGN_SIZE)
+}
+
+/// Bytes in one `alloc_barray` row of `blocksperrow` `JBLOCK`s; `None` when
+/// it does not fit a `usize`, which on a 32-bit target is any row of
+/// `2^25` blocks or more.
+fn barray_row_bytes(blocksperrow: JDimension) -> Option<usize> {
+    (blocksperrow as usize).checked_mul(std::mem::size_of::<JBlock>())
+}
+
+/// The shape of one 2-D array, decided before anything is allocated.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ArrayPlan {
+    /// Bytes per row; every row starts this far after the previous one in
+    /// the same chunk.
+    row_bytes: usize,
+    /// Rows in the array.
+    rows: usize,
+    /// Rows per chunk; the last chunk may hold fewer.
+    rows_per_chunk: usize,
+}
+
+/// Upstream's checks for a 2-D array once its row width is known, in
+/// upstream's order (`jmemmgr.c:470-479`, `:566-575`, and `alloc_small`'s
+/// `:281-295` for the row-pointer array).
+///
+/// `row_bytes` is `None` for a row too wide for `usize` and must otherwise be
+/// non-zero. `chunk_limit` is [`MAX_ALLOC_CHUNK_BYTES`] for every vtable call;
+/// the unit tests pass a smaller one to reach the multi-chunk path without
+/// allocating gigabytes.
+fn plan_array(
+    row_bytes: Option<usize>,
+    numrows: JDimension,
+    pool_id: c_int,
+    chunk_limit: usize,
+) -> Result<ArrayPlan, ArrayRefusal> {
+    // `ltemp = (MAX_ALLOC_CHUNK - sizeof(large_pool_hdr)) / row_bytes;
+    // if (ltemp <= 0) ERREXIT(cinfo, JERR_WIDTH_OVERFLOW);` A row wider than
+    // `usize` is wider than any chunk.
+    let row_bytes: usize = row_bytes.ok_or(ArrayRefusal::WidthOverflow)?;
+    let rows_per_chunk_limit: usize = chunk_limit
+        .checked_sub(POOL_HDR_SIZE)
+        .and_then(|room| room.checked_div(row_bytes))
+        .unwrap_or(0);
+    if rows_per_chunk_limit == 0 {
+        return Err(ArrayRefusal::WidthOverflow);
+    }
+
+    // The row pointers are one `alloc_small(numrows * sizeof(JSAMPROW))`.
+    // Upstream's product cannot overflow on a 64-bit target, and on a 32-bit
+    // one it wraps (`numrows` is `unsigned int`, `size_t` is 32 bits), so
+    // there is no stock result to match there: a product past `usize` is
+    // refused as the over-size request it is.
+    let rows: usize = numrows as usize;
+    let pointer_bytes: usize = rows
+        .checked_mul(std::mem::size_of::<*mut u8>())
+        .filter(|bytes| *bytes <= chunk_limit)
+        .ok_or(ArrayRefusal::OutOfMemory(
+            oom_case::SMALL_OVER_MAX_ALLOC_CHUNK,
+        ))?;
+    let fits_with_header: bool = pointer_bytes
+        .checked_next_multiple_of(ALIGN_SIZE)
+        .and_then(|padded| padded.checked_add(POOL_HDR_SIZE + ALIGN_SIZE - 1))
+        .is_some_and(|request| request <= chunk_limit);
+    if !fits_with_header {
+        return Err(ArrayRefusal::OutOfMemory(oom_case::SMALL_UNSATISFIABLE));
+    }
+    if !(0..JPOOL_NUMPOOLS as c_int).contains(&pool_id) {
+        return Err(ArrayRefusal::BadPoolId(pool_id));
+    }
+    Ok(ArrayPlan {
+        row_bytes,
+        rows,
+        rows_per_chunk: rows_per_chunk_limit.min(rows),
+    })
+}
+
+/// Allocate a planned array in `pool`: the row-pointer array, then the rows,
+/// `plan.rows_per_chunk` to a block.
+///
+/// Returns the row-pointer array, or the case an allocator refusal maps to.
+/// Raises nothing, because it holds the pool; the caller raises once this
+/// borrow has ended. `plan.rows` must be non-zero.
+///
+/// Every size it allocates or writes through is derived and checked here,
+/// not taken from `plan_array`, so no plan can make it write out of bounds;
+/// a plan `plan_array` would not have produced is refused, never trusted.
+fn allocate_rows(
+    pool: &mut MemPool,
+    pool_id: c_int,
+    plan: &ArrayPlan,
+) -> Result<*mut *mut u8, ArrayRefusal> {
+    // `plan_array` already refused both of these; a zero `rows_per_chunk`
+    // would otherwise never advance the loop below.
+    let pointer_bytes: usize = plan
+        .rows
+        .checked_mul(std::mem::size_of::<*mut u8>())
+        .ok_or(ArrayRefusal::OutOfMemory(
+            oom_case::SMALL_OVER_MAX_ALLOC_CHUNK,
+        ))?;
+    if plan.rows_per_chunk == 0 {
+        return Err(ArrayRefusal::WidthOverflow);
+    }
+    let pointers: *mut *mut u8 = pool.push_block(pool_id, pointer_bytes) as *mut *mut u8;
+    if pointers.is_null() {
+        return Err(ArrayRefusal::OutOfMemory(oom_case::SMALL_FAILED));
+    }
+    let mut first_row: usize = 0;
+    while first_row < plan.rows {
+        let chunk_rows: usize = plan.rows_per_chunk.min(plan.rows - first_row);
+        // At most `rows_per_chunk * row_bytes`, which `plan_array` bounded by
+        // the chunk limit, so `None` here would be a planning bug; it reports
+        // as the request `alloc_large` cannot satisfy.
+        let chunk_bytes: usize = chunk_rows
+            .checked_mul(plan.row_bytes)
+            .ok_or(ArrayRefusal::OutOfMemory(oom_case::LARGE_UNSATISFIABLE))?;
+        let chunk: *mut u8 = pool.push_block(pool_id, chunk_bytes);
+        if chunk.is_null() {
+            return Err(ArrayRefusal::OutOfMemory(oom_case::LARGE_FAILED));
+        }
+        for row_in_chunk in 0..chunk_rows {
+            // SAFETY: `pointers` is a block of `pointer_bytes`, which is
+            // `plan.rows * size_of::<*mut u8>()` without overflow, so it holds
+            // `plan.rows` pointer slots, and `first_row + row_in_chunk <
+            // plan.rows`. The row starts `row_in_chunk * row_bytes`, which is
+            // less than `chunk_bytes` and so did not overflow either, into the
+            // block of `chunk_bytes` just allocated.
+            unsafe {
+                pointers
+                    .add(first_row + row_in_chunk)
+                    .write(chunk.add(row_in_chunk * plan.row_bytes));
+            }
+        }
+        first_row += chunk_rows;
+    }
+    Ok(pointers)
+}
+
+/// The body of `alloc_sarray` without the raise: upstream's checks, then the
+/// allocation, with `chunk_limit` standing in for `MAX_ALLOC_CHUNK`.
+///
+/// `Ok(NULL)` for an empty array, which upstream never returns: a zero
+/// `samplesperrow` divides by zero there, and zero rows returns an empty
+/// row-pointer array. `Ok(NULL)` also when `cinfo` has no memory manager.
+///
+/// # Safety
+/// `cinfo` is NULL or a `jpeg_common_struct`-shaped object whose `mem` is
+/// NULL or came from [`create_memory_mgr`].
+unsafe fn sarray_in_pool(
+    cinfo: *mut c_void,
+    pool_id: c_int,
+    samplesperrow: JDimension,
+    numrows: JDimension,
+    sample_size: usize,
+    chunk_limit: usize,
+) -> Result<*mut *mut u8, ArrayRefusal> {
+    // `jmemmgr.c:462-466`, before any product is formed.
+    if samplesperrow as usize > chunk_limit {
+        return Err(ArrayRefusal::OutOfMemory(oom_case::SARRAY_TOO_WIDE));
+    }
+    if samplesperrow == 0 {
+        return Ok(std::ptr::null_mut());
+    }
+    let plan: ArrayPlan = plan_array(
+        sarray_row_bytes(samplesperrow, sample_size),
+        numrows,
+        pool_id,
+        chunk_limit,
+    )?;
+    if plan.rows == 0 {
+        return Ok(std::ptr::null_mut());
+    }
+    match unsafe { pool_from_cinfo(cinfo) } {
+        Some(pool) => allocate_rows(pool, pool_id, &plan),
+        None => Ok(std::ptr::null_mut()),
+    }
+}
+
+/// [`sarray_in_pool`] for `alloc_barray`, which has no width check of its own
+/// before the chunk test (`jmemmgr.c:567-570`).
+///
+/// # Safety
+/// As [`sarray_in_pool`].
+unsafe fn barray_in_pool(
+    cinfo: *mut c_void,
+    pool_id: c_int,
+    blocksperrow: JDimension,
+    numrows: JDimension,
+    chunk_limit: usize,
+) -> Result<*mut *mut u8, ArrayRefusal> {
+    if blocksperrow == 0 {
+        return Ok(std::ptr::null_mut());
+    }
+    let plan: ArrayPlan = plan_array(
+        barray_row_bytes(blocksperrow),
+        numrows,
+        pool_id,
+        chunk_limit,
+    )?;
+    if plan.rows == 0 {
+        return Ok(std::ptr::null_mut());
+    }
+    match unsafe { pool_from_cinfo(cinfo) } {
+        Some(pool) => allocate_rows(pool, pool_id, &plan),
+        None => Ok(std::ptr::null_mut()),
+    }
+}
+
+/// `alloc_sarray(cinfo, pool_id, samplesperrow, numrows)`.
+///
+/// Layout, as upstream's: one block for the row-pointer array, then the rows
+/// in blocks of as many whole rows as fit in `MAX_ALLOC_CHUNK` bytes, so
+/// `row_ptrs[r]` points at `samplesperrow` samples. Rows are contiguous within
+/// a block, not across blocks.
+///
+/// A request upstream refuses raises what upstream raises, through the
+/// caller's `error_exit`, instead of returning NULL (P4-194): stock callers do
+/// not check this slot for NULL, because `jmemmgr.c` never returns it.
+///
+/// # Safety
+/// Same contract as [`alloc_small_impl`]. Returned `JSAMPARRAY` is
+/// valid until the pool is freed.
 unsafe extern "C" fn alloc_sarray_impl(
     cinfo: *mut c_void,
     pool_id: c_int,
@@ -510,39 +819,23 @@ unsafe extern "C" fn alloc_sarray_impl(
     numrows: JDimension,
 ) -> JSampArray {
     let sample_size: usize = unsafe { sarray_sample_size(cinfo) };
-    let pool: &mut MemPool = match unsafe { pool_from_cinfo(cinfo) } {
-        Some(p) => p,
-        None => return std::ptr::null_mut(),
+    let outcome: Result<*mut *mut u8, ArrayRefusal> = unsafe {
+        sarray_in_pool(
+            cinfo,
+            pool_id,
+            samplesperrow,
+            numrows,
+            sample_size,
+            MAX_ALLOC_CHUNK_BYTES,
+        )
     };
-    if samplesperrow == 0 || numrows == 0 {
-        return std::ptr::null_mut();
-    }
-    // Align row width up to `2*ALIGN_SIZE` so SIMD upsamplers can
-    // overwrite the end of a row without trampling the next row.
-    let row_bytes: usize = align_up(samplesperrow as usize * sample_size, 64);
-    let rows: usize = numrows as usize;
-    let ptr_array_bytes: usize = rows * std::mem::size_of::<JSampRow>();
-
-    let ptr_array_raw: *mut u8 = pool.push_block(pool_id, ptr_array_bytes);
-    if ptr_array_raw.is_null() {
-        return std::ptr::null_mut();
-    }
-    let ptr_array: JSampArray = ptr_array_raw as JSampArray;
-
-    // Allocate all rows in one large block so upsamplers can stride
-    // between adjacent rows without the extra malloc per row overhead.
-    let data_raw: *mut u8 = pool.push_block(pool_id, row_bytes * rows);
-    if data_raw.is_null() {
-        return std::ptr::null_mut();
-    }
-    // SAFETY: `data_raw` owns `row_bytes * rows` contiguous bytes; each
-    // stride is a valid offset within that block.
-    for r in 0..rows {
-        unsafe {
-            *ptr_array.add(r) = data_raw.add(r * row_bytes) as JSampRow;
+    match outcome {
+        Ok(rows) => rows,
+        Err(refusal) => {
+            raise_array_refusal(cinfo, refusal);
+            std::ptr::null_mut()
         }
     }
-    ptr_array
 }
 
 /// `alloc_barray(cinfo, pool_id, blocksperrow, numrows)`.
@@ -556,35 +849,15 @@ unsafe extern "C" fn alloc_barray_impl(
     blocksperrow: JDimension,
     numrows: JDimension,
 ) -> JBlockArray {
-    let pool: &mut MemPool = match unsafe { pool_from_cinfo(cinfo) } {
-        Some(p) => p,
-        None => return std::ptr::null_mut(),
-    };
-    if blocksperrow == 0 || numrows == 0 {
-        return std::ptr::null_mut();
-    }
-    let row_bytes: usize = blocksperrow as usize * std::mem::size_of::<JBlock>();
-    let rows: usize = numrows as usize;
-    let ptr_array_bytes: usize = rows * std::mem::size_of::<JBlockRow>();
-
-    let ptr_array_raw: *mut u8 = pool.push_block(pool_id, ptr_array_bytes);
-    if ptr_array_raw.is_null() {
-        return std::ptr::null_mut();
-    }
-    let ptr_array: JBlockArray = ptr_array_raw as JBlockArray;
-
-    let data_raw: *mut u8 = pool.push_block(pool_id, row_bytes * rows);
-    if data_raw.is_null() {
-        return std::ptr::null_mut();
-    }
-    // SAFETY: `data_raw` owns `row_bytes * rows` contiguous bytes; each
-    // stride is a valid offset within that block.
-    for r in 0..rows {
-        unsafe {
-            *ptr_array.add(r) = data_raw.add(r * row_bytes) as JBlockRow;
+    let outcome: Result<*mut *mut u8, ArrayRefusal> =
+        unsafe { barray_in_pool(cinfo, pool_id, blocksperrow, numrows, MAX_ALLOC_CHUNK_BYTES) };
+    match outcome {
+        Ok(rows) => rows as JBlockArray,
+        Err(refusal) => {
+            raise_array_refusal(cinfo, refusal);
+            std::ptr::null_mut()
         }
     }
-    ptr_array
 }
 
 /// `request_virt_sarray(cinfo, pool_id, pre_zero, samplesperrow, numrows,
@@ -675,9 +948,11 @@ unsafe extern "C" fn request_virt_barray_impl(
 /// inherits.
 pub(crate) const JERR_NO_BACKING_STORE: c_int = 51;
 
-/// `jerror.h` — "Insufficient memory (case %d)". Used here only for geometry
-/// that cannot be expressed in bytes, which is an allocation failure rather
-/// than a budget one and must not report as `JERR_NO_BACKING_STORE`.
+/// `jerror.h` — "Insufficient memory (case %d)". Used for geometry that cannot
+/// be expressed in bytes, which is an allocation failure rather than a budget
+/// one and must not report as `JERR_NO_BACKING_STORE`, and by
+/// `raise_array_refusal` for the [`oom_case`] refusals of the array slots
+/// (P4-194).
 const JERR_OUT_OF_MEMORY: c_int = 56;
 
 /// Outcome of the budget pre-pass. Three states, not two: "cannot be
@@ -700,7 +975,7 @@ enum BudgetVerdict {
 /// including its overflow guard — upstream tests `SIZE_MAX - maximum_space <
 /// new_space` before each add, which is `checked_add` written in C. Sizes here
 /// bound a real allocation, so P4-139's rule applies: checked, never saturating.
-/// `sample_size` is the precision-dependent stride `alloc_sarray_impl` will
+/// `sample_size` is the precision-dependent stride `sarray_in_pool` will
 /// actually use — 2 bytes at 12/16-bit. Assuming 1 would let a high-precision
 /// array pass a cap it then doubles.
 ///
@@ -758,9 +1033,9 @@ fn budget_available(max_memory_to_use: c_long, already_allocated: usize, wanted:
 
 unsafe extern "C" fn realize_virt_arrays_impl(cinfo: *mut c_void) {
     // Iterate over the virtual-array indices without holding a mutable
-    // borrow on the pool so we can reborrow for each `alloc_sarray`
-    // call. This mirrors upstream's loop structure and keeps the
-    // borrow checker happy.
+    // borrow on the pool so we can reborrow for each `sarray_in_pool` /
+    // `barray_in_pool` call. This mirrors upstream's loop structure and
+    // keeps the borrow checker happy.
     // P4-14: enforce `max_memory_to_use` here, which is the only place
     // upstream consults it. We have no backing store to spill to — and neither
     // does upstream's shipped build, which compiles `jmemnobs.c`
@@ -860,21 +1135,40 @@ unsafe extern "C" fn realize_virt_arrays_impl(cinfo: *mut c_void) {
         if already_realized {
             continue;
         }
-        // Allocate through the public sarray path so the buffer is
-        // tracked in the IMAGE pool just like upstream.
-        let buffer: JSampArray =
-            unsafe { alloc_sarray_impl(cinfo, JPOOL_IMAGE, samplesperrow, numrows) };
+        // Allocate through the `alloc_sarray` slot's own path so the buffer
+        // is tracked in the IMAGE pool just like upstream. A refusal raises
+        // from this frame, with no pool borrow live, and ends realization:
+        // upstream's `alloc_sarray` does not return from one (P4-194).
+        let sample_size: usize = unsafe { sarray_sample_size(cinfo) };
+        let buffer: JSampArray = match unsafe {
+            sarray_in_pool(
+                cinfo,
+                JPOOL_IMAGE,
+                samplesperrow,
+                numrows,
+                sample_size,
+                MAX_ALLOC_CHUNK_BYTES,
+            )
+        } {
+            Ok(rows) => rows,
+            Err(refusal) => {
+                raise_array_refusal(cinfo, refusal);
+                return;
+            }
+        };
         // Pre-zero if requested — upstream zeroes rows lazily but we
         // prefer the simpler correctness-first path; buffers big enough
-        // to matter are bounded by image size anyway.
+        // to matter are bounded by image size anyway. A non-NULL buffer
+        // means the row width was planned, so `sarray_row_bytes` is `Some`
+        // and is the stride the rows were laid out with.
         if pre_zero != 0 && !buffer.is_null() {
-            let sample_size: usize = unsafe { sarray_sample_size(cinfo) };
-            let row_bytes: usize = align_up(samplesperrow as usize * sample_size, 64);
-            for r in 0..numrows as usize {
-                // SAFETY: `buffer` has `numrows` rows; each row points
-                // to `row_bytes` contiguous bytes (allocated above).
-                unsafe {
-                    std::ptr::write_bytes(*buffer.add(r), 0, row_bytes);
+            if let Some(row_bytes) = sarray_row_bytes(samplesperrow, sample_size) {
+                for r in 0..numrows as usize {
+                    // SAFETY: `buffer` has `numrows` rows; each row points
+                    // to `row_bytes` bytes inside one chunk (allocated above).
+                    unsafe {
+                        std::ptr::write_bytes(*buffer.add(r), 0, row_bytes);
+                    }
                 }
             }
         }
@@ -910,14 +1204,28 @@ unsafe extern "C" fn realize_virt_arrays_impl(cinfo: *mut c_void) {
         if already_realized {
             continue;
         }
-        let buffer: JBlockArray =
-            unsafe { alloc_barray_impl(cinfo, JPOOL_IMAGE, blocksperrow, numrows) };
+        let buffer: JBlockArray = match unsafe {
+            barray_in_pool(
+                cinfo,
+                JPOOL_IMAGE,
+                blocksperrow,
+                numrows,
+                MAX_ALLOC_CHUNK_BYTES,
+            )
+        } {
+            Ok(rows) => rows as JBlockArray,
+            Err(refusal) => {
+                raise_array_refusal(cinfo, refusal);
+                return;
+            }
+        };
         if pre_zero != 0 && !buffer.is_null() {
-            let row_bytes: usize = blocksperrow as usize * std::mem::size_of::<JBlock>();
-            for r in 0..numrows as usize {
-                // SAFETY: `buffer` has `numrows` rows.
-                unsafe {
-                    std::ptr::write_bytes(*buffer.add(r) as *mut u8, 0, row_bytes);
+            if let Some(row_bytes) = barray_row_bytes(blocksperrow) {
+                for r in 0..numrows as usize {
+                    // SAFETY: `buffer` has `numrows` rows of `row_bytes`.
+                    unsafe {
+                        std::ptr::write_bytes(*buffer.add(r) as *mut u8, 0, row_bytes);
+                    }
                 }
             }
         }
@@ -1254,5 +1562,172 @@ mod tests {
                 assert_eq!((*blk_row)[0], 0x1234);
             }
         });
+    }
+
+    /// The chunk limit the multi-chunk tests inject in place of
+    /// `MAX_ALLOC_CHUNK`, a multiple of `2 * ALIGN_SIZE` as the real one is.
+    const TEST_CHUNK_LIMIT: usize = 4096;
+
+    /// Sizes of the blocks the IMAGE pool holds, in allocation order.
+    fn image_pool_block_sizes(cinfo: &mut CinfoMock) -> Vec<usize> {
+        let cinfo_ptr: *mut c_void = cinfo as *mut CinfoMock as *mut c_void;
+        // SAFETY: the mock's `mem` came from `create_memory_mgr`.
+        let pool: &MemPool = unsafe { pool_from_cinfo(cinfo_ptr) }.expect("pool");
+        pool.blocks[JPOOL_IMAGE as usize]
+            .iter()
+            .map(|block| block.layout.size())
+            .collect()
+    }
+
+    /// P4-194: a sample array taller than one chunk holds is split across
+    /// blocks no larger than the chunk limit, as `jmemmgr.c` splits it, and
+    /// every byte of every row is usable and belongs to that row alone. 256-byte
+    /// rows under a 4 KiB limit are 15 rows per chunk on either pointer width
+    /// (`(4096 - POOL_HDR_SIZE) / 256`), so 40 rows are chunks of 15, 15, 10.
+    #[test]
+    fn mm5_sarray_rows_are_chunked_under_the_limit() {
+        with_cinfo(|cinfo| {
+            let cinfo_ptr: *mut c_void = cinfo as *mut CinfoMock as *mut c_void;
+            let samples: JDimension = 200;
+            let rows: JDimension = 40;
+            // SAFETY: the mock is a common-struct prefix with a live manager.
+            let arr: *mut *mut u8 = unsafe {
+                sarray_in_pool(cinfo_ptr, JPOOL_IMAGE, samples, rows, 1, TEST_CHUNK_LIMIT)
+            }
+            .expect("a 40x200 array fits a 4 KiB chunk limit");
+            assert!(!arr.is_null());
+
+            let row_bytes: usize = 256;
+            assert_eq!(
+                image_pool_block_sizes(cinfo),
+                vec![
+                    rows as usize * std::mem::size_of::<*mut u8>(),
+                    15 * row_bytes,
+                    15 * row_bytes,
+                    10 * row_bytes
+                ],
+                "one row-pointer block, then chunks of 15, 15 and 10 rows"
+            );
+            // SAFETY: `arr` has `rows` row pointers, each to `row_bytes` bytes.
+            unsafe {
+                for r in 0..rows as usize {
+                    std::ptr::write_bytes(*arr.add(r), r as u8 ^ 0x5A, row_bytes);
+                }
+                for r in 0..rows as usize {
+                    let row: &[u8] = std::slice::from_raw_parts(*arr.add(r), row_bytes);
+                    assert!(
+                        row.iter().all(|&b| b == r as u8 ^ 0x5A),
+                        "row {r} was overwritten by another row"
+                    );
+                }
+            }
+        });
+    }
+
+    /// P4-194: the same for a block array. 3-block rows are 384 bytes, 10 to a
+    /// 4 KiB chunk on either pointer width, so 25 rows are chunks of 10, 10, 5.
+    #[test]
+    fn mm6_barray_rows_are_chunked_under_the_limit() {
+        with_cinfo(|cinfo| {
+            let cinfo_ptr: *mut c_void = cinfo as *mut CinfoMock as *mut c_void;
+            let blocks: JDimension = 3;
+            let rows: JDimension = 25;
+            // SAFETY: as above.
+            let arr: JBlockArray =
+                unsafe { barray_in_pool(cinfo_ptr, JPOOL_IMAGE, blocks, rows, TEST_CHUNK_LIMIT) }
+                    .expect("a 25x3 block array fits a 4 KiB chunk limit")
+                    as JBlockArray;
+            assert!(!arr.is_null());
+
+            let row_bytes: usize = 3 * std::mem::size_of::<JBlock>();
+            assert_eq!(
+                image_pool_block_sizes(cinfo),
+                vec![
+                    rows as usize * std::mem::size_of::<*mut u8>(),
+                    10 * row_bytes,
+                    10 * row_bytes,
+                    5 * row_bytes
+                ],
+                "one row-pointer block, then chunks of 10, 10 and 5 rows"
+            );
+            // SAFETY: `arr` has `rows` row pointers, each to `blocks` blocks.
+            unsafe {
+                for r in 0..rows as usize {
+                    for b in 0..blocks as usize {
+                        (*(*arr.add(r)).add(b)).fill((r * 3 + b) as JCoef);
+                    }
+                }
+                for r in 0..rows as usize {
+                    for b in 0..blocks as usize {
+                        assert!(
+                            (*(*arr.add(r)).add(b))
+                                .iter()
+                                .all(|&c| c == (r * 3 + b) as JCoef),
+                            "block {b} of row {r} was overwritten"
+                        );
+                    }
+                }
+            }
+        });
+    }
+
+    /// P4-194: the largest row one chunk holds is the limit less one pool
+    /// header (`jmemmgr.c:471-474`); a byte more is `JERR_WIDTH_OVERFLOW`, and
+    /// so is a row wider than `usize`.
+    #[test]
+    fn mm7_one_row_per_chunk_is_the_width_limit() {
+        let widest: usize = TEST_CHUNK_LIMIT - POOL_HDR_SIZE;
+        let plan: ArrayPlan = plan_array(Some(widest), 3, JPOOL_IMAGE, TEST_CHUNK_LIMIT)
+            .expect("a row of the limit less a header fits");
+        assert_eq!(plan.rows_per_chunk, 1);
+        assert_eq!(
+            plan_array(Some(widest + 1), 3, JPOOL_IMAGE, TEST_CHUNK_LIMIT),
+            Err(ArrayRefusal::WidthOverflow)
+        );
+        assert_eq!(
+            plan_array(None, 3, JPOOL_IMAGE, TEST_CHUNK_LIMIT),
+            Err(ArrayRefusal::WidthOverflow)
+        );
+    }
+
+    /// P4-194: `allocate_rows` derives and checks every size it writes
+    /// through instead of trusting its plan, so a plan `plan_array` never
+    /// produces is refused — before anything is allocated where it can be.
+    #[test]
+    fn mm8_allocate_rows_refuses_a_plan_it_cannot_honour() {
+        let mut pool: MemPool = MemPool::new();
+        let never_advances: ArrayPlan = ArrayPlan {
+            row_bytes: 64,
+            rows: 4,
+            rows_per_chunk: 0,
+        };
+        assert_eq!(
+            allocate_rows(&mut pool, JPOOL_IMAGE, &never_advances),
+            Err(ArrayRefusal::WidthOverflow)
+        );
+        let pointers_past_usize: ArrayPlan = ArrayPlan {
+            row_bytes: 64,
+            rows: usize::MAX,
+            rows_per_chunk: 1,
+        };
+        assert_eq!(
+            allocate_rows(&mut pool, JPOOL_IMAGE, &pointers_past_usize),
+            Err(ArrayRefusal::OutOfMemory(
+                oom_case::SMALL_OVER_MAX_ALLOC_CHUNK
+            ))
+        );
+        assert_eq!(pool.total_space_allocated, 0);
+        assert!(pool.blocks.iter().all(Vec::is_empty));
+
+        // A chunk past `usize` is found only once the pointers exist.
+        let chunk_past_usize: ArrayPlan = ArrayPlan {
+            row_bytes: usize::MAX,
+            rows: 2,
+            rows_per_chunk: 2,
+        };
+        assert_eq!(
+            allocate_rows(&mut pool, JPOOL_IMAGE, &chunk_past_usize),
+            Err(ArrayRefusal::OutOfMemory(oom_case::LARGE_UNSATISFIABLE))
+        );
     }
 }
