@@ -76,4 +76,27 @@ fn promoted_items_resolve_at_the_root() {
         .and_then(|decoder| decoder.decode_yuv_planes_into(&mut targets))
         .expect("Decoder::decode_yuv_planes_into through the root path");
     assert_eq!(buffers, planes);
+
+    // Bounded-heap packed RGB row decode.
+    let mut packed_rows: usize = 0;
+    libjpeg_turbo_rs::for_each_rgb_row(&jpeg, |row: &[u8]| {
+        assert_eq!(row.len(), 16 * 3);
+        packed_rows += 1;
+        Ok(())
+    })
+    .expect("for_each_rgb_row through the root path");
+    assert_eq!(packed_rows, 16);
+
+    let mut limited_rows: usize = 0;
+    libjpeg_turbo_rs::for_each_rgb_row_with_limits(
+        &jpeg,
+        libjpeg_turbo_rs::DecodeLimits::default(),
+        |row: &[u8]| {
+            assert_eq!(row.len(), 16 * 3);
+            limited_rows += 1;
+            Ok(())
+        },
+    )
+    .expect("for_each_rgb_row_with_limits through the root path");
+    assert_eq!(limited_rows, 16);
 }

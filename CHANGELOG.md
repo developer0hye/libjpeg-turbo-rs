@@ -9,6 +9,12 @@ and `git log` between tags.
 ## [Unreleased]
 
 ### Added
+- `for_each_rgb_row` and `for_each_rgb_row_with_limits` decode packed RGB rows
+  for 8-bit single-scan Huffman YCbCr 4:2:0 and 4:4:4 JPEGs without allocating
+  a full decoded pixel buffer (scratch scales with image width, reusing the
+  raw-strip backend and existing SIMD upsampling and YCbCr-to-RGB kernels).
+  Unsupported modes return `JpegError::Unsupported` before invoking the
+  callback rather than falling back to a whole-frame allocation.
 - Every GitHub Actions step runs an action pinned to a full commit SHA,
   with a `# vX.Y.Z` comment naming the release (`# master` for
   `dtolnay/rust-toolchain`, which pins its toolchain explicitly). A tag or

@@ -24,6 +24,8 @@ mod colorspace;
 mod lossless;
 #[path = "pipeline_impl/output.rs"]
 mod output;
+#[path = "pipeline_impl/packed_rows.rs"]
+mod packed_rows;
 #[path = "pipeline_impl/progressive.rs"]
 mod progressive;
 #[path = "pipeline_impl/raw.rs"]
@@ -38,6 +40,7 @@ mod streaming;
 
 pub use api::probe;
 pub(crate) use color::upsample_generic_nearest;
+pub use packed_rows::{for_each_rgb_row, for_each_rgb_row_with_limits};
 pub(crate) use raw_strips::RawStreamState;
 
 /// Decoded image data.

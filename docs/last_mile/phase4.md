@@ -8542,9 +8542,9 @@ the harness first would only pin current behaviour.
   which return `CorruptData` for a block that does not fit its plane. The
   scalar `idct_{N}x{N}_strided` wrappers are deleted, and the only raw-pointer
   IDCT store left is the safe `pub(crate) fn simd::idct_islow_8x8_strided`
-  (`src/simd/mod.rs`, one site, inventoried there). The gate now holds
-  thirty-two parser files (the five scan drivers and `color.rs` in
-  `pipeline_impl/` joined) and seven unsafe-free kernels (`idct_extended.rs`,
+  (`src/simd/mod.rs`, one site, inventoried there). The gate held
+  thirty-two parser files as of 2026-11-11 (the five scan drivers and `color.rs` in
+  `pipeline_impl/` joined; now thirty-three after `packed_rows.rs` joined) and seven unsafe-free kernels (`idct_extended.rs`,
   `idct_scaled.rs`); `INVENTORY_OWNED` is empty. The inventory lost 31 sites
   and gained 1. Cost: within noise on every decode path and scale (aarch64,
   `experiments/pipeline.tsv`, `idct.tsv`, `progressive.tsv`).
