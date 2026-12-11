@@ -224,7 +224,7 @@ see [`SECURITY.md`](SECURITY.md).
 
 | flag | default | effect |
 |---|---|---|
-| `std` | ✅ | `std::io` streaming API (`decompress_from_reader`, `compress_to_writer`, bounded-memory `decompress_from_reader_incremental`), file-path helpers, PNG image I/O, runtime CPU-feature detection, and `std::io::Error` interop. |
+| `std` | ✅ | `std::io` streaming API (`decompress_from_reader`, `compress_to_writer`, bounded compressed input for eligible JPEGs with `decompress_from_reader_incremental`), file-path helpers, PNG image I/O, runtime CPU-feature detection, and `std::io::Error` interop. |
 | `simd` | ✅ | Architecture intrinsics: NEON (aarch64), SSE2/AVX2 (x86_64), SIMD128 (wasm32). |
 | `png` | ❌ | PNG support for `tj3LoadImage8` / `tj3SaveImage8` (implies `std`). |
 
@@ -396,6 +396,21 @@ if let Some(op) = orientation.and_then(TransformOp::from_exif_orientation) {
 ```
 
 ### Scanline-Level I/O
+
+`ScanlineDecoder` returns one decoded row at a time, but its first read
+decodes and keeps the full pixel buffer. `decompress_from_reader_incremental`
+limits compressed input buffering for eligible interleaved baseline JPEGs,
+not the size of the decoded image. For native component samples (not packed RGB) on 8-bit DCT frames at 1/1 scale
+without cropping, `Decoder::into_raw_strips` decodes single-scan Huffman JPEGs
+one iMCU row at a time; progressive, arithmetic, and multi-scan 8-bit DCT
+inputs use full component planes.
+
+For packed RGB without a full decoded buffer, use `for_each_rgb_row` (or
+`for_each_rgb_row_with_limits`) with 8-bit single-scan Huffman YCbCr 4:2:0 or
+4:4:4. The callback borrows each row until it returns. A late error can follow
+earlier rows, so only commit the result after the function succeeds. Other
+formats are refused rather than silently falling back to a full-frame
+allocation.
 
 ```rust
 use libjpeg_turbo_rs::ScanlineDecoder;

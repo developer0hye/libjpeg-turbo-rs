@@ -461,9 +461,10 @@ jobs:
         env:
           MIRIFLAGS: -Zmiri-disable-isolation -Zmiri-many-seeds=0..8
         timeout-minutes: 25
-      # The doctests, which `cargo miri test --lib` does not build. All seven
-      # of this crate's doctests compile under `--no-default-features
-      # --features std`, so this is the whole set rather than a subset.
+      # The doctests, which `cargo miri test --lib` does not build. All ten
+      # of this crate's doctests (eight runnable, two `no_run`) compile under
+      # `--no-default-features --features std`, so this is the whole set rather
+      # than a subset.
       - run: "cargo miri test --locked --no-default-features --features std --doc"
         env:
           MIRIFLAGS: -Zmiri-disable-isolation

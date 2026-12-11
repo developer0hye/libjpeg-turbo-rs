@@ -86,7 +86,8 @@ The legs, as configured on 2026-09-09 (`.github/workflows/`):
   `capi_error_exit_destroys` joined on 2026-12-05 (P4-302) and six since
   `capi_handle_error_str` joined the same day (P4-331); `--test
   miri_public_api --test miri_alloc_failure`; `--test miri_once_init` under
-  `-Zmiri-many-seeds=0..8`; and `--doc`, all seven doctests. Every root-crate
+  `-Zmiri-many-seeds=0..8`; and `--doc`, all ten doctests (eight runnable,
+  two `no_run`). Every root-crate
   step builds `--no-default-features --features std`, so the `simd` feature is
   **off** there — those steps interpret nothing under `src/simd/` and nothing
   behind `#[cfg(feature = "simd")]`. The C-ABI step builds the root crate with
