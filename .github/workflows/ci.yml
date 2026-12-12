@@ -338,7 +338,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
           toolchain: nightly
-          components: miri
+          components: miri, rust-src
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       # Quoted: a plain YAML scalar may not end in `:`; GitHub's parser
       # tolerates it but strict YAML tooling (PyYAML, actionlint) rejects
@@ -405,6 +405,16 @@ jobs:
       # freed memory holds). Its flush case encodes lossless, so no SIMD
       # kernel runs: all six interpret here (x86_64) and on aarch64.
       #
+      # P4-196 (#616), P4-333, P4-194 (#613), P4-139: `capi_common_prefix_miri`,
+      # `capi_alloc_sarray_precision`, `capi_alloc_table_pool`,
+      # `capi_p4_194_array_guards`, and `capi_span_overflow_guards` exercise the
+      # common-prefix `is_decompressor` and `mem` offsets, checked `JDIMENSION`
+      # array sizing, and span overflow guards under Miri on both 64-bit (below)
+      # and 32-bit (`--target i686-unknown-linux-gnu`, next step). Three of the
+      # `capi 0.3.2` security advisories (P4-196, P4-333, P4-194) were 32-bit
+      # pointer-width/wrap defects that passed 64-bit Miri cleanly; running
+      # 32-bit Miri in CI catches that entire class directly on every PR.
+      #
       # Its own `env`/`timeout-minutes`: a step's settings belong to the step
       # above them in YAML, so appending a bare `run` here would have silently
       # taken both from the library run.
@@ -416,6 +426,32 @@ jobs:
           --test capi_no_handle_error_str
           --test capi_handle_error_str
           --test capi_error_exit_destroys
+          --test capi_common_prefix_miri
+          --test capi_alloc_sarray_precision
+          --test capi_alloc_table_pool
+          --test capi_p4_194_array_guards
+          --test capi_span_overflow_guards
+        env:
+          MIRIFLAGS: -Zmiri-disable-isolation
+        timeout-minutes: 25
+      # 32-bit (ILP32) Miri for the C-ABI shim: catches pointer-width offset
+      # assumptions (P4-196, P4-333), 32-bit usize/JDIMENSION wraps (P4-194,
+      # P4-139), and aliasing/lifetime UB on 32-bit layouts without needing
+      # QEMU or a cross-linker (Miri builds its own target sysroot from
+      # `rust-src`). Pinned by `tests/miri_coverage_gate.rs`.
+      - run: >
+          cargo miri test --locked --target i686-unknown-linux-gnu
+          -p libjpeg-turbo-rs-capi
+          --test capi_create_abi_guards
+          --test capi_layout_adoption
+          --test capi_no_handle_error_str
+          --test capi_handle_error_str
+          --test capi_error_exit_destroys
+          --test capi_common_prefix_miri
+          --test capi_alloc_sarray_precision
+          --test capi_alloc_table_pool
+          --test capi_p4_194_array_guards
+          --test capi_span_overflow_guards
         env:
           MIRIFLAGS: -Zmiri-disable-isolation
         timeout-minutes: 25

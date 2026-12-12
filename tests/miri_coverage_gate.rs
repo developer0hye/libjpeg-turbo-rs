@@ -35,6 +35,14 @@
 //!   six the defect is a free under a protected reference argument that
 //!   nothing reads afterwards, so the native legs pass either way and only an
 //!   interpreter reports it;
+//! * the 32-bit pointer-width and wrap suites (`capi_common_prefix_miri`,
+//!   `capi_alloc_sarray_precision`, `capi_alloc_table_pool`,
+//!   `capi_p4_194_array_guards`, `capi_span_overflow_guards`) are selected
+//!   unfiltered on both the host 64-bit Miri step and a 32-bit
+//!   `--target i686-unknown-linux-gnu` Miri step (together with the core C-ABI
+//!   Miri suites), so pointer-width struct offsets (P4-196, P4-333) and 32-bit
+//!   `usize`/`JDIMENSION` wraps (P4-194, P4-139) are interpreted on every pull
+//!   request rather than passing 64-bit Miri unseen;
 //! * every surface's named test sits at the top level of its file with no
 //!   `#[cfg(...)]` of its own, and the file carries no inner `cfg` or `cfg_attr`
 //!   (`#![...]` at any indent, a helper `mod`'s included) but the wasm32
@@ -61,9 +69,11 @@
 //!   the job lets it run, fail and report green — the same withdrawal from the
 //!   other side, and one line either way;
 //! * no step selecting a `miri_*` suite, `capi_layout_adoption`,
-//!   `capi_no_handle_error_str`, `capi_handle_error_str` or
-//!   `capi_error_exit_destroys` passes a libtest
-//!   filter after `--`,
+//!   `capi_no_handle_error_str`, `capi_handle_error_str`,
+//!   `capi_error_exit_destroys`, `capi_common_prefix_miri`,
+//!   `capi_alloc_sarray_precision`, `capi_alloc_table_pool`,
+//!   `capi_p4_194_array_guards`, or `capi_span_overflow_guards` passes a
+//!   libtest filter after `--`,
 //!   which would narrow the suite to a subset while every selection above still
 //!   sees its name (the `--lib` step's `--skip simd::` is required, so filters
 //!   are judged per step);
@@ -325,19 +335,132 @@ const CAPI_ERROR_EXIT_DESTROYS: &str =
     "crates/libjpeg-turbo-rs-capi/tests/capi_error_exit_destroys.rs";
 const CAPI_ERROR_EXIT_DESTROYS_SELECTION: &str = "--test capi_error_exit_destroys";
 
+/// 32-bit pointer-width and integer-wrap C-ABI surfaces (P4-196, P4-333,
+/// P4-194, P4-139): all of these pass 64-bit Miri even when broken on ILP32
+/// targets, so `ci.yml` runs them under both host 64-bit Miri and 32-bit
+/// `--target i686-unknown-linux-gnu` Miri.
+const CAPI_COMMON_PREFIX_MIRI: &str =
+    "crates/libjpeg-turbo-rs-capi/tests/capi_common_prefix_miri.rs";
+const CAPI_COMMON_PREFIX_MIRI_SELECTION: &str = "--test capi_common_prefix_miri";
+const CAPI_ALLOC_SARRAY_PRECISION: &str =
+    "crates/libjpeg-turbo-rs-capi/tests/capi_alloc_sarray_precision.rs";
+const CAPI_ALLOC_SARRAY_PRECISION_SELECTION: &str = "--test capi_alloc_sarray_precision";
+const CAPI_ALLOC_TABLE_POOL: &str = "crates/libjpeg-turbo-rs-capi/tests/capi_alloc_table_pool.rs";
+const CAPI_ALLOC_TABLE_POOL_SELECTION: &str = "--test capi_alloc_table_pool";
+const CAPI_P4_194_ARRAY_GUARDS: &str =
+    "crates/libjpeg-turbo-rs-capi/tests/capi_p4_194_array_guards.rs";
+const CAPI_P4_194_ARRAY_GUARDS_SELECTION: &str = "--test capi_p4_194_array_guards";
+const CAPI_SPAN_OVERFLOW_GUARDS: &str =
+    "crates/libjpeg-turbo-rs-capi/tests/capi_span_overflow_guards.rs";
+const CAPI_SPAN_OVERFLOW_GUARDS_SELECTION: &str = "--test capi_span_overflow_guards";
+
+/// One surface per independently required test (following `PITCHED_DESTINATIONS`
+/// and `ERROR_EXIT_DESTROYS`), so ignoring any single dispatch or guard case
+/// fails `every_named_test_exists_and_at_least_one_runs_per_surface`.
+const POINTER_WIDTH_AND_WRAP_SURFACES: [Surface; 11] = [
+    Surface {
+        named: "C-ABI common-prefix compressor jpeg_abort dispatch (P4-196)",
+        suite: CAPI_COMMON_PREFIX_MIRI,
+        selection: CAPI_COMMON_PREFIX_MIRI_SELECTION,
+        tests: &["jpeg_abort_dispatches_configured_compressor_at_every_pointer_width"],
+    },
+    Surface {
+        named: "C-ABI common-prefix decompressor jpeg_abort dispatch (P4-196)",
+        suite: CAPI_COMMON_PREFIX_MIRI,
+        selection: CAPI_COMMON_PREFIX_MIRI_SELECTION,
+        tests: &["jpeg_abort_dispatches_headerless_decompressor_at_every_pointer_width"],
+    },
+    Surface {
+        named: "C-ABI common-prefix compressor jpeg_destroy dispatch (P4-196)",
+        suite: CAPI_COMMON_PREFIX_MIRI,
+        selection: CAPI_COMMON_PREFIX_MIRI_SELECTION,
+        tests: &["jpeg_destroy_tears_down_configured_compressor_at_every_pointer_width"],
+    },
+    Surface {
+        named: "C-ABI common-prefix decompressor jpeg_destroy dispatch (P4-196)",
+        suite: CAPI_COMMON_PREFIX_MIRI,
+        selection: CAPI_COMMON_PREFIX_MIRI_SELECTION,
+        tests: &["jpeg_destroy_tears_down_headerless_decompressor_at_every_pointer_width"],
+    },
+    Surface {
+        named: "C-ABI decompressor alloc_sarray 12-bit precision probe (P4-196)",
+        suite: CAPI_ALLOC_SARRAY_PRECISION,
+        selection: CAPI_ALLOC_SARRAY_PRECISION_SELECTION,
+        tests: &["sarray_rows_are_two_bytes_per_sample_at_12_bit"],
+    },
+    Surface {
+        named: "C-ABI compressor alloc_sarray 12-bit precision probe (P4-196)",
+        suite: CAPI_ALLOC_SARRAY_PRECISION,
+        selection: CAPI_ALLOC_SARRAY_PRECISION_SELECTION,
+        tests: &["compressor_sarray_rows_are_two_bytes_per_sample_at_12_bit"],
+    },
+    Surface {
+        named: "C-ABI table allocator progress-monitor cinfo->mem offset (P4-333)",
+        suite: CAPI_ALLOC_TABLE_POOL,
+        selection: CAPI_ALLOC_TABLE_POOL_SELECTION,
+        tests: &["tables_ignore_an_installed_progress_monitor"],
+    },
+    Surface {
+        named: "C-ABI table allocator permanent-pool cinfo->mem offset (P4-333)",
+        suite: CAPI_ALLOC_TABLE_POOL,
+        selection: CAPI_ALLOC_TABLE_POOL_SELECTION,
+        tests: &["compressor_quant_table_comes_from_the_permanent_pool"],
+    },
+    Surface {
+        named: "C-ABI memmgr sarray 32-bit wrap guard (P4-194)",
+        suite: CAPI_P4_194_ARRAY_GUARDS,
+        selection: CAPI_P4_194_ARRAY_GUARDS_SELECTION,
+        tests: &["sarray_wider_than_max_alloc_chunk_samples_raises_out_of_memory_case_9"],
+    },
+    Surface {
+        named: "C-ABI memmgr barray chunk-overflow guard (P4-194)",
+        suite: CAPI_P4_194_ARRAY_GUARDS,
+        selection: CAPI_P4_194_ARRAY_GUARDS_SELECTION,
+        tests: &["barray_row_that_cannot_fit_one_chunk_raises_width_overflow"],
+    },
+    Surface {
+        named: "C-ABI 32-bit span overflow guards (P4-139)",
+        suite: CAPI_SPAN_OVERFLOW_GUARDS,
+        selection: CAPI_SPAN_OVERFLOW_GUARDS_SELECTION,
+        tests: &["scanline_width_beyond_jdimension_raises_width_overflow"],
+    },
+];
+
+/// Required 32-bit target flag for the ILP32 C-ABI Miri step.
+const THIRTY_TWO_BIT_TARGET: &str = "--target i686-unknown-linux-gnu";
+
+/// C-ABI suites that must run under 32-bit Miri (`--target i686-unknown-linux-gnu`)
+/// so pointer-width offsets (P4-196, P4-333) and 32-bit integer wraps (P4-194,
+/// P4-139) are interpreted on every pull request.
+const THIRTY_TWO_BIT_SELECTIONS: [&str; 10] = [
+    "--test capi_create_abi_guards",
+    CAPI_LAYOUT_ADOPTION_SELECTION,
+    CAPI_NO_HANDLE_ERROR_STR_SELECTION,
+    CAPI_HANDLE_ERROR_STR_SELECTION,
+    CAPI_ERROR_EXIT_DESTROYS_SELECTION,
+    CAPI_COMMON_PREFIX_MIRI_SELECTION,
+    CAPI_ALLOC_SARRAY_PRECISION_SELECTION,
+    CAPI_ALLOC_TABLE_POOL_SELECTION,
+    CAPI_P4_194_ARRAY_GUARDS_SELECTION,
+    CAPI_SPAN_OVERFLOW_GUARDS_SELECTION,
+];
+
 /// Selections whose step may carry no libtest filter: the `miri_*` suites, and
-/// `capi_layout_adoption`, `capi_no_handle_error_str`,
-/// `capi_handle_error_str` and `capi_error_exit_destroys`, whose
-/// discriminating tests a `-- --skip` would
+/// the pinned C-ABI suites whose discriminating tests a `-- --skip` would
 /// remove while the selection check above still saw the suite's name (codex
 /// review, 2026-12-04). The `--lib` run is not here: its `--skip simd::` is a
 /// filter this job requires.
-const UNFILTERED_SELECTIONS: [&str; 5] = [
+const UNFILTERED_SELECTIONS: [&str; 10] = [
     "--test miri_",
     CAPI_LAYOUT_ADOPTION_SELECTION,
     CAPI_NO_HANDLE_ERROR_STR_SELECTION,
     CAPI_HANDLE_ERROR_STR_SELECTION,
     CAPI_ERROR_EXIT_DESTROYS_SELECTION,
+    CAPI_COMMON_PREFIX_MIRI_SELECTION,
+    CAPI_ALLOC_SARRAY_PRECISION_SELECTION,
+    CAPI_ALLOC_TABLE_POOL_SELECTION,
+    CAPI_P4_194_ARRAY_GUARDS_SELECTION,
+    CAPI_SPAN_OVERFLOW_GUARDS_SELECTION,
 ];
 
 const MANY_SEEDS: &str = "-Zmiri-many-seeds";
@@ -574,11 +697,52 @@ const OPTIONS_TAKING_A_VALUE: [&str; 12] = [
 ///
 /// Returns nothing for a step that selects none of [`UNFILTERED_SELECTIONS`],
 /// because the `--lib` run's `--skip simd::` is a filter this job requires.
+/// Whether `script` contains `selection` as exact whitespace-delimited tokens.
+/// Using token-sequence matching rather than substring `contains` prevents a
+/// longer prefix-sharing suite name (`--test capi_p4_194_array_guards_c_parity`)
+/// from satisfying `--test capi_p4_194_array_guards`.
+fn step_selects_exact(script: &str, selection: &str) -> bool {
+    let script_tokens: Vec<&str> = script.split_whitespace().collect();
+    let want_tokens: Vec<&str> = selection.split_whitespace().collect();
+    if want_tokens.is_empty() {
+        return false;
+    }
+    script_tokens
+        .windows(want_tokens.len())
+        .any(|window| window == want_tokens.as_slice())
+}
+
+/// Whether `script` targets an explicit cross target via `--target <triple>`
+/// (or `--target=<triple>`).
+fn step_has_explicit_target(script: &str) -> bool {
+    script
+        .split_whitespace()
+        .any(|token| token == "--target" || token.starts_with("--target="))
+}
+
+/// Whether `script` selects an unfiltered suite: exact `--test <name>` match
+/// for named suites, or `--test miri_*` prefix for the `miri_` wildcard.
+fn step_selects_unfiltered(script: &str) -> bool {
+    let tokens: Vec<&str> = script.split_whitespace().collect();
+    UNFILTERED_SELECTIONS.iter().any(|selection| {
+        if let Some(prefix) = selection.strip_prefix("--test ") {
+            if prefix.ends_with('_') {
+                tokens
+                    .windows(2)
+                    .any(|pair| pair[0] == "--test" && pair[1].starts_with(prefix))
+            } else {
+                tokens
+                    .windows(2)
+                    .any(|pair| pair[0] == "--test" && pair[1] == prefix)
+            }
+        } else {
+            step_selects_exact(script, selection)
+        }
+    })
+}
+
 fn suite_filters(script: &str) -> Vec<String> {
-    if !UNFILTERED_SELECTIONS
-        .iter()
-        .any(|selection| script.contains(selection))
-    {
+    if !step_selects_unfiltered(script) {
         return Vec::new();
     }
     let mut filters: Vec<String> = Vec::new();
@@ -652,27 +816,36 @@ fn selection_problems(workflow: &str, surfaces: &[&Surface]) -> Vec<String> {
         return problems;
     }
 
+    // Check host (64-bit, no `--target`) steps and 32-bit
+    // (`--target i686-unknown-linux-gnu`) steps independently so a 32-bit step
+    // cannot mask a suite dropped from the 64-bit host step (which would also
+    // drop 64-bit-only tests such as `capi_layout_adoption::source_span_bounds`).
+    let host_steps: Vec<&&Step> = interpreting
+        .iter()
+        .filter(|step| !step_has_explicit_target(&step.script))
+        .collect();
+
     for surface in surfaces {
-        let selected: bool = interpreting
+        let selected: bool = host_steps
             .iter()
-            .any(|step| step.script.contains(surface.selection));
+            .any(|step| step_selects_exact(&step.script, surface.selection));
         if !selected {
             problems.push(format!(
-                "no `cargo miri test` step passes {} — the {} surface would be \
-                 compiled by the native legs and interpreted by nobody",
+                "no host 64-bit `cargo miri test` step passes exact {} — the {} surface \
+                 would be compiled by the native legs and not interpreted on the host",
                 surface.selection, surface.named
             ));
         }
     }
 
     for required in PRE_EXISTING.iter().chain([DOCTESTS].iter()) {
-        if !interpreting
+        if !host_steps
             .iter()
-            .any(|step| step.script.contains(*required))
+            .any(|step| step_selects_exact(&step.script, required))
         {
             problems.push(format!(
-                "no `cargo miri test` step passes {required:?}, which the job \
-                 carried before this gate"
+                "no host 64-bit `cargo miri test` step passes exact {required:?}, which \
+                 the job carried before this gate"
             ));
         }
     }
@@ -725,7 +898,7 @@ fn selection_problems(workflow: &str, surfaces: &[&Surface]) -> Vec<String> {
         // a problem (rust-code-reviewer, 2026-09-09).
         let needs_isolation_off: bool = NEEDS_ISOLATION_OFF
             .iter()
-            .any(|selection| step.script.contains(selection));
+            .any(|selection| step_selects_exact(&step.script, selection));
         if needs_isolation_off && !step.miriflags.contains("-Zmiri-disable-isolation") {
             problems.push(format!(
                 "step {:?} runs without -Zmiri-disable-isolation, and the suites \
@@ -736,9 +909,37 @@ fn selection_problems(workflow: &str, surfaces: &[&Surface]) -> Vec<String> {
         }
     }
 
-    match interpreting
+    // 32-bit (ILP32) C-ABI Miri step: pointer-width offset bugs (P4-196,
+    // P4-333) and 32-bit integer wraps (P4-194, P4-139) pass 64-bit Miri
+    // cleanly, so the job must also interpret the C-ABI suites under
+    // `--target i686-unknown-linux-gnu` using exact `--test <name>` matches.
+    let thirty_two_bit_steps: Vec<&&Step> = interpreting
         .iter()
-        .find(|step| step.script.contains(CONCURRENCY.selection))
+        .filter(|step| step_selects_exact(&step.script, THIRTY_TWO_BIT_TARGET))
+        .collect();
+    if thirty_two_bit_steps.is_empty() {
+        problems.push(format!(
+            "no `cargo miri test` step passes {THIRTY_TWO_BIT_TARGET:?} — 32-bit \
+             pointer-width offsets and usize wraps (P4-196, P4-333, P4-194, P4-139) \
+             would not be interpreted under Miri"
+        ));
+    } else {
+        for selection in THIRTY_TWO_BIT_SELECTIONS {
+            if !thirty_two_bit_steps
+                .iter()
+                .any(|step| step_selects_exact(&step.script, selection))
+            {
+                problems.push(format!(
+                    "no 32-bit ({THIRTY_TWO_BIT_TARGET}) `cargo miri test` step passes \
+                     exact {selection:?}"
+                ));
+            }
+        }
+    }
+
+    match host_steps
+        .iter()
+        .find(|step| step_selects_exact(&step.script, CONCURRENCY.selection))
     {
         None => problems.push(format!(
             "no step passes {} — the {} surface is unselected",
@@ -1142,6 +1343,7 @@ fn the_miri_job_selects_every_surface_criterion_1_names() {
         .chain([&NO_HANDLE_ERROR_STRING])
         .chain(HANDLE_ERROR_STRINGS.iter())
         .chain(ERROR_EXIT_DESTROYS.iter())
+        .chain(POINTER_WIDTH_AND_WRAP_SURFACES.iter())
         .collect();
     let problems: Vec<String> = selection_problems(&workflow, &surfaces);
     assert!(
@@ -1168,6 +1370,7 @@ fn every_named_test_exists_and_at_least_one_runs_per_surface() {
         .chain([&NO_HANDLE_ERROR_STRING])
         .chain(HANDLE_ERROR_STRINGS.iter())
         .chain(ERROR_EXIT_DESTROYS.iter())
+        .chain(POINTER_WIDTH_AND_WRAP_SURFACES.iter())
     {
         let source: String = suite_text(surface.suite);
         problems.extend(suite_problems(&source, surface));
@@ -1244,6 +1447,26 @@ fn healthy_job() -> String {
           --test capi_no_handle_error_str
           --test capi_handle_error_str
           --test capi_error_exit_destroys
+          --test capi_common_prefix_miri
+          --test capi_alloc_sarray_precision
+          --test capi_alloc_table_pool
+          --test capi_p4_194_array_guards
+          --test capi_span_overflow_guards
+        env:
+          MIRIFLAGS: -Zmiri-disable-isolation
+      - run: >
+          cargo miri test --target i686-unknown-linux-gnu
+          -p libjpeg-turbo-rs-capi
+          --test capi_create_abi_guards
+          --test capi_layout_adoption
+          --test capi_no_handle_error_str
+          --test capi_handle_error_str
+          --test capi_error_exit_destroys
+          --test capi_common_prefix_miri
+          --test capi_alloc_sarray_precision
+          --test capi_alloc_table_pool
+          --test capi_p4_194_array_guards
+          --test capi_span_overflow_guards
         env:
           MIRIFLAGS: -Zmiri-disable-isolation
       - run: |
@@ -1275,6 +1498,7 @@ fn the_rules_reject_each_way_the_job_can_go_stale() {
         .chain([&NO_HANDLE_ERROR_STRING])
         .chain(HANDLE_ERROR_STRINGS.iter())
         .chain(ERROR_EXIT_DESTROYS.iter())
+        .chain(POINTER_WIDTH_AND_WRAP_SURFACES.iter())
         .collect();
     assert_eq!(
         selection_problems(&healthy_job(), &surfaces),
@@ -1322,7 +1546,7 @@ fn the_rules_reject_each_way_the_job_can_go_stale() {
         r#"      - run: "cargo miri test --no-default-features --features std --doc""#;
     let own_step = |selection_args: &str| -> String {
         healthy_job()
-            .replace("\n          --test capi_no_handle_error_str", "")
+            .replacen("\n          --test capi_no_handle_error_str", "", 1)
             .replace(
                 doc_step,
                 &format!(
@@ -1359,7 +1583,7 @@ fn the_rules_reject_each_way_the_job_can_go_stale() {
     );
     let handle_own_step = |selection_args: &str| -> String {
         healthy_job()
-            .replace("\n          --test capi_handle_error_str", "")
+            .replacen("\n          --test capi_handle_error_str", "", 1)
             .replace(
                 doc_step,
                 &format!(
@@ -1553,6 +1777,7 @@ fn dropping_a_selection_from_the_real_workflow_is_reported() {
         .chain([&NO_HANDLE_ERROR_STRING])
         .chain(HANDLE_ERROR_STRINGS.iter())
         .chain(ERROR_EXIT_DESTROYS.iter())
+        .chain(POINTER_WIDTH_AND_WRAP_SURFACES.iter())
         .collect();
     let real: String = workflow_text();
     assert_eq!(
@@ -1639,6 +1864,72 @@ fn dropping_a_selection_from_the_real_workflow_is_reported() {
             .iter()
             .any(|problem| problem.contains("no_such_test")),
         "a positional filter on the real workflow must be reported"
+    );
+
+    let without_32bit_target: String = real.replace(THIRTY_TWO_BIT_TARGET, "");
+    assert!(
+        selection_problems(&without_32bit_target, &surfaces)
+            .iter()
+            .any(|problem| problem.contains(THIRTY_TWO_BIT_TARGET)),
+        "dropping the 32-bit Miri target from the real workflow must be reported"
+    );
+
+    // Dropping a suite from ONLY the 64-bit host step must still be reported
+    // even while the 32-bit step keeps it.
+    let without_host_layout: String =
+        real.replacen("\n          --test capi_layout_adoption", "", 1);
+    assert!(
+        selection_problems(&without_host_layout, &surfaces)
+            .iter()
+            .any(|problem| problem.contains("host 64-bit")
+                && problem.contains("--test capi_layout_adoption")),
+        "dropping capi_layout_adoption from only the host 64-bit step must be reported"
+    );
+
+    // Dropping a suite from ONLY the 32-bit step must still be reported even
+    // while the host 64-bit step keeps it.
+    let without_32bit_table_pool: String = {
+        let needle: &str = "\n          --test capi_alloc_table_pool";
+        let pos: usize = real
+            .rfind(needle)
+            .expect("32-bit step must contain capi_alloc_table_pool");
+        format!("{}{}", &real[..pos], &real[pos + needle.len()..])
+    };
+    assert!(
+        selection_problems(&without_32bit_table_pool, &surfaces)
+            .iter()
+            .any(|problem| problem.contains(THIRTY_TWO_BIT_TARGET)
+                && problem.contains(CAPI_ALLOC_TABLE_POOL_SELECTION)),
+        "dropping capi_alloc_table_pool from only the 32-bit step must be reported"
+    );
+
+    // Replacing `--test capi_p4_194_array_guards` with a longer prefix-sharing
+    // name (`--test capi_p4_194_array_guards_c_parity`) must be rejected.
+    let prefix_spoof_32bit: String = {
+        let needle: &str = CAPI_P4_194_ARRAY_GUARDS_SELECTION;
+        let pos: usize = real
+            .rfind(needle)
+            .expect("32-bit step must contain capi_p4_194_array_guards");
+        format!(
+            "{}--test capi_p4_194_array_guards_c_parity{}",
+            &real[..pos],
+            &real[pos + needle.len()..]
+        )
+    };
+    assert!(
+        selection_problems(&prefix_spoof_32bit, &surfaces)
+            .iter()
+            .any(|problem| problem.contains(THIRTY_TWO_BIT_TARGET)
+                && problem.contains(CAPI_P4_194_ARRAY_GUARDS_SELECTION)),
+        "prefix-sharing suite name capi_p4_194_array_guards_c_parity must not satisfy capi_p4_194_array_guards"
+    );
+
+    let without_common_prefix: String = real.replacen(CAPI_COMMON_PREFIX_MIRI_SELECTION, "", 1);
+    assert!(
+        selection_problems(&without_common_prefix, &surfaces)
+            .iter()
+            .any(|problem| problem.contains(CAPI_COMMON_PREFIX_MIRI_SELECTION)),
+        "dropping capi_common_prefix_miri from the real host step must be reported"
     );
 }
 
@@ -1885,6 +2176,7 @@ fn the_cfg_rule_rejects_every_way_a_suite_can_leave_the_interpreter() {
         .chain([&NO_HANDLE_ERROR_STRING])
         .chain(HANDLE_ERROR_STRINGS.iter())
         .chain(ERROR_EXIT_DESTROYS.iter())
+        .chain(POINTER_WIDTH_AND_WRAP_SURFACES.iter())
     {
         if audited.insert(surface.suite) {
             let source: String = suite_text(surface.suite);
