@@ -27,9 +27,16 @@ fn row_stride_for_precision(precision: c_int, samplesperrow: u32) -> usize {
     cinfo.err = unsafe { jpeg_std_error(&mut err) };
     let cinfo_ptr: *mut c_void = &mut cinfo as *mut JpegDecompressPublic as *mut c_void;
     unsafe { jpeg_CreateDecompress(cinfo_ptr, 80, std::mem::size_of::<JpegDecompressPublic>()) };
-    cinfo.data_precision = precision;
+    // Access through `cinfo_ptr` rather than the local `cinfo`: a direct
+    // place access after creating `cinfo_ptr` invalidates `cinfo_ptr` under
+    // Stacked Borrows before `alloc_sarray` reads `data_precision` through it.
+    unsafe {
+        let d: *mut JpegDecompressPublic = cinfo_ptr as *mut JpegDecompressPublic;
+        (*d).data_precision = precision;
+    }
 
-    let mgr = unsafe { &*(cinfo.mem as *const JpegMemoryMgr) };
+    let mgr =
+        unsafe { &*((*(cinfo_ptr as *const JpegDecompressPublic)).mem as *const JpegMemoryMgr) };
     let alloc_sarray = mgr.alloc_sarray.expect("alloc_sarray populated");
     let rows = unsafe { alloc_sarray(cinfo_ptr, JPOOL_IMAGE, samplesperrow, 2) };
     assert!(!rows.is_null(), "alloc_sarray returned NULL");
