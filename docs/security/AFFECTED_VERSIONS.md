@@ -145,7 +145,7 @@ All rows below were introduced before the `v0.6.0` tag (2026-04-18/19 unless sta
 
 ## 4. GitHub security advisories
 
-Published repository advisories for **yes** rows shipped through `v0.10.1` (capi 0.3.1):
+Published repository advisories for every **yes** row (and for the `capi 0.3.2` **consider** rows P4-194 and P4-302) shipped through `v0.10.2` (capi 0.3.2):
 
 | Row | Advisory |
 |---|---|
@@ -161,7 +161,14 @@ Published repository advisories for **yes** rows shipped through `v0.10.1` (capi
 | P4-145 | [GHSA-qc3m-gh32-3p52](https://github.com/developer0hye/libjpeg-turbo-rs/security/advisories/GHSA-qc3m-gh32-3p52) |
 | P4-108 | [GHSA-8854-8g44-hxwj](https://github.com/developer0hye/libjpeg-turbo-rs/security/advisories/GHSA-8854-8g44-hxwj) |
 | P4-3 | [GHSA-595q-xj3x-r5hh](https://github.com/developer0hye/libjpeg-turbo-rs/security/advisories/GHSA-595q-xj3x-r5hh) |
+| P4-196 | [GHSA-2gg8-p3wj-x26h](https://github.com/developer0hye/libjpeg-turbo-rs/security/advisories/GHSA-2gg8-p3wj-x26h) |
+| P4-333 | [GHSA-5x8v-v936-jwq5](https://github.com/developer0hye/libjpeg-turbo-rs/security/advisories/GHSA-5x8v-v936-jwq5) |
+| P4-194 | [GHSA-rp3m-p64f-9vrr](https://github.com/developer0hye/libjpeg-turbo-rs/security/advisories/GHSA-rp3m-p64f-9vrr) |
 | P4-137 | [GHSA-cpfh-q34f-ffv8](https://github.com/developer0hye/libjpeg-turbo-rs/security/advisories/GHSA-cpfh-q34f-ffv8) |
+| P4-164 gap 1 | [GHSA-cp64-v9h3-9fvm](https://github.com/developer0hye/libjpeg-turbo-rs/security/advisories/GHSA-cp64-v9h3-9fvm) |
+| P4-301 | [GHSA-gvx6-qj7q-m29j](https://github.com/developer0hye/libjpeg-turbo-rs/security/advisories/GHSA-gvx6-qj7q-m29j) |
+| P4-331 | [GHSA-w937-6qf5-gr56](https://github.com/developer0hye/libjpeg-turbo-rs/security/advisories/GHSA-w937-6qf5-gr56) |
+| P4-302 | [GHSA-jf3p-vg97-77vh](https://github.com/developer0hye/libjpeg-turbo-rs/security/advisories/GHSA-jf3p-vg97-77vh) |
 | P4-234 | [GHSA-j8wp-r4c7-q8p9](https://github.com/developer0hye/libjpeg-turbo-rs/security/advisories/GHSA-j8wp-r4c7-q8p9) |
 
-Three of the remaining **yes** rows have private drafts, published once `v0.10.2` (capi 0.3.2) is on crates.io (`SECURITY.md`): P4-196 (fixed by #769, capi 0.3.2), P4-164 gap 1 (fixed by #754, capi 0.3.2) and P4-301 (fixed by #761, capi 0.3.2). Two more **yes** rows fixed in capi 0.3.2 — P4-331 (#778) and P4-333 (#780) — were classified as security findings during the `0.10.2` release review and need advisories filed for `<= 0.3.1` once `v0.10.2` is live. A new **yes** row gets a private draft when it is filed or fixed, and its link here when the advisory is published.
+A new **yes** row gets a private draft when it is filed or fixed, and its link here when the advisory is published after a release containing the fix (`SECURITY.md`).
