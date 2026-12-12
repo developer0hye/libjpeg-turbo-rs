@@ -392,7 +392,7 @@ checksum = "b5b646652bf6661599e1da8901b3b9522896f01e736bad5f723fe7a3a27f899d"
 
 [[package]]
 name = "libjpeg-turbo-rs"
-version = "0.10.1"
+version = "0.10.2"
 dependencies = [
  "criterion",
  "loom",
@@ -404,7 +404,7 @@ dependencies = [
 
 [[package]]
 name = "libjpeg-turbo-rs-capi"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "libjpeg-turbo-rs",
  "libloading",

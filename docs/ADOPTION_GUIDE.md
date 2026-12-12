@@ -26,13 +26,15 @@ v8, and a v8 result says nothing about v6b/v7.
 ## 2. Choose a release
 
 For the 0.10 release line, use core 0.10 and image adapter 0.3 together.
-The C API crate also uses version 0.3; use 0.3.1 or later, which fixes
-writes past caller rows in every earlier capi release
-([0.10.1](../CHANGELOG.md#0101---2026-12-04)). To move a locked deployment,
-first raise any requirement that excludes 0.3.1 (an `=0.3.0` pin, say), then
-run `cargo update -p libjpeg-turbo-rs-capi --precise 0.3.1`, which fails
-rather than leave the old version in place, and check that
-`cargo tree --locked -i libjpeg-turbo-rs-capi` shows 0.3.1. Commit the
+The C API crate also uses version 0.3; use 0.3.2 or later, which fixes
+writes past caller rows, use-after-free reads, and 32-bit target
+memory-safety defects in earlier capi releases
+([0.10.1](../CHANGELOG.md#0101---2026-12-04),
+[0.10.2](../CHANGELOG.md#0102---2026-12-11)). To move a locked deployment,
+first raise any requirement that excludes 0.3.2 (an `=0.3.0` or `=0.3.1` pin,
+say), then run `cargo update -p libjpeg-turbo-rs-capi --precise 0.3.2`, which
+fails rather than leave the old version in place, and check that
+`cargo tree --locked -i libjpeg-turbo-rs-capi` shows 0.3.2. Commit the
 resolved `Cargo.lock` for an application and build it with `--locked`. The
 [versioned changelog](../CHANGELOG.md#0100---2026-11-30) lists the API changes.
 
@@ -45,8 +47,9 @@ lists downloadable native bundles. Verify a bundle with the instructions in
 
 For older deployments, the [security review](security/AFFECTED_VERSIONS.md)
 covers published core versions through 0.8.0 and C API versions through
-0.1.2. The [0.9.0](../CHANGELOG.md#090---2026-11-01) and
-[0.10.1](../CHANGELOG.md#0101---2026-12-04) changelogs record subsequent
+0.1.2. The [0.9.0](../CHANGELOG.md#090---2026-11-01),
+[0.10.1](../CHANGELOG.md#0101---2026-12-04) and
+[0.10.2](../CHANGELOG.md#0102---2026-12-11) changelogs record subsequent
 fixes. For an unreleased change, pin the reviewed commit.
 
 ## 3. Readiness in one paragraph

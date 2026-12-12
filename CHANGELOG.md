@@ -8,44 +8,21 @@ and `git log` between tags.
 
 ## [Unreleased]
 
-### Added
-- `for_each_rgb_row` and `for_each_rgb_row_with_limits` decode packed RGB rows
-  for 8-bit single-scan Huffman YCbCr 4:2:0 and 4:4:4 JPEGs without allocating
-  a full decoded pixel buffer (scratch scales with image width, reusing the
-  raw-strip backend and existing SIMD upsampling and YCbCr-to-RGB kernels).
-  Unsupported modes return `JpegError::Unsupported` before invoking the
-  callback rather than falling back to a whole-frame allocation.
-- Every GitHub Actions step runs an action pinned to a full commit SHA,
-  with a `# vX.Y.Z` comment naming the release (`# master` for
-  `dtolnay/rust-toolchain`, which pins its toolchain explicitly). A tag or
-  branch can be moved to other code; a SHA cannot. The
-  `workflow_action_pins` test fails CI on any unpinned `uses:`, and on any
-  workflow line written outside the YAML subset its reader follows.
-  `release.yml` defaults to read-only `permissions`.
+## [0.10.2] - 2026-12-11
 
-### Fixed
-- `tj3GetErrorStr(handle)` and `tjGetErrorStr2(handle)` keep the handle's
-  message in a fixed 200-byte array, as upstream's `errStr` (P4-331). The
-  pointer they return for an error keeps its address until `tj3Destroy`; a
-  later error rewrites the text in place, and a successful call leaves it, so
-  stock `tjbench` prints the error it took before querying a parameter. With
-  no current error they return "No error", as before, now from a writable
-  per-thread array, as upstream's `char *` result is, which `tjDestroy`
-  resets as upstream's does. `tj3Get` no longer
-  resets the handle's error state, and returns -1 for an unknown parameter
-  without recording an error, as upstream's does. A message longer than 199
-  bytes is cut on a UTF-8 character boundary, as the no-handle string already
-  was.
-- On 32-bit targets, `jpeg_alloc_quant_table` and `jpeg_alloc_huff_table`
-  (and `jpeg_copy_critical_parameters`, which calls the first) found
-  `cinfo->mem` at its 64-bit offset, where `cinfo->progress` sits (P4-333).
-  They now read it where it is at every pointer width, so tables come from
-  the object's permanent pool, as upstream's do, and `jpeg_destroy` frees
-  them.
+Adds the bounded-heap packed RGB row decode API to `libjpeg-turbo-rs` 0.10.2
+(`for_each_rgb_row` / `for_each_rgb_row_with_limits`, #785) and ships a
+security release of the C API crate, `libjpeg-turbo-rs-capi` 0.3.2. Seven
+security fixes below resolve use-after-free reads, aliasing UB on destroying
+`error_exit` handlers, and 32-bit type-confusion and undersized-array defects
+in earlier capi releases (through 0.3.1). The image adapter (0.3.0) and the
+npm package (0.3.1) are unchanged, and so is the C ABI struct layout.
+Behaviour changes that align with upstream libjpeg-turbo are marked
+**Behaviour change** in each entry.
 
 ### Security
 
-- **The memory manager's array slots returned undersized arrays** (#613,
+- **The memory manager's array slots returned undersized arrays** (#613, #773,
   P4-194; capi 0.2.0-0.3.1 on 32-bit targets by reading the tag trees, and
   reproduced under Miri for `armv7-unknown-linux-gnueabihf` on `main`; on
   64-bit targets only through direct arguments no frame produces).
@@ -61,8 +38,8 @@ and `git log` between tags.
   case. Every other array is allocated in chunks of at most
   `MAX_ALLOC_CHUNK` bytes, as upstream does, so rows are contiguous within a
   chunk but not across chunks.
-- **32-bit targets tore objects down as the wrong kind** (#616, P4-196; capi
-  0.2.0-0.3.1 on 32-bit targets only, by reading the tag trees, and
+- **32-bit targets tore objects down as the wrong kind** (#616, #769, P4-196;
+  capi 0.2.0-0.3.1 on 32-bit targets only, by reading the tag trees, and
   reproduced under Miri for `armv7-unknown-linux-gnueabihf` on `main`).
   `jpeg_abort`, `jpeg_destroy` and the memory manager's `alloc_sarray` read
   the `is_decompressor` flag at byte 32, its offset on 64-bit targets. On a
@@ -75,9 +52,23 @@ and `git log` between tags.
   one byte per sample. The flag is now read at its offset for the target.
   64-bit targets were not affected, and capi 0.1.0-0.1.2 do not build for a
   32-bit target.
-- **Use-after-free read of the classic stdio source window** (#742, P4-164
-  gap 1; every published capi, 0.1.0-0.3.1, by reading the tag trees, and
-  reproduced under ASan on code unchanged since 0.3.0; capi 0.3.1 was
+- **32-bit table allocators read `cinfo->progress` as `cinfo->mem`** (#780,
+  P4-333; capi 0.2.0-0.3.1 on 32-bit targets only, by reading the tag trees,
+  and reproduced under Miri for `armv7-unknown-linux-gnueabihf` on `main`).
+  `jpeg_alloc_quant_table`, `jpeg_alloc_huff_table` and
+  `jpeg_copy_critical_parameters` (which calls the first) read `cinfo->mem` at
+  byte 8, its offset on 64-bit targets. On a 32-bit target byte 8 is
+  `cinfo->progress`: with no progress monitor installed the tables fell back
+  to the global heap and leaked; with a progress monitor installed the
+  allocator treated `cinfo->progress` as a `JpegMemoryMgr` vtable and called
+  its `progress_monitor` callback with `alloc_small`'s signature. They now
+  read `cinfo->mem` at its real offset at every pointer width, so tables come
+  from the object's permanent pool and `jpeg_destroy` frees them. 64-bit
+  targets were not affected, and capi 0.1.0-0.1.2 do not build for a 32-bit
+  target.
+- **Use-after-free read of the classic stdio source window** (#742, #754,
+  P4-164 gap 1; every published capi, 0.1.0-0.3.1, by reading the tag trees,
+  and reproduced under ASan on code unchanged since 0.3.0; capi 0.3.1 was
   tagged at `3b674a92`, before the fix merged). After
   `jpeg_finish_decompress` or `jpeg_abort_decompress`, and since 0.1.1 after
   a tables-only `jpeg_read_header`, `cinfo->src->next_input_byte` and
@@ -92,21 +83,38 @@ and `git log` between tags.
   either (P4-164 gap 2). **Behaviour change:** a `fill_input_buffer` call
   right after finish now reads the stream, as libjpeg's does; the trailing
   bytes it used to return first are in the window.
-- **Use-after-free read of the no-handle error string** (#734, P4-301; every
-  published capi, 0.1.0-0.3.1, by reading the tag trees, and reproduced under
-  Miri on `main`). `tj3GetErrorStr(NULL)` and `tjGetErrorStr2(NULL)` returned
-  a pointer into one process-global string, which the next failing no-handle
-  call on any thread freed. A caller that read the string after a later
-  failing `tj3YUVBufSize`, `tj3JPEGBufSize`, `tjLoadImage` or similar call, or
-  while another thread failed one, read freed memory, and one thread could see
-  another thread's message. The string is now a fixed per-thread buffer, as
-  upstream's `errStr` is. The pointer stays valid until the thread exits, and
-  each thread sees only its own errors. **Behaviour change:** a message longer
-  than 199 bytes is cut, as upstream cuts it, and a thread that has not failed
-  a no-handle call reads "No error" even when another thread has.
+- **Use-after-free read of the no-handle error string** (#734, #761, P4-301;
+  every published capi, 0.1.0-0.3.1, by reading the tag trees, and reproduced
+  under Miri on `main`). `tj3GetErrorStr(NULL)` and `tjGetErrorStr2(NULL)`
+  returned a pointer into one process-global string, which the next failing
+  no-handle call on any thread freed. A caller that read the string after a
+  later failing `tj3YUVBufSize`, `tj3JPEGBufSize`, `tjLoadImage` or similar
+  call, or while another thread failed one, read freed memory, and one thread
+  could see another thread's message. The string is now a fixed per-thread
+  buffer, as upstream's `errStr` is. The pointer stays valid until the thread
+  exits, and each thread sees only its own errors. **Behaviour change:** a
+  message longer than 199 bytes is cut, as upstream cuts it, and a thread
+  that has not failed a no-handle call reads "No error" even when another
+  thread has.
+- **Use-after-free read of the per-handle error string** (#778, P4-331; every
+  published capi, 0.1.0-0.3.1, by reading the tag trees).
+  `tj3GetErrorStr(handle)` and `tjGetErrorStr2(handle)` returned a pointer
+  into a `CString` replaced and freed on the next call on that handle,
+  including `tj3Get`. A caller that retained the pointer across a query — as
+  stock `tjbench`'s `THROW_TJ` does across `tj3Get(handle,
+  TJPARAM_STOPONWARNING)` — read freed memory. The handle's message now lives
+  in a fixed 200-byte array, as upstream's `errStr`: the pointer keeps its
+  address until `tj3Destroy`, a later error rewrites the text in place, and a
+  successful call leaves the text intact. With no current error they return
+  "No error" from a writable per-thread array, as upstream's `char *` result
+  is, which `tjDestroy` resets as upstream's does. **Behaviour change:**
+  `tj3Get` no longer resets the handle's error state and returns -1 for an
+  unknown parameter without recording an error, and a handle message longer
+  than 199 bytes is cut on a UTF-8 character boundary, as upstream and the
+  no-handle string do.
 - **Freed memory under a live reference when `error_exit` destroys the
-  object** (#735, P4-302; capi 0.1.1-0.3.1, by reading the tag trees, and
-  reproduced under Miri on `main`). Sometimes the classic shim raises an
+  object** (#735, #763, P4-302; capi 0.1.1-0.3.1, by reading the tag trees,
+  and reproduced under Miri on `main`). Sometimes the classic shim raises an
   error itself: a call in the wrong state, a failed decode, a refused
   destination, or a destination that suspends. It used to call `error_exit`
   while one of its own functions still held a Rust reference into the
@@ -126,6 +134,21 @@ and `git log` between tags.
   caller-owned `cinfo` struct, as `jpeg_read_coefficients` does to see
   whether the object was destroyed. For a handler that does not return, the
   error codes, parameters and messages are unchanged.
+
+### Added
+- `for_each_rgb_row` and `for_each_rgb_row_with_limits` decode packed RGB rows
+  for 8-bit single-scan Huffman YCbCr 4:2:0 and 4:4:4 JPEGs without allocating
+  a full decoded pixel buffer (scratch scales with image width, reusing the
+  raw-strip backend and existing SIMD upsampling and YCbCr-to-RGB kernels).
+  Unsupported modes return `JpegError::Unsupported` before invoking the
+  callback rather than falling back to a whole-frame allocation (#785).
+- Every GitHub Actions step runs an action pinned to a full commit SHA,
+  with a `# vX.Y.Z` comment naming the release (`# master` for
+  `dtolnay/rust-toolchain`, which pins its toolchain explicitly). A tag or
+  branch can be moved to other code; a SHA cannot. The
+  `workflow_action_pins` test fails CI on any unpinned `uses:`, and on any
+  workflow line written outside the YAML subset its reader follows.
+  `release.yml` defaults to read-only `permissions` (#756).
 
 ## [0.10.1] - 2026-12-04
 
@@ -1295,7 +1318,8 @@ First release with the full T1 (Rust crate) + T2 (TurboJPEG 3 cdylib)
 djpeg/cjpeg/jpegtran parity, Pillow/libtiff integration, panic guards
 on all C entry points.
 
-[Unreleased]: https://github.com/developer0hye/libjpeg-turbo-rs/compare/v0.10.1...HEAD
+[Unreleased]: https://github.com/developer0hye/libjpeg-turbo-rs/compare/v0.10.2...HEAD
+[0.10.2]: https://github.com/developer0hye/libjpeg-turbo-rs/compare/v0.10.1...v0.10.2
 [0.10.1]: https://github.com/developer0hye/libjpeg-turbo-rs/compare/v0.10.0...v0.10.1
 [0.10.0]: https://github.com/developer0hye/libjpeg-turbo-rs/compare/v0.9.0...v0.10.0
 [0.9.0]: https://github.com/developer0hye/libjpeg-turbo-rs/compare/v0.8.0...v0.9.0
