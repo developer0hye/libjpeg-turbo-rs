@@ -1371,7 +1371,7 @@ C expands instead of ignoring: `djpeg -rgb` on a `cjpeg -precision 12` grayscale
 **Status (2026-12-28): closed.** The arbitrary-precision path masked each reconstructed sample to the
 frame precision before predicting its neighbours. The 8-bit decoder
 already kept 16-bit predictors (P4-38). Both paths now use
-`decode::lossless::undifference_row` and wrap modulo 2^16, as
+`decode::lossless::reconstruct` and wrap modulo 2^16, as
 `jdlossls.c` does. Only the output step applies the point transform
 and casts to libjpeg's sample storage, 8 bits through precision 8 and
 16 bits above that. The 12-as-8 DCT route calls `decompress_12bit_impl`,
@@ -1398,7 +1398,7 @@ longer masks differences. Its regression inputs include
 |---|---|
 | 8-bit baseline YCbCr (4:2:0) | panic, now `Decoder::color_convert_row`'s grayscale/CMYK arm in `pipeline_impl/color.rs` (`grayscale/cmyk handled separately`) |
 | 8-bit baseline grayscale | panic, now `pipeline_impl/output.rs:1012` (grayscale expansion match) |
-| 8-bit lossless grayscale (SOF3) | panic, now `pipeline_impl/lossless.rs:376` (`lossless_output_grayscale` match) |
+| 8-bit lossless grayscale (SOF3) | panic at the former `lossless_output_grayscale` match, now handled by `write_row` in `pipeline_impl/lossless.rs` |
 | 12-bit grayscale | `Unsupported("cannot convert 12-bit JPEG to Cmyk")` — the #394 fix |
 
 **Root cause.** `out_format` is taken from `self.output_format` with no validation, and every non-CMYK output stage enumerates only the grayscale/RGB family, routing `Cmyk` to `unreachable!()`. A panic is reachable from safe Rust with an ordinary well-formed JPEG and a public setter — no corrupt input required. C errors instead: `jdcolor.c:857-871` raises `JERR_CONVERSION_NOTIMPL` for `out_color_space == JCS_CMYK` unless the frame is YCCK or CMYK. The C ABI shim is insulated by the P4-4 `unwind_guard!` boundary; the Rust API is not.
@@ -1479,7 +1479,7 @@ Proof the refactor is behaviour-preserving: a temporary differential harness com
 
 **The defect was a pair, not a single site.** Fixing only `decompress_lossless_arbitrary` and then dispatching Fuzz Smoke against the fix branch (run [30504332488](https://github.com/developer0hye/libjpeg-turbo-rs/actions/runs/30504332488)) put the fuzzer straight into the identical bug in **`decompress_16bit`** at `precision.rs:1316` — `index out of bounds: the len is 1 but the index is 1` — within the same 600s budget. `fuzz_decompress` passed on that same run, confirming P4-74. The lesson is recorded here deliberately: a copy-paste twin in the same file is not "covered" by fixing one copy, and the cheapest way to find that out is to dispatch the failing workflow against the branch rather than wait for the next scheduled run.
 
-**Status (2026-07-30): closed.** Both entry points now share one `lossless_dc_tables(scan, dc_huffman_tables, nc)` helper in `src/api/precision.rs`, which resolves one DC table per **frame** component and rejects `Ns < Nf` with a typed `JpegError::CorruptData` before any decoding — so the two twins cannot drift again. It also hardens the `nc == 1` path, where an `Ns = 0` scan would previously have indexed `dc_tables[0]` on an empty vector. The 8-bit equivalents in `decode/pipeline_impl/lossless.rs` (`decode_lossless_huffman` and `decode_lossless_arithmetic`, currently at lines 37 and 171) were audited in the same pass and already carry equivalent guards on every reachable branch. Pinned by `tests/regression_lossless_partial_scan.rs`: the reported 3/2 shape, every `Ns < Nf` combination for `Nf` in 2..=4 at 8-bit **and** at `P=16` (so neither fix can be a special case), plus `Ns == Nf` controls for both entry points asserting a uniform plane (128 at 8-bit, 32768 at 16-bit). Both crash seeds are committed under `fuzz/corpus/fuzz_decompress_precision/`; each was verified to panic at its exact CI line with the fix stashed.
+**Status (2026-07-30): closed.** The original fix shared one DC table resolver between the high-precision paths. All three Huffman paths now use `HuffmanRows::new` in `src/decode/lossless.rs`. It resolves one DC table per **frame** component and rejects `Ns < Nf` with a typed `JpegError::CorruptData` before decoding, including `Ns = 0`. The 8-bit arithmetic path makes the same check in `decode_lossless_image`. Pinned by `tests/regression_lossless_partial_scan.rs`: the reported 3/2 shape, every `Ns < Nf` combination for `Nf` in 2..=4 at 8-bit **and** at `P=16` (so neither fix can be a special case), plus `Ns == Nf` controls for both entry points asserting a uniform plane (128 at 8-bit, 32768 at 16-bit). Both crash seeds are committed under `fuzz/corpus/fuzz_decompress_precision/`; each was verified to panic at its exact CI line with the fix stashed.
 
 ## P4-76. `tests/fuzz_crashes.rs` Replayed Crash Seeds Without the Fuzz Targets' Option Matrix — **CLOSED 2026-07-30**
 
@@ -13636,7 +13636,8 @@ public configurations, each red with `SIGABRT` on the unfixed tree at the
 predicted size and green after:
 `a_refused_merged_upsample_buffer_reports_instead_of_aborting` (6720 bytes,
 `set_merged_upsample`),
-`a_refused_lossless_sample_plane_reports_instead_of_aborting` (3000 bytes, SOF3)
+`a_refused_lossless_buffer_reports_instead_of_aborting` (SOF3, originally
+a 3000-byte sample plane, now a 100-byte history row and a 1500-byte result)
 and `a_refused_vertical_crop_copy_reports_instead_of_aborting` (3840 bytes,
 `set_crop_y`), each requiring exactly one refusal and identical bytes from the
 same `Decoder` afterwards; `tests/miri_coverage_gate.rs` lists all four. The
@@ -13875,17 +13876,17 @@ a 16-MCU one records all 16 with no suppression entry; and a restart-resynced
 stream truncated after 200 MCUs still reports `TruncatedData` past the cap,
 with recorded + suppressed equal to the MCUs decoded.
 
-## P4-216. The 12-/16-Bit Decode Entry Points in `src/api` Still Allocate Geometry-Sized Buffers Infallibly — **OPEN**
+## P4-216. The 12-/16-Bit Decode Entry Points in `src/api` Still Allocate Geometry-Sized Buffers Infallibly — **PARTIAL: lossless samples use fallible storage**
 
 **GitHub:** [#642](https://github.com/developer0hye/libjpeg-turbo-rs/issues/642) — found 2026-10-07 by the P4-209 allocation audit, which was scoped to `src/decode/`.
 
-`api::precision::decompress_12bit`/`decompress_16bit` and the `src/api/`
-modules that build their planes allocate geometry-derived buffers with
-`vec![…; n]`, so a 12-bit or lossless-16 decode still aborts on allocator
-refusal — the defect P4-209 removed from the 8-bit path. Since P4-199 closed
-(2026-10-07) the size is bounded by the caller's limits (`TJPARAM_MAXPIXELS`,
-`TJPARAM_MAXMEMORY`, `precision::decompress_{12,16}bit_with_limits`), but an
-allocation inside them still aborts rather than failing.
+**Progress (2026-12-28).** `decompress_16bit` and the arbitrary-precision
+lossless entry points now reconstruct into a single interleaved image using
+`checked_span` and `try_filled_vec`. Miri covers a refused 3000-byte output
+in `a_refused_lossless_high_precision_result_is_an_error`. The 12-bit DCT
+decoder and the `src/api/` allocation gate remain open. The pixel and memory
+limits from P4-199 bound the requested size, but a refusal inside the limits
+can still abort a 12-bit DCT decode.
 
 **Acceptance criteria.** (1) Every geometry-derived allocation reachable from
 the 12/16-bit decode entry points goes through `common::try_alloc`. (2) The
@@ -14332,7 +14333,7 @@ second stream is committed as
 `tests/inputs/p4199_noninterleaved12_16x16_444.jpg`, outside `tests/fixtures/`
 because the C-parity corpus would compare it through `decompress()` and
 report this item as a `fail` (P4-201). Lossless 16-bit is not affected:
-`lossless_dc_tables` refuses a scan that does not list every component.
+`HuffmanRows::new` refuses a scan that does not list every component.
 
 **Acceptance criteria.**
 
@@ -19138,3 +19139,17 @@ section does not mention it.
    decision.
 
 **Why deferred.** An ABI change on one platform, outside P4-333's scope.
+
+## P4-335. SOF11 Encoder Accumulates Lossless Differences in a Signed DC Coefficient — **OPEN**
+
+A 640×480 RGB round trip of `photo_640x480_420.jpg` through
+`compress_lossless_arithmetic` with predictor 1 changed 583,778 channel
+values on v0.10.2. The first was red at (354, 175), where 126 became 107.
+The source of that error is the encoder's synthetic running DC coefficient.
+Adding a difference of 19 to 32,750 wraps around to a negative `i16`.
+Subtracting the old total in `i32` codes a jump of −65,517. This exceeds
+the arithmetic decoder's magnitude limit and stops the rest of the scan.
+
+**Acceptance criteria.** Code the predictor differences directly. Verify both
+signs at the boundary, grayscale and RGB, every predictor, and the photo
+round trip. libjpeg-turbo does not support arithmetic lossless JPEG.

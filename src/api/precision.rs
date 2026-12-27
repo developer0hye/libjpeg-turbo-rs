@@ -851,16 +851,10 @@ fn estimated_12bit_decode_bytes(
     (component_planes + 2 * full_plane * components) * sample_bytes
 }
 
-/// Bytes [`decompress_16bit_with_limits`] allocates from the frame geometry:
-/// the `u16` output, plus — for more than one component — one full-size
-/// `u16` plane per component it is interleaved from. Per-row scratch and the
-/// compressed input are not counted.
+/// Lossless reconstruction uses the interleaved output for history.
 fn estimated_16bit_decode_bytes(width: usize, height: usize, components: usize) -> u64 {
-    // As above: `u16` dimensions and at most four components fit `u64` easily.
-    let sample_bytes: u64 = core::mem::size_of::<u16>() as u64;
-    let image_samples: u64 = width as u64 * height as u64 * components as u64;
-    let planes: u64 = if components > 1 { image_samples } else { 0 };
-    (image_samples + planes) * sample_bytes
+    // SOF dimensions fit u16 and the frame has at most four components.
+    width as u64 * height as u64 * components as u64 * core::mem::size_of::<u16>() as u64
 }
 
 /// Decompress a 12-bit JPEG (SOF1 extended sequential) to i16 samples.
@@ -1521,49 +1515,6 @@ fn encode_dc_only_wide(
 // 16-bit lossless decompress
 // ============================================================
 
-/// Resolve one DC Huffman table per **frame** component for a lossless scan.
-///
-/// Both high-precision lossless entry points below decode the single
-/// fully-interleaved scan held in `metadata.scan` and index the result by
-/// frame-component index (`for c in 0..nc`). A SOS listing fewer
-/// components than the frame (`Ns < Nf`) is legal at parse time — C
-/// splits the remainder across further scans (`jdmarker.c` `get_sos`) —
-/// but it cannot be decoded here, so it is rejected up front instead of
-/// indexing past a short table list.
-///
-/// This lives in one place because the two callers are twins and drifted:
-/// Fuzz Smoke run 30485530878 panicked in the arbitrary-precision path
-/// and, once that alone was fixed, run 30504332488 immediately found the
-/// identical defect in `decompress_16bit`. The 8-bit equivalents in
-/// `decode/pipeline_impl/lossless.rs` carry their own copies of this guard.
-fn lossless_dc_tables<'a>(
-    scan: &crate::common::types::ScanHeader,
-    dc_huffman_tables: &'a [Option<alloc::sync::Arc<crate::common::huffman_table::HuffmanTable>>;
-            4],
-    nc: usize,
-) -> Result<Vec<&'a crate::common::huffman_table::HuffmanTable>> {
-    let mut dc_tables: Vec<&crate::common::huffman_table::HuffmanTable> = Vec::with_capacity(nc);
-    for sc in scan.components.iter().take(nc) {
-        let idx: usize = sc.dc_table_index as usize;
-        dc_tables.push(
-            dc_huffman_tables
-                .get(idx)
-                .and_then(|slot| slot.as_deref())
-                .ok_or_else(|| JpegError::CorruptData(format!("missing DC table {}", idx)))?,
-        );
-    }
-    if dc_tables.len() < nc {
-        return Err(JpegError::CorruptData(format!(
-            "lossless {}-component frame has a SOS listing {} component(s); \
-             all {} must be present in a single interleaved scan",
-            nc,
-            dc_tables.len(),
-            nc
-        )));
-    }
-    Ok(dc_tables)
-}
-
 /// Decompress lossless JPEG to 16-bit sample data.
 ///
 /// Applies [`DecodeLimits::default`]; use [`decompress_16bit_with_limits`]
@@ -1575,8 +1526,8 @@ pub fn decompress_16bit(data: &[u8]) -> Result<Image16> {
 /// [`decompress_16bit`] under a caller's [`DecodeLimits`] (P4-199, #620).
 ///
 /// Same checks, in the same order, as [`decompress_12bit_with_limits`];
-/// `max_memory` is checked against the `u16` output and, for a
-/// multi-component frame, the planes it is interleaved from.
+/// `max_memory` is checked against the interleaved `u16` output.
+/// Differences and predictions share that storage.
 pub fn decompress_16bit_with_limits(data: &[u8], limits: &DecodeLimits) -> Result<Image16> {
     let mut reader = MarkerReader::new(data);
     reader.set_scan_cap(limits.max_scans);
@@ -1590,9 +1541,6 @@ pub fn decompress_16bit_with_limits(data: &[u8], limits: &DecodeLimits) -> Resul
     limits.check_scans(metadata.scans.len())?;
 
     let frame = &metadata.frame;
-    let width = frame.width as usize;
-    let height = frame.height as usize;
-    let nc = frame.components.len();
     if frame.precision != 16 {
         return Err(JpegError::Unsupported(format!(
             "decompress_16bit requires precision=16, got {}",
@@ -1604,164 +1552,65 @@ pub fn decompress_16bit_with_limits(data: &[u8], limits: &DecodeLimits) -> Resul
             "16-bit requires lossless JPEG".to_string(),
         ));
     }
-    let scan = &metadata.scan;
-    let psv = scan.spec_start;
-    let pt = scan.succ_low;
-    if !(1..=7).contains(&psv) {
+    decode_lossless_samples(data, &metadata, Some(limits), false, &mut Vec::new())
+}
+
+fn decode_lossless_samples(
+    data: &[u8],
+    metadata: &crate::decode::marker::JpegMetadata,
+    limits: Option<&DecodeLimits>,
+    lenient: bool,
+    warnings: &mut Vec<DecodeWarning>,
+) -> Result<Image16> {
+    let frame = &metadata.frame;
+    let width = usize::from(frame.width);
+    let height = usize::from(frame.height);
+    let components = frame.components.len();
+    let precision = frame.precision;
+    let predictor = metadata.scan.spec_start;
+    let pt = metadata.scan.succ_low;
+    if !(1..=7).contains(&predictor) {
         return Err(JpegError::Unsupported(format!(
-            "lossless predictor {} (must be 1-7)",
-            psv
+            "lossless predictor {predictor} (must be 1-7)"
         )));
     }
-    let dc_tables = lossless_dc_tables(scan, &metadata.dc_huffman_tables, nc)?;
-    // Each sample position is one MCU here (all components 1x1; P4-247
-    // tracks subsampled frames), so an MCU row is `width` MCUs.
-    let restart_rows: Option<usize> =
-        lossless::restart_interval_rows(metadata.restart_interval, width)?;
-    // Every buffer below is sized from the SOF; refuse before the first.
-    limits.check_memory(estimated_16bit_decode_bytes(width, height, nc))?;
-    let entropy = &data[metadata.entropy_data_offset..];
-    let mut br = BitReader::new(entropy);
-    if nc == 1 {
-        let mut output = vec![0u16; width * height];
-        let mut prev_row: Option<Vec<u16>> = None;
-        for y in 0..height {
-            let rs = y * width;
-            let restart: bool = starts_restart_interval(y, restart_rows);
-            if restart {
-                br.reset();
-            }
-            let mut diffs = Vec::with_capacity(width);
-            for _ in 0..width {
-                diffs.push(
-                    decode_dc_wide(&mut br, dc_tables[0])
-                        .map_err(|e| short_segment_error(&br, e))?,
-                );
-            }
-            // This row read past the end of its segment: refused (P4-254).
-            check_segment_end(&br, false, false, rs, width * height, &mut Vec::new())?;
-            lossless::undifference_row(
-                &diffs,
-                prev_row.as_deref(),
-                &mut output[rs..rs + width],
-                psv,
-                16,
-                pt,
-                y == 0 || restart,
-            );
-            prev_row = Some(output[rs..rs + width].to_vec());
-        }
-        if pt > 0 {
-            for v in output.iter_mut() {
-                *v = ((*v as u32) << pt) as u16;
-            }
-        }
-        Ok(Image16 {
-            data: output,
-            width,
-            height,
-            num_components: 1,
-            precision: 16,
-        })
-    } else {
-        let mut planes: Vec<Vec<u16>> = (0..nc).map(|_| vec![0u16; width * height]).collect();
-        let mut prev_rows: Vec<Option<Vec<u16>>> = vec![None; nc];
-        for y in 0..height {
-            let rs = y * width;
-            let restart: bool = starts_restart_interval(y, restart_rows);
-            if restart {
-                br.reset();
-            }
-            let mut cd: Vec<Vec<i16>> = (0..nc).map(|_| Vec::with_capacity(width)).collect();
-            for _ in 0..width {
-                for c in 0..nc {
-                    cd[c].push(
-                        decode_dc_wide(&mut br, dc_tables[c])
-                            .map_err(|e| short_segment_error(&br, e))?,
-                    );
-                }
-            }
-            // This row read past the end of its segment: refused (P4-254).
-            check_segment_end(&br, false, false, rs, width * height, &mut Vec::new())?;
-            for c in 0..nc {
-                lossless::undifference_row(
-                    &cd[c],
-                    prev_rows[c].as_deref(),
-                    &mut planes[c][rs..rs + width],
-                    psv,
-                    16,
-                    pt,
-                    y == 0 || restart,
-                );
-                prev_rows[c] = Some(planes[c][rs..rs + width].to_vec());
-            }
-        }
-        let mut result = Vec::with_capacity(width * height * nc);
-        for i in 0..width * height {
-            for plane in planes.iter().take(nc) {
-                let v = if pt > 0 {
-                    ((plane[i] as u32) << pt) as u16
-                } else {
-                    plane[i]
-                };
-                result.push(v);
-            }
-        }
-        Ok(Image16 {
-            data: result,
-            width,
-            height,
-            num_components: nc,
-            precision: 16,
-        })
-    }
-}
-
-/// Whether sample row `y` starts a restart interval after the first. At
-/// such a row the decoder consumes the RSTn marker and predicts as on the
-/// scan's first row (T.81 H.1.2.1; `jddiffct.c` `process_restart`).
-fn starts_restart_interval(y: usize, restart_rows: Option<usize>) -> bool {
-    restart_rows.is_some_and(|rows| y > 0 && y.is_multiple_of(rows))
-}
-
-fn decode_dc_wide(
-    reader: &mut BitReader,
-    table: &crate::common::huffman_table::HuffmanTable,
-) -> Result<i16> {
-    let peek = reader.peek_bits(16);
-    let (s, l) = table.lookup_fast(peek);
-    let (category, code_len) = if l > 0 {
-        (s, l)
-    } else {
-        table
-            .lookup(peek)
-            .inspect_err(|_| reader.note_failed_lookup())?
-    };
-    reader.skip_bits(code_len);
-    if category == 0 {
-        return Ok(0);
-    }
-    // Category 16 is a special case for 16-bit lossless JPEG (ITU-T T.81):
-    // it always represents the value 32768 without reading any extra bits.
-    if category == 16 {
-        return Ok(-32768i16);
-    }
-    // A corrupt DHT can carry any symbol value; C rejects DC symbols above
-    // 16 when building the table (jdhuff.c, JERR_BAD_HUFF_TABLE). Found by
-    // fuzz_decompress_precision (issue #382): category >= 32 overflows the
-    // sign-extension shift below.
-    if category > 16 {
+    if pt >= precision {
         return Err(JpegError::CorruptData(format!(
-            "lossless DC category {} exceeds 16 (bogus Huffman table)",
-            category
+            "lossless point transform Al={pt} must be < precision {precision}"
         )));
     }
-    let extra_bits = reader.read_bits(category);
-    if extra_bits >= 1u16.wrapping_shl(category as u32 - 1) {
-        Ok(extra_bits as i16)
-    } else {
-        Ok(((-1i32 << category as i32) + 1 + extra_bits as i32) as i16)
+    let mut rows = lossless::HuffmanRows::new(data, metadata)?;
+    if let Some(limits) = limits {
+        limits.check_memory(estimated_16bit_decode_bytes(width, height, components))?;
     }
+    let samples =
+        crate::common::layout::checked_span(&[width, height, components], "lossless samples")?;
+    let mut output = crate::common::try_alloc::try_filled_vec(samples, 0u16, "lossless samples")?;
+    let stride = width * components;
+    for y in 0..height {
+        let (done, rest) = output.split_at_mut(y * stride);
+        let previous = (y != 0).then(|| &done[done.len() - stride..]);
+        rows.read_row(y, &mut rest[..stride], previous, lenient, warnings)?;
+    }
+    // Point-transform and cast only after all predictions. JSAMPLE is
+    // eight bits. Both J12SAMPLE and J16SAMPLE preserve all 16 bits.
+    if pt != 0 || precision <= 8 {
+        let mask = if precision <= 8 {
+            u8::MAX as u16
+        } else {
+            u16::MAX
+        };
+        for sample in &mut output {
+            *sample = (*sample << pt) & mask;
+        }
+    }
+    Ok(Image16 {
+        data: output,
+        width,
+        height,
+        num_components: components,
+        precision,
+    })
 }
 
 // ============================================================
@@ -2120,10 +1969,7 @@ fn decompress_lossless_arbitrary_impl(
     )?;
 
     let frame = &metadata.frame;
-    let width: usize = frame.width as usize;
-    let height: usize = frame.height as usize;
-    let nc: usize = frame.components.len();
-    let precision: u8 = frame.precision;
+    let precision = frame.precision;
     if !(2..=16).contains(&precision) {
         return Err(JpegError::Unsupported(format!(
             "lossless precision must be 2-16, got {}",
@@ -2135,136 +1981,7 @@ fn decompress_lossless_arbitrary_impl(
             "decompress_lossless_arbitrary requires lossless JPEG (SOF3)".to_string(),
         ));
     }
-    let scan = &metadata.scan;
-    let psv: u8 = scan.spec_start;
-    let pt: u8 = scan.succ_low;
-    if !(1..=7).contains(&psv) {
-        return Err(JpegError::Unsupported(format!(
-            "lossless predictor {} (must be 1-7)",
-            psv
-        )));
-    }
-    // C rejects the scan when Al (point transform) reaches the data
-    // precision: legal values are 0 <= Pt <= precision - 1 and jdlossls.c
-    // start_pass raises JERR_BAD_PROGRESSION otherwise (jdlossls.c:247-261).
-    // Without this check the initial-prediction shift
-    // `1 << (precision - pt - 1)` goes negative (issue #382).
-    if pt >= frame.precision {
-        return Err(JpegError::CorruptData(format!(
-            "lossless point transform Al={} must be < precision {}",
-            pt, frame.precision
-        )));
-    }
-    let dc_tables = lossless_dc_tables(scan, &metadata.dc_huffman_tables, nc)?;
-    // Each sample position is one MCU here (all components 1x1; P4-247
-    // tracks subsampled frames), so an MCU row is `width` MCUs.
-    let restart_rows: Option<usize> =
-        lossless::restart_interval_rows(metadata.restart_interval, width)?;
-    let entropy = &data[metadata.entropy_data_offset..];
-    let mut br = BitReader::new(entropy);
-    // jdlossls.c reconstructs and predicts with 16 bits at every precision.
-    // Truncate only when emitting a JSAMPLE (2–8 bits). J12SAMPLE and
-    // J16SAMPLE both carry all 16 bits, including out-of-range sums.
-    let output_mask = if precision <= 8 {
-        u8::MAX as u16
-    } else {
-        u16::MAX
-    };
-    if nc == 1 {
-        let mut output = vec![0u16; width * height];
-        let mut prev_row: Option<Vec<u16>> = None;
-        for y in 0..height {
-            let rs: usize = y * width;
-            let restart: bool = starts_restart_interval(y, restart_rows);
-            if restart {
-                br.reset();
-            }
-            // Once the segment has run short, a row is zero differences from a
-            // reset predictor: mid-grey, as libjpeg leaves it (jdlhuff.c:224-239;
-            // P4-254).
-            let segment_short: bool = br.insufficient_data();
-            let mut diffs = Vec::with_capacity(width);
-            for _ in 0..width {
-                diffs.push(if segment_short {
-                    0
-                } else {
-                    decode_dc_wide(&mut br, dc_tables[0])
-                        .map_err(|e| short_segment_error(&br, e))?
-                });
-            }
-            check_segment_end(&br, segment_short, lenient, rs, width * height, warnings)?;
-            lossless::undifference_row(
-                &diffs,
-                prev_row.as_deref(),
-                &mut output[rs..rs + width],
-                psv,
-                precision,
-                pt,
-                y == 0 || restart || segment_short,
-            );
-            prev_row = Some(output[rs..rs + width].to_vec());
-        }
-        if pt > 0 || precision <= 8 {
-            for v in &mut output {
-                *v = (*v << pt) & output_mask;
-            }
-        }
-        Ok(Image16 {
-            data: output,
-            width,
-            height,
-            num_components: 1,
-            precision,
-        })
-    } else {
-        let mut planes: Vec<Vec<u16>> = (0..nc).map(|_| vec![0u16; width * height]).collect();
-        let mut prev_rows: Vec<Option<Vec<u16>>> = vec![None; nc];
-        for y in 0..height {
-            let rs: usize = y * width;
-            let restart: bool = starts_restart_interval(y, restart_rows);
-            if restart {
-                br.reset();
-            }
-            let segment_short: bool = br.insufficient_data();
-            let mut cd: Vec<Vec<i16>> = (0..nc).map(|_| Vec::with_capacity(width)).collect();
-            for _ in 0..width {
-                for c in 0..nc {
-                    cd[c].push(if segment_short {
-                        0
-                    } else {
-                        decode_dc_wide(&mut br, dc_tables[c])
-                            .map_err(|e| short_segment_error(&br, e))?
-                    });
-                }
-            }
-            check_segment_end(&br, segment_short, lenient, rs, width * height, warnings)?;
-            for c in 0..nc {
-                lossless::undifference_row(
-                    &cd[c],
-                    prev_rows[c].as_deref(),
-                    &mut planes[c][rs..rs + width],
-                    psv,
-                    precision,
-                    pt,
-                    y == 0 || restart || segment_short,
-                );
-                prev_rows[c] = Some(planes[c][rs..rs + width].to_vec());
-            }
-        }
-        let mut result = Vec::with_capacity(width * height * nc);
-        for i in 0..width * height {
-            for plane in planes.iter().take(nc) {
-                result.push((plane[i] << pt) & output_mask);
-            }
-        }
-        Ok(Image16 {
-            data: result,
-            width,
-            height,
-            num_components: nc,
-            precision,
-        })
-    }
+    decode_lossless_samples(data, &metadata, None, lenient, warnings)
 }
 
 #[cfg(test)]

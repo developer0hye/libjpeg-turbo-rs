@@ -36,12 +36,6 @@ src/decode/pipeline_impl/color.rs	1	component-count	required_components is 1 or 
 src/decode/pipeline_impl/color.rs	1	component-count	YCbCr output has exactly 3 components (decode_ycbcr_override)	let mut full_planes: Vec<Cow<'_, [u8]>> = Vec::with_capacity(3);
 src/decode/pipeline_impl/color.rs	1	component-count	YCbCr output has exactly 3 components (decode_ycbcr_override)	let mut strides: Vec<usize> = Vec::with_capacity(3);
 src/decode/pipeline_impl/colorspace.rs	5	row-scratch	one YCCK->CMYK row (width * 4) per output row	let mut cmyk_buf = vec![0u8; width * 4];
-src/decode/pipeline_impl/lossless.rs	1	component-count	one DC table per scan component (<= 4)	let mut dc_tables: Vec<&HuffmanTable> = Vec::with_capacity(num_components);
-src/decode/pipeline_impl/lossless.rs	2	row-scratch	one row of i16 differences (lossless width <= 65535: < 128 KiB)	let mut diffs = Vec::with_capacity(width);
-src/decode/pipeline_impl/lossless.rs	2	row-scratch	copy of the previous reconstructed u16 row (< 128 KiB)	prev_row = Some(output[row_start..row_start + width].to_vec());
-src/decode/pipeline_impl/lossless.rs	2	fixed-size	three optional previous rows, one per colour component	let mut prev_rows: Vec<Option<Vec<u16>>> = vec![None; 3];
-src/decode/pipeline_impl/lossless.rs	2	row-scratch	three rows of i16 differences, one per colour component (< 128 KiB each)	(0..3).map(|_| Vec::with_capacity(width)).collect();
-src/decode/pipeline_impl/lossless.rs	2	row-scratch	copy of the previous reconstructed u16 row of one component (< 128 KiB)	prev_rows[c] = Some(comp_planes[c][row_start..row_start + width].to_vec());
 src/decode/pipeline_impl/output.rs	1	row-scratch	one 8-bit row for the 12-bit dithered RGB565 path	let mut row8: Vec<u8> = vec![0u8; width];
 src/decode/pipeline_impl/output.rs	1	fixed-size	three direct-RGB planes	let mut rgb_full: Vec<Cow<'_, [u8]>> = Vec::with_capacity(3);
 src/decode/pipeline_impl/output.rs	1	row-scratch	streamed H2V2 upsample row (full_width)	let mut cb_row_top = vec![0u8; full_width];

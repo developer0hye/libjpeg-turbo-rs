@@ -111,10 +111,11 @@ An application that decodes untrusted uploads should set its own budget —
 
 On the `decompress` / `Decoder` paths under `src/decode/`, geometry-sized
 allocations report `JpegError::AllocationFailed` instead of aborting the
-process (P4-209, held by `tests/decode_alloc_gate.rs`). Not yet: the 12-/16-bit
-entry points in `src/api`, which a 12-bit source also reaches through
-`Decoder` (P4-216), and the encoder's allocations; an allocator refusal
-there still aborts.
+process (P4-209, held by `tests/decode_alloc_gate.rs`). The
+16-bit and arbitrary-precision lossless decoders also allocate their
+interleaved sample buffer fallibly. The 12-bit DCT entry points in
+`src/api` (also reached through `Decoder`, P4-216) and encoders can
+still abort on allocation failure.
 
 Changing these defaults would be a new policy decision, made in a minor
 release and called out as **Breaking**.
@@ -156,7 +157,7 @@ with what the allocator reports. Each decode path estimates its own buffers:
 |---|---|
 | 8-bit `Decoder` / `decompress*` / `TjHandle::decompress` | the output buffer (width × height × output bytes per pixel, owned or caller-supplied); one byte per pixel per component for the component planes; one more full-size plane per subsampled component of an RGB-colour-space frame or of a YCbCr frame decoded to YCbCr, or for a subsampled luma plane when YCbCr is decoded to grayscale; for a progressive frame, the coefficient buffer (two bytes per pixel per component plus one byte per 8×8 block) |
 | `decompress_12bit_with_limits`, `TjHandle::decompress_12bit` | the per-component planes at their padded iMCU size, the upsampled full-size planes and the interleaved result, two bytes a sample each |
-| `decompress_16bit_with_limits`, `TjHandle::decompress_16bit` | the output, plus for a multi-component frame the full-size planes it is interleaved from, two bytes a sample each |
+| `decompress_16bit_with_limits`, `TjHandle::decompress_16bit` | one interleaved output image, two bytes per sample. Reconstruction uses the output itself for the previous row |
 | `TjHandle::decompress_to_yuv_planes` (`tj3DecompressToYUV8` / `tj3DecompressToYUVPlanes8`) | the 8-bit `Decoder` estimate above, as for an RGB decode (the raw path shares its check, P4-225), and then, at the handle's scaling factor, the MCU-padded raw component planes at the scaled IDCT size, the scratch rows and the output planes, one byte a sample (P4-234) |
 | `Decoder::into_raw_strips` / `Decoder::decode_yuv_planes_into` (and `_with_warnings`) / `yuv::decompress_to_yuv_planes_into` | the 8-bit `Decoder` estimate above, checked before the first strip. What the reader then allocates is less: one iMCU row of every component for a single-scan Huffman stream, or `decode_raw`'s planes for a progressive, arithmetic or multi-scan one (P4-268) |
 | `for_each_rgb_row` / `for_each_rgb_row_with_limits` | the 8-bit `Decoder` estimate above, checked before any row is emitted. What the decoder then allocates is width-proportional strip and row scratch (one iMCU strip for 4:4:4, single-strip 4:2:0, or narrow `chroma_width <= 2` 4:2:0; two iMCU strips plus prior/upsampled chroma rows for multi-strip 4:2:0), not a full decoded image |

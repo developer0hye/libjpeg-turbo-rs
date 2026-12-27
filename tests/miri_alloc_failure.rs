@@ -457,18 +457,13 @@ fn a_refused_merged_upsample_buffer_reports_instead_of_aborting() {
     assert_eq!(refusals, 1, "exactly the merged RGB buffer must be refused");
 }
 
-/// Lossless fixture: a grayscale SOF3 frame whose sample plane is `u16`, so the
-/// plane is `50 * 30 * 2` = 3000 bytes against a 1500-byte 8-bit destination
-/// and 100-byte row scratch.
+/// A 50×30 grayscale SOF3 image has a 1500-byte output and two
+/// 100-byte prediction rows. P4-209 formerly used a 3000-byte plane.
 const LOSSLESS_WIDTH: usize = 50;
 const LOSSLESS_HEIGHT: usize = 30;
 
-/// Issue #632: the lossless pipeline (`decode/pipeline_impl/lossless.rs`)
-/// allocates its reconstructed sample plane at frame geometry before any output
-/// exists. Before P4-209 that was `vec![0u16; width * height]` and this test
-/// died with `SIGABRT` (`memory allocation of 3000 bytes failed`).
 #[test]
-fn a_refused_lossless_sample_plane_reports_instead_of_aborting() {
+fn a_refused_lossless_buffer_reports_instead_of_aborting() {
     let pixels: Vec<u8> = (0..LOSSLESS_WIDTH * LOSSLESS_HEIGHT)
         .map(|i| ((i * 7) % 251) as u8)
         .collect();
@@ -483,17 +478,21 @@ fn a_refused_lossless_sample_plane_reports_instead_of_aborting() {
     .expect("lossless encode");
     let decoder: Decoder<'_> = Decoder::new(&jpeg).expect("parse headers");
 
-    let bytes: usize = LOSSLESS_WIDTH * LOSSLESS_HEIGHT * 2;
-    let (error, refusals) = refuse_once_on(&decoder, bytes);
-    assert!(
-        matches!(
-            &error,
-            JpegError::AllocationFailed { what, bytes: refused }
-                if *what == "lossless sample plane" && *refused == bytes as u64
-        ),
-        "want the lossless sample plane refused, got {error:?}"
-    );
-    assert_eq!(refusals, 1, "exactly the sample plane must be refused");
+    for (bytes, storage) in [
+        (LOSSLESS_WIDTH * 2, "lossless previous row"),
+        (LOSSLESS_WIDTH * LOSSLESS_HEIGHT, "lossless output"),
+    ] {
+        let (error, refusals) = refuse_once_on(&decoder, bytes);
+        assert!(
+            matches!(
+                &error,
+                JpegError::AllocationFailed { what, bytes: refused }
+                    if *what == storage && *refused == bytes as u64
+            ),
+            "want {storage} refused, got {error:?}"
+        );
+        assert_eq!(refusals, 1, "only {storage} must be refused");
+    }
 
     // And the lossless round trip is still exact after the refusal.
     let image: Image = decoder.decode_image().expect("decode after refusal");
@@ -538,4 +537,27 @@ fn a_refused_vertical_crop_copy_reports_instead_of_aborting() {
         "want the vertical-crop copy refused, got {error:?}"
     );
     assert_eq!(refusals, 1, "exactly the cropped copy must be refused");
+}
+
+/// High-precision predictors reconstruct in the interleaved result.
+/// Both callers must propagate refusal of that allocation (P4-216).
+#[test]
+fn a_refused_lossless_high_precision_result_is_an_error() {
+    use libjpeg_turbo_rs::precision::{
+        compress_16bit, decompress_16bit, decompress_lossless_arbitrary,
+    };
+    let pixels: Vec<u16> = (0..50 * 30).map(|i| (i * 911) as u16).collect();
+    let jpeg = compress_16bit(&pixels, 50, 30, 1, 1, 0).unwrap();
+    for decode in [decompress_16bit, decompress_lossless_arbitrary] {
+        let (result, refusals) = with_refusals_of(3000, || decode(&jpeg));
+        assert!(matches!(
+            result,
+            Err(JpegError::AllocationFailed {
+                what: "lossless samples",
+                bytes: 3000
+            })
+        ));
+        assert_eq!(refusals, 1);
+        assert_eq!(decode(&jpeg).unwrap().data, pixels);
+    }
 }
