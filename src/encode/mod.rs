@@ -7,6 +7,7 @@ pub(crate) mod lossless;
 pub mod marker_writer;
 pub mod pipeline;
 mod pipeline_impl;
+pub(crate) mod precision12;
 pub mod progressive;
 pub mod quant;
 pub mod tables;

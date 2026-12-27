@@ -57,6 +57,11 @@ pub(super) fn gen_lossless_table(counts: &[u64; 17]) -> ([u8; 17], Vec<u8>) {
     build_table(counts, 1)
 }
 
+/// Summed chroma counts can exceed u32 on a full-sized 4:4:4 frame.
+pub(super) fn gen_wide_table(counts: &[u64; 256]) -> ([u8; 17], Vec<u8>) {
+    build_table(counts, 1)
+}
+
 fn build_table<T: Copy + Into<u64>>(frequencies: &[T], pseudo: u64) -> ([u8; 17], Vec<u8>) {
     // Compact in ascending symbol order, as in jpeg_gen_optimal_table.
     // Keep the pseudo-symbol last so it wins ties against real symbols.

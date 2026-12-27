@@ -5,17 +5,10 @@
 ///   used in medical imaging (DICOM).
 /// - 16-bit (J16SAMPLE / u16): lossless-only (SOF3) with values 0-65535.
 use crate::common::error::{DecodeWarning, JpegError, Result};
-use crate::common::types::{ColorSpace, DecodeLimits, Subsampling};
-use crate::decode::bitstream::{check_segment_end, short_segment_error, BitReader};
-use crate::decode::huffman;
+use crate::common::types::{DecodeLimits, Subsampling};
 use crate::decode::lossless;
 use crate::decode::marker::MarkerReader;
-use crate::encode::huff_opt;
-use crate::encode::huffman_encode::{build_huff_table, BitWriter, HuffmanEncoder};
 use crate::encode::lossless::LosslessScan;
-use crate::encode::marker_writer;
-use crate::encode::quant;
-use crate::encode::tables;
 #[allow(unused_imports)]
 use alloc::{format, vec};
 #[allow(unused_imports)]
@@ -49,146 +42,10 @@ pub struct Image16 {
 }
 
 // ============================================================
-// 12-bit FDCT with PASS1_BITS=1 to avoid i32 overflow
-// ============================================================
-
-const FDCT12_CONST_BITS: i32 = 13;
-const FDCT12_PASS1_BITS: i32 = 1;
-const FDCT12_FIX_0_298631336: i32 = 2446;
-const FDCT12_FIX_0_390180644: i32 = 3196;
-const FDCT12_FIX_0_541196100: i32 = 4433;
-const FDCT12_FIX_0_765366865: i32 = 6270;
-const FDCT12_FIX_0_899976223: i32 = 7373;
-const FDCT12_FIX_1_175875602: i32 = 9633;
-const FDCT12_FIX_1_501321110: i32 = 12299;
-const FDCT12_FIX_1_847759065: i32 = 15137;
-const FDCT12_FIX_1_961570560: i32 = 16069;
-const FDCT12_FIX_2_053119869: i32 = 16819;
-const FDCT12_FIX_2_562915447: i32 = 20995;
-const FDCT12_FIX_3_072711026: i32 = 25172;
-
-#[inline(always)]
-fn descale(x: i32, n: i32) -> i32 {
-    (x + (1 << (n - 1))) >> n
-}
-
-/// Forward DCT for 12-bit samples (PASS1_BITS=1 to prevent i32 overflow).
-fn fdct_12bit(input: &[i16; 64], output: &mut [i32; 64]) {
-    let mut workspace: [i32; 64] = [0i32; 64];
-    for i in 0..64 {
-        workspace[i] = input[i] as i32;
-    }
-    for row in 0..8 {
-        let b: usize = row * 8;
-        let tmp0 = workspace[b] + workspace[b + 7];
-        let tmp7 = workspace[b] - workspace[b + 7];
-        let tmp1 = workspace[b + 1] + workspace[b + 6];
-        let tmp6 = workspace[b + 1] - workspace[b + 6];
-        let tmp2 = workspace[b + 2] + workspace[b + 5];
-        let tmp5 = workspace[b + 2] - workspace[b + 5];
-        let tmp3 = workspace[b + 3] + workspace[b + 4];
-        let tmp4 = workspace[b + 3] - workspace[b + 4];
-        let tmp10 = tmp0 + tmp3;
-        let tmp13 = tmp0 - tmp3;
-        let tmp11 = tmp1 + tmp2;
-        let tmp12 = tmp1 - tmp2;
-        workspace[b] = (tmp10 + tmp11) << FDCT12_PASS1_BITS;
-        workspace[b + 4] = (tmp10 - tmp11) << FDCT12_PASS1_BITS;
-        let z1 = (tmp12 + tmp13) * FDCT12_FIX_0_541196100;
-        workspace[b + 2] = descale(
-            z1 + tmp13 * FDCT12_FIX_0_765366865,
-            FDCT12_CONST_BITS - FDCT12_PASS1_BITS,
-        );
-        workspace[b + 6] = descale(
-            z1 + tmp12 * (-FDCT12_FIX_1_847759065),
-            FDCT12_CONST_BITS - FDCT12_PASS1_BITS,
-        );
-        let z1 = tmp4 + tmp7;
-        let z2 = tmp5 + tmp6;
-        let z3 = tmp4 + tmp6;
-        let z4 = tmp5 + tmp7;
-        let z5 = (z3 + z4) * FDCT12_FIX_1_175875602;
-        let tmp4 = tmp4 * FDCT12_FIX_0_298631336;
-        let tmp5 = tmp5 * FDCT12_FIX_2_053119869;
-        let tmp6 = tmp6 * FDCT12_FIX_3_072711026;
-        let tmp7 = tmp7 * FDCT12_FIX_1_501321110;
-        let z1 = z1 * (-FDCT12_FIX_0_899976223);
-        let z2 = z2 * (-FDCT12_FIX_2_562915447);
-        let z3 = z3 * (-FDCT12_FIX_1_961570560) + z5;
-        let z4 = z4 * (-FDCT12_FIX_0_390180644) + z5;
-        workspace[b + 7] = descale(tmp4 + z1 + z3, FDCT12_CONST_BITS - FDCT12_PASS1_BITS);
-        workspace[b + 5] = descale(tmp5 + z2 + z4, FDCT12_CONST_BITS - FDCT12_PASS1_BITS);
-        workspace[b + 3] = descale(tmp6 + z2 + z3, FDCT12_CONST_BITS - FDCT12_PASS1_BITS);
-        workspace[b + 1] = descale(tmp7 + z1 + z4, FDCT12_CONST_BITS - FDCT12_PASS1_BITS);
-    }
-    // Column pass: use i64 throughout to prevent i32 overflow in debug builds.
-    // Post-row-pass workspace values can produce products exceeding i32 range.
-    for col in 0..8 {
-        let tmp0 = workspace[col] as i64 + workspace[col + 56] as i64;
-        let tmp7 = workspace[col] as i64 - workspace[col + 56] as i64;
-        let tmp1 = workspace[col + 8] as i64 + workspace[col + 48] as i64;
-        let tmp6 = workspace[col + 8] as i64 - workspace[col + 48] as i64;
-        let tmp2 = workspace[col + 16] as i64 + workspace[col + 40] as i64;
-        let tmp5 = workspace[col + 16] as i64 - workspace[col + 40] as i64;
-        let tmp3 = workspace[col + 24] as i64 + workspace[col + 32] as i64;
-        let tmp4 = workspace[col + 24] as i64 - workspace[col + 32] as i64;
-        let tmp10 = tmp0 + tmp3;
-        let tmp13 = tmp0 - tmp3;
-        let tmp11 = tmp1 + tmp2;
-        let tmp12 = tmp1 - tmp2;
-        output[col] = descale((tmp10 + tmp11) as i32, FDCT12_PASS1_BITS);
-        output[col + 32] = descale((tmp10 - tmp11) as i32, FDCT12_PASS1_BITS);
-        let z1 = (tmp12 + tmp13) * FDCT12_FIX_0_541196100 as i64;
-        output[col + 16] = descale(
-            (z1 + tmp13 * FDCT12_FIX_0_765366865 as i64) as i32,
-            FDCT12_CONST_BITS + FDCT12_PASS1_BITS,
-        );
-        output[col + 48] = descale(
-            (z1 - tmp12 * FDCT12_FIX_1_847759065 as i64) as i32,
-            FDCT12_CONST_BITS + FDCT12_PASS1_BITS,
-        );
-        let z1 = tmp4 + tmp7;
-        let z2 = tmp5 + tmp6;
-        let z3 = tmp4 + tmp6;
-        let z4 = tmp5 + tmp7;
-        let z5 = (z3 + z4) * FDCT12_FIX_1_175875602 as i64;
-        let tmp4 = tmp4 * FDCT12_FIX_0_298631336 as i64;
-        let tmp5 = tmp5 * FDCT12_FIX_2_053119869 as i64;
-        let tmp6 = tmp6 * FDCT12_FIX_3_072711026 as i64;
-        let tmp7 = tmp7 * FDCT12_FIX_1_501321110 as i64;
-        let z1 = z1 * -(FDCT12_FIX_0_899976223 as i64);
-        let z2 = z2 * -(FDCT12_FIX_2_562915447 as i64);
-        let z3 = z3 * -(FDCT12_FIX_1_961570560 as i64) + z5;
-        let z4 = z4 * -(FDCT12_FIX_0_390180644 as i64) + z5;
-        output[col + 56] = descale(
-            (tmp4 + z1 + z3) as i32,
-            FDCT12_CONST_BITS + FDCT12_PASS1_BITS,
-        );
-        output[col + 40] = descale(
-            (tmp5 + z2 + z4) as i32,
-            FDCT12_CONST_BITS + FDCT12_PASS1_BITS,
-        );
-        output[col + 24] = descale(
-            (tmp6 + z2 + z3) as i32,
-            FDCT12_CONST_BITS + FDCT12_PASS1_BITS,
-        );
-        output[col + 8] = descale(
-            (tmp7 + z1 + z4) as i32,
-            FDCT12_CONST_BITS + FDCT12_PASS1_BITS,
-        );
-    }
-}
-
-// ============================================================
 // 12-bit compress
 // ============================================================
 
-/// Compress 12-bit sample data to JPEG.
-///
-/// `precision_override` specifies the SOF sample precision (9..=12).
-/// When `None` the default of 12 is used. Only honoured in lossless mode
-/// (the caller is responsible for setting the appropriate encode path); for
-/// lossy 12-bit the SOF0/SOF1 precision stays at 12.
+/// Compress 12-bit grayscale or RGB samples to an extended sequential JPEG.
 pub fn compress_12bit(
     pixels: &[i16],
     width: usize,
@@ -208,8 +65,8 @@ pub fn compress_12bit(
     )
 }
 
-/// Like `compress_12bit` but with an explicit lossless precision override
-/// (9..=12). Ignored for lossy paths (SOF1 always uses precision=12).
+/// Like [`compress_12bit`] with an explicit sample precision in the frame
+/// header. Conversion and transform arithmetic still use 12-bit samples.
 pub fn compress_12bit_with_precision(
     pixels: &[i16],
     width: usize,
@@ -219,623 +76,28 @@ pub fn compress_12bit_with_precision(
     subsampling: Subsampling,
     precision_override: Option<u8>,
 ) -> Result<Vec<u8>> {
-    if width == 0 || height == 0 {
-        return Err(JpegError::CorruptData(
-            "image dimensions must be non-zero".to_string(),
-        ));
-    }
-    if num_components != 1 && num_components != 3 {
-        return Err(JpegError::Unsupported(format!(
-            "12-bit compression supports 1 or 3 components, got {}",
-            num_components
-        )));
-    }
-    let expected_len: usize = width * height * num_components;
-    if pixels.len() < expected_len {
+    let stride = crate::encode::precision12::row_length(width, height, num_components)?;
+    let need = crate::common::layout::checked_span(&[stride, height], "12-bit samples")?;
+    if pixels.len() < need {
         return Err(JpegError::BufferTooSmall {
-            need: expected_len,
+            need,
             got: pixels.len(),
         });
     }
-    let precision: u8 = precision_override.unwrap_or(12);
-    if num_components == 1 {
-        compress_12bit_grayscale(pixels, width, height, quality, precision)
-    } else {
-        compress_12bit_color(pixels, width, height, quality, subsampling, precision)
-    }
-}
-
-fn compress_12bit_grayscale(
-    pixels: &[i16],
-    width: usize,
-    height: usize,
-    quality: u8,
-    precision: u8,
-) -> Result<Vec<u8>> {
-    let level_shift: i32 = 2048;
-    let luma_quant =
-        tables::quality_scale_quant_table_ext(&tables::STD_LUMINANCE_QUANT_TABLE, quality, false);
-    let luma_divisors = scale_quant_for_fdct(&luma_quant);
-    let mcus_x = width.div_ceil(8);
-    let mcus_y = height.div_ceil(8);
-
-    // Extended sequential JPEG can produce DC and AC categories that are not
-    // present in the default 8-bit Huffman tables.  libjpeg-turbo therefore
-    // enables entropy optimization automatically for 12-bit compression.
-    // Gather the actual symbols first so every emitted coefficient has a code.
-    let mut blocks = Vec::with_capacity(mcus_x * mcus_y);
-    let mut dc_frequency = [0u32; 257];
-    let mut ac_frequency = [0u32; 257];
-    let mut previous_dc = 0i16;
-    for mcu_row in 0..mcus_y {
-        for mcu_col in 0..mcus_x {
-            let x0 = mcu_col * 8;
-            let y0 = mcu_row * 8;
-            let mut block = [0i16; 64];
-            extract_block_12bit(pixels, width, height, x0, y0, level_shift, &mut block);
-            let mut dct_output = [0i32; 64];
-            fdct_12bit(&block, &mut dct_output);
-            let mut quantized = [0i16; 64];
-            quant::quantize_block(&dct_output, &luma_divisors, &mut quantized);
-            gather_12bit_block(
-                &quantized,
-                &mut previous_dc,
-                &mut dc_frequency,
-                &mut ac_frequency,
-            );
-            blocks.push(quantized);
-        }
-    }
-    dc_frequency[256] = 1;
-    ac_frequency[256] = 1;
-    let (dc_bits, dc_values) = huff_opt::gen_optimal_table(&dc_frequency);
-    let (ac_bits, ac_values) = huff_opt::gen_optimal_table(&ac_frequency);
-    let dc_table = build_huff_table(&dc_bits, &dc_values);
-    let ac_table = build_huff_table(&ac_bits, &ac_values);
-
-    let mut bit_writer = BitWriter::new(width * height);
-    let mut prev_dc: i16 = 0;
-    for block in &blocks {
-        HuffmanEncoder::encode_block(&mut bit_writer, block, &mut prev_dc, &dc_table, &ac_table);
-    }
-    bit_writer.flush();
-    let mut output = Vec::with_capacity(bit_writer.data().len() + 512);
-    marker_writer::write_soi(&mut output);
-    marker_writer::write_app0_jfif(&mut output);
-    marker_writer::write_dqt(&mut output, 0, &luma_quant);
-    write_sof0_precision(
-        &mut output,
-        width as u16,
-        height as u16,
-        precision,
-        &[(1, 1, 1, 0)],
-    );
-    marker_writer::write_dht(&mut output, 0, 0, &dc_bits, &dc_values);
-    marker_writer::write_dht(&mut output, 1, 0, &ac_bits, &ac_values);
-    marker_writer::write_sos(&mut output, &[(1, 0, 0)]);
-    output.extend_from_slice(bit_writer.data());
-    marker_writer::write_eoi(&mut output);
-    Ok(output)
-}
-
-fn compress_12bit_color(
-    pixels: &[i16],
-    width: usize,
-    height: usize,
-    quality: u8,
-    subsampling: Subsampling,
-    precision: u8,
-) -> Result<Vec<u8>> {
-    let (h_factor, v_factor) = sampling_factors_12bit(subsampling)?;
-    let luma_quant =
-        tables::quality_scale_quant_table_ext(&tables::STD_LUMINANCE_QUANT_TABLE, quality, false);
-    let chroma_quant =
-        tables::quality_scale_quant_table_ext(&tables::STD_CHROMINANCE_QUANT_TABLE, quality, false);
-    let luma_divisors = scale_quant_for_fdct(&luma_quant);
-    let chroma_divisors = scale_quant_for_fdct(&chroma_quant);
-
-    let mcu_width = h_factor * 8;
-    let mcu_height = v_factor * 8;
-    let mcus_x = width.div_ceil(mcu_width);
-    let mcus_y = height.div_ceil(mcu_height);
-    let padded_width = mcus_x * mcu_width;
-    let padded_height = mcus_y * mcu_height;
-    let (y_plane, cb_full, cr_full) =
-        rgb_to_ycbcr_12bit_padded(pixels, width, height, padded_width, padded_height);
-    let cb_plane = downsample_12bit_plane(
-        &cb_full,
-        padded_width,
-        padded_height,
+    crate::encode::precision12::packed(
+        |y| &pixels[y * stride..(y + 1) * stride],
+        width,
         height,
-        h_factor,
-        v_factor,
-    );
-    let cr_plane = downsample_12bit_plane(
-        &cr_full,
-        padded_width,
-        padded_height,
-        height,
-        h_factor,
-        v_factor,
-    );
-    let chroma_width = padded_width / h_factor;
-
-    // libjpeg-turbo automatically enables Huffman optimization for 12-bit
-    // sequential JPEG when the caller has not supplied custom tables.
-    let mut dc_luma_freq = [0u32; 257];
-    let mut ac_luma_freq = [0u32; 257];
-    let mut dc_chroma_freq = [0u32; 257];
-    let mut ac_chroma_freq = [0u32; 257];
-    let mut blocks: Vec<(u8, [i16; 64])> =
-        Vec::with_capacity(mcus_x * mcus_y * (h_factor * v_factor + 2));
-    let mut prev_dc = [0i16; 3];
-    let y_width_in_blocks = width.div_ceil(8);
-    let y_height_in_blocks = height.div_ceil(8);
-
-    for mcu_row in 0..mcus_y {
-        for mcu_col in 0..mcus_x {
-            for block_y in 0..v_factor {
-                for block_x in 0..h_factor {
-                    let absolute_block_x = mcu_col * h_factor + block_x;
-                    let absolute_block_y = mcu_row * v_factor + block_y;
-                    let quantized = if absolute_block_x >= y_width_in_blocks
-                        || absolute_block_y >= y_height_in_blocks
-                    {
-                        let mut dummy = [0i16; 64];
-                        dummy[0] = prev_dc[0];
-                        dummy
-                    } else {
-                        quantize_12bit_block(
-                            &y_plane,
-                            padded_width,
-                            absolute_block_x * 8,
-                            absolute_block_y * 8,
-                            &luma_divisors,
-                        )
-                    };
-                    gather_12bit_block(
-                        &quantized,
-                        &mut prev_dc[0],
-                        &mut dc_luma_freq,
-                        &mut ac_luma_freq,
-                    );
-                    blocks.push((0, quantized));
-                }
-            }
-
-            for (component, plane) in [(1u8, &cb_plane), (2u8, &cr_plane)] {
-                let quantized = quantize_12bit_block(
-                    plane,
-                    chroma_width,
-                    mcu_col * 8,
-                    mcu_row * 8,
-                    &chroma_divisors,
-                );
-                gather_12bit_block(
-                    &quantized,
-                    &mut prev_dc[component as usize],
-                    &mut dc_chroma_freq,
-                    &mut ac_chroma_freq,
-                );
-                blocks.push((component, quantized));
-            }
-        }
-    }
-
-    dc_luma_freq[256] = 1;
-    ac_luma_freq[256] = 1;
-    dc_chroma_freq[256] = 1;
-    ac_chroma_freq[256] = 1;
-    let (dc_luma_bits, dc_luma_values) = huff_opt::gen_optimal_table(&dc_luma_freq);
-    let (ac_luma_bits, ac_luma_values) = huff_opt::gen_optimal_table(&ac_luma_freq);
-    let (dc_chroma_bits, dc_chroma_values) = huff_opt::gen_optimal_table(&dc_chroma_freq);
-    let (ac_chroma_bits, ac_chroma_values) = huff_opt::gen_optimal_table(&ac_chroma_freq);
-    let dc_luma = build_huff_table(&dc_luma_bits, &dc_luma_values);
-    let ac_luma = build_huff_table(&ac_luma_bits, &ac_luma_values);
-    let dc_chroma = build_huff_table(&dc_chroma_bits, &dc_chroma_values);
-    let ac_chroma = build_huff_table(&ac_chroma_bits, &ac_chroma_values);
-
-    let mut bit_writer = BitWriter::new(width * height * 3);
-    let mut prev_dc = [0i16; 3];
-    for (component, block) in &blocks {
-        let component = *component as usize;
-        let (dc_table, ac_table) = if component == 0 {
-            (&dc_luma, &ac_luma)
-        } else {
-            (&dc_chroma, &ac_chroma)
-        };
-        HuffmanEncoder::encode_block(
-            &mut bit_writer,
-            block,
-            &mut prev_dc[component],
-            dc_table,
-            ac_table,
-        );
-    }
-    bit_writer.flush();
-    let mut output = Vec::with_capacity(bit_writer.data().len() + 1024);
-    marker_writer::write_soi(&mut output);
-    marker_writer::write_app0_jfif(&mut output);
-    marker_writer::write_dqt(&mut output, 0, &luma_quant);
-    marker_writer::write_dqt(&mut output, 1, &chroma_quant);
-    write_sof0_precision(
-        &mut output,
-        width as u16,
-        height as u16,
-        precision,
-        &[
-            (1, h_factor as u8, v_factor as u8, 0),
-            (2, 1, 1, 1),
-            (3, 1, 1, 1),
-        ],
-    );
-    marker_writer::write_dht(&mut output, 0, 0, &dc_luma_bits, &dc_luma_values);
-    marker_writer::write_dht(&mut output, 1, 0, &ac_luma_bits, &ac_luma_values);
-    marker_writer::write_dht(&mut output, 0, 1, &dc_chroma_bits, &dc_chroma_values);
-    marker_writer::write_dht(&mut output, 1, 1, &ac_chroma_bits, &ac_chroma_values);
-    marker_writer::write_sos(&mut output, &[(1, 0, 0), (2, 1, 1), (3, 1, 1)]);
-    output.extend_from_slice(bit_writer.data());
-    marker_writer::write_eoi(&mut output);
-    Ok(output)
-}
-
-fn sampling_factors_12bit(subsampling: Subsampling) -> Result<(usize, usize)> {
-    match subsampling {
-        Subsampling::S444 | Subsampling::Unknown => Ok((1, 1)),
-        Subsampling::S422 => Ok((2, 1)),
-        Subsampling::S440 => Ok((1, 2)),
-        Subsampling::S420 => Ok((2, 2)),
-        Subsampling::S411 => Ok((4, 1)),
-        Subsampling::S441 => Ok((1, 4)),
-        Subsampling::S410 => Ok((4, 2)),
-        Subsampling::S24 => Ok((2, 4)),
-    }
-}
-
-fn rgb_to_ycbcr_12bit_padded(
-    pixels: &[i16],
-    width: usize,
-    height: usize,
-    padded_width: usize,
-    padded_height: usize,
-) -> (Vec<i16>, Vec<i16>, Vec<i16>) {
-    let mut y_plane = vec![0i16; padded_width * padded_height];
-    let mut cb_plane = vec![0i16; padded_width * padded_height];
-    let mut cr_plane = vec![0i16; padded_width * padded_height];
-    const CENTER: i32 = 2048 << 16;
-    for y in 0..padded_height {
-        let source_y = y.min(height - 1);
-        for x in 0..padded_width {
-            let source_x = x.min(width - 1);
-            let source = (source_y * width + source_x) * 3;
-            let r = pixels[source].clamp(0, 4095) as i32;
-            let g = pixels[source + 1].clamp(0, 4095) as i32;
-            let b = pixels[source + 2].clamp(0, 4095) as i32;
-            let destination = y * padded_width + x;
-            y_plane[destination] = ((19595 * r + 38470 * g + 7471 * b + 32768) >> 16) as i16;
-            cb_plane[destination] =
-                ((-11059 * r - 21709 * g + 32768 * b + CENTER + 32767) >> 16) as i16;
-            cr_plane[destination] =
-                ((32768 * r - 27439 * g - 5329 * b + CENTER + 32767) >> 16) as i16;
-        }
-    }
-    (y_plane, cb_plane, cr_plane)
-}
-
-fn downsample_12bit_plane(
-    input: &[i16],
-    input_width: usize,
-    input_height: usize,
-    active_input_height: usize,
-    horizontal: usize,
-    vertical: usize,
-) -> Vec<i16> {
-    let output_width = input_width / horizontal;
-    let output_height = input_height / vertical;
-    let active_output_height = active_input_height.div_ceil(vertical);
-    let mut output = vec![0i16; output_width * output_height];
-    for y in 0..output_height {
-        if y >= active_output_height {
-            let previous_row = (active_output_height - 1) * output_width;
-            let destination = y * output_width;
-            output.copy_within(previous_row..previous_row + output_width, destination);
-            continue;
-        }
-        for x in 0..output_width {
-            let value = if horizontal == 2 && vertical == 1 {
-                let offset = y * input_width + x * 2;
-                (input[offset] as i32 + input[offset + 1] as i32 + (x & 1) as i32) >> 1
-            } else if horizontal == 2 && vertical == 2 {
-                let offset = y * 2 * input_width + x * 2;
-                let bias = if x & 1 == 0 { 1 } else { 2 };
-                (input[offset] as i32
-                    + input[offset + 1] as i32
-                    + input[offset + input_width] as i32
-                    + input[offset + input_width + 1] as i32
-                    + bias)
-                    >> 2
-            } else {
-                let mut sum = 0i32;
-                for dy in 0..vertical {
-                    for dx in 0..horizontal {
-                        sum +=
-                            input[(y * vertical + dy) * input_width + x * horizontal + dx] as i32;
-                    }
-                }
-                let sample_count = (horizontal * vertical) as i32;
-                (sum + sample_count / 2) / sample_count
-            };
-            output[y * output_width + x] = value as i16;
-        }
-    }
-    output
-}
-
-fn quantize_12bit_block(
-    plane: &[i16],
-    stride: usize,
-    x: usize,
-    y: usize,
-    divisors: &[u16; 64],
-) -> [i16; 64] {
-    let mut block = [0i16; 64];
-    for row in 0..8 {
-        for column in 0..8 {
-            block[row * 8 + column] = plane[(y + row) * stride + x + column] - 2048;
-        }
-    }
-    let mut dct_output = [0i32; 64];
-    fdct_12bit(&block, &mut dct_output);
-    let mut quantized = [0i16; 64];
-    quant::quantize_block(&dct_output, divisors, &mut quantized);
-    quantized
-}
-
-fn gather_12bit_block(
-    block: &[i16; 64],
-    previous_dc: &mut i16,
-    dc_frequency: &mut [u32; 257],
-    ac_frequency: &mut [u32; 257],
-) {
-    huff_opt::gather_dc_symbol(block[0].wrapping_sub(*previous_dc), dc_frequency);
-    *previous_dc = block[0];
-    huff_opt::gather_ac_symbols(block, ac_frequency);
-}
-
-fn extract_block_12bit(
-    plane: &[i16],
-    width: usize,
-    height: usize,
-    bx: usize,
-    by: usize,
-    level_shift: i32,
-    block: &mut [i16; 64],
-) {
-    for row in 0..8 {
-        let sy = (by + row).min(height - 1);
-        for col in 0..8 {
-            let sx = (bx + col).min(width - 1);
-            block[row * 8 + col] =
-                (plane[sy * width + sx].clamp(0, 4095) as i32 - level_shift) as i16;
-        }
-    }
-}
-
-fn scale_quant_for_fdct(table: &[u16; 64]) -> [u16; 64] {
-    let mut r = [0u16; 64];
-    for i in 0..64 {
-        r[i] = (table[i] as u32 * 8).min(65535) as u16;
-    }
-    r
-}
-
-fn write_sof0_precision(
-    buf: &mut Vec<u8>,
-    width: u16,
-    height: u16,
-    precision: u8,
-    components: &[(u8, u8, u8, u8)],
-) {
-    buf.push(0xFF);
-    // Baseline SOF0 is restricted to 8-bit samples. Extended sequential
-    // DCT (SOF1) is required for 9- through 12-bit precision.
-    buf.push(if precision > 8 { 0xC1 } else { 0xC0 });
-    let length: u16 = 2 + 1 + 2 + 2 + 1 + (components.len() as u16 * 3);
-    buf.extend_from_slice(&length.to_be_bytes());
-    buf.push(precision);
-    buf.extend_from_slice(&height.to_be_bytes());
-    buf.extend_from_slice(&width.to_be_bytes());
-    buf.push(components.len() as u8);
-    for &(id, h, v, qt) in components {
-        buf.push(id);
-        buf.push((h << 4) | v);
-        buf.push(qt);
-    }
+        num_components,
+        quality,
+        subsampling,
+        precision_override.unwrap_or(12),
+    )
 }
 
 // ============================================================
 // 12-bit decompress
 // ============================================================
-
-/// Fused h2v2 fancy upsample for 12-bit (i16) planes.
-/// Exactly matches C jdsample.c h2v2_fancy_upsample: computes column sums
-/// (vertical blend) then horizontal interpolation with a single >>4 shift.
-///
-/// `in_w` x `in_h` are the component's real samples (libjpeg's
-/// `downsampled_width` / `downsampled_height`). Like `jinit_upsampler`, the
-/// h2v1 and h2v2 triangle filters apply only to a component more than two
-/// samples wide; a narrower one is replicated (`h2v1_upsample` /
-/// `h2v2_upsample`).
-#[allow(clippy::too_many_arguments)]
-fn fancy_upsample_12bit(
-    input: &[i16],
-    in_stride: usize,
-    in_w: usize,
-    in_h: usize,
-    h_factor: usize,
-    v_factor: usize,
-    output: &mut [i16],
-    out_w: usize,
-    out_h: usize,
-) {
-    let is_fancy_width: bool = in_w > 2;
-    if h_factor == 2 && v_factor == 2 && is_fancy_width {
-        // Fused h2v2: matches C h2v2_fancy_upsample exactly.
-        for y in 0..in_h {
-            let cur_off: usize = y * in_stride;
-            let above_off: usize = if y > 0 { (y - 1) * in_stride } else { cur_off };
-            let below_off: usize = if y + 1 < in_h {
-                (y + 1) * in_stride
-            } else {
-                cur_off
-            };
-
-            for v in 0..2 {
-                let oy: usize = y * 2 + v;
-                if oy >= out_h {
-                    break;
-                }
-                // inptr0 = nearest row, inptr1 = farther row
-                let far_off: usize = if v == 0 { above_off } else { below_off };
-                let colsum = |x: usize| input[cur_off + x] as i32 * 3 + input[far_off + x] as i32;
-
-                // First column
-                let mut this_cs: i32 = colsum(0);
-                let mut next_cs: i32 = colsum(1);
-                output[oy * out_w] = ((this_cs * 4 + 8) >> 4) as i16;
-                if out_w > 1 {
-                    output[oy * out_w + 1] = ((this_cs * 3 + next_cs + 7) >> 4) as i16;
-                }
-                let mut last_cs: i32 = this_cs;
-                this_cs = next_cs;
-
-                // Middle columns
-                for x in 1..in_w - 1 {
-                    next_cs = colsum(x + 1);
-                    let ox: usize = x * 2;
-                    if ox < out_w {
-                        output[oy * out_w + ox] = ((this_cs * 3 + last_cs + 8) >> 4) as i16;
-                    }
-                    if ox + 1 < out_w {
-                        output[oy * out_w + ox + 1] = ((this_cs * 3 + next_cs + 7) >> 4) as i16;
-                    }
-                    last_cs = this_cs;
-                    this_cs = next_cs;
-                }
-
-                // Last column
-                let ox: usize = (in_w - 1) * 2;
-                if ox < out_w {
-                    output[oy * out_w + ox] = ((this_cs * 3 + last_cs + 8) >> 4) as i16;
-                }
-                if ox + 1 < out_w {
-                    output[oy * out_w + ox + 1] = ((this_cs * 4 + 7) >> 4) as i16;
-                }
-            }
-        }
-    } else if h_factor == 2 && v_factor == 1 && is_fancy_width {
-        // h2v1: horizontal-only fancy upsample
-        for y in 0..in_h.min(out_h) {
-            let row = |x: usize| input[y * in_stride + x] as i32;
-            // First column
-            let inval: i32 = row(0);
-            output[y * out_w] = inval as i16;
-            output[y * out_w + 1] = ((inval * 3 + row(1) + 2) >> 2) as i16;
-            // Middle
-            for x in 1..in_w - 1 {
-                let cur: i32 = row(x);
-                let ox: usize = x * 2;
-                if ox < out_w {
-                    output[y * out_w + ox] = ((cur * 3 + row(x - 1) + 1) >> 2) as i16;
-                }
-                if ox + 1 < out_w {
-                    output[y * out_w + ox + 1] = ((cur * 3 + row(x + 1) + 2) >> 2) as i16;
-                }
-            }
-            // Last column
-            let x: usize = in_w - 1;
-            let cur: i32 = row(x);
-            let ox: usize = x * 2;
-            output[y * out_w + ox] = ((cur * 3 + row(x - 1) + 1) >> 2) as i16;
-            if ox + 1 < out_w {
-                output[y * out_w + ox + 1] = cur as i16;
-            }
-        }
-    } else if h_factor == 1 && v_factor == 2 {
-        // h1v2: vertical-only fancy upsample with ordered dither [1, 2]
-        for y in 0..in_h {
-            let cur = |x: usize| input[y * in_stride + x] as i32;
-            let above = |x: usize| {
-                if y > 0 {
-                    input[(y - 1) * in_stride + x] as i32
-                } else {
-                    cur(x)
-                }
-            };
-            let below = |x: usize| {
-                if y + 1 < in_h {
-                    input[(y + 1) * in_stride + x] as i32
-                } else {
-                    cur(x)
-                }
-            };
-            let oy_top: usize = y * 2;
-            let oy_bot: usize = y * 2 + 1;
-            for x in 0..out_w.min(in_w) {
-                if oy_top < out_h {
-                    output[oy_top * out_w + x] = ((3 * cur(x) + above(x) + 1) >> 2) as i16;
-                }
-                if oy_bot < out_h {
-                    output[oy_bot * out_w + x] = ((3 * cur(x) + below(x) + 2) >> 2) as i16;
-                }
-            }
-        }
-    } else {
-        // Generic nearest-neighbor
-        for y in 0..in_h {
-            for dy in 0..v_factor {
-                let oy: usize = y * v_factor + dy;
-                if oy >= out_h {
-                    break;
-                }
-                for x in 0..in_w {
-                    let val: i16 = input[y * in_stride + x];
-                    for dx in 0..h_factor {
-                        let ox: usize = x * h_factor + dx;
-                        if ox < out_w {
-                            output[oy * out_w + ox] = val;
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-/// Bytes [`decompress_12bit_with_limits`] allocates from the frame geometry:
-/// one `i16` plane per component at its padded iMCU size, one full-size
-/// `i16` plane per component after upsampling, and the interleaved `i16`
-/// result. Per-block scratch and the compressed input are not counted.
-fn estimated_12bit_decode_bytes(
-    width: usize,
-    height: usize,
-    plane_widths: &[usize],
-    plane_heights: &[usize],
-) -> u64 {
-    // Plain `u64` arithmetic cannot overflow here: the SOF's dimensions are
-    // `u16`, a plane is at most four iMCUs (32 samples) wider and taller, and
-    // there are at most four components — about 2^39 bytes at the extreme.
-    let sample_bytes: u64 = core::mem::size_of::<i16>() as u64;
-    let component_planes: u64 = plane_widths
-        .iter()
-        .zip(plane_heights)
-        .map(|(&w, &h)| w as u64 * h as u64)
-        .sum();
-    let full_plane: u64 = width as u64 * height as u64;
-    let components: u64 = plane_widths.len() as u64;
-    // Upsampled planes plus the interleaved result: two full-size images.
-    (component_planes + 2 * full_plane * components) * sample_bytes
-}
 
 /// Lossless reconstruction uses the interleaved output for history.
 fn estimated_16bit_decode_bytes(width: usize, height: usize, components: usize) -> u64 {
@@ -845,7 +107,10 @@ fn estimated_16bit_decode_bytes(width: usize, height: usize, components: usize) 
 
 /// Decompress a 12-bit JPEG (SOF1 extended sequential) to i16 samples.
 ///
-/// Handles arbitrary chroma subsampling (4:4:4, 4:2:2, 4:2:0, etc.)
+/// Supports a single sequential Huffman scan. Progressive, multi-scan and
+/// arithmetic streams return [`JpegError::Unsupported`].
+///
+/// Handles integral chroma subsampling ratios (4:4:4, 4:2:2, 4:2:0, etc.)
 /// by decoding at component resolution and upsampling to full size.
 ///
 /// The samples are in libjpeg's default output colour space for the source
@@ -863,9 +128,9 @@ pub fn decompress_12bit(data: &[u8]) -> Result<Image12> {
 ///
 /// `max_scans` bounds the header walk itself; `max_width`, `max_height` and
 /// `max_pixels` are checked against the SOF before anything is sized from
-/// it; `max_memory` is checked against the component planes, the upsampled
-/// planes and the interleaved result — two bytes a sample each — before the
-/// first of them is allocated. Exceeding any of them is
+/// it. `max_memory` covers the interleaved result, up to two padded iMCU rows
+/// per component and one output-width row per expanded component. It is
+/// checked before allocating these buffers (two bytes per sample). Exceeding any of them is
 /// [`JpegError::LimitExceeded`].
 ///
 /// A stream whose entropy-coded data ends before its last MCU is refused with
@@ -896,331 +161,7 @@ pub(crate) fn decompress_12bit_impl(
     lenient: bool,
     warnings: &mut Vec<DecodeWarning>,
 ) -> Result<Image12> {
-    let mut reader = MarkerReader::new(data);
-    reader.set_scan_cap(limits.max_scans);
-    let metadata = reader.read_markers()?;
-    // Frame-dimension guard (issue #355 review HIGH-1): bounds the header
-    // bomb before block buffers are sized from the SOF.
-    limits.check_frame(
-        metadata.frame.width as usize,
-        metadata.frame.height as usize,
-    )?;
-    limits.check_scans(metadata.scans.len())?;
-
-    let frame = &metadata.frame;
-    let width: usize = frame.width as usize;
-    let height: usize = frame.height as usize;
-    let num_components: usize = frame.components.len();
-    if frame.precision != 12 {
-        return Err(JpegError::Unsupported(format!(
-            "decompress_12bit requires precision=12, got {}",
-            frame.precision
-        )));
-    }
-    if frame.is_lossless {
-        return Err(JpegError::Unsupported(
-            "decompress_12bit does not support lossless JPEG".to_string(),
-        ));
-    }
-    let quant_tables: Vec<&crate::common::quant_table::QuantTable> = frame
-        .components
-        .iter()
-        .map(|comp| {
-            metadata.quant_tables[comp.quant_table_index as usize]
-                .as_ref()
-                .ok_or_else(|| {
-                    JpegError::CorruptData(format!(
-                        "missing quant table {}",
-                        comp.quant_table_index
-                    ))
-                })
-        })
-        .collect::<Result<Vec<_>>>()?;
-    // Resolve Huffman tables from scan header, matching component order.
-    let scan = &metadata.scan;
-    let mut comp_dc_tables: Vec<&crate::common::huffman_table::HuffmanTable> =
-        Vec::with_capacity(num_components);
-    let mut comp_ac_tables: Vec<&crate::common::huffman_table::HuffmanTable> =
-        Vec::with_capacity(num_components);
-    for scan_comp in &scan.components {
-        let di: usize = scan_comp.dc_table_index as usize;
-        let ai: usize = scan_comp.ac_table_index as usize;
-        comp_dc_tables.push(
-            metadata.dc_huffman_tables[di]
-                .as_ref()
-                .ok_or_else(|| JpegError::CorruptData(format!("missing DC table {}", di)))?,
-        );
-        comp_ac_tables.push(
-            metadata.ac_huffman_tables[ai]
-                .as_ref()
-                .ok_or_else(|| JpegError::CorruptData(format!("missing AC table {}", ai)))?,
-        );
-    }
-    // Build component index mapping: scan order -> frame component index.
-    let scan_to_frame: Vec<usize> = scan
-        .components
-        .iter()
-        .map(|sc| {
-            frame
-                .components
-                .iter()
-                .position(|fc| fc.id == sc.component_id)
-                .ok_or_else(|| {
-                    JpegError::CorruptData(format!(
-                        "scan references unknown component id {}",
-                        sc.component_id
-                    ))
-                })
-        })
-        .collect::<Result<Vec<_>>>()?;
-    // Compute MCU dimensions based on max sampling factors.
-    let max_h_samp: usize = frame
-        .components
-        .iter()
-        .map(|c| c.horizontal_sampling as usize)
-        .max()
-        .unwrap_or(1);
-    let max_v_samp: usize = frame
-        .components
-        .iter()
-        .map(|c| c.vertical_sampling as usize)
-        .max()
-        .unwrap_or(1);
-    for (component_index, component) in frame.components.iter().enumerate() {
-        let horizontal_sampling: usize = component.horizontal_sampling as usize;
-        let vertical_sampling: usize = component.vertical_sampling as usize;
-        if horizontal_sampling == 0 || vertical_sampling == 0 {
-            return Err(JpegError::CorruptData(format!(
-                "12-bit component {component_index} has zero sampling factor"
-            )));
-        }
-        if !max_h_samp.is_multiple_of(horizontal_sampling)
-            || !max_v_samp.is_multiple_of(vertical_sampling)
-        {
-            return Err(JpegError::Unsupported(format!(
-                "12-bit component {component_index} sampling {horizontal_sampling}x{vertical_sampling} is not supported because it is not an integral divisor of maximum sampling {max_h_samp}x{max_v_samp}"
-            )));
-        }
-    }
-    let mcu_width: usize = max_h_samp * 8;
-    let mcu_height: usize = max_v_samp * 8;
-    let mcus_x: usize = width.div_ceil(mcu_width);
-    let mcus_y: usize = height.div_ceil(mcu_height);
-    // Per-component sampling and plane dimensions.
-    let comp_h_samp: Vec<usize> = frame
-        .components
-        .iter()
-        .map(|c| c.horizontal_sampling as usize)
-        .collect();
-    let comp_v_samp: Vec<usize> = frame
-        .components
-        .iter()
-        .map(|c| c.vertical_sampling as usize)
-        .collect();
-    let comp_plane_w: Vec<usize> = comp_h_samp.iter().map(|&h| mcus_x * h * 8).collect();
-    let comp_plane_h: Vec<usize> = comp_v_samp.iter().map(|&v| mcus_y * v * 8).collect();
-    // Every buffer below is sized from the SOF; refuse before the first.
-    limits.check_memory(estimated_12bit_decode_bytes(
-        width,
-        height,
-        &comp_plane_w,
-        &comp_plane_h,
-    ))?;
-    let entropy_data: &[u8] = &data[metadata.entropy_data_offset..];
-    let mut bit_reader: BitReader<'_> = BitReader::new(entropy_data);
-    let level_shift: i32 = 2048;
-    let _ = mcu_height;
-    // Allocate per-component planes at component resolution.
-    let mut planes: Vec<Vec<i16>> = (0..num_components)
-        .map(|c| vec![0i16; comp_plane_w[c] * comp_plane_h[c]])
-        .collect();
-    let mut prev_dc: Vec<i32> = vec![0i32; num_components];
-    // u32 like every other decoder's counter: a u16 overflows past 65,535
-    // MCUs (a 2048x2048 12-bit frame), panicking in debug builds and, once
-    // wrapped, misplacing restarts in release builds (P4-251). A u32 cannot:
-    // SOF dimensions are 16-bit and an MCU is at least 8x8, so a frame has at
-    // most 8192 x 8192 = 67,108,864 MCUs.
-    let mut mcu_count: u32 = 0;
-    for mcu_row in 0..mcus_y {
-        for mcu_col in 0..mcus_x {
-            // Handle restart intervals.
-            if metadata.restart_interval > 0
-                && mcu_count > 0
-                && mcu_count.is_multiple_of(u32::from(metadata.restart_interval))
-            {
-                bit_reader.reset();
-                prev_dc.fill(0);
-            }
-            // Once the segment has run short, blocks stay zero: mid-grey (P4-254).
-            let segment_short: bool = bit_reader.insufficient_data();
-            // Decode blocks in scan order (matching C libjpeg-turbo MCU structure).
-            for (scan_idx, &frame_idx) in scan_to_frame.iter().enumerate() {
-                let h_samp: usize = comp_h_samp[frame_idx];
-                let v_samp: usize = comp_v_samp[frame_idx];
-                let pw: usize = comp_plane_w[frame_idx];
-                let qt = quant_tables[frame_idx];
-                let dc_table = comp_dc_tables[scan_idx];
-                let ac_table = comp_ac_tables[scan_idx];
-                for v in 0..v_samp {
-                    for h in 0..h_samp {
-                        let mut block = [0i16; 64];
-                        if !segment_short {
-                            let dc_diff: i16 =
-                                huffman::decode_dc_coefficient(&mut bit_reader, dc_table)
-                                    .map_err(|e| short_segment_error(&bit_reader, e))?;
-                            // Use i32 for DC prediction to avoid overflow with 12-bit range.
-                            prev_dc[frame_idx] += dc_diff as i32;
-                            block[0] = prev_dc[frame_idx].clamp(-32768, 32767) as i16;
-                            huffman::decode_ac_coefficients(&mut bit_reader, ac_table, &mut block)
-                                .map_err(|e| short_segment_error(&bit_reader, e))?;
-                        }
-                        // Dequantize
-                        let mut deq = [0i16; 64];
-                        for k in 0..64 {
-                            let val: i32 = block[k] as i32 * qt.values[k] as i32;
-                            deq[k] = val.clamp(-32768, 32767) as i16;
-                        }
-                        // IDCT — use 12-bit variant with PASS1_BITS=1 to avoid overflow
-                        let idct_out: [i16; 64] = crate::decode::idct::idct_8x8_12bit(&deq);
-                        // Write to component plane at component resolution.
-                        let block_x: usize = (mcu_col * h_samp + h) * 8;
-                        let block_y: usize = (mcu_row * v_samp + v) * 8;
-                        if block_x + 8 > pw || block_y + 8 > comp_plane_h[frame_idx] {
-                            return Err(JpegError::CorruptData(format!(
-                                "12-bit scan block exceeds component {} plane: block=({}, {}), plane={}x{}",
-                                frame_idx, block_x, block_y, pw, comp_plane_h[frame_idx]
-                            )));
-                        }
-                        for row in 0..8 {
-                            let py: usize = block_y + row;
-                            for col in 0..8 {
-                                let px: usize = block_x + col;
-                                let val: i32 = idct_out[row * 8 + col] as i32 + level_shift;
-                                planes[frame_idx][py * pw + px] = val.clamp(0, 4095) as i16;
-                            }
-                        }
-                    }
-                }
-            }
-            check_segment_end(
-                &bit_reader,
-                segment_short,
-                lenient,
-                mcu_count as usize,
-                mcus_x * mcus_y,
-                warnings,
-            )?;
-            mcu_count += 1;
-        }
-    }
-    // Upsample chroma planes to full resolution using fancy triangle filter
-    // (matches C jdsample.c h2v2_fancy_upsample / h2v1_fancy_upsample).
-    let mut full_planes: Vec<Vec<i16>> = Vec::with_capacity(num_components);
-    for c in 0..num_components {
-        let h_factor: usize = max_h_samp / comp_h_samp[c];
-        let v_factor: usize = max_v_samp / comp_v_samp[c];
-        if h_factor == 1 && v_factor == 1 {
-            // No upsampling needed — copy as-is (trimmed to image size).
-            let pw: usize = comp_plane_w[c];
-            let mut full: Vec<i16> = vec![0i16; width * height];
-            for y in 0..height {
-                for x in 0..width {
-                    full[y * width + x] = planes[c][y * pw + x];
-                }
-            }
-            full_planes.push(full);
-        } else {
-            // libjpeg's `downsampled_width` / `downsampled_height`
-            // (`jdinput.c`): the real samples, without the MCU padding the
-            // upsampler must not blend in at the edge (issue #693).
-            let in_w: usize = comp_plane_w[c].min(width.div_ceil(h_factor));
-            let in_h: usize = comp_plane_h[c].min(height.div_ceil(v_factor));
-            let pw: usize = comp_plane_w[c];
-            let mut full: Vec<i16> = vec![0i16; width * height];
-            fancy_upsample_12bit(
-                &planes[c], pw, in_w, in_h, h_factor, v_factor, &mut full, width, height,
-            );
-            full_planes.push(full);
-        }
-    }
-
-    // Classify the source as libjpeg does (`jdapimin.c`
-    // `default_decompress_parms`, from the JFIF/Adobe state at the first SOS
-    // and the component IDs) and convert to its default output: YCbCr to
-    // RGB, YCCK to CMYK, everything else unchanged. Converting on the
-    // component count alone turned an RGB-coded frame's colours a second
-    // time and returned YCCK as if it were CMYK (issue #694).
-    let component_ids: [u8; 3] = if num_components == 3 {
-        [
-            frame.components[0].id,
-            frame.components[1].id,
-            frame.components[2].id,
-        ]
-    } else {
-        [0; 3]
-    };
-    let source_color_space: ColorSpace = ColorSpace::classify_source(
-        num_components,
-        metadata.saw_jfif_marker_at_first_sos,
-        metadata.adobe_transform_at_first_sos,
-        &component_ids,
-        frame.is_lossless,
-    );
-    // YCbCr → RGB color conversion (12-bit range: 0–4095, center=2048).
-    // Matches C jdcolor.c exactly: SCALEBITS=16, FIX(x) = (x * 65536 + 0.5).
-    let ycc_to_rgb = |yy: i32, cb: i32, cr: i32| -> [i32; 3] {
-        const FIX_1_402: i32 = 91881;
-        const FIX_0_344: i32 = 22554;
-        const FIX_0_714: i32 = 46802;
-        const FIX_1_772: i32 = 116130;
-        const ONE_HALF: i32 = 1 << 15; // 2^15
-        const SCALEBITS: i32 = 16;
-        let cb: i32 = cb - 2048;
-        let cr: i32 = cr - 2048;
-        [
-            (yy + ((FIX_1_402 * cr + ONE_HALF) >> SCALEBITS)).clamp(0, 4095),
-            (yy + ((-FIX_0_344 * cb + -FIX_0_714 * cr + ONE_HALF) >> SCALEBITS)).clamp(0, 4095),
-            (yy + ((FIX_1_772 * cb + ONE_HALF) >> SCALEBITS)).clamp(0, 4095),
-        ]
-    };
-    let mut result: Vec<i16> = Vec::with_capacity(width * height * num_components);
-    if source_color_space == ColorSpace::YCbCr {
-        let ycc = full_planes[0]
-            .iter()
-            .zip(&full_planes[1])
-            .zip(&full_planes[2]);
-        for ((&yy, &cb), &cr) in ycc {
-            let rgb: [i32; 3] = ycc_to_rgb(yy as i32, cb as i32, cr as i32);
-            result.extend(rgb.map(|value| value as i16));
-        }
-    } else if source_color_space == ColorSpace::Ycck {
-        // `jdcolor.c` `ycck_cmyk_convert`: the YCbCr → RGB math, inverted to
-        // C, M, Y; K passes through.
-        let ycck = full_planes[0]
-            .iter()
-            .zip(&full_planes[1])
-            .zip(&full_planes[2])
-            .zip(&full_planes[3]);
-        for (((&yy, &cb), &cr), &k) in ycck {
-            let rgb: [i32; 3] = ycc_to_rgb(yy as i32, cb as i32, cr as i32);
-            result.extend(rgb.map(|value| (4095 - value) as i16));
-            result.push(k);
-        }
-    } else {
-        for y in 0..height {
-            for x in 0..width {
-                for plane in &full_planes[..num_components] {
-                    result.push(plane[y * width + x]);
-                }
-            }
-        }
-    }
-    Ok(Image12 {
-        data: result,
-        width,
-        height,
-        num_components,
-    })
+    crate::decode::precision12::interleaved(data, limits, lenient, warnings)
 }
 
 // ============================================================
@@ -1453,8 +394,8 @@ fn decode_lossless_samples(
 
 /// Write 12-bit scanlines (i16 samples, 0-4095) to a JPEG byte stream.
 ///
-/// Collects all rows into a flat buffer, then delegates to `compress_12bit`.
-/// Each row must contain `width * num_components` samples.
+/// Reads the first `width * num_components` samples from each row. Any
+/// padding at the end of an individual row is ignored.
 pub fn write_scanlines_12(
     rows: &[&[i16]],
     width: usize,
@@ -1470,32 +411,42 @@ pub fn write_scanlines_12(
             rows.len()
         )));
     }
-    let row_len: usize = width * num_components;
-    let mut flat: Vec<i16> = Vec::with_capacity(row_len * height);
-    for row in rows.iter() {
-        if row.len() < row_len {
+    let need = crate::encode::precision12::row_length(width, height, num_components)?;
+    for row in rows {
+        if row.len() < need {
             return Err(JpegError::BufferTooSmall {
-                need: row_len,
+                need,
                 got: row.len(),
             });
         }
-        flat.extend_from_slice(&row[..row_len]);
     }
-    compress_12bit(&flat, width, height, num_components, quality, subsampling)
+    crate::encode::precision12::packed(
+        |y| rows[y],
+        width,
+        height,
+        num_components,
+        quality,
+        subsampling,
+        12,
+    )
 }
 
 /// Read 12-bit scanlines from a JPEG byte stream.
 ///
-/// Decompresses the full image via `decompress_12bit`, then splits the result
-/// into per-row vectors of `i16` samples.
+/// Returns up to `num_lines` rows, starting at the top. The entire scan is
+/// validated, but the decoder converts and stores only the requested rows.
 pub fn read_scanlines_12(data: &[u8], num_lines: usize) -> Result<Vec<Vec<i16>>> {
-    let image: Image12 = decompress_12bit(data)?;
-    let row_len: usize = image.width * image.num_components;
-    let lines_to_read: usize = num_lines.min(image.height);
-    let mut rows: Vec<Vec<i16>> = Vec::with_capacity(lines_to_read);
-    for y in 0..lines_to_read {
-        let start: usize = y * row_len;
-        rows.push(image.data[start..start + row_len].to_vec());
+    crate::decode::precision12::scanlines(data, num_lines)
+}
+
+fn copy_scanlines<T: Copy>(samples: &[T], stride: usize, count: usize) -> Result<Vec<Vec<T>>> {
+    let count = count.min(samples.len() / stride);
+    let mut rows = crate::common::try_alloc::try_with_capacity(count, "high-precision scanlines")?;
+    for row in samples.chunks_exact(stride).take(count) {
+        let mut copy =
+            crate::common::try_alloc::try_with_capacity(stride, "high-precision scanline")?;
+        copy.extend_from_slice(row);
+        rows.push(copy);
     }
     Ok(rows)
 }
@@ -1550,14 +501,7 @@ pub fn write_scanlines_16(
 /// into per-row vectors of `u16` samples.
 pub fn read_scanlines_16(data: &[u8], num_lines: usize) -> Result<Vec<Vec<u16>>> {
     let image: Image16 = decompress_16bit(data)?;
-    let row_len: usize = image.width * image.num_components;
-    let lines_to_read: usize = num_lines.min(image.height);
-    let mut rows: Vec<Vec<u16>> = Vec::with_capacity(lines_to_read);
-    for y in 0..lines_to_read {
-        let start: usize = y * row_len;
-        rows.push(image.data[start..start + row_len].to_vec());
-    }
-    Ok(rows)
+    copy_scanlines(&image.data, image.width * image.num_components, num_lines)
 }
 
 // ============================================================

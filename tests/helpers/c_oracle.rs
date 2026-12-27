@@ -625,3 +625,8 @@ pub fn decode_with_cmyk12_c_oracle(oracle: &Path, jpeg: &[u8]) -> (usize, usize,
 pub fn lossless_decode_c_oracle() -> Option<PathBuf> {
     build_libjpeg_oracle("lossless_decode_c_oracle")
 }
+
+/// 12-bit component sampling and samples before upsampling or color conversion.
+pub fn raw12_decode_c_oracle() -> Option<PathBuf> {
+    build_libjpeg_oracle("raw12_decode_c_oracle")
+}

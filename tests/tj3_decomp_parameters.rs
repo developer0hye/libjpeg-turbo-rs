@@ -249,9 +249,8 @@ fn lossless16_1024() -> Vec<u8> {
     compress_16bit(&pixels, width, height, 1, 1, 0).expect("16-bit lossless encode")
 }
 
-/// A 12-bit 4:4:4 colour frame: 512 x 512 x 3 components, staged three times
-/// at two bytes a sample (component planes, upsampled planes, interleaved
-/// result) — 4.5 MiB, between a 1 MiB and an 8 MiB budget.
+/// A 12-bit 4:4:4 colour frame needs 512 x (512 + 8) x 3 samples
+/// for the output and one padded iMCU row, at two bytes per sample.
 fn lossy12_512() -> Vec<u8> {
     let (width, height): (usize, usize) = (512, 512);
     let pixels: Vec<i16> = (0..width * height * 3)
@@ -290,11 +289,11 @@ fn the_12_and_16_bit_entry_points_honour_maxmemory() {
             refused,
             Err(JpegError::LimitExceeded {
                 what: "estimated decode memory",
-                actual: 4_718_592,
+                actual: 1_597_440,
                 limit: 1_048_576
             })
         ),
-        "a 4.5 MiB 12-bit decode must be refused under a 1 MiB budget: {refused:?}"
+        "a 1,597,440-byte 12-bit decode must be refused under a 1 MiB budget: {refused:?}"
     );
     handle.set(TjParam::MaxMemory, 8).expect("MAXMEMORY");
     handle.decompress_12bit(&jpeg12).expect("8 MiB is enough");

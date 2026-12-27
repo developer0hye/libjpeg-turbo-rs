@@ -84,6 +84,10 @@ loom = "0.7"
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(loom)'] }
 
 [[bench]]
+name = "precision"
+harness = false
+
+[[bench]]
 name = "lossless"
 harness = false
 

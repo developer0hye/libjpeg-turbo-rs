@@ -437,6 +437,13 @@ pipeline, `precision::decompress_12bit_with_limits` /
 budget counts, is in
 [`docs/STABILITY.md`](docs/STABILITY.md#what-the-memory-budget-covers).
 
+The 12-bit DCT decoder accepts single-scan sequential Huffman images.
+It converts one row at a time, including when writing 8-bit pixels to
+`Decoder::decode_image_into`. `precision::read_scanlines_12` stores only
+the requested rows and checks the rest of the scan for errors.
+Progressive, multi-scan and arithmetic 12-bit DCT images return
+`JpegError::Unsupported`.
+
 ### Truncated input
 
 When a stream's entropy-coded data ends before its last MCU, strict decoding

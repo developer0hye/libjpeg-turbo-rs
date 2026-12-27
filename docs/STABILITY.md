@@ -107,15 +107,14 @@ An application that decodes untrusted uploads should set its own budget —
 `precision::decompress_12bit_with_limits` or `decompress_16bit_with_limits`.
 The plain functions, `decompress_12bit_lenient` and both arbitrary-precision
 lossless functions apply the defaults. Raw 12-bit decoding uses the marker
-reader's scan cap and does not check the frame against `DecodeLimits`.
+reader's scan cap without a frame-size policy.
 
 On the `decompress` / `Decoder` paths under `src/decode/`, geometry-sized
 allocations report `JpegError::AllocationFailed` instead of aborting the
-process (P4-209, held by `tests/decode_alloc_gate.rs`). The
-16-bit and arbitrary-precision lossless decoders also allocate their
-interleaved sample buffer fallibly. The 12-bit DCT entry points in
-`src/api` (also reached through `Decoder`, P4-216) and encoders can
-still abort on allocation failure.
+process (P4-209). This also holds for 12-bit DCT, raw 12-bit, 16-bit
+and arbitrary-precision lossless decoding, including their scanline
+buffers (P4-216). `tests/decode_alloc_gate.rs` covers the decoder and
+both precision API modules. Encoders can still abort on allocation failure.
 
 Changing these defaults would be a new policy decision, made in a minor
 release and called out as **Breaking**.
@@ -156,7 +155,8 @@ with what the allocator reports. Each decode path estimates its own buffers:
 | path | counted |
 |---|---|
 | 8-bit `Decoder` / `decompress*` / `TjHandle::decompress` | the output buffer (width × height × output bytes per pixel, owned or caller-supplied); one byte per pixel per component for the component planes; one more full-size plane per subsampled component of an RGB-colour-space frame or of a YCbCr frame decoded to YCbCr, or for a subsampled luma plane when YCbCr is decoded to grayscale; for a progressive frame, the coefficient buffer (two bytes per pixel per component plus one byte per 8×8 block) |
-| `decompress_12bit_with_limits`, `TjHandle::decompress_12bit` | the per-component planes at their padded iMCU size, the upsampled full-size planes and the interleaved result, two bytes a sample each |
+| `decompress_12bit_with_limits`, `TjHandle::decompress_12bit` | one padded iMCU row per component, two when vertical filtering needs a neighbor, capped at the number of iMCU rows. Add one full-width row per expanded component and the interleaved result. Each sample occupies two bytes. |
+| 12-bit DCT to 8-bit `Decoder` / `decompress*` | the same padded and expanded rows, one full-width interleaved 12-bit conversion row, the byte output (owned or caller-supplied) and one grayscale byte row for dithered RGB565 |
 | `decompress_16bit_with_limits`, `TjHandle::decompress_16bit` | one interleaved output image, two bytes per sample. Reconstruction uses the output itself for the previous row |
 | `TjHandle::decompress_to_yuv_planes` (`tj3DecompressToYUV8` / `tj3DecompressToYUVPlanes8`) | the 8-bit `Decoder` estimate above, as for an RGB decode (the raw path shares its check, P4-225), and then, at the handle's scaling factor, the MCU-padded raw component planes at the scaled IDCT size, the scratch rows and the output planes, one byte a sample (P4-234) |
 | `Decoder::into_raw_strips` / `Decoder::decode_yuv_planes_into` (and `_with_warnings`) / `yuv::decompress_to_yuv_planes_into` | the 8-bit `Decoder` estimate above, checked before the first strip. What the reader then allocates is less: one iMCU row of every component for a single-scan Huffman stream, or `decode_raw`'s planes for a progressive, arithmetic or multi-scan one (P4-268) |
@@ -168,12 +168,10 @@ Not counted anywhere:
 - the compressed input, which the decoder borrows (a C-ABI caller owns it);
 - metadata copies: the ICC profile, EXIF, XMP, IPTC, comments and saved
   markers on the `Image`, and the ICC copy a `TjHandle` keeps;
-- the full-size staging copy CMYK/YCCK, 12-bit and lossless decodes make even
+- the full-size staging copy 8-bit CMYK/YCCK and lossless decodes make even
   when given a caller buffer (P4-213), a vertical crop's copy of the output,
   and `TjHandle`'s `TJPARAM_BOTTOMUP` row flip;
-- the 12-bit staging when a 12-bit frame is decoded through `Decoder` /
-  `decompress`, which checks only the 8-bit estimate above (P4-224);
-- per-row and per-block scratch;
+- any row or block scratch beyond the buffers above;
 - the warning strings a lenient decode collects, at most
   `MAX_DECODE_WARNINGS` (64) of them per decode plus one count of the rest
   (P4-215);

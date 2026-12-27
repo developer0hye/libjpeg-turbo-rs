@@ -121,8 +121,8 @@ fn issue_394_12bit_gray_honours_output_format() {
     );
 
     // decompress_into must agree byte-for-byte with decompress_to on
-    // this path (the #369 leg (e) pattern; the 12-bit route stages
-    // through a copy today — pin the equality, not the mechanism).
+    // this path, including when conversion writes directly into the
+    // caller buffer (#369 leg (e)).
     for &fmt in formats {
         let reference = decompress_to(&jpeg, fmt).expect("decompress_to");
         let mut buf: Vec<u8> = vec![0u8; reference.data.len()];

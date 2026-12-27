@@ -138,17 +138,23 @@ fn the_memory_budget_refuses_one_byte_below_each_paths_estimate() {
         // 64x64 4:2:0 to RGB: 4096 px x (3 output + 3 plane bytes), plus the
         // progressive coefficients: 4096 x 2 x 3 + 4096 x 3 / 64.
         ("progressive", Path::Decoder, PROGRESSIVE, 24_576 + 24_768),
-        // 227x149 to RGB through Decoder: the 8-bit estimate alone,
-        // 33,823 px x (3 + 3). The 12-bit staging is not counted (P4-224).
-        ("12-bit through Decoder", Path::Decoder, LOSSY12, 202_938),
-        // 4:2:0 12-bit, two bytes a sample: component planes padded to
-        // 15 x 10 iMCUs (240x160 + 2 x 120x80 = 57,600 samples), then
-        // 3 x 33,823 upsampled and 3 x 33,823 interleaved.
+        // 227x149 to RGB through Decoder. In addition to the byte output,
+        // count the i16 iMCU rows and two expanded rows below, and one
+        // temporary 227x3 row for conversion to eight bits.
+        (
+            "12-bit through Decoder",
+            Path::Decoder,
+            LOSSY12,
+            101_469 + (11_520 + 227 * 5) * 2,
+        ),
+        // 4:2:0 12-bit, two bytes per sample. Two padded iMCU rows
+        // (240x32 + 2 x 120x16 = 11,520 samples), two expanded rows
+        // and the interleaved 227 x 149 x 3 result.
         (
             "12-bit",
             Path::Precision12,
             LOSSY12,
-            (57_600 + 2 * 101_469) * 2,
+            (11_520 + 2 * 227 + 101_469) * 2,
         ),
         // 8x8 single-component 16-bit: the output alone, 64 x 2 bytes.
         ("16-bit lossless", Path::Precision16, LOSSLESS16, 128),
@@ -209,9 +215,8 @@ fn the_scan_cap_refuses_one_below_the_streams_scan_count() {
             }
             other => panic!("{label} via {path:?}: expected a scan refusal, got {other:?}"),
         }
-        // At the count nothing refuses for a limit. (The multi-scan 12-bit
-        // stream decodes to wrong pixels at present — P4-223 — which is a
-        // different defect from the one pinned here.)
+        // At the count the progressive stream may decode. The 12-bit
+        // multi-scan refusal (P4-223) must be independent of the limit.
         let outcome = decode(
             path,
             jpeg,

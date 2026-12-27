@@ -591,3 +591,75 @@ fn a_refused_lossless_compaction_preserves_the_finished_scan() {
     assert_eq!(refusals, 1);
     assert_eq!(result.unwrap(), expected);
 }
+
+/// The 33x18 image has a padded 48x24 luma plane in raw mode. The
+/// interleaved decoder needs just 48x8 luma samples and one 33-sample
+/// expansion row per chroma component.
+#[test]
+fn a_refused_twelve_bit_plane_or_row_is_an_error() {
+    use libjpeg_turbo_rs::precision::{compress_12bit, decompress_12bit, read_scanlines_12};
+    use libjpeg_turbo_rs::raw_data_12::decompress_raw_12;
+    use libjpeg_turbo_rs::Subsampling;
+
+    let jpeg = compress_12bit(&[1273; 33 * 18 * 3], 33, 18, 3, 92, Subsampling::S422).unwrap();
+    for (size, label) in [
+        (768, "12-bit plane"),
+        (66, "12-bit upsampling row"),
+        (3564, "12-bit samples"),
+    ] {
+        let (result, refusals) = with_refusals_of(size, || decompress_12bit(&jpeg));
+        assert!(
+            matches!(
+                result,
+                Err(JpegError::AllocationFailed { what, bytes })
+                    if what == label && bytes == size as u64
+            ),
+            "{label} {size}"
+        );
+        assert_eq!(refusals, 1);
+    }
+    let (raw, refusals) = with_refusals_of(2304, || decompress_raw_12(&jpeg));
+    assert!(matches!(
+        raw,
+        Err(JpegError::AllocationFailed {
+            what: "12-bit plane",
+            bytes: 2304
+        })
+    ));
+    assert_eq!(refusals, 1);
+
+    let (row, refusals) = with_refusals_of(198, || read_scanlines_12(&jpeg, 1));
+    assert!(matches!(
+        row,
+        Err(JpegError::AllocationFailed {
+            what: "high-precision scanline",
+            bytes: 198
+        })
+    ));
+    assert_eq!(refusals, 1);
+
+    let image = decompress_12bit(&jpeg).unwrap();
+    assert_eq!(read_scanlines_12(&jpeg, 1).unwrap()[0], image.data[..99]);
+    assert_eq!(decompress_raw_12(&jpeg).unwrap().planes[0].len(), 48 * 24);
+}
+
+/// A 33x34 4:2:0 frame has three columns of three iMCU rows, each with six
+/// blocks. The input strip is 48x16 and each reduced plane is 24x8.
+#[test]
+fn a_refused_twelve_bit_encode_strip_is_an_error() {
+    use libjpeg_turbo_rs::compress_12bit;
+    let pixels = [1273; 33 * 34 * 3];
+    let encode = || compress_12bit(&pixels, 33, 34, 3, 92, Subsampling::S420);
+    for (size, label) in [
+        (3 * 3 * 6 * 128, "12-bit block grid"),
+        (48 * 16 * 3 * 2, "12-bit color rows"),
+        (24 * 8 * 2 * 2, "12-bit sampled rows"),
+    ] {
+        let (result, refusals) = with_refusals_of(size, encode);
+        assert!(
+            matches!(result, Err(JpegError::AllocationFailed { what, bytes }) if what == label && bytes == size as u64)
+        );
+        assert_eq!(refusals, 1);
+    }
+    assert!(encode().is_ok());
+}

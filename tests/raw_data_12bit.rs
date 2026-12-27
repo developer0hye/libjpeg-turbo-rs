@@ -250,18 +250,79 @@ fn raw12_compress_plane_too_small_returns_error() {
 // Pixel-exact Rust/C decode parity and bounded raw re-encode loss
 // ===========================================================================
 
+/// Compare geometry from the actual SOF and every in-bounds sample with
+/// libjpeg's raw API, before color conversion could hide any difference.
+fn compare_raw_12(jpeg: &[u8], raw: &RawImage12, sampling: Subsampling, label: &str) {
+    let Some(oracle) = helpers::c_oracle::raw12_decode_c_oracle() else {
+        assert!(!helpers::is_ci(), "CI must build the 12-bit raw oracle");
+        eprintln!("SKIP 12-bit raw oracle: no libjpeg development install");
+        return;
+    };
+    let input = helpers::TempFile::new(&format!("{label}_raw.jpg"));
+    input.write_bytes(jpeg);
+    let result = std::process::Command::new(oracle)
+        .arg(input.path())
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{label}: {}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let text = std::str::from_utf8(&result.stdout).unwrap();
+    let mut values = text.split_whitespace().map(|s| s.parse::<usize>().unwrap());
+    assert_eq!(values.next(), Some(raw.num_components), "{label}");
+    let (h, v) = sampling.sampling_factors();
+    let (h, v) = (usize::from(h), usize::from(v));
+    let factors = [(h, v), (1, 1), (1, 1)];
+    for (c, (hc, vc)) in factors.iter().copied().enumerate() {
+        for expected in [
+            hc,
+            vc,
+            raw.width.div_ceil(h / hc),
+            raw.height.div_ceil(v / vc),
+        ] {
+            assert_eq!(values.next(), Some(expected), "{label} component {c}");
+        }
+        assert_eq!(raw.plane_widths[c], raw.width.div_ceil(h * 8) * hc * 8);
+        assert_eq!(raw.plane_heights[c], raw.height.div_ceil(v * 8) * vc * 8);
+    }
+    for group in 0..raw.height.div_ceil(v * 8) {
+        for (c, (hc, vc)) in factors.iter().copied().enumerate() {
+            let width = raw.width.div_ceil(h / hc);
+            let end = ((group + 1) * vc * 8).min(raw.height.div_ceil(v / vc));
+            for y in group * vc * 8..end {
+                let start = y * raw.plane_widths[c];
+                for (x, &actual) in raw.planes[c][start..start + width].iter().enumerate() {
+                    assert_eq!(
+                        values.next(),
+                        Some(actual as usize),
+                        "{label} component {c} ({x},{y})"
+                    );
+                }
+            }
+        }
+    }
+    assert!(values.next().is_none(), "extra samples for {label}");
+}
+
 struct RawMatrix {
     subsamp: Subsampling,
     subsamp_name: &'static str,
 }
 
 fn raw12_matrix_roundtrip(cfg: &RawMatrix) {
+    for height in [29, 37] {
+        raw12_matrix_at_height(cfg, height);
+    }
+}
+
+fn raw12_matrix_at_height(cfg: &RawMatrix, image_height: usize) {
     use libjpeg_turbo_rs::precision::decompress_12bit;
 
     let djpeg = require_c_tool!("djpeg");
     // Odd dimensions force partial MCUs for every sampling mode in the matrix.
     let image_width: usize = 31;
-    let image_height: usize = 29;
     let (h_samp, v_samp): (u8, u8) = cfg.subsamp.sampling_factors();
 
     // Chroma plane dimensions
@@ -275,7 +336,7 @@ fn raw12_matrix_roundtrip(cfg: &RawMatrix) {
             generate_12bit_planar(image_width, image_height, cb_w, cb_h)
         };
 
-    let label: String = format!("raw12_{}_base_huff", cfg.subsamp_name);
+    let label: String = format!("raw12_{}_base_huff_{image_height}", cfg.subsamp_name);
 
     let (planes, pw, ph): (Vec<&[i16]>, Vec<usize>, Vec<usize>) =
         if cfg.subsamp == Subsampling::S444 {
@@ -309,6 +370,7 @@ fn raw12_matrix_roundtrip(cfg: &RawMatrix) {
     assert_eq!(raw.width, image_width, "[{label}] width mismatch");
     assert_eq!(raw.height, image_height, "[{label}] height mismatch");
     assert_eq!(raw.num_components, 3, "[{label}] component count");
+    compare_raw_12(&jpeg, &raw, cfg.subsamp, &label);
 
     let plane_refs: Vec<&[i16]> = raw.planes.iter().map(|p| p.as_slice()).collect();
     let re_jpeg: Vec<u8> = compress_raw_12(
@@ -353,12 +415,22 @@ fn raw12_matrix_roundtrip(cfg: &RawMatrix) {
         .map(|(&a, &b)| (a - b).abs())
         .max()
         .unwrap_or(0);
-    // Re-encoding decoded samples applies a second lossy DCT/quantization
-    // cycle. Measured maximum is 1 across the odd-size subsampling matrix;
-    // allow one value of margin as required by the strict tolerance policy.
+    let (_, _, _, _, re_pixels) =
+        helpers::decode_with_c_djpeg_i16(&djpeg, &re_jpeg, &format!("{label}_second"));
+    assert_eq!(
+        re_pixels, img2.data,
+        "[{label}] second decode differs from C"
+    );
+    // Both decodes must match djpeg exactly. A second lossy encode
+    // introduces up to three levels of change in the taller 4:4:0 case.
+    let bound = if image_height == 37 && cfg.subsamp == Subsampling::S440 {
+        3
+    } else {
+        2
+    };
     assert!(
-        max_diff <= 2,
-        "[{label}] raw decode/re-encode max_diff={max_diff} exceeds tolerance 2"
+        max_diff <= bound,
+        "[{label}] raw decode/re-encode max_diff={max_diff} exceeds {bound}"
     );
     eprintln!("[{label}] PASS");
 }
@@ -408,5 +480,21 @@ fn raw12_matrix_subsamp_441_baseline_huffman() {
     raw12_matrix_roundtrip(&RawMatrix {
         subsamp: Subsampling::S441,
         subsamp_name: "441",
+    });
+}
+
+#[test]
+fn raw12_matrix_subsamp_410_baseline_huffman() {
+    raw12_matrix_roundtrip(&RawMatrix {
+        subsamp: Subsampling::S410,
+        subsamp_name: "410",
+    });
+}
+
+#[test]
+fn raw12_matrix_subsamp_24_baseline_huffman() {
+    raw12_matrix_roundtrip(&RawMatrix {
+        subsamp: Subsampling::S24,
+        subsamp_name: "24",
     });
 }

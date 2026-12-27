@@ -73,7 +73,7 @@
 | P4-112 | OPEN (`jpeg_set_marker_processor` callbacks are stored but never invoked) |
 | P4-113 | OPEN (`jpeg_read_icc_profile` bypasses classic saved-marker semantics) |
 | P4-114 | OPEN (the reported bit matches upstream since 2026-08-13; `jpeg_has_multiple_scans` state validation remains) |
-| P4-115 | OPEN (native 12-bit coverage claims include modes and sampling layouts that are not tested) |
+| P4-115 | CLOSED 2026-12-28 (odd-size raw comparisons and explicit coding-mode support) |
 | P4-116 | CLOSED 2026-08-08 (C-parity tests can convert Rust/oracle failures or missing comparisons into a pass) |
 | P4-117 | CLOSED 2026-08-08 (4:4:1 trim rejected images shorter than one iMCU row) |
 | P4-120 | CLOSED 2026-08-13 (`fail_nth_allocation_for_tests` makes both `jpeg_mem_dest` OOM paths reachable, code 56 + `msg_parm.i[0] == 10` asserted) |
@@ -1364,7 +1364,7 @@ C expands instead of ignoring: `djpeg -rgb` on a `cjpeg -precision 12` grayscale
 
 **Acceptance criteria.** 12-bit grayscale honours `output_format` through the same expansion the 8-bit path uses (including the P4-57 pad/alpha placement via `pad_alpha_offset`), cross-validated against `djpeg -rgb` / `-grayscale` on a `cjpeg -precision 12` fixture, with `output_buffer_size()` agreeing with `decompress_to(..).data.len()` for every format. Check the 16-bit path (`decompress_16bit`) for the same gap while there. Alternatively, if ignoring the format is intended, `decompress_to` must return a typed error rather than a silently different `pixel_format`.
 
-**Status (2026-07-28): closed.** The 1-component arm of `decode_12bit_as_8bit` now expands through the same family as the 8-bit grayscale path: `Rgb`/`Bgr` triples, all eight 4bpp formats via `pad_alpha_offset` (the P4-57 construction, so a mis-grouping is unrepresentable), `Rgb565` packing, and a typed `Unsupported` error for `Cmyk`. Pinned by `tests/regression_issue_394_12bit_gray_output_format.rs` (GitHub #394): every format's returned `pixel_format`/dims/`data.len()` vs `output_buffer_size()`, per-offset channel placement against the Grayscale reference, and a C leg — `cjpeg -precision 12` + `djpeg -rgb` emits a maxval-4095 P6 whose samples, run through our documented `v * 255 / 4095` scaling, match our `Rgb` output **byte-exactly** (proving both the expansion and the underlying 12-bit sample parity). The 16-bit path has no twin: `Decoder` / `decompress_to` reject precision 16 before any format handling in `decode_image_inner` (now `src/decode/pipeline_impl/output.rs`), ahead of the lossless dispatch, so 16-bit lossless is reachable only through `decompress_16bit`, which returns an `Image16` of raw `Vec<u16>` samples with no `PixelFormat` to honour. (The 8-bit lossless grayscale expansion that `decode_lossless_image` does reach was fixed for all formats under P4-57 / #369.)
+**Status (2026-07-28): closed.** The grayscale arm in `decode::precision12::downscale` supports `Rgb`/`Bgr` triples, all eight 4bpp formats with the P4-57 padding offset (`6 - r - g - b`), `Rgb565` packing, and a typed `Unsupported` error for `Cmyk`. Pinned by `tests/regression_issue_394_12bit_gray_output_format.rs` (GitHub #394): every format's returned `pixel_format`/dims/`data.len()` vs `output_buffer_size()`, per-offset channel placement against the Grayscale reference, and a C leg — `cjpeg -precision 12` + `djpeg -rgb` emits a maxval-4095 P6 whose samples, run through our documented `v * 255 / 4095` scaling, match our `Rgb` output **byte-exactly** (proving both the expansion and the underlying 12-bit sample parity). The byte-output path checks CMYK first and rejects unsupported precision before the lossless dispatch. Both `decompress_16bit` and `decompress_lossless_arbitrary` can return 16-bit lossless data as an `Image16` of interleaved samples with no `PixelFormat` conversion. (The 8-bit lossless grayscale expansion that `decode_lossless_image` does reach was fixed for all formats under P4-57 / #369.)
 
 ## P4-66. Lossless Predictor Width Below 16 Bits — **CLOSED 2026-12-28**
 
@@ -1374,8 +1374,8 @@ already kept 16-bit predictors (P4-38). Both paths now use
 `decode::lossless::reconstruct` and wrap modulo 2^16, as
 `jdlossls.c` does. Only the output step applies the point transform
 and casts to libjpeg's sample storage, 8 bits through precision 8 and
-16 bits above that. The 12-as-8 DCT route calls `decompress_12bit_impl`,
-which refuses lossless frames before reconstruction (P4-65).
+16 bits above that. The 12-as-8 DCT route refuses lossless frames in
+`Decoder::decode_12bit_as_8bit` before reconstruction (P4-65).
 
 `tests/lossless_predictor_width.rs` checks the saved 8-bit file and
 a 2×2 12-bit frame against libjpeg. The latter also matches `djpeg`.
@@ -4202,7 +4202,7 @@ sequential-multi-scan answer is now correct and oracle-pinned by the
 invalid-state cases, and correctness across consume-input/buffered-image
 progression — this item stays OPEN on the state semantics alone.
 
-## P4-115. Native 12-Bit Coverage Claims Include Untested Modes and Sampling Layouts — **OPEN**
+## P4-115. Native 12-Bit Coverage Claims Include Untested Modes and Sampling Layouts — **CLOSED 2026-12-28**
 
 **Motivation.** Filed 2026-08-02 after the C-parity audit found that B6-1 and
 `FEATURE_PARITY.md` claimed a 12-bit subsampling x progressive x arithmetic
@@ -4225,6 +4225,13 @@ Descriptions and case counts must name only modes that actually execute.
 corrected and its redundant weak Rust-only loop was removed; the two retained
 S444 quality matrices compare samples to 12-bit `djpeg`. The missing product
 mode decision and S410/S24 raw C cases keep this item open.
+
+**Status (2026-12-28): closed.** `tests/raw_data_12bit.rs` checks the SOF
+sampling factors, active raw samples and final pixels for all eight
+layouts at 31×29 and 31×37. It uses `jpeg12_read_raw_data` and `djpeg`
+on each layout. It checks `djpeg` again on a second lossy encode. The
+native DCT API supports single-scan sequential Huffman. P4-223 covers
+the explicit refusal of other coding modes.
 
 ## P4-116. C-Parity Tests Can Convert Failures or Missing Comparisons into a Pass — **CLOSED 2026-08-08**
 
@@ -9072,7 +9079,8 @@ the harness first would only pin current behaviour.
     `wasm.yml`'s `cargo test --target wasm32-wasip1` runs its four
     interpreter-independent tests under `wasmtime` as well (verified).
   - `tests/miri_alloc_failure.rs` (4 tests when landed, 7 with P4-209,
-    and 10 after the lossless scanline changes) injects the refusal from a
+    10 after the lossless scanline changes, and 12 with 12-bit strip
+    coverage) injects the refusal from a
     `#[global_allocator]` that fails an allocation of an **exact size**, armed
     on the calling thread, so one test cannot reach another's, the harness's own
     allocations are never refused, and a `>=` rule cannot catch an *infallible*
@@ -10899,8 +10907,8 @@ Upstream exposes it two ways — `cinfo->data_precision = 12` after
 `jpeg_read_header()` in the libjpeg API, and `tj3Decompress12()` after
 `tj3DecompressHeader()` in TurboJPEG.
 
-Neither works here. `api::precision::decompress_12bit_impl` refuses any stream whose SOF
-precision is not 12:
+Neither works here. `decode::precision12::header` refuses other precisions
+when called by `decompress_12bit_with_limits`. The check is equivalent to
 
 ```rust
 if frame.precision != 12 {
@@ -10909,8 +10917,8 @@ if frame.precision != 12 {
 }
 ```
 
-`tj3Decompress12` (`crates/libjpeg-turbo-rs-capi/src/precision.rs:409`) calls
-straight through to it, so a consumer following the 3.2 documentation gets
+`tj3Decompress12` calls it via `TjHandle::decompress_12bit`, so a
+consumer following the 3.2 documentation gets
 `-1` and an error string where upstream returns a 12-bit image. The classic
 side is unmeasured: `data_precision` is a public ABI field a caller can simply
 assign, and what our `jpeg_start_decompress` does with a value the header did
@@ -12909,9 +12917,9 @@ refuse, as upstream's call precedes its refusals. Per criterion:
    one. All four publishers write the merged ICC field the same way, held by
    `every_publishing_operation_leaves_the_same_icc_profile`.
 
-Filed on the way: [P4-223](#p4-223-12-bit-decodes-read-only-the-first-scan-so-progressive-and-multi-scan-12-bit-streams-decode-to-wrong-pixels-with-ok--open)
+Filed on the way: [P4-223](#p4-223-12-bit-decodes-read-only-the-first-scan-so-progressive-and-multi-scan-12-bit-streams-decode-to-wrong-pixels-with-ok--closed-2026-12-28)
 (12-bit progressive and multi-scan streams decode wrongly),
-[P4-224](#p4-224-decoders-memory-estimate-does-not-count-the-12-bit-staging-when-it-decodes-a-12-bit-frame--open),
+[P4-224](#p4-224-decoders-memory-estimate-does-not-count-the-12-bit-staging-when-it-decodes-a-12-bit-frame--closed-2026-12-28),
 [P4-225](#p4-225-tj3decompresstoyuv8--tj3decompresstoyuvplanes8-publish-nothing-where-upstream-calls-setdecompparameters--closed-2026-10-08)
 and [P4-226](#p4-226-tj3decompress8-decodes-a-12-bit-frame-that-stock-turbojpeg-refuses--closed-2026-10-07).
 
@@ -13645,10 +13653,10 @@ same `Decoder` afterwards; `tests/miri_coverage_gate.rs` lists all four. The
 gate sees only the three textual patterns, so an input-sized `.clone()` or
 `.collect()` elsewhere in the decoder remains possible by construction; the
 gate's module documentation says so rather than claiming the class closed.
-Out of scope by the item's own wording (`src/decode/`): the sample decode of a
-12-bit source, which `decode_12bit_as_8bit` delegates to
-`api::precision::decompress_12bit`, still allocates its planes with `vec![]`,
-as do other `src/api/` modules. Not measured here: the converted zero-filled
+P4-216 extended the gate to the 12-bit API. `decode::precision12::downscale`
+now allocates strip buffers fallibly, and `tests/parser_unsafe_gate.rs`
+classifies the shared scanner among its 34 parser and control-plane sources.
+Not measured here: the converted zero-filled
 buffers trade `vec![0; n]`'s `alloc_zeroed` for `try_reserve_exact` plus an
 explicit fill. `experiments/progressive.tsv` measured that exact swap neutral on
 an 8K progressive decode (P4-136 criterion 4); the baseline mainline has no row
@@ -13812,13 +13820,17 @@ dependency's `version` must match the workspace root until then.
 
 ## P4-213. CMYK/YCCK, 12-Bit and Lossless Decodes Stage a Full-Size Copy Even When Given a Caller Buffer — **OPEN**
 
+**Progress (2026-12-28).** The 12-bit DCT to 8-bit path writes through
+`take_out_buf` and budgets the conversion rows (P4-224). Four-component,
+lossless and merged staging still need work.
+
 **Found 2026-10-07** by the `rust-code-reviewer` pass on P4-212 (#637).
 `Decoder::decode_image_into` hands the caller's buffer only to the paths that
 call `take_out_buf`. Four-component streams go through `decode_4_component` →
 `convert_4comp_output`, which allocates `width * height * bpp` and is copied
 out (`src/decode/pipeline_impl/colorspace.rs`, `output.rs`); YCCK with
-subsampled chroma also allocates two full planes. 12-bit-as-8-bit and
-lossless decodes build an owned image the same way, and so does the
+subsampled chroma also allocates two full planes. At filing, 12-bit-as-8-bit and
+lossless decodes built an owned image the same way, and so does the
 merged-upsample branch (`set_merged_upsample(true)` allocates a full-size
 `merged_rgb`), which `decode_image_into`'s own doc comment omits from its list
 of staged paths. A caller — the `image`
@@ -13877,17 +13889,9 @@ a 16-MCU one records all 16 with no suppression entry; and a restart-resynced
 stream truncated after 200 MCUs still reports `TruncatedData` past the cap,
 with recorded + suppressed equal to the MCUs decoded.
 
-## P4-216. The 12-/16-Bit Decode Entry Points in `src/api` Still Allocate Geometry-Sized Buffers Infallibly — **PARTIAL: lossless samples use fallible storage**
+## P4-216. The 12-/16-Bit Decode Entry Points in `src/api` Still Allocate Geometry-Sized Buffers Infallibly — **CLOSED 2026-12-28**
 
 **GitHub:** [#642](https://github.com/developer0hye/libjpeg-turbo-rs/issues/642) — found 2026-10-07 by the P4-209 allocation audit, which was scoped to `src/decode/`.
-
-**Progress (2026-12-28).** `decompress_16bit` and the arbitrary-precision
-lossless entry points now reconstruct into a single interleaved image using
-`checked_span` and `try_filled_vec`. Miri covers a refused 3000-byte output
-in `a_refused_lossless_high_precision_result_is_an_error`. The 12-bit DCT
-decoder and the `src/api/` allocation gate remain open. The pixel and memory
-limits from P4-199 bound the requested size, but a refusal inside the limits
-can still abort a 12-bit DCT decode.
 
 **Acceptance criteria.** (1) Every geometry-derived allocation reachable from
 the 12/16-bit decode entry points goes through `common::try_alloc`. (2) The
@@ -13896,6 +13900,14 @@ decode allocation gate, or a sibling, covers those `src/api/` modules. (3)
 
 **Why deferred.** P4-209 covered `src/decode/`. The precision entry points
 were under review for P4-199, which closed on 2026-10-07.
+
+**Status (2026-12-28): closed.** The 12-bit DCT, raw 12-bit and lossless
+paths use checked sizes and fallible allocations for the output, component
+planes, row storage and scanline copies. `tests/decode_alloc_gate.rs` now
+scans `src/api/precision.rs`, `src/api/raw_data_12.rs` and
+`src/encode/precision12.rs` as well as `src/decode/`. `tests/miri_alloc_failure.rs` checks refusals for the
+lossless result, 12-bit image, raw and interleaved planes, upsampling
+scratch and a requested scanline.
 
 ## P4-219. 12-Bit Decodes Ignore the Horizontal Crop, and `TjHandle`'s 12/16-Bit Decompress Ignores the Cropping Region Entirely — **OPEN**
 
@@ -14007,9 +14019,9 @@ previous one, while `main` already carries breaking changes since 0.8.0.
 `docs/STABILITY.md`'s allocation sentence: `src/encode/` had 87
 `vec![x; n]` / `Vec::with_capacity(n)` sites (131 `vec!` uses of any shape)
 and no `common::try_alloc` call. At the time an allocation failure
-during encoding aborted the process. P4-209 and its gate
-(`tests/decode_alloc_gate.rs`) cover `src/decode/` only; P4-216 covers the
-12/16-bit decode entry points in `src/api/`.
+during encoding aborted the process. At filing the P4-209 gate
+(`tests/decode_alloc_gate.rs`) covered only `src/decode/`. P4-216
+tracks the precision API modules.
 
 **Why it is lower priority than P4-209.** An encode's buffers are sized from
 the caller's own pixel buffer and options, not from an untrusted stream, so
@@ -14025,6 +14037,10 @@ of the input size, and a server encoding caller-sized uploads still wants a
 2. The decode allocation gate (or a sibling) covers `src/encode/` with an
    inventory of the bounded remainder.
 3. `tests/miri_alloc_failure.rs` gains an encode refusal case.
+
+**12-bit coverage (2026-12-28).** The gate also covers the shared
+12-bit DCT encoder. Its block grid and input strips use fallible allocations
+tested under Miri. The rest of `src/encode/` is outside the gate.
 
 **Update 2026-12-28.** The lossless encoders now reserve their row scratch
 and initial output storage fallibly. If optional compaction of a low-entropy
@@ -14244,7 +14260,7 @@ times over.
 5. The `decompress_into` / `Decoder::decode_image_into` docs
    (`src/api/high_level.rs:38-40`, `src/decode/pipeline_impl/output.rs:267-270`)
    describe the allocations that remain, rather than promising none for
-   grayscale. P4-213 covers the CMYK/12-bit/lossless staging paths; this item
+   grayscale. P4-213 covers the remaining CMYK/lossless staging paths; this item
    is the standard sequential path.
 
 **Why deferred.** It was found by the benchmark harness, which only
@@ -14320,7 +14336,7 @@ need for are now supported root paths — `yuv::*`, `StreamingDecoder`,
 4. Done in a minor (pre-1.0) release with a CHANGELOG entry mapping every
    moved path to its replacement, and `cargo-semver-checks` recording it.
 
-## P4-223. 12-Bit Decodes Read Only the First Scan, So Progressive and Multi-Scan 12-Bit Streams Decode to Wrong Pixels With `Ok` — **OPEN**
+## P4-223. 12-Bit Decodes Read Only the First Scan, So Progressive and Multi-Scan 12-Bit Streams Decode to Wrong Pixels With `Ok` — **CLOSED 2026-12-28**
 
 **Found 2026-10-07** while writing P4-199's `TJPARAM_SCANLIMIT` regression
 (#620), which needed a 12-bit stream with more than one scan. GitHub: [#650](https://github.com/developer0hye/libjpeg-turbo-rs/issues/650).
@@ -14364,7 +14380,16 @@ Huffman-decoded and usually fails with a misleading "missing DC table". It
 fails safely, but the acceptance above should cover it: decode it like
 `djpeg`, or refuse it with `Unsupported` naming arithmetic coding.
 
-## P4-224. `Decoder`'s Memory Estimate Does Not Count the 12-Bit Staging When It Decodes a 12-Bit Frame — **OPEN**
+**Status (2026-12-28): closed.** The shared 12-bit scan reader refuses
+progressive, multi-scan and arithmetic DCT streams with `Unsupported`
+naming the shape. They still require a separate implementation for pixel
+support. `unsupported_twelve_bit_scans_never_return_the_first_scan_as_pixels`
+checks these refusals with the three-scan fixture and stock progressive
+and arithmetic encodes. `djpeg` decodes all three. Byte output and the
+direct, lenient, raw and handle entry points agree. Only 8-bit DCT frames
+use Annex K fallback tables among DCT frames.
+
+## P4-224. `Decoder`'s Memory Estimate Does Not Count the 12-Bit Staging When It Decodes a 12-Bit Frame — **CLOSED 2026-12-28**
 
 **Found 2026-10-07** while documenting what the memory budget covers for
 #635's Milestone A (docs/STABILITY.md "What the memory budget covers"). GitHub: [#651](https://github.com/developer0hye/libjpeg-turbo-rs/issues/651).
@@ -14390,6 +14415,14 @@ threads the caller's `max_scans` into the inner parse. (2) A test sizes a
 **Why deferred.** It tightens the refusal threshold existing `Decoder`
 callers see on 12-bit input, which is a behaviour change of its own; P4-199
 was about the TurboJPEG entry points.
+
+**Status (2026-12-28): closed.** Byte output uses the existing parsed
+metadata and the caller's limits. `Layout::new` counts one or two padded
+iMCU rows, the full-width expansion rows, an interleaved conversion row,
+the optional dithering row and the destination. The limit tests in
+`tests/configured_limit_rejections.rs` cover both 12-bit routes. `tests/precision_scanline_memory.rs` checks exact budgets and
+caller-buffer writes. A missing table fails before output allocation.
+See `docs/STABILITY.md` for the revised bounds.
 
 ## P4-225. `tj3DecompressToYUV8` / `tj3DecompressToYUVPlanes8` Publish Nothing, Where Upstream Calls `setDecompParameters` — **CLOSED 2026-10-08**
 
@@ -15962,10 +15995,10 @@ filtered it, so 3- and 4-pixel-wide 4:2:0 and 4:2:2 frames differed too
 `Decoder` on a 12-bit frame.
 
 **Status (2026-10-26): closed.** The bounds are `width.div_ceil(h_factor)` and
-`height.div_ceil(v_factor)`, and `fancy_upsample_12bit` filters h2v1/h2v2 only
+`height.div_ceil(v_factor)`, and `Plane::row` in `decode/precision12.rs` filters h2v1/h2v2 only
 above two samples wide. `tests/regression_issue_693_12bit_chroma_edge.rs`
-decodes `cjpeg -precision 12` noise at 4:2:0, 4:2:2, 4:4:0, 4:1:1 and 4:1:0 over
-15 sizes (even, odd, whole-MCU, 2–6 pixels, and frames one or two samples tall
+decodes `cjpeg -precision 12` noise at 4:2:0, 4:2:2, 4:4:0, 4:1:1, 4:1:0, 4:4:1 and 2×4 over
+20 sizes (even, odd, whole-MCU, 2–6 pixels, and frames one or two samples tall
 or wide), diff=0 against `djpeg` (libjpeg-turbo 3.2.0), plus the reporter's
 padding-only chroma reproducer.
 
@@ -17080,22 +17113,19 @@ Related: P4-270 (lenient decodes never consult the strategy).
 
 ## P4-279. The 12-Bit Huffman Block Loops Still Decode Through the Memory-Resident Bit Cursor — **OPEN**
 
-Found 2026-11-12 in the review of the P4-271 fix. That fix moved the
-Huffman decode of one block onto `bitstream::HotBits`, a register copy of
-the `BitReader` cursor, in `McuDecoder::decode_block`; from 2026-11-15
-only the 8-bit strip loops did (`decode_block_hot`), and since P4-282
-(2026-11-18) every 8-bit sequential Huffman decode does again, through an
-out-of-line `decode_block`. Two 12-bit per-block loops call the `BitReader` wrappers
-`huffman::decode_dc_coefficient` / `decode_ac_coefficients` directly and
-so keep the store-then-load chain through the reader's memory that cost
-the 8-bit strip loop about 25% on aarch64:
+Found 2026-11-12 while reviewing P4-271. That fix moved one block's
+Huffman decoding onto `bitstream::HotBits`, a register copy of the
+`BitReader` cursor, inside `McuDecoder::decode_block`. On 2026-11-15
+only the 8-bit strip loops used it (`decode_block_hot`). P4-282 restored
+the out-of-line `decode_block` for general 8-bit sequential Huffman on
+2026-11-18. This measurement concerns the general path, independently
+of the short DC + EOB shortcut investigated in #793.
 
-- `decompress_12bit_impl` (`src/api/precision.rs`), the 12-bit decode;
-- `decompress_raw_12_impl` (`src/api/raw_data_12.rs`), the 12-bit raw
-  decode.
-
-Not measured: whether the 12-bit loops got the fast codegen by luck, as
-`decode_baseline_planes` did before P4-271, or the slow one. The 8-bit
+At filing, both 12-bit output paths (packed and raw) used the
+`BitReader` wrappers `huffman::decode_dc_coefficient` and
+`decode_ac_coefficients`. The store-then-load dependency through the
+reader cost the 8-bit strip loop about 25% on aarch64. Its effect on
+the 12-bit decoder requires separate measurements. The 8-bit
 `McuDecoder::decode_block` callers outside the whole-frame and strip loops,
 the P4-58 incremental decode (`baseline_stream_step`,
 `pipeline_impl/streaming.rs`) and the coefficient reader
@@ -19203,3 +19233,25 @@ sentinel exceeds every possible total. Length counts cover every level
 up to the maximum tree depth of 256. The placement pass uses the original
 lengths and ascending symbol indices. See the unit tests in
 `encode::huff_opt` and `encode::lossless`.
+
+## P4-338. Oversized 12-Bit DCT Frame Sizes Wrapped in SOF — **CLOSED 2026-12-28**
+
+The encoder accepted a 65536×1 grayscale image and wrote a width of zero
+in its two-byte SOF field. Raw and scanline input shared this narrowing.
+
+**Status (2026-12-28): closed.** `encode::precision12::dimensions` checks
+both dimensions before reserving the grid or reading pixels. Packed,
+scanline and raw tests in `tests/precision_scanline_memory.rs` cover
+oversized dimensions and checked input spans.
+
+## P4-339. Nonunit 12-Bit Grayscale Sampling Reordered Blocks — **CLOSED 2026-12-28**
+
+A grayscale scan contains one block per MCU regardless of SOF sampling
+(`jdinput.c`, as in P4-27). Treating 1×2 as two blocks per MCU swapped
+the middle two blocks of a 16×16 image, changing 128 of 256 samples.
+
+**Status (2026-12-28): closed.** The shared decoder now walks the block
+raster and counts restarts in blocks while preserving the raw API's padded
+strides. `grayscale_nonunit_sampling_uses_the_block_raster` covers 1×2,
+2×1, 2×2, 1×4 and 4×1 with and without restart markers. All 20 decodes
+match `djpeg` at 16×16 and 19×33.
