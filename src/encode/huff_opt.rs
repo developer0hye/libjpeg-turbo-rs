@@ -20,6 +20,29 @@ pub fn gather_dc_symbol(diff: i16, freq: &mut [u32; 257]) {
 
 // One bit per nonzero AC coefficient in zigzag order. Bit zero is
 // reserved for DC, which has a separate frequency table.
+#[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
+#[inline]
+fn ac_bitmap_sse2(block: &[i16; 64]) -> u64 {
+    use core::arch::x86_64::*;
+    let mut zeros = 0u64;
+    // SAFETY: SSE2 is enabled at compile time. Both unaligned loads
+    // read eight disjoint i16 values inside a complete 16-value chunk.
+    unsafe {
+        let zero = _mm_setzero_si128();
+        for (index, chunk) in block.chunks_exact(16).enumerate() {
+            let low = _mm_loadu_si128(chunk.as_ptr().cast());
+            let high = _mm_loadu_si128(chunk.as_ptr().add(8).cast());
+            let packed = _mm_packs_epi16(_mm_cmpeq_epi16(low, zero), _mm_cmpeq_epi16(high, zero));
+            zeros |= (_mm_movemask_epi8(packed) as u64) << (16 * index);
+        }
+    }
+    !zeros & !1
+}
+
+#[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
+use ac_bitmap_sse2 as ac_bitmap;
+
+#[cfg(not(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2")))]
 #[inline]
 fn ac_bitmap(block: &[i16; 64]) -> u64 {
     let mut mask = 0u64;
@@ -247,6 +270,20 @@ mod tests {
         let mut freq = [0u32; 257];
         gather_dc_symbol(-5, &mut freq);
         assert_eq!(freq[3], 1); // category 3
+    }
+
+    #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
+    #[test]
+    fn x86_ac_mask_preserves_every_coefficient_lane() {
+        for i in 0..64 {
+            for value in [i16::MIN, -256, -1, 0, 1, 256, i16::MAX] {
+                let mut block = [0; 64];
+                block[i] = value;
+                let bit = u64::from(i != 0 && value != 0) << i;
+                assert_eq!(ac_bitmap_sse2(&block), bit);
+                assert_eq!(ac_bitmap(&block), bit);
+            }
+        }
     }
 
     #[test]
