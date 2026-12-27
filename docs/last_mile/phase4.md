@@ -17085,23 +17085,19 @@ Related: P4-270 (lenient decodes never consult the strategy).
 
 ## P4-279. The 12-Bit Huffman Block Loops Still Decode Through the Memory-Resident Bit Cursor — **OPEN**
 
-Found 2026-11-12 in the review of the P4-271 fix. That fix moved the
-Huffman decode of one block onto `bitstream::HotBits`, a register copy of
-the `BitReader` cursor, in `McuDecoder::decode_block`; from 2026-11-15
-only the 8-bit strip loops did (`decode_block_hot`). P4-282 (2026-11-18)
-restored the out-of-line `decode_block` for 8-bit sequential Huffman
-decoding. Short DC + EOB hits in baseline planes can now bypass it
-(#793). Two 12-bit per-block loops call the `BitReader` wrappers
-`huffman::decode_dc_coefficient` / `decode_ac_coefficients` directly and
-so keep the store-then-load chain through the reader's memory that cost
-the 8-bit strip loop about 25% on aarch64:
+Found 2026-11-12 while reviewing P4-271. That fix moved one block's
+Huffman decoding onto `bitstream::HotBits`, a register copy of the
+`BitReader` cursor, inside `McuDecoder::decode_block`. On 2026-11-15
+only the 8-bit strip loops used it (`decode_block_hot`). P4-282 restored
+the out-of-line `decode_block` for general 8-bit sequential Huffman on
+2026-11-18. This measurement concerns the general path, independently
+of the short DC + EOB shortcut investigated in #793.
 
-- `decompress_12bit_impl` (`src/api/precision.rs`), the 12-bit decode;
-- `decompress_raw_12_impl` (`src/api/raw_data_12.rs`), the 12-bit raw
-  decode.
-
-Not measured: whether the 12-bit loops got the fast codegen by luck, as
-`decode_baseline_planes` did before P4-271, or the slow one. The 8-bit
+At filing, both 12-bit output paths (packed and raw) used the
+`BitReader` wrappers `huffman::decode_dc_coefficient` and
+`decode_ac_coefficients`. The store-then-load dependency through the
+reader cost the 8-bit strip loop about 25% on aarch64. Its effect on
+the 12-bit decoder requires separate measurements. The 8-bit
 `McuDecoder::decode_block` callers outside the whole-frame and strip loops,
 the P4-58 incremental decode (`baseline_stream_step`,
 `pipeline_impl/streaming.rs`) and the coefficient reader
