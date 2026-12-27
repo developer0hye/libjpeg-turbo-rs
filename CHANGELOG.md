@@ -8,6 +8,13 @@ and `git log` between tags.
 
 ## [Unreleased]
 
+### Fixed
+
+- Reduced per-block work on large, smooth baseline JPEGs, particularly
+  when decoding RGB thumbnails with `StreamingDecoder` (#793).
+- On 32-bit targets, baseline decode now rejects scaled component planes
+  whose byte count overflows `usize` before attempting to allocate them.
+
 ## [0.10.2] - 2026-12-11
 
 Adds the bounded-heap packed RGB row decode API to `libjpeg-turbo-rs` 0.10.2

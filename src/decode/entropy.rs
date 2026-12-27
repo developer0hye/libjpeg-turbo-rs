@@ -103,10 +103,9 @@ impl McuDecoder {
     #[inline(always)]
     fn predict_dc(&mut self, component_index: usize, dc_diff: i16) -> i16 {
         let dc_pred = &mut self.dc_pred[component_index];
-        // libjpeg-turbo's jdhuff.c treats DC prediction as modular 16-bit
-        // arithmetic (the result is masked by quantization anyway); use
-        // `wrapping_add` so malformed streams that push the accumulator
-        // outside i16 don't abort the decode.
+        // jdhuff.c keeps an int predictor and casts the result to JCOEF.
+        // Wrapping addition preserves those low 16 bits even on malformed
+        // streams whose predictor exceeds the i16 range.
         *dc_pred = dc_pred.wrapping_add(dc_diff);
         *dc_pred
     }

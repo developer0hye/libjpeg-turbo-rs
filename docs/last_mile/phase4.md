@@ -1431,9 +1431,9 @@ config with no kernels has no green tests claiming parity.
 
 ## P4-71. Scaled Decode Never Dispatches to SIMD Reduced-Size IDCT on Any Arch — **OPEN**
 
-**Motivation.** Filed 2026-07-28 by the #390 docs-drift audit, which caught `tests/simd_parity.rs` producing `unused_variables` hard-errors under the newly widened x86_64 clippy gate: the `parity_idct_4x4/2x2/1x1` comparison blocks are `cfg(target_arch = "aarch64")`-only because `src/simd/x86_64/` has no reduced-size IDCT kernels (`avx2_idct.rs`/`idct.rs` cover 8x8 only), and wasm32 likewise. C libjpeg-turbo ships SSE2 4x4/2x2 kernels (`jidctred-sse2.asm`). Worse (codex P2 on the fix commit): **even on aarch64 the `neon_idct_4x4/2x2/1x1` kernels have no production caller** — `Decoder::idct_scaled_strided` (now `src/decode/pipeline_impl/color.rs`, re-verified 2026-08-02) dispatches the sizes 4/2/1 unconditionally to the scalar `idct_scaled::*_strided` while its `8 =>` arm delegates to the SIMD `idct_islow_strided`, so the NEON routines are exercised only by the parity test. (Since 2026-11-11 that dispatch is the `match n` in `Decoder::idct_block_through_stack`, reached from the bounds-checked `Decoder::idct_block_into`, and the sizes 4 and 2 run the safe `idct_scaled::idct_4x4` / `idct_2x2` into a stack block before a row copy, while size 1 stores `idct_scaled::idct_1x1`'s one sample directly; the NEON reduced-size kernels still have no production caller.) Note the scope precisely: components whose block size stays 8 during a scaled decode (e.g. Cb/Cr in 4:2:0 at 1/2 scale, per `compute_comp_block_size`) still take the SIMD 8x8 IDCT — it is exactly the reduced-size 4/2/1 branches that are always scalar, on every arch with a SIMD backend. The same audit found `avx2_rgba/bgr/bgra_to_ycbcr_row` existed but were never parity-tested — that half was fixed on the spot (the x86_64 block in `parity_rgb_to_ycbcr_rows` now mirrors the NEON/WASM four-format coverage).
+**Motivation.** Filed 2026-07-28 by the #390 docs-drift audit, which caught `tests/simd_parity.rs` producing `unused_variables` hard-errors under the newly widened x86_64 clippy gate: the `parity_idct_4x4/2x2/1x1` comparison blocks are `cfg(target_arch = "aarch64")`-only because `src/simd/x86_64/` has no reduced-size IDCT kernels (`avx2_idct.rs`/`idct.rs` cover 8x8 only), and wasm32 likewise. C libjpeg-turbo ships SSE2 4x4/2x2 kernels (`jidctred-sse2.asm`). Worse (codex P2 on the fix commit): **even on aarch64 the `neon_idct_4x4/2x2/1x1` kernels have no production caller** — `Decoder::idct_scaled_strided` (now `src/decode/pipeline_impl/color.rs`, re-verified 2026-08-02) dispatches the sizes 4/2/1 unconditionally to the scalar `idct_scaled::*_strided` while its `8 =>` arm delegates to the SIMD `idct_islow_strided`, so the NEON routines are exercised only by the parity test. Today `Decoder::idct_block_with_layout` handles size 1 before the size match. Sizes 4 and 2 use the scalar fixed-size IDCT followed by a row copy, unless the DC-only fill applies. No production path calls the reduced NEON kernels. Blocks that stay at size 8 in a scaled decode (e.g. 4:2:0 chroma at 1/2 scale) still use the SIMD ISLOW path where available unless the decoder can fill the block directly. The same audit found `avx2_rgba/bgr/bgra_to_ycbcr_row` existed but were never parity-tested — that half was fixed on the spot (the x86_64 block in `parity_rgb_to_ycbcr_rows` now mirrors the NEON/WASM four-format coverage).
 
-**Acceptance criteria.** (1) Wire the existing `neon_idct_*` kernels into the `match n` dispatch in `Decoder::idct_block_with_layout` (src/decode/pipeline_impl/color.rs; since P4-275 the sizes 4, 2 and 1 are matched there, ahead of `idct_block_through_stack`), or reject them with a benchmark showing scalar wins. The NEON kernels are contiguous-output, which is now the shape sizes 4 and 2 already take (a stack block, then a row copy; size 1 is one direct store), so the adapter cost the original criterion worried about is gone. (2) Port the reduced-size kernels to x86_64 (SSE2 baseline per `jidctred-sse2.asm`; AVX2 optional) and wasm32, wired behind the same dispatch. (3) Extend the three parity tests' comparison blocks to those arches, deleting the `cfg_attr(not(aarch64), allow(unused_variables))` shims. (4) Record the per-arch perf delta in `experiments/idct.tsv`. Benchmark-gated per the experiment protocol, scoped to the three SIMD backends (aarch64/NEON, x86_64/SSE2+AVX2, wasm32/SIMD128 — intentionally scalar targets stay P4-60's business): a closure that leaves one of *those* backends scalar must cite the losing measurement, not silence.
+**Acceptance criteria.** (1) Wire the existing `neon_idct_*` kernels into the size dispatch in `Decoder::idct_block_with_layout` (`src/decode/pipeline_impl/color.rs`), or reject them with a benchmark showing scalar wins. The NEON kernels are contiguous-output, which is now the shape sizes 4 and 2 already take (a stack block, then a row copy; size 1 is one direct store), so the adapter cost the original criterion worried about is gone. (2) Port the reduced-size kernels to x86_64 (SSE2 baseline per `jidctred-sse2.asm`; AVX2 optional) and wasm32, wired behind the same dispatch. (3) Extend the three parity tests' comparison blocks to those arches, deleting the `cfg_attr(not(aarch64), allow(unused_variables))` shims. (4) Record the per-arch perf delta in `experiments/idct.tsv`. Benchmark-gated per the experiment protocol, scoped to the three SIMD backends (aarch64/NEON, x86_64/SSE2+AVX2, wasm32/SIMD128 — intentionally scalar targets stay P4-60's business): a closure that leaves one of *those* backends scalar must cite the losing measurement, not silence.
 
 ## P4-72. Grayscale Colorspace Override Cannot Convert — It Only Copies a Full-Resolution Luma Plane — **CLOSED 2026-08-02**
 
@@ -8330,6 +8330,14 @@ recommended bounds for untrusted input in the crate docs next to
 final chunk's remaining work above — it was parked against criterion 5, which
 closed 2026-08-14.
 
+**2026-12-27 follow-up (#793).** The two baseline plane allocators still
+multiplied scaled width by height before calling their allocation helpers.
+A 32768×32768 frame at 2× needs 2³² bytes for a single full-resolution
+plane. Both paths now use `checked_span` and return `LimitExceeded` on
+32-bit targets. Reproduced and verified with
+`oversized_baseline_planes_are_rejected_before_idct` on wasm32-wasip1,
+for interleaved color and single-scan grayscale.
+
 ## P4-140. Public Documentation Claims Safety and Drop-In Status the Code Does Not Support — **CLOSED 2026-08-09**
 
 **GitHub:** [#479](https://github.com/developer0hye/libjpeg-turbo-rs/issues/479) — under the [#481](https://github.com/developer0hye/libjpeg-turbo-rs/issues/481) umbrella.
@@ -8539,8 +8547,9 @@ the harness first would only pin current behaviour.
 - **Criterion 5 – 2026-11-11:** every 8-bit decode IDCT write now goes through the
   bounds-checked `Decoder::idct_block_into` (`pipeline_impl/color.rs`) or
   `ProgressiveDecoder::idct_block_into` (`src/api/progressive_output.rs`),
-  which return `CorruptData` for a block that does not fit its plane. The
-  scalar `idct_{N}x{N}_strided` wrappers are deleted, and the only raw-pointer
+  which return `CorruptData` for a block that does not fit its plane.
+  Since #793, baseline calls `Decoder::idct_block_with_layout` directly
+  with the same destination check. The scalar `idct_{N}x{N}_strided` wrappers are deleted, and the only raw-pointer
   IDCT store left is the safe `pub(crate) fn simd::idct_islow_8x8_strided`
   (`src/simd/mod.rs`, one site, inventoried there). The gate held
   thirty-two parser files as of 2026-11-11 (the five scan drivers and `color.rs` in
@@ -9030,8 +9039,9 @@ the harness first would only pin current behaviour.
     checks each of those writes for bounds and provenance; the baseline decodes
     reach the three equivalents in `pipeline_impl/baseline.rs`. (Since
     2026-11-11 all of those writes are bounds-checked slices through
-    `Decoder::idct_block_into` and `ProgressiveDecoder::idct_block_into`, the
-    three `baseline.rs` raw pointers are gone, and the one raw store left,
+    `Decoder::idct_block_into` and `ProgressiveDecoder::idct_block_into`.
+    Baseline now calls `Decoder::idct_block_with_layout` directly (#793).
+    The three `baseline.rs` raw pointers are gone, and the one raw store left,
     `simd::idct_islow_8x8_strided`, is not compiled in the Miri job.) *A tripwire:*
     reading every byte of the reconstruction does **not** test initialisation
     today, because both destinations are initialised by construction
@@ -11852,7 +11862,8 @@ sub-invariant or a CI leg, not an untested site) and are context.
    `idct_1x1_strided` and its test were deleted 2026-11-11, with every other
    scalar `idct_{N}x{N}_strided` wrapper: the decode pipeline now calls the
    safe fixed-size kernels through the bounds-checked
-   `Decoder::idct_block_into`, pinned by
+   `Decoder::idct_block_into` (directly through `idct_block_with_layout`
+   for baseline since #793), pinned by
    `idct_block_into_writes_each_size_at_its_stride_and_nothing_else`
    (`src/decode/pipeline_impl/color.rs`). The three strided SIMD kernels now
    have one caller, the safe `simd::idct_islow_8x8_strided`, which checks the
@@ -16904,15 +16915,22 @@ acceptance names are corrected. `experiments/idct.tsv` has the rows.
 Measured at `d3910c9`; `e51365e` then dropped the three unreachable arms
 and was not re-measured.
 
-Still open: the remaining scale-1/4 cost and the grayscale/8K cost (not
-profiled: the machine has no `perf` access). #703 (P4-280, 2026-11-19)
-then measured 1/4 scale 3.2-3.6% and 8K 1.7-2.5% faster than `main`
-(`6bf28f9f`) on the same machine in the default profile, with grayscale
-+0.1-0.3%. That is against `main`, not against this item's `v0.9.0`
-baseline, so it does not close the item; the 1/2 and 1/8 scales, thin
-LTO, 8K and 12 MP full-size after these changes, aarch64 at a reduced scale,
-and any other x86_64 CPU (not measured); and the 3/8, 5/8, 3/4, 7/8 and
-above-1 scales, which still take the out-of-line call.
+**2026-11-19 follow-up (#703, P4-280).** On the same machine at the
+default profile, 1/4 was 3.2–3.6% faster and 8K was 1.7–2.5% faster than
+`6bf28f9f`. Grayscale took 0.1–0.3% longer. The reference here was
+`main` at the time. The acceptance baseline remains `v0.9.0`.
+
+**2026-12-27 follow-up (#793).** The [scaled RGB measurements](../../experiments/perf_2026-12-27_scaled_decode.md)
+compare `v0.9.0`, `v0.10.2` and the patch on the public API. Baseline
+decode now checks the IDCT span once per component, retaining per-block
+bounds checks. The largest regression reproduced at 1/8 on smooth
+Windows x64 inputs was the per-block Huffman call from #703. A short
+DC difference and EOB can now decode together without that call. For
+ISLOW blocks up to 8×8 in the safe dequantized range, the decoder can
+also fill the block directly with the rounded DC value.
+The 6000×4000 Criterion group covers all eight steps from 1/8 to 1/1.
+The i5-10400 profile comparison, including thin LTO and the full 12 MP
+case, and above-1 scales remain outstanding.
 
 ## P4-276. Rust 1.100.0 Breaks CI on Main Through a New Clippy Finding and the capi Tests' cdylib Lookup — **CLOSED 2026-11-14**
 
@@ -17070,9 +17088,10 @@ Related: P4-270 (lenient decodes never consult the strategy).
 Found 2026-11-12 in the review of the P4-271 fix. That fix moved the
 Huffman decode of one block onto `bitstream::HotBits`, a register copy of
 the `BitReader` cursor, in `McuDecoder::decode_block`; from 2026-11-15
-only the 8-bit strip loops did (`decode_block_hot`), and since P4-282
-(2026-11-18) every 8-bit sequential Huffman decode does again, through an
-out-of-line `decode_block`. Two 12-bit per-block loops call the `BitReader` wrappers
+only the 8-bit strip loops did (`decode_block_hot`). P4-282 (2026-11-18)
+restored the out-of-line `decode_block` for 8-bit sequential Huffman
+decoding. Short DC + EOB hits in baseline planes can now bypass it
+(#793). Two 12-bit per-block loops call the `BitReader` wrappers
 `huffman::decode_dc_coefficient` / `decode_ac_coefficients` directly and
 so keep the store-then-load chain through the reader's memory that cost
 the 8-bit strip loop about 25% on aarch64:
@@ -17212,11 +17231,10 @@ Bisected, A53, `decode_raw` against 0.8.0:
 | `a9e5801f` (`main` before #706) | +0.9% | +0.4% | not run |
 | `main` (`6bf28f9f`, after #706) | +5.3% | +4.6% | +5.0% |
 
-None of these steps changes the work those decodes do. #706 (P4-275)
-touched only IDCT code they never execute: on aarch64 every 8x8 ISLOW block
-takes the strided NEON store, not `copy_block_rows` or the scaled arms. But
-`Decoder::idct_block_into` is `#[inline(always)]`, so that code is compiled
-into every decode loop. Ruled out on `main`, each still +4-6%: the 4/2/1
+At the time, #706 (P4-275) touched only IDCT code those decodes
+never executed. On aarch64 every 8x8 ISLOW block took the strided NEON
+store. The `#[inline(always)]` attribute on `Decoder::idct_block_into`
+compiled `copy_block_rows` and the scaled arms into every decode loop. Ruled out on `main`, each still +4-6%: the 4/2/1
 arms moved back out of line; only `copy_block_rows::<8>` reverted to the
 runtime-length copy; 64-byte loop and function alignment
 (`-C llvm-args=-align-loops=64 -C llvm-args=-align-all-functions=6`, which

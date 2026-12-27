@@ -218,8 +218,8 @@ impl<'a> Decoder<'a> {
         let mut warnings: WarningLog = WarningLog::new();
         let total_mcus = mcus_x * mcus_y;
 
-        // Fast path: non-lenient, no cropping — tight loop with minimal branching.
-        // The lenient/crop path is below with full error recovery support.
+        // Strict decoding of every MCU row, including horizontal crops.
+        // Partial row ranges and lenient error recovery use the loop below.
         if full_scan {
             let restart_interval: u32 = self.metadata.restart_interval as u32;
             let mut expected_rst: u8 = 0;

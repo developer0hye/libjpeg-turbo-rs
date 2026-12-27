@@ -331,16 +331,15 @@ impl<'a> Decoder<'a> {
         }
     }
 
-    /// Remaining blocks of sizes other than 8, 4, 2 and 1 (less common scaled
-    /// decodes; `idct_block_into` handles those four): the kernel's safe
-    /// fixed-size form writes a stack block,
-    /// copied out row by row through `dst` (which already holds the block's
+    /// `idct_block_with_layout` handles sizes 8, 4, 2 and 1 directly.
+    /// For the remaining scaled sizes, the safe fixed-size kernel writes a
+    /// stack block, copied out row by row through `dst` (which holds the block's
     /// span), as the former raw-pointer `idct_{N}x{N}_strided` wrappers did
     /// internally. Each arm's block is exactly `n * n` samples, so a small
     /// IDCT does not zero-fill more stack than it writes.
     ///
     /// Kept out of line so the twelve-arm match is not inlined into each of
-    /// the decode loops that call `idct_block_into`.
+    /// the decode loops using `idct_block_with_layout`.
     #[inline(never)]
     fn idct_block_through_stack(
         &self,
