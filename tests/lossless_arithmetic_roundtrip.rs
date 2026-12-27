@@ -140,9 +140,9 @@ fn older_arithmetic_images_recover_the_wrapped_difference() {
     assert_eq!(result.data, [0, 255].repeat(133));
 }
 
-/// Independent entropy check. Every difference fits in an i16, so encoding
-/// it as an ordinary DC coefficient with a zero previous value should emit
-/// the same payload. Keep the probability contexts between symbols.
+/// Calculate prediction errors independently and feed them to the same
+/// arithmetic coder as DC coefficients with zero history. Keep probability
+/// contexts between symbols.
 #[test]
 fn arithmetic_payload_contains_only_the_actual_residuals() {
     use libjpeg_turbo_rs::encode::arithmetic::ArithEncoder;

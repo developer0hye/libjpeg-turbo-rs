@@ -43,6 +43,11 @@ pub struct ArithEncoder {
 
 impl ArithEncoder {
     pub fn new(capacity: usize) -> Self {
+        Self::from_prefix(Vec::with_capacity(capacity))
+    }
+
+    /// Start the arithmetic stream after a serialized JPEG header.
+    pub(crate) fn from_prefix(output: Vec<u8>) -> Self {
         Self {
             c: 0,
             a: 0x10000,
@@ -50,7 +55,7 @@ impl ArithEncoder {
             sc: 0,
             zc: 0,
             buffer: -1,
-            output: Vec::with_capacity(capacity),
+            output,
             last_dc_val: [0; 4],
             dc_context: [0; 4],
             dc_stats: [[0; DC_STAT_BINS]; NUM_ARITH_TBLS],
@@ -60,6 +65,12 @@ impl ArithEncoder {
             arith_dc_u: [1; NUM_ARITH_TBLS],
             arith_ac_k: [5; NUM_ARITH_TBLS],
         }
+    }
+
+    /// Terminate the current scan and hand its storage to the caller.
+    pub(crate) fn into_vec(mut self) -> Vec<u8> {
+        self.finish();
+        self.output
     }
 
     /// Set DC arithmetic conditioning (L, U) for table index `table`
@@ -828,6 +839,20 @@ impl ArithEncoder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn owned_arithmetic_output_preserves_the_prefix_and_finishes_the_scan() {
+        let mut prefixed = ArithEncoder::from_prefix(vec![0xff, 0xda]);
+        let mut reference = ArithEncoder::new(4);
+        for diff in [-128, 255, -255, 0, 5, 104, 1, -9] {
+            prefixed.encode_dc_difference(diff, 0, 0);
+            reference.encode_dc_difference(diff, 0, 0);
+        }
+        reference.finish();
+        let mut expected = vec![0xff, 0xda];
+        expected.extend_from_slice(reference.data());
+        assert_eq!(prefixed.into_vec(), expected);
+    }
 
     #[test]
     fn encoder_initializes_correctly() {

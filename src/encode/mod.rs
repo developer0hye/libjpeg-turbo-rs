@@ -3,6 +3,7 @@ pub mod color;
 pub mod fdct;
 pub mod huff_opt;
 pub mod huffman_encode;
+pub(crate) mod lossless;
 pub mod marker_writer;
 pub mod pipeline;
 mod pipeline_impl;

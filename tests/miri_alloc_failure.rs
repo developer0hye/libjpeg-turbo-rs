@@ -3,13 +3,11 @@
 //! The criterion names "post-allocation-failure state" as a surface no job
 //! covered, and the reason is that nothing in this repository could produce the
 //! state at all: every existing test asks the allocator for what it can supply.
-//! The fallible-allocation work (P4-136, P4-144) routes every input-derived size
-//! through `common::try_alloc` so a refusal becomes
-//! [`JpegError::AllocationFailed`] instead of an `abort`, and
-//! `tests/decode_limits.rs` proves the *limit* checks reject oversized
-//! geometry — but a limit refusing a header is not the allocator refusing a
-//! buffer. The difference is the half-built object: which buffers exist, which
-//! are partially written, and whether the next call reads them.
+//! The fallible-allocation work (P4-136, P4-144 and P4-216) routes
+//! selected input-derived allocations through `common::try_alloc`.
+//! An allocator refusing a buffer can leave partially built objects.
+//! The limit checks in `tests/decode_limits.rs` run before allocation
+//! and therefore cannot test this state.
 //!
 //! So this suite injects the refusal. A `#[global_allocator]` fails any
 //! allocation of an **exact size** armed **on the calling thread only**, so one
@@ -20,17 +18,15 @@
 //! `try_zeroed_bytes`'s `alloc_zeroed` (which the allocator below also
 //! intercepts), and a `>=` rule would also catch whatever else happens
 //! to be large — including an *infallible* allocation, which aborts the process
-//! instead of failing an assertion. Then it asserts three
-//! things per case, in this order:
+//! instead of failing an assertion.
 //!
-//! 1. the call reports `AllocationFailed` rather than aborting or succeeding;
-//! 2. the injector actually fired — a refusal count, because "returns an error
-//!    while armed" is also what a limit check does, and a test that cannot tell
-//!    those apart is measuring nothing;
-//! 3. the object is still usable: the *same* decoder, after disarming, produces
-//!    exactly the bytes a never-refused decode produces.
+//! The tests verify that the injector fired and that required storage
+//! failures return `AllocationFailed`. Optional compaction can instead
+//! keep the original, complete JPEG. For stateful decoders we exercise
+//! the same decoder again. Stateless operations can be retried after the
+//! injector has been disarmed.
 //!
-//! Under Miri the third point is the one that matters. A refusal path that
+//! Under Miri the cleanup and retries matter. A refusal path that
 //! leaves a `Vec` with a length covering unwritten bytes, or frees a buffer the
 //! object still references, is invisible to a native run that happens not to
 //! read the wrong byte; the interpreter reports it. This suite is in the Miri
@@ -560,4 +556,38 @@ fn a_refused_lossless_high_precision_result_is_an_error() {
         assert_eq!(refusals, 1);
         assert_eq!(decode(&jpeg).unwrap().data, pixels);
     }
+}
+
+/// The encoder reserves one difference row and one output arena. Failure
+/// of either request must drop any earlier allocation and allow a retry.
+#[test]
+fn a_refused_lossless_encode_buffer_is_an_error() {
+    use libjpeg_turbo_rs::{compress_16bit, decompress_16bit};
+    let pixels: Vec<u16> = (0..17 * 11 * 3).map(|i| (i * 739) as u16).collect();
+    for (size, expected) in [
+        (17 * 3 * 2, "lossless encode differences"),
+        (pixels.len() * 4 + 512, "lossless encode output"),
+    ] {
+        let (result, refusals) =
+            with_refusals_of(size, || compress_16bit(&pixels, 17, 11, 3, 6, 0));
+        assert!(matches!(
+            result, Err(JpegError::AllocationFailed { what, bytes }) if what == expected && bytes == size as u64
+        ));
+        assert_eq!(refusals, 1);
+    }
+    let jpeg = compress_16bit(&pixels, 17, 11, 3, 6, 0).unwrap();
+    assert_eq!(decompress_16bit(&jpeg).unwrap().data, pixels);
+}
+
+/// Releasing excess capacity is optional. If a smaller allocation is
+/// refused the already completed JPEG must still be returned intact.
+#[test]
+fn a_refused_lossless_compaction_preserves_the_finished_scan() {
+    use libjpeg_turbo_rs::compress_16bit;
+    let pixels = vec![32768u16; 150 * 120];
+    let encode = || compress_16bit(&pixels, 150, 120, 1, 1, 0);
+    let expected = encode().unwrap();
+    let (result, refusals) = with_refusals_of(expected.len(), encode);
+    assert_eq!(refusals, 1);
+    assert_eq!(result.unwrap(), expected);
 }

@@ -1270,7 +1270,7 @@ The one non-obvious piece was the **scan script**. `jpeg_simple_progression` tak
 
 **Acceptance criteria.** Grayscale→Argb/Abgr matches the 3-component path's channel order (alpha slot = 255), cross-validated against the C tj3 path for one grayscale fixture, with a regression test; `Xrgb`/`Xbgr` (currently correct) stay green. Check the 12/16-bit grayscale expansions for the same grouping.
 
-**Status (2026-07-28): closed.** Both defect sites, now split between `src/decode/pipeline_impl/output.rs` (main grayscale expansion in `decode_image_inner`) and `src/decode/pipeline_impl/lossless.rs` (lossless SOF3 grayscale expansion), derive the pad/alpha byte position from the format via `pad_alpha_offset` (`6 - r_off - g_off - b_off`, the same construction the CMYK/YCCK arms already used), which makes an alpha-first vs alpha-last mis-grouping unrepresentable. A sweep of every `PixelFormat::Argb` site in the decode path — including NEON/AVX2 kernels, capi repack, and `yuv.rs` — found no other wrong grouping. The 12/16-bit paths had no equivalent branch at the time: `Image12`/`Image16` carry raw `Vec<i16>` / `Vec<u16>` samples with no `PixelFormat`, and `decode_12bit_as_8bit` returned `Grayscale` for 1-component frames without consulting `output_format` at all (a separate divergence, filed as P4-65 and closed 2026-07-28 — its 1-component arm now uses the same `pad_alpha_offset` construction). Pinned by `tests/regression_issue_369_gray_argb_abgr.rs` (5 tests): (a) **baseline path**: all eight 4bpp formats, gray values cross-validated against C `djpeg` (PGM reference) with per-offset placement asserts — where `djpeg` is absent the reference falls back to our own grayscale decode, which still pins placement but no longer cross-validates values (CI always has it: the `Integration Tests` job installs libjpeg-turbo 3.x); (b) **C tj3 oracle**: full-buffer byte-equality vs real `tj3Decompress8` (`examples/gray_argb_c_oracle.c`, built on demand by `tests/helpers/c_oracle.rs`) for the four alpha formats RGBA/BGRA/ARGB/ABGR — the X-format pad byte is documented-undefined in TurboJPEG, so only alpha formats carry a byte-exact C contract; (c) **lossless path**: placement asserted against the exact round-trip input — *no C oracle exists for this leg* because C refuses lossless non-RGB→extended-RGB conversion outright (`jdcolor.c` `JERR_CONVERSION_NOTIMPL`; divergence filed as P4-64); (d) gray-content ARGB==XRGB / ABGR==XBGR byte-identity (C-tool-free, so this leg can never degrade to a skip — note the whole file runs only in the ubuntu-latest `Integration Tests` job, since `Test (${{ matrix.os }})` runs `cargo test --lib`); (e) `decompress_into` == `decompress_to` byte-identity for all eight formats (the entry point that surfaced the bug).
+**Status (2026-07-28): closed.** Grayscale expansion in `src/decode/pipeline_impl/output.rs` derives the pad/alpha position from the format. Lossless output now uses explicit channel positions in `write_row` in `src/decode/pipeline_impl/lossless.rs`. A sweep of every `PixelFormat::Argb` site in the decode path — including NEON/AVX2 kernels, capi repack, and `yuv.rs` — found no other wrong grouping. The 12/16-bit paths had no equivalent branch at the time: `Image12`/`Image16` carry raw `Vec<i16>` / `Vec<u16>` samples with no `PixelFormat`, and `decode_12bit_as_8bit` returned `Grayscale` for 1-component frames without consulting `output_format` at all (a separate divergence, filed as P4-65 and closed 2026-07-28 — its 1-component arm now uses the same `pad_alpha_offset` construction). Pinned by `tests/regression_issue_369_gray_argb_abgr.rs` (5 tests): (a) **baseline path**: all eight 4bpp formats, gray values cross-validated against C `djpeg` (PGM reference) with per-offset placement asserts — where `djpeg` is absent the reference falls back to our own grayscale decode, which still pins placement but no longer cross-validates values (CI always has it: the `Integration Tests` job installs libjpeg-turbo 3.x); (b) **C tj3 oracle**: full-buffer byte-equality vs real `tj3Decompress8` (`examples/gray_argb_c_oracle.c`, built on demand by `tests/helpers/c_oracle.rs`) for the four alpha formats RGBA/BGRA/ARGB/ABGR — the X-format pad byte is documented-undefined in TurboJPEG, so only alpha formats carry a byte-exact C contract; (c) **lossless path**: placement asserted against the exact round-trip input — *no C oracle exists for this leg* because C refuses lossless non-RGB→extended-RGB conversion outright (`jdcolor.c` `JERR_CONVERSION_NOTIMPL`; divergence filed as P4-64); (d) gray-content ARGB==XRGB / ABGR==XBGR byte-identity (C-tool-free, so this leg can never degrade to a skip — note the whole file runs only in the ubuntu-latest `Integration Tests` job, since `Test (${{ matrix.os }})` runs `cargo test --lib`); (e) `decompress_into` == `decompress_to` byte-identity for all eight formats (the entry point that surfaced the bug).
 
 ## P4-58. Rust-Native Incremental Decode Source (Bounded Input Memory) — **CLOSED 2026-07-28**
 
@@ -8055,15 +8055,15 @@ an infallible constructor and so needs an API decision (panic, or a fallible
 
 * **Criterion 3 — done, and it is the load-bearing one.** The rule is enforced
   by `tests/sizing_arithmetic_gate.rs` against
-  `docs/sizing_arithmetic_inventory.tsv`, which classifies all 83 remaining
-  `saturating_*` occurrences (70 distinct lines; 86 across 73 until P4-197
-  deleted three crop clamps on 2026-10-07) in library sources. A new one fails the build until
+  `docs/sizing_arithmetic_inventory.tsv`. It records each remaining
+  `saturating_*` use in the scanned library sources, its count and its
+  classification. A new one fails the build until
   a human classifies it; a stale row fails until it is removed. **Naming the
   mechanism was part of the criterion, so: it is a test, not a grep or a review
   checklist** — a test runs on every CI leg and cannot be skipped by a reviewer
   in a hurry.
 
-  Scope covers `saturating_mul`/`add`/`sub` — 83 occurrences across 70 lines.
+  Scope covers `saturating_mul`, `saturating_add` and `saturating_sub`.
   **`wrapping_*` is deliberately excluded, which narrows the criterion's literal
   wording** ("no `saturating_*` or `wrapping_*`"), so it is recorded here rather
   than left implicit. It is the IDCT's C-parity idiom at 244 sites where
@@ -9071,8 +9071,8 @@ the harness first would only pin current behaviour.
     This is also the one suite of the four without a wasm guard, so
     `wasm.yml`'s `cargo test --target wasm32-wasip1` runs its four
     interpreter-independent tests under `wasmtime` as well (verified).
-  - `tests/miri_alloc_failure.rs` (4 tests and 35 s under Miri when landed; 7
-    tests since P4-209, not re-timed) injects the refusal from a
+  - `tests/miri_alloc_failure.rs` (4 tests when landed, 7 with P4-209,
+    and 10 after the lossless scanline changes) injects the refusal from a
     `#[global_allocator]` that fails an allocation of an **exact size**, armed
     on the calling thread, so one test cannot reach another's, the harness's own
     allocations are never refused, and a `>=` rule cannot catch an *infallible*
@@ -10899,7 +10899,7 @@ Upstream exposes it two ways — `cinfo->data_precision = 12` after
 `jpeg_read_header()` in the libjpeg API, and `tj3Decompress12()` after
 `tj3DecompressHeader()` in TurboJPEG.
 
-Neither works here. `src/api/precision.rs:945-950` refuses any stream whose SOF
+Neither works here. `api::precision::decompress_12bit_impl` refuses any stream whose SOF
 precision is not 12:
 
 ```rust
@@ -13617,8 +13617,9 @@ same paths (the 12-bit grayscale `collect()` and the crop-shift
 through a new `try_apply_block_smoothing_coeffs`; the public
 `apply_block_smoothing_coeffs` keeps its `()` signature. A new
 `try_alloc::try_with_capacity::<T>` covers non-byte element types, with unit
-tests for the reservation and the inexpressible-byte-count limit. The **42**
-remaining lines are classified in `docs/decode_alloc_inventory.tsv` as
+tests for the reservation and the inexpressible-byte-count limit. The original
+audit classified 42 lines. The current `docs/decode_alloc_inventory.tsv`
+classifies the remaining operations as
 `fixed-size`, `component-count` (≤ `MAX_COMPONENTS`), `row-scratch` (one row,
 ≤ 512 KiB by the SOF's 16-bit width) or `infallible-public-signature` (two:
 `Image::apply_orientation_value` and the public smoothing wrapper). Criterion 3:
@@ -13893,8 +13894,8 @@ the 12/16-bit decode entry points goes through `common::try_alloc`. (2) The
 decode allocation gate, or a sibling, covers those `src/api/` modules. (3)
 `tests/miri_alloc_failure.rs` gains a 12-bit refusal case.
 
-**Why deferred.** Outside P4-209's `src/decode/` scope; the precision entry
-points are also being reworked by P4-199.
+**Why deferred.** P4-209 covered `src/decode/`. The precision entry points
+were under review for P4-199, which closed on 2026-10-07.
 
 ## P4-219. 12-Bit Decodes Ignore the Horizontal Crop, and `TjHandle`'s 12/16-Bit Decompress Ignores the Cropping Region Entirely — **OPEN**
 
@@ -13998,13 +13999,21 @@ previous one, while `main` already carries breaking changes since 0.8.0.
    `project.yaml` (it names a work address), run `helper.py build_fuzzers`, and
    submit to `google/oss-fuzz` — or run an equivalent sustained campaign.
 
-## P4-221. Encode-Path Allocations Are All Infallible and No Gate Tracks Them — **OPEN**
+<a id="p4-221-encode-path-allocations-are-all-infallible-and-no-gate-tracks-them--open"></a>
+
+## P4-221. Encode-Path Allocations Still Need Fallible Storage and a Coverage Gate — **OPEN**
+
+**Update 2026-12-28.** The lossless encoders now reserve their row scratch
+and initial output storage fallibly. If optional compaction of a low-entropy
+JPEG fails, the original buffer is returned. The allocator-injection suite
+covers these requests. Writer growth and other encode allocations still need
+work, so the project-wide item remains open.
 
 **Found 2026-10-07** by the `docs-drift-auditor` pass on P4-217, while checking
-`docs/STABILITY.md`'s allocation sentence: `src/encode/` has 87
+`docs/STABILITY.md`'s allocation sentence: `src/encode/` had 87
 `vec![x; n]` / `Vec::with_capacity(n)` sites (131 `vec!` uses of any shape)
-and no `common::try_alloc` call, so an
-allocator refusal during an encode aborts the process. P4-209 and its gate
+and no `common::try_alloc` call. At the time an allocation failure
+during encoding aborted the process. P4-209 and its gate
 (`tests/decode_alloc_gate.rs`) cover `src/decode/` only; P4-216 covers the
 12/16-bit decode entry points in `src/api/`.
 
@@ -15918,10 +15927,11 @@ progressive), with libjpeg's warning count.
 
 Found reviewing #689 (P4-254). `precision::decompress_12bit_lenient`,
 `raw_data_12::decompress_raw_12_lenient` and
-`precision::decompress_lossless_arbitrary_lenient` apply
-`DecodeLimits::default()` with no way to pass a caller's budget, while their
-strict forms have `*_with_limits` (P4-199). A caller decoding untrusted input
-cannot have both lenient recovery and a memory or dimension budget.
+`precision::decompress_lossless_arbitrary_lenient` take no caller budget.
+The 12-bit DCT and arbitrary-precision lossless functions apply default
+limits. Raw 12-bit decoding only uses the marker reader's scan cap.
+The strict 12-bit DCT decoder has a `*_with_limits` form (P4-199).
+In `precision`, strict lossless decoding with caller limits requires 16-bit samples.
 `precision` and `raw_data_12` are covered by the semver policy
 (`docs/STABILITY.md`), so these signatures freeze at the next release.
 
@@ -19155,5 +19165,41 @@ round trip. libjpeg-turbo does not support arithmetic lossless JPEG.
 directly. Only SOF11 decoding accepts the extra magnitude bit needed for
 the old wrapped jumps. `cargo test --test lossless_arithmetic_roundtrip`
 reproduced the defect at grayscale sample 259 and RGB sample 337062,
-checks the payload against independent zero-based DC encoding and recovers
+checks independently computed residuals using the same arithmetic coder
+with the previous DC value reset to zero for every sample, and recovers
 the 132-byte `tests/inputs/sof11_wrapped_dc_2x133.jpg` from v0.10.2.
+
+## P4-336. High-Precision Lossless Encoding Truncates Oversized Frame Dimensions — **CLOSED 2026-12-28**
+
+The packed 16-bit and arbitrary-precision APIs accepted a width or
+height of 65,536, yielding a zero field after narrowing to a JPEG frame
+header. The scanline API also multiplied the row length before validating
+the dimensions. An out-of-range width could panic even for an empty row.
+
+**Acceptance criteria.** Reject out-of-range dimensions before sizing
+output or writing markers. Check all input rows, honor padding and produce
+the same file as the packed encoder.
+
+**Status (2026-12-28): closed.** A shared sample count checks both frame
+dimensions and the product. The scanline API feeds validated row slices
+directly to the same writer. See `tests/lossless_scanline_memory.rs` for
+the oversized width and height, a short last row and padded RGB input.
+
+## P4-337. Huffman Optimization Drops Large Frequencies and Rejects Deep Trees — **CLOSED 2026-12-28**
+
+`gen_optimal_table` used a merged-node sentinel of 1,000,000,001,
+which can occur as a symbol count. It also dropped code lengths above
+32 before limiting the tree to 16 bits. A histogram of 40 consecutive
+Fibonacci weights starting at 1 and 2 reached the length-limiting loop
+with an incomplete set of leaves and underflowed a counter.
+
+**Acceptance criteria.** Preserve rare symbols in a maximum-size lossless
+RGB scan, preserve the tie order at the billion-sample boundary, and
+produce a length-limited DHT with all real symbols and an unused all-ones
+code for both deeply skewed and uniformly populated alphabets.
+
+**Status (2026-12-28): closed.** Symbol weights and sums use u64. The
+sentinel exceeds every possible total. Length counts cover every level
+up to the maximum tree depth of 256. The placement pass uses the original
+lengths and ascending symbol indices. See the unit tests in
+`encode::huff_opt` and `encode::lossless`.

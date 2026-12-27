@@ -12,6 +12,7 @@ use crate::decode::lossless;
 use crate::decode::marker::MarkerReader;
 use crate::encode::huff_opt;
 use crate::encode::huffman_encode::{build_huff_table, BitWriter, HuffmanEncoder};
+use crate::encode::lossless::LosslessScan;
 use crate::encode::marker_writer;
 use crate::encode::quant;
 use crate::encode::tables;
@@ -35,7 +36,10 @@ pub struct Image12 {
 /// Decoded 16-bit JPEG image.
 #[derive(Debug)]
 pub struct Image16 {
-    /// Pixel data as 16-bit samples (0..2^precision - 1).
+    /// Reconstructed samples. The nominal range is `0..=(2^precision - 1)`.
+    /// Like libjpeg, the decoder casts to eight bits at precision 2–8
+    /// and keeps 16 bits at higher precision. In malformed streams a
+    /// sample can therefore exceed the nominal maximum.
     pub data: Vec<u16>,
     pub width: usize,
     pub height: usize,
@@ -43,24 +47,6 @@ pub struct Image16 {
     /// Sample precision in bits (2-16). Default is 16 for backward compatibility.
     pub precision: u8,
 }
-
-// ============================================================
-// Extended DC Huffman tables for 16-bit lossless (categories 0-16)
-// ============================================================
-
-/// Extended DC luminance Huffman table bits (categories 0-16).
-/// bits[1..16] = 0,1,5,1,1,1,1,1,1,1,1,1,1,1,0,0 => sum=17
-static DC_LUMA_EXT_BITS: [u8; 17] = [0, 0, 1, 5, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0];
-
-/// Extended DC luminance Huffman table values (categories 0-16).
-static DC_LUMA_EXT_VALUES: [u8; 17] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
-
-/// Extended DC chrominance Huffman table bits (categories 0-16).
-/// Same structure as luminance extended: sum=17
-static DC_CHROMA_EXT_BITS: [u8; 17] = [0, 0, 1, 5, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0];
-
-/// Extended DC chrominance Huffman table values (categories 0-16).
-static DC_CHROMA_EXT_VALUES: [u8; 17] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
 
 // ============================================================
 // 12-bit FDCT with PASS1_BITS=1 to avoid i32 overflow
@@ -1274,6 +1260,32 @@ pub fn compress_16bit_with_precision(
     point_transform: u8,
     precision_override: Option<u8>,
 ) -> Result<Vec<u8>> {
+    let (scan, expected) = wide_lossless_scan(
+        width,
+        height,
+        num_components,
+        predictor,
+        point_transform,
+        precision_override,
+    )?;
+    if pixels.len() < expected {
+        return Err(JpegError::BufferTooSmall {
+            need: expected,
+            got: pixels.len(),
+        });
+    }
+    let row_len = expected / height;
+    scan.fixed(pixels[..expected].chunks_exact(row_len))
+}
+
+fn wide_lossless_scan(
+    width: usize,
+    height: usize,
+    num_components: usize,
+    predictor: u8,
+    point_transform: u8,
+    precision_override: Option<u8>,
+) -> Result<(LosslessScan, usize)> {
     if !(1..=7).contains(&predictor) {
         return Err(JpegError::Unsupported(format!(
             "lossless predictor must be 1-7, got {}",
@@ -1309,7 +1321,7 @@ pub fn compress_16bit_with_precision(
     // the encoder writes Al into the SOS, and C refuses to decode Al >=
     // precision). The old `> 15` guard let pt >= precision slip through for
     // sub-16 precision overrides, making `1 << (precision - pt - 1)`
-    // negative in lossless_diff_16 (issue #382). Parameter checks run
+    // negative in lossless prediction (issue #382). Parameter checks run
     // before buffer sizing so absurd dimensions cannot panic the error
     // path first, and the sizing itself is checked.
     if point_transform >= precision {
@@ -1320,195 +1332,17 @@ pub fn compress_16bit_with_precision(
             point_transform
         )));
     }
-    let expected: usize = width
-        .checked_mul(height)
-        .and_then(|n| n.checked_mul(num_components))
-        .ok_or_else(|| {
-            JpegError::CorruptData(format!(
-                "image dimensions {}x{}x{} overflow",
-                width, height, num_components
-            ))
-        })?;
-    if pixels.len() < expected {
-        return Err(JpegError::BufferTooSmall {
-            need: expected,
-            got: pixels.len(),
-        });
-    }
-    if num_components == 1 {
-        compress_16bit_gray(pixels, width, height, predictor, point_transform, precision)
-    } else {
-        compress_16bit_multi(
-            pixels,
-            width,
-            height,
-            num_components,
-            predictor,
-            point_transform,
-            precision,
-        )
-    }
-}
-
-fn compress_16bit_gray(
-    pixels: &[u16],
-    width: usize,
-    height: usize,
-    predictor: u8,
-    pt: u8,
-    precision: u8,
-) -> Result<Vec<u8>> {
-    let dc_table = build_huff_table(&DC_LUMA_EXT_BITS, &DC_LUMA_EXT_VALUES);
-    let mut bw = BitWriter::new(width * height * 2);
-    for y in 0..height {
-        for x in 0..width {
-            let diff = lossless_diff_16(
-                pixels[y * width + x] as i32,
-                x,
-                y,
-                pixels,
-                width,
-                predictor,
-                pt,
-                precision,
-            );
-            encode_dc_only_wide(&mut bw, diff, &dc_table);
-        }
-    }
-    bw.flush();
-    let mut out = Vec::with_capacity(bw.data().len() + 256);
-    marker_writer::write_soi(&mut out);
-    marker_writer::write_dht(&mut out, 0, 0, &DC_LUMA_EXT_BITS, &DC_LUMA_EXT_VALUES);
-    marker_writer::write_sof3(
-        &mut out,
-        width as u16,
-        height as u16,
+    let scan = LosslessScan {
+        width,
+        height,
+        components: num_components,
         precision,
-        &[(1, 1, 1, 0)],
-    );
-    marker_writer::write_sos_lossless(&mut out, &[(1, 0)], predictor, pt);
-    out.extend_from_slice(bw.data());
-    marker_writer::write_eoi(&mut out);
-    Ok(out)
-}
-
-fn compress_16bit_multi(
-    pixels: &[u16],
-    width: usize,
-    height: usize,
-    nc: usize,
-    predictor: u8,
-    pt: u8,
-    precision: u8,
-) -> Result<Vec<u8>> {
-    let np = width * height;
-    let planes: Vec<Vec<u16>> = (0..nc)
-        .map(|c| (0..np).map(|i| pixels[i * nc + c]).collect())
-        .collect();
-    let dc_luma = build_huff_table(&DC_LUMA_EXT_BITS, &DC_LUMA_EXT_VALUES);
-    let dc_chroma = build_huff_table(&DC_CHROMA_EXT_BITS, &DC_CHROMA_EXT_VALUES);
-    let mut bw = BitWriter::new(np * nc * 2);
-    for y in 0..height {
-        for x in 0..width {
-            for (c, plane) in planes.iter().enumerate() {
-                let diff = lossless_diff_16(
-                    plane[y * width + x] as i32,
-                    x,
-                    y,
-                    plane,
-                    width,
-                    predictor,
-                    pt,
-                    precision,
-                );
-                let t = if c == 0 { &dc_luma } else { &dc_chroma };
-                encode_dc_only_wide(&mut bw, diff, t);
-            }
-        }
-    }
-    bw.flush();
-    let mut out = Vec::with_capacity(bw.data().len() + 512);
-    marker_writer::write_soi(&mut out);
-    marker_writer::write_dht(&mut out, 0, 0, &DC_LUMA_EXT_BITS, &DC_LUMA_EXT_VALUES);
-    marker_writer::write_dht(&mut out, 0, 1, &DC_CHROMA_EXT_BITS, &DC_CHROMA_EXT_VALUES);
-    let comps: Vec<(u8, u8, u8, u8)> = (0..nc).map(|c| (c as u8 + 1, 1, 1, 0)).collect();
-    marker_writer::write_sof3(&mut out, width as u16, height as u16, precision, &comps);
-    let sc: Vec<(u8, u8)> = (0..nc)
-        .map(|c| (c as u8 + 1, if c == 0 { 0 } else { 1 }))
-        .collect();
-    marker_writer::write_sos_lossless(&mut out, &sc, predictor, pt);
-    out.extend_from_slice(bw.data());
-    marker_writer::write_eoi(&mut out);
-    Ok(out)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn lossless_diff_16(
-    pixel: i32,
-    x: usize,
-    y: usize,
-    plane: &[u16],
-    width: usize,
-    predictor: u8,
-    pt: u8,
-    precision: u8,
-) -> i32 {
-    // Same clamp defense as lossless::undifference_row (issue #382): callers
-    // validate `pt < precision`, this only prevents a panic path.
-    let init_shift: i32 = (precision as i32)
-        .saturating_sub(pt as i32)
-        .saturating_sub(1)
-        .clamp(0, 31);
-    let initial = 1i32 << init_shift;
-    let sample = pixel >> pt as i32;
-    let prediction = if y == 0 && x == 0 {
-        initial
-    } else if y == 0 {
-        (plane[y * width + x - 1] as i32) >> pt as i32
-    } else if x == 0 {
-        (plane[(y - 1) * width + x] as i32) >> pt as i32
-    } else {
-        let ra = (plane[y * width + x - 1] as i32) >> pt as i32;
-        let rb = (plane[(y - 1) * width + x] as i32) >> pt as i32;
-        let rc = (plane[(y - 1) * width + x - 1] as i32) >> pt as i32;
-        lossless::predict(predictor, ra, rb, rc)
+        predictor,
+        point_transform,
+        restart_interval: 0,
     };
-    // Match libjpeg-turbo `jclossls.c` / `jclhuff.c`: the C path stores the
-    // residual via `JDIFFROW` (= `JCOEF *` = `int16_t *`), which wraps to a
-    // 16-bit signed value. For precision <= 14 the residual already fits, so
-    // the wrap is a no-op; for precision = 16 the wrap is significant — e.g.
-    // sample=65535, predicted=0 → raw diff = +65535, stored as int16 = -1.
-    // The decoder reconstructs (predicted + diff) & ((1 << precision) - 1),
-    // so the wrap decodes correctly. Mirror exactly via `as i16` so the
-    // category histogram (and therefore the resulting Huffman table) matches
-    // C cjpeg.
-    (sample - prediction) as i16 as i32
-}
-
-fn encode_dc_only_wide(
-    writer: &mut BitWriter,
-    diff: i32,
-    dc_table: &crate::encode::huffman_encode::HuffTable,
-) {
-    if diff == 0 {
-        writer.write_bits(dc_table.ehufco[0], dc_table.ehufsi[0]);
-        return;
-    }
-    let abs_diff = diff.unsigned_abs();
-    let category = 32 - abs_diff.leading_zeros() as u8;
-    writer.write_bits(
-        dc_table.ehufco[category as usize],
-        dc_table.ehufsi[category as usize],
-    );
-    let magnitude_bits: u16 = if diff > 0 {
-        diff as u16
-    } else {
-        (diff - 1) as u16
-    };
-    // Category 16 is special per ITU-T T.81: no extra bits written.
-    if category > 0 && category < 16 {
-        writer.write_bits(magnitude_bits, category);
-    }
+    let expected = scan.sample_count()?;
+    Ok((scan, expected))
 }
 
 // ============================================================
@@ -1672,9 +1506,9 @@ pub fn read_scanlines_12(data: &[u8], num_lines: usize) -> Result<Vec<Vec<i16>>>
 
 /// Write 16-bit scanlines (u16 samples, 0-65535) to a lossless JPEG byte stream.
 ///
-/// Collects all rows into a flat buffer, then delegates to `compress_16bit`.
-/// 16-bit JPEG is lossless only (SOF3). Each row must contain
-/// `width * num_components` samples.
+/// Uses the SOF3 writer of `compress_16bit` directly on the row slices.
+/// Each row must contain at least `width * num_components` samples.
+/// Any trailing padding in a row is ignored.
 pub fn write_scanlines_16(
     rows: &[&[u16]],
     width: usize,
@@ -1690,8 +1524,15 @@ pub fn write_scanlines_16(
             rows.len()
         )));
     }
-    let row_len: usize = width * num_components;
-    let mut flat: Vec<u16> = Vec::with_capacity(row_len * height);
+    let (scan, expected) = wide_lossless_scan(
+        width,
+        height,
+        num_components,
+        predictor,
+        point_transform,
+        None,
+    )?;
+    let row_len = expected / height;
     for row in rows.iter() {
         if row.len() < row_len {
             return Err(JpegError::BufferTooSmall {
@@ -1699,16 +1540,8 @@ pub fn write_scanlines_16(
                 got: row.len(),
             });
         }
-        flat.extend_from_slice(&row[..row_len]);
     }
-    compress_16bit(
-        &flat,
-        width,
-        height,
-        num_components,
-        predictor,
-        point_transform,
-    )
+    scan.fixed(rows.iter().map(|row| &row[..row_len]))
 }
 
 /// Read 16-bit scanlines from a lossless JPEG byte stream.
@@ -1733,7 +1566,7 @@ pub fn read_scanlines_16(data: &[u8], num_lines: usize) -> Result<Vec<Vec<u16>>>
 
 /// Compress lossless JPEG with arbitrary precision (2-16 bit).
 ///
-/// Pixel values must be in range `0..(2^precision - 1)`.
+/// Pixel values must be in range `0..=(2^precision - 1)`.
 /// For precisions <= 8, values fit in `u8` but we accept `u16` for API uniformity.
 pub fn compress_lossless_arbitrary(
     pixels: &[u16],
@@ -1775,7 +1608,16 @@ pub fn compress_lossless_arbitrary(
             num_components
         )));
     }
-    let expected: usize = width * height * num_components;
+    let scan = LosslessScan {
+        width,
+        height,
+        components: num_components,
+        precision,
+        predictor,
+        point_transform,
+        restart_interval: 0,
+    };
+    let expected = scan.sample_count()?;
     if pixels.len() < expected {
         return Err(JpegError::BufferTooSmall {
             need: expected,
@@ -1792,137 +1634,7 @@ pub fn compress_lossless_arbitrary(
             )));
         }
     }
-    if num_components == 1 {
-        compress_arbitrary_gray(pixels, width, height, precision, predictor, point_transform)
-    } else {
-        compress_arbitrary_multi(
-            pixels,
-            width,
-            height,
-            num_components,
-            precision,
-            predictor,
-            point_transform,
-        )
-    }
-}
-
-fn compress_arbitrary_gray(
-    pixels: &[u16],
-    width: usize,
-    height: usize,
-    precision: u8,
-    predictor: u8,
-    pt: u8,
-) -> Result<Vec<u8>> {
-    let mut diffs = Vec::with_capacity(width * height);
-    let mut dc_freq = [0u32; 257];
-    for y in 0..height {
-        for x in 0..width {
-            let diff = lossless_diff_16(
-                pixels[y * width + x] as i32,
-                x,
-                y,
-                pixels,
-                width,
-                predictor,
-                pt,
-                precision,
-            );
-            gather_dc_symbol_wide(diff, &mut dc_freq);
-            diffs.push(diff);
-        }
-    }
-    dc_freq[256] = 1;
-    let (dc_bits, dc_values) = huff_opt::gen_optimal_table(&dc_freq);
-    let dc_table = build_huff_table(&dc_bits, &dc_values);
-    let mut bw = BitWriter::new(width * height * 2);
-    for diff in diffs {
-        encode_dc_only_wide(&mut bw, diff, &dc_table);
-    }
-    bw.flush();
-    let mut out = Vec::with_capacity(bw.data().len() + 256);
-    marker_writer::write_soi(&mut out);
-    marker_writer::write_app0_jfif(&mut out);
-    marker_writer::write_sof3(
-        &mut out,
-        width as u16,
-        height as u16,
-        precision,
-        &[(1, 1, 1, 0)],
-    );
-    marker_writer::write_dht(&mut out, 0, 0, &dc_bits, &dc_values);
-    marker_writer::write_sos_lossless(&mut out, &[(1, 0)], predictor, pt);
-    out.extend_from_slice(bw.data());
-    marker_writer::write_eoi(&mut out);
-    Ok(out)
-}
-
-fn compress_arbitrary_multi(
-    pixels: &[u16],
-    width: usize,
-    height: usize,
-    nc: usize,
-    precision: u8,
-    predictor: u8,
-    pt: u8,
-) -> Result<Vec<u8>> {
-    let np: usize = width * height;
-    let planes: Vec<Vec<u16>> = (0..nc)
-        .map(|c| (0..np).map(|i| pixels[i * nc + c]).collect())
-        .collect();
-    let mut diffs = Vec::with_capacity(np * nc);
-    let mut dc_freq = [0u32; 257];
-    for y in 0..height {
-        for x in 0..width {
-            for plane in &planes {
-                let diff = lossless_diff_16(
-                    plane[y * width + x] as i32,
-                    x,
-                    y,
-                    plane,
-                    width,
-                    predictor,
-                    pt,
-                    precision,
-                );
-                gather_dc_symbol_wide(diff, &mut dc_freq);
-                diffs.push(diff);
-            }
-        }
-    }
-    dc_freq[256] = 1;
-    let (dc_bits, dc_values) = huff_opt::gen_optimal_table(&dc_freq);
-    let dc_table = build_huff_table(&dc_bits, &dc_values);
-    let mut bw = BitWriter::new(np * nc * 2);
-    for diff in diffs {
-        encode_dc_only_wide(&mut bw, diff, &dc_table);
-    }
-    bw.flush();
-    let mut out = Vec::with_capacity(bw.data().len() + 512);
-    marker_writer::write_soi(&mut out);
-    marker_writer::write_app14_adobe(&mut out, 0);
-    let component_ids = *b"RGB";
-    let comps: Vec<(u8, u8, u8, u8)> = component_ids[..nc]
-        .iter()
-        .map(|&id| (id, 1, 1, 0))
-        .collect();
-    marker_writer::write_sof3(&mut out, width as u16, height as u16, precision, &comps);
-    marker_writer::write_dht(&mut out, 0, 0, &dc_bits, &dc_values);
-    let sc: Vec<(u8, u8)> = component_ids[..nc].iter().map(|&id| (id, 0)).collect();
-    marker_writer::write_sos_lossless(&mut out, &sc, predictor, pt);
-    out.extend_from_slice(bw.data());
-    marker_writer::write_eoi(&mut out);
-    Ok(out)
-}
-
-fn gather_dc_symbol_wide(diff: i32, freq: &mut [u32; 257]) {
-    let category = if diff == 0 {
-        0
-    } else {
-        32 - diff.unsigned_abs().leading_zeros() as usize
-    };
-    freq[category] += 1;
+    scan.optimized(&pixels[..expected])
 }
 
 // ============================================================
@@ -1986,7 +1698,7 @@ fn decompress_lossless_arbitrary_impl(
 
 #[cfg(test)]
 mod tests {
-    use super::{decompress_12bit, lossless_diff_16};
+    use super::decompress_12bit;
 
     #[test]
     fn unsupported_12bit_sampling_layout_returns_error_instead_of_panicking() {
@@ -2031,50 +1743,5 @@ mod tests {
         ];
 
         assert!(decompress_12bit(data).is_err());
-    }
-
-    /// `lossless_diff_16` must mirror libjpeg-turbo `jclossls.c` exactly:
-    /// store the raw signed `samp - PREDICTOR` and let `JCOEF` (= `int16_t`)
-    /// wrap. The earlier modulo-2^P fold collapsed high-magnitude residuals
-    /// into a smaller signed range, which decoded to the same pixels but
-    /// shifted symbol categories and broke byte-parity with cjpeg's
-    /// optimised DC table. These cases are the inputs where the two
-    /// behaviours diverge — they pin down the C semantics so a future
-    /// refactor can't silently regress.
-    #[test]
-    fn lossless_diff_16_matches_c_int16_storage() {
-        // For y=0, x=1 the function uses the left neighbour (`plane[0]`) as
-        // prediction regardless of `predictor`. Each case below pins a
-        // (sample, prediction) pair where the C `JCOEF` cast and the old
-        // modulo-2^P fold disagree.
-
-        // precision=16, sample=65535, prediction=0: C casts to int16 → -1.
-        // The fold also returns -1 for this case (no observable change),
-        // but pinning it guards the boundary where both implementations
-        // happen to agree.
-        let plane = [0u16, 0];
-        let d = lossless_diff_16(65535, 1, 0, &plane, 2, 1, 0, 16);
-        assert_eq!(d, -1);
-
-        // precision=12, sample=4000, prediction=0: C keeps +4000 (category
-        // 12). The old fold mapped 4000 → -96 (category 7). Different
-        // category, different optimised Huffman code.
-        let plane = [0u16, 0];
-        let d = lossless_diff_16(4000, 1, 0, &plane, 2, 1, 0, 12);
-        assert_eq!(d, 4000);
-
-        // precision=4, sample=15, prediction=0: C keeps +15 (category 4,
-        // magnitude bits 0b1111). The old fold mapped 15 → -1 (category 1,
-        // magnitude bit 0b0). Same decoded pixel, different bitstream.
-        let plane = [0u16, 0];
-        let d = lossless_diff_16(15, 1, 0, &plane, 2, 1, 0, 4);
-        assert_eq!(d, 15);
-
-        // Boundary at the int16 minimum: sample=0, prediction=32768 wraps
-        // to -32768 (the category-16 special case in `jclhuff.c`, encoded
-        // with no extra magnitude bits).
-        let plane = [32768u16, 0];
-        let d = lossless_diff_16(0, 1, 0, &plane, 2, 1, 0, 16);
-        assert_eq!(d, -32768);
     }
 }

@@ -103,8 +103,11 @@ decoder.set_output_format(PixelFormat::Rgb);
 let image = decoder.decode_image()?;
 ```
 
-For 12-/16-bit frames, pass `DecodeLimits` to
-`precision::decompress_12bit_with_limits` or `precision::decompress_16bit_with_limits`.
+For 12-bit DCT frames, pass `DecodeLimits` to
+`precision::decompress_12bit_with_limits`. For 16-bit SOF3, use
+`precision::decompress_16bit_with_limits`. The arbitrary-precision
+lossless decoder applies default frame limits. Raw 12-bit decoding only
+uses the marker reader's scan cap. Neither accepts a caller budget.
 The same STABILITY section covers allocation failures. See §8 for open gaps.
 
 ## 5. `image` adapter
@@ -172,7 +175,7 @@ Open on `main` (the [OPEN Items table](LAST_MILE.md#open-items) is the full list
 | [P4-213](last_mile/phase4.md#p4-213-cmykycck-12-bit-and-lossless-decodes-stage-a-full-size-copy-even-when-given-a-caller-buffer--open) | CMYK/YCCK, 12-bit and lossless decodes stage a full-size copy even into a caller buffer, and `max_memory` does not count it. |
 | [P4-216](last_mile/phase4.md#p4-216-the-12-16-bit-decode-entry-points-in-srcapi-still-allocate-geometry-sized-buffers-infallibly--partial-lossless-samples-use-fallible-storage) | The 12-bit DCT decoder can still abort on allocation failure. |
 | [P4-219](last_mile/phase4.md#p4-219-12-bit-decodes-ignore-the-horizontal-crop-and-tjhandles-1216-bit-decompress-ignores-the-cropping-region-entirely--open) | 12-bit decodes ignore the horizontal crop. |
-| [P4-221](last_mile/phase4.md#p4-221-encode-path-allocations-are-all-infallible-and-no-gate-tracks-them--open) | Encode-path allocations abort on allocator refusal. |
+| [P4-221](last_mile/phase4.md#p4-221-encode-path-allocations-still-need-fallible-storage-and-a-coverage-gate--open) | Some encoder allocations, including writer growth, can still abort on refusal. |
 | [P4-217](last_mile/phase4.md#p4-217-no-written-release-semver-msrv-or-security-policy-no-private-reporting-route-and-no-api-check-before-publish--partial-policy-api-gate-and-affected-version-record-landed-private-reporting-route-not-enabled-oss-fuzz-not-submitted) | GitHub private vulnerability reporting is not enabled yet; [`SECURITY.md`](../SECURITY.md) gives the fallback. |
 
 Also open on `main`, filed by the pull requests linked:

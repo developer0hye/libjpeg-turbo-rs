@@ -31,7 +31,7 @@
 
 - [x] 8-bit (`JSAMPLE` / `u8`)
 - [x] Native 12-bit (`J12SAMPLE` / `i16`) — `compress_12bit`, `decompress_12bit`, `jpeg12_read_scanlines`, `TjHandle::decompress_12bit`
-- [x] Native 16-bit (`J16SAMPLE` / `u16`, lossless only) — `compress_16bit`, `decompress_16bit`, `jpeg16_read_scanlines` (not wired through `TjHandle`)
+- [x] Native 16-bit (`J16SAMPLE` / `u16`, lossless only) — `compress_16bit`, `decompress_16bit`, `jpeg16_read_scanlines`, `TjHandle::compress_16bit`, `TjHandle::decompress_16bit`
 - [ ] Classic `jpeg12_write_scanlines` / `jpeg16_write_scanlines` finish pipeline — P4-94
 
 ---
@@ -109,7 +109,7 @@
 ### Lossless Mode
 - [x] `TJPARAM_LOSSLESS` — Enable lossless
 - [x] `TJPARAM_LOSSLESSPSV` — Predictor selection 1-7 (`Encoder::lossless_predictor()`)
-- [x] `TJPARAM_LOSSLESSPT` — Point transform 0-15 (`Encoder::lossless_point_transform()`)
+- [x] `TJPARAM_LOSSLESSPT` — Point transform from zero up to precision minus one (0–7 for the 8-bit `Encoder::lossless_point_transform()`)
 - [x] Lossless multi-component (color) encode (`compress_lossless_extended()`)
 - [ ] Full classic `jpeg_enable_lossless()` validation/public-state contract — native builder works; P4-107
 - [ ] Classic arithmetic+lossless error contract — native SOF11 is supported, but classic compatibility remains P4-89

@@ -21,6 +21,23 @@ fn lossless(c: &mut Criterion) {
             let jpeg16 = compress_16bit(&wide, w, h, 3, predictor, 0).unwrap();
             assert_eq!(decompress(&jpeg).unwrap().data, rgb);
             assert_eq!(decompress_16bit(&jpeg16).unwrap().data, wide);
+            group.bench_function(format!("encode8/p{predictor}"), |b| {
+                b.iter(|| {
+                    compress_lossless_extended(
+                        black_box(&rgb),
+                        w,
+                        h,
+                        PixelFormat::Rgb,
+                        predictor,
+                        0,
+                        0,
+                    )
+                    .unwrap()
+                })
+            });
+            group.bench_function(format!("encode16/p{predictor}"), |b| {
+                b.iter(|| compress_16bit(black_box(&wide), w, h, 3, predictor, 0).unwrap())
+            });
             group.bench_function(format!("decode8/p{predictor}"), |b| {
                 b.iter(|| decompress(black_box(&jpeg)).unwrap())
             });

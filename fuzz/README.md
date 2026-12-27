@@ -63,7 +63,7 @@ cargo +nightly fuzz run fuzz_decompress -- -dict=fuzz/jpeg.dict -max_total_time=
 | `fuzz_transform_diff_c` | Differential transform against a subprocess `jpegtran` (P2-7) | 10 |
 | `fuzz_ycbcr_diff_c` | YCbCr output (`set_output_colorspace(YCbCr)`) at every scale, box/fancy upsampling and crops, byte-exact against libjpeg's `JCS_YCbCr` (P4-244) | 198 |
 | `fuzz_raw_diff_c` | `Decoder::decode_raw` component planes, byte-exact against `jpeg_read_raw_data` | 36 |
-| `fuzz_lossless_diff_c` | `precision::decompress_lossless_arbitrary` at precision 2–16, byte-exact against libjpeg's lossless decoder (P4-247) | 25 |
+| `fuzz_lossless_diff_c` | `precision::decompress_lossless_arbitrary` at precision 2–16, byte-exact against libjpeg's lossless decoder (P4-247) | 27 |
 
 ### Targets with C oracle programs
 
