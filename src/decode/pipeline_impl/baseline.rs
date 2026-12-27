@@ -244,7 +244,7 @@ impl<'a> Decoder<'a> {
 
                         for v in 0..layout.v_blocks {
                             for h in 0..layout.h_blocks {
-                                mcu_decoder
+                                let dc_only = mcu_decoder
                                     .decode_block_with_lookup(
                                         &mut bit_reader,
                                         plan.comp_idx,
@@ -266,6 +266,7 @@ impl<'a> Decoder<'a> {
                                     &mut component_planes[comp_idx],
                                     dst_offset,
                                     &layout.idct,
+                                    dc_only,
                                 )?;
                             }
                         }
@@ -341,6 +342,7 @@ impl<'a> Decoder<'a> {
                                         &mut component_planes[comp_idx],
                                         dst_offset,
                                         &layout.idct,
+                                        false, // General decode, AC contents unknown.
                                     )?;
                                 }
                             }
@@ -523,7 +525,7 @@ impl<'a> Decoder<'a> {
                     let segment_short: bool = bit_reader.insufficient_data();
                     let decode_result = if segment_short {
                         coeffs = [0i16; 64];
-                        Ok(())
+                        Ok(false)
                     } else {
                         mcu_decoder.decode_block_with_lookup(
                             &mut bit_reader,
@@ -534,8 +536,8 @@ impl<'a> Decoder<'a> {
                             short_blocks.as_ref(),
                         )
                     };
-                    match decode_result {
-                        Ok(()) => {}
+                    let dc_only = match decode_result {
+                        Ok(dc_only) => dc_only,
                         // Lenient recovery (P4-23), mirroring the interleaved
                         // general path in `decode_baseline_planes` and libjpeg
                         // `jdhuff`'s "fake a zero" concealment: zero the offending
@@ -553,9 +555,10 @@ impl<'a> Decoder<'a> {
                                 scan_error = true;
                             }
                             mcu_decoder.reset();
+                            false
                         }
                         Err(e) => return Err(short_segment_error(&bit_reader, e)),
-                    }
+                    };
 
                     // IDCT and store into the component plane
                     self.idct_block_with_layout(
@@ -564,6 +567,7 @@ impl<'a> Decoder<'a> {
                         &mut component_planes[comp_idx],
                         idct.offset(bx, by),
                         &idct,
+                        dc_only,
                     )?;
 
                     // This block read past the end of its segment (djpeg's

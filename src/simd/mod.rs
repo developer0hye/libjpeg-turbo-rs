@@ -339,12 +339,11 @@ pub fn detect() -> SimdRoutines {
 /// when `dst` is shorter than the block's `7 * stride + 8` bytes; the caller
 /// then takes its safe path.
 ///
-/// This is the decoder's one `unsafe` IDCT store. Every 8-bit decode path
-/// that writes an 8x8 ISLOW block into a plane (`Decoder::idct_block_with_layout`,
-/// `ProgressiveDecoder::idct_block_into`) comes through here: the safe kernel
-/// into a stack block plus a row copy measured 8-17% slower on store-bound
-/// paths, so the store keeps its kernel and its bounds argument lives in one
-/// place.
+/// This is the decoder's single raw-pointer IDCT store. Both callers
+/// (`Decoder::idct_block_with_layout` and `ProgressiveDecoder::idct_block_into`)
+/// can use this for 8x8 ISLOW blocks. The stack block and row copy measured
+/// 8-17% slower on store-bound paths. A known DC-only baseline block can
+/// instead use a safe uniform fill (#793).
 #[inline(always)]
 pub(crate) fn idct_islow_8x8_strided(
     coeffs: &[i16; 64],

@@ -111,7 +111,8 @@ impl McuDecoder {
         *dc_pred
     }
 
-    /// Inline only short blocks for which the scan provides a joint lookup.
+    /// A hit proves all AC coefficients are zero. Return `false` when the
+    /// general decoder ran, even if that block also happened to have no AC.
     #[inline(always)]
     pub(super) fn decode_block_with_lookup(
         &mut self,
@@ -121,13 +122,14 @@ impl McuDecoder {
         ac_table: &HuffmanTable,
         coeffs: &mut [i16; 64],
         lookup: Option<&huffman::DcOnlyTable>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         if let Some(diff) = lookup.and_then(|table| table.try_decode(reader)) {
             *coeffs = [0; 64];
             coeffs[0] = self.predict_dc(component_index, diff);
-            return Ok(());
+            return Ok(true);
         }
-        self.decode_block(reader, component_index, dc_table, ac_table, coeffs)
+        self.decode_block(reader, component_index, dc_table, ac_table, coeffs)?;
+        Ok(false)
     }
 
     /// Decode one 8x8 block of DCT coefficients (in natural/row-major order).
