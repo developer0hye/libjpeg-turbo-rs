@@ -425,11 +425,9 @@ fn refuse_once_on(decoder: &Decoder<'_>, refuse_bytes: usize) -> (JpegError, usi
 const MERGED_WIDTH: usize = 56;
 const MERGED_HEIGHT: usize = 40;
 
-/// Issue #632: the merged-upsampling path (`Decoder::set_merged_upsample`)
-/// builds its RGB image in a buffer of its own rather than through
-/// `take_out_buf`, so fixing the mainline destination left it aborting. It is a
-/// second, distinct converted site on a public API: before P4-209 this test
-/// died with `SIGABRT` (`memory allocation of 6720 bytes failed`).
+/// Issue #632. Before P4-209 the merged RGB destination bypassed the
+/// mainline allocator and aborted on refusal (6720 bytes). The owned
+/// decode now shares `take_named_out_buf` with the streamed paths.
 #[test]
 fn a_refused_merged_upsample_buffer_reports_instead_of_aborting() {
     let jpeg: Vec<u8> = compress(
@@ -455,6 +453,36 @@ fn a_refused_merged_upsample_buffer_reports_instead_of_aborting() {
         "want the merged RGB buffer refused, got {error:?}"
     );
     assert_eq!(refusals, 1, "exactly the merged RGB buffer must be refused");
+
+    // Packing RGB565 needs just two RGB rows. Its scratch and the
+    // cropped nearest-neighbor scratch must both fail recoverably.
+    decoder.set_output_format(PixelFormat::Rgb565);
+    let (error, refusals) = refuse_once_on(&decoder, MERGED_WIDTH * 3 * 2);
+    assert!(
+        matches!(
+            &error,
+            JpegError::AllocationFailed { what: "merged RGB565 source rows", bytes }
+                if *bytes == (MERGED_WIDTH * 3 * 2) as u64
+        ),
+        "{error:?}"
+    );
+    assert_eq!(refusals, 1);
+
+    decoder.set_output_format(PixelFormat::Rgba);
+    decoder.set_fast_upsample(true);
+    decoder.set_crop(16, 37);
+    let (error, refusals) = refuse_once_on(&decoder, 38);
+    assert!(
+        matches!(
+            &error,
+            JpegError::AllocationFailed {
+                what: "nearest chroma row",
+                bytes: 38
+            }
+        ),
+        "{error:?}"
+    );
+    assert_eq!(refusals, 1);
 }
 
 /// Lossless fixture: a grayscale SOF3 frame whose sample plane is `u16`, so the

@@ -8,6 +8,106 @@ use crate::common::types::{ColorSpace, DctMethod, FrameHeader, PixelFormat};
 use crate::decode::{idct_extended, idct_scaled};
 use alloc::{borrow::Cow, format, string::String, vec::Vec};
 
+/// Pack the merged kernels' RGB rows in little-endian RGB565. Keeping
+/// the triplet stride constant lets LLVM use interleaved loads and stores.
+pub(super) fn pack_merged_rgb565(rgb: &[u8], out: &mut [u8]) {
+    debug_assert_eq!(rgb.len() * 2, out.len() * 3);
+    let pixels = (rgb.len() / 3).min(out.len() / 2);
+    for i in 0..pixels {
+        let r = rgb[3 * i];
+        let g = rgb[3 * i + 1];
+        let b = rgb[3 * i + 2];
+        out[2 * i] = ((g << 3) & 0xe0) | (b >> 3);
+        out[2 * i + 1] = (r & 0xf8) | (g >> 5);
+    }
+}
+
+/// One nearest-neighbor chroma plane, already offset to the left crop edge.
+/// Unscaled rows borrow the input. Horizontal expansion needs at most one
+/// row of scratch, which can be reused across vertically repeated rows.
+pub(super) struct NearestRows<'a> {
+    plane: &'a [u8],
+    stride: usize,
+    width: usize,
+    h: usize,
+    v: usize,
+    previous: Option<usize>,
+    scratch: Vec<u8>,
+}
+
+impl<'a> NearestRows<'a> {
+    pub(super) fn new(
+        plane: &'a [u8],
+        stride: usize,
+        width: usize,
+        h: usize,
+        v: usize,
+    ) -> Result<Self> {
+        // Width is ceil(output width / h). The last group can extend
+        // past the crop by up to h - 1 pixels, still inside the MCU row.
+        let scratch = if h == 1 {
+            Vec::new()
+        } else {
+            try_zeroed_bytes(width * h, "nearest chroma row")?
+        };
+        Ok(Self {
+            plane,
+            stride,
+            width,
+            h,
+            v,
+            previous: None,
+            scratch,
+        })
+    }
+
+    #[inline]
+    pub(super) fn row(&mut self, y: usize) -> &[u8] {
+        let src_y = y / self.v;
+        let start = src_y * self.stride;
+        let src = &self.plane[start..start + self.width];
+        if self.h == 1 {
+            return src;
+        }
+        if self.previous != Some(src_y) {
+            expand_nearest_row(src, &mut self.scratch, self.h);
+            self.previous = Some(src_y);
+        }
+        &self.scratch
+    }
+}
+
+/// Expand one chroma row. Give the compiler fixed-width stores for
+/// common sampling ratios instead of a dynamic fill per source sample.
+#[inline]
+fn expand_nearest_row(input: &[u8], output: &mut [u8], factor: usize) {
+    let output = &mut output[..input.len() * factor];
+    match factor {
+        0 => {}
+        1 => output.copy_from_slice(input),
+        2 => {
+            for (&sample, pair) in input.iter().zip(output.chunks_exact_mut(2)) {
+                pair.copy_from_slice(&[sample; 2]);
+            }
+        }
+        3 => {
+            for (&sample, triple) in input.iter().zip(output.chunks_exact_mut(3)) {
+                triple.copy_from_slice(&[sample; 3]);
+            }
+        }
+        4 => {
+            for (&sample, quad) in input.iter().zip(output.chunks_exact_mut(4)) {
+                quad.copy_from_slice(&[sample; 4]);
+            }
+        }
+        _ => {
+            for (&sample, group) in input.iter().zip(output.chunks_exact_mut(factor)) {
+                group.fill(sample);
+            }
+        }
+    }
+}
+
 /// Generic nearest-neighbor upsampling for arbitrary h/v factor combinations.
 ///
 /// Handles non-standard sampling factors like 3x2, 3x1, 1x3, 4x2 that lack
@@ -27,12 +127,7 @@ pub(crate) fn upsample_generic_nearest(
         // Build one upsampled row (horizontal replication)
         let out_y_base: usize = y * v_factor;
         let first_out_row: usize = out_y_base * out_stride;
-        for (x, &val) in in_row.iter().enumerate() {
-            let out_x: usize = x * h_factor;
-            for dx in 0..h_factor {
-                output[first_out_row + out_x + dx] = val;
-            }
-        }
+        expand_nearest_row(in_row, &mut output[first_out_row..], h_factor);
         // Replicate the row vertically
         for dy in 1..v_factor {
             let src_start: usize = first_out_row;

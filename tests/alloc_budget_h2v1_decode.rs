@@ -140,29 +140,56 @@ fn h4v1_1080p_decode_does_not_materialise_full_res_chroma() {
     );
 }
 
-/// `-nosmooth` (box filter) routing witness (issue #353 review MEDIUM):
-/// byte-exactness cannot distinguish "streamed" from "full-plane
-/// fallback" because both produce identical bytes; dropping the
-/// `fast_upsample` term from the streaming gate would only show up as
-/// this ceiling regressing (~8.9 MB -> ~13 MB at 1080p 4:2:0).
+/// `-nosmooth` (box filter) allocation witness (issue #353). Both the
+/// merged RGB path and the row-streamed RGBA path must avoid two
+/// full-resolution chroma planes, which cost another 4 MiB at 1080p.
 #[test]
 fn nosmooth_1080p_decode_does_not_materialise_full_res_chroma() {
     let jpeg_420 = std::fs::read("tests/fixtures/photo_1920x1080_420.jpg")
         .expect("photo_1920x1080_420.jpg fixture required");
 
-    let bytes = measure_bytes(move || {
-        let mut d = libjpeg_turbo_rs::Decoder::new(&jpeg_420).expect("parse");
-        d.set_fast_upsample(true);
-        d.set_output_format(libjpeg_turbo_rs::PixelFormat::Rgb);
-        let img = d.decode_image().expect("decode 420 nosmooth");
-        assert_eq!((img.width, img.height), (1920, 1080));
-    });
+    for (format, budget_mib) in [
+        (libjpeg_turbo_rs::PixelFormat::Rgb, 10),
+        (libjpeg_turbo_rs::PixelFormat::Rgba, 12),
+    ] {
+        let jpeg_420 = jpeg_420.clone();
+        let bytes = measure_bytes(move || {
+            let mut d = libjpeg_turbo_rs::Decoder::new(&jpeg_420).expect("parse");
+            d.set_fast_upsample(true);
+            d.set_output_format(format);
+            let img = d.decode_image().expect("decode 420 nosmooth");
+            assert_eq!((img.width, img.height), (1920, 1080));
+        });
 
-    eprintln!("photo_1920x1080_420 nosmooth decode: {bytes} bytes allocated");
+        assert!(
+            bytes <= budget_mib * 1024 * 1024,
+            "-nosmooth 1080p {format:?} exceeded {budget_mib} MiB with {bytes} bytes (issue #353)"
+        );
+    }
+}
 
-    assert!(
-        bytes <= 10 * 1024 * 1024,
-        "-nosmooth 1080p decode must stream chroma rows (≤ 10 MiB), got {bytes} — \
-         the fast_upsample term of the nearest streaming gate regressed (issue #353)"
-    );
+/// P4-213. 640×480 YCbCr needs at most 614,400 bytes for its three
+/// component planes at 4:2:2. Leave 128 KiB for tables and scanlines.
+/// A second packed frame would add at least 614,400 bytes.
+#[test]
+fn merged_output_uses_the_callers_buffer() {
+    use libjpeg_turbo_rs::{Decoder, PixelFormat};
+    for sampling in ["420", "422"] {
+        for format in [PixelFormat::Rgb, PixelFormat::Rgb565] {
+            let jpeg =
+                std::fs::read(format!("tests/fixtures/photo_640x480_{sampling}.jpg")).unwrap();
+            let mut output = vec![0u8; 640 * 480 * format.bytes_per_pixel()];
+            let bytes = measure_bytes(move || {
+                let mut decoder = Decoder::new(&jpeg).unwrap();
+                decoder.set_output_format(format);
+                decoder.set_merged_upsample(true);
+                let info = decoder.decode_image_into(&mut output).unwrap();
+                assert_eq!(info.bytes_written, output.len());
+            });
+            assert!(
+                bytes <= 614_400 + 128 * 1024,
+                "{sampling} {format:?} used {bytes} bytes with an existing output buffer",
+            );
+        }
+    }
 }

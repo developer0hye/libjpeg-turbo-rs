@@ -8,6 +8,16 @@ use crate::decode::marker::{JpegMetadata, MarkerReader};
 use crate::simd;
 use alloc::{boxed::Box, format, vec, vec::Vec};
 
+/// Sample JSIMD_FORCENONE once for both the routine table and the
+/// merged upsamplers, which dispatch outside the table.
+fn decode_routines() -> (simd::SimdRoutines, bool) {
+    if simd::scalar_requested() {
+        (simd::scalar::routines(), true)
+    } else {
+        (simd::detect_native(), false)
+    }
+}
+
 impl ImageInfo {
     /// EXIF orientation (1-8) parsed from `exif_data`, for parity with
     /// [`Image::exif_orientation`] and [`Decoder::exif_orientation`] on
@@ -240,11 +250,12 @@ impl<'a> Decoder<'a> {
         // MJPEG frames may omit Huffman tables; provide standard defaults
         // (JPEG spec section K.3), matching C libjpeg-turbo's std_huff_tables().
         Self::fill_default_huffman_tables(&mut metadata);
-        let routines = simd::detect();
+        let (routines, force_scalar) = decode_routines();
         Ok(Self {
             metadata,
             raw_data: data,
             routines,
+            force_scalar,
             output_format: None,
             scale: ScalingFactor::default(),
             lenient: false,
@@ -390,11 +401,12 @@ impl<'a> Decoder<'a> {
             metadata.arith_ac_params = tables.arith_ac_params;
         }
 
-        let routines = simd::detect();
+        let (routines, force_scalar) = decode_routines();
         Ok(Self {
             metadata,
             raw_data: body_data,
             routines,
+            force_scalar,
             output_format: None,
             scale: ScalingFactor::default(),
             lenient: false,
@@ -680,6 +692,8 @@ impl<'a> Decoder<'a> {
     }
 
     /// Enable or disable fast (nearest-neighbor) upsampling.
+    /// At full size, eligible 4:2:0 and 4:2:2 images can combine nearest
+    /// upsampling with RGB or undithered RGB565 conversion.
     pub fn set_fast_upsample(&mut self, fast: bool) {
         self.fast_upsample = fast;
     }

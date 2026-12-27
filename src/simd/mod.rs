@@ -153,7 +153,7 @@ impl SimdRoutines {
     /// checked first.
     ///
     /// The CPU-feature half of the precondition is discharged by construction:
-    /// the only way to obtain a `SimdRoutines` is [`detect`], which installs an
+    /// the public constructor [`detect`] and the internal native selector install an
     /// arch kernel exclusively on a CPU where runtime detection confirmed it.
     ///
     /// # Panics
@@ -304,16 +304,28 @@ impl EncoderSimdRoutines {
 
 /// Detect available SIMD features and return the best dispatch table.
 ///
-/// Checks `JSIMD_FORCENONE` env var first. If set to "1", returns scalar.
-/// Otherwise selects NEON on aarch64, scalar elsewhere.
+/// On non-Wasm targets with `std`, `JSIMD_FORCENONE=1` selects a scalar table.
 pub fn detect() -> SimdRoutines {
-    // Env-var override is a std-only debugging aid; a no_std build has
-    // no environment to read (issue #356).
-    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
-    if std::env::var("JSIMD_FORCENONE").ok().as_deref() == Some("1") {
+    if scalar_requested() {
         return scalar::routines();
     }
+    detect_native()
+}
 
+// Standalone YUV needs this decision for kernels outside the routine table
+// as well. Sample the override once per image, never in a row loop.
+pub(crate) fn scalar_requested() -> bool {
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    {
+        std::env::var("JSIMD_FORCENONE").ok().as_deref() == Some("1")
+    }
+    #[cfg(not(all(feature = "std", not(target_arch = "wasm32"))))]
+    {
+        false
+    }
+}
+
+pub(crate) fn detect_native() -> SimdRoutines {
     #[cfg(all(target_arch = "aarch64", feature = "simd"))]
     {
         return aarch64::routines();

@@ -13803,6 +13803,9 @@ dependency's `version` must match the workspace root until then.
 ## P4-213. CMYK/YCCK, 12-Bit and Lossless Decodes Stage a Full-Size Copy Even When Given a Caller Buffer — **OPEN**
 
 **Found 2026-10-07** by the `rust-code-reviewer` pass on P4-212 (#637).
+
+**Original behavior in October 2026.** This description predates the
+merged-output fix below.
 `Decoder::decode_image_into` hands the caller's buffer only to the paths that
 call `take_out_buf`. Four-component streams go through `decode_4_component` →
 `convert_4comp_output`, which allocates `width * height * bpp` and is copied
@@ -13815,6 +13818,14 @@ of staged paths. A caller — the `image`
 adapter included — therefore holds two decoded images for these inputs, and
 the memory estimate `max_memory` enforces counts neither the staging buffer
 nor the upsample planes, so the limit is non-strict there.
+
+**Merged upsampling (2026-12-28).** The H2V1 and H2V2 merged paths write
+directly into the destination for RGB and undithered RGB565. RGB565 packs
+one or two RGB scanlines at a time. The existing vertical crop fallback
+still stages its output. `tests/alloc_budget_h2v1_decode.rs` bounds the
+remaining allocations, and `tests/cross_check_nearest_row_streaming.rs`
+compares both output formats with `djpeg -nosmooth` including odd edges
+and horizontal crops.
 
 **Acceptance criteria.**
 
@@ -16537,7 +16548,7 @@ Found 2026-11-11 by the reviews of the P4-141 IDCT consolidation. `detect()`
 (`src/simd/mod.rs`) returns the scalar routine table when `JSIMD_FORCENONE=1`,
 and the module docs promise that this forces the scalar fallback. The
 decoder's hot paths choose their kernels by architecture instead of from that
-table, so they run SIMD anyway:
+table. The following list describes the behavior at filing.
 
 - **8x8 ISLOW IDCT, every SIMD architecture.** `simd::idct_islow_8x8_strided`,
   which every 8-bit 8x8 ISLOW block of a sequential, progressive, arithmetic,
@@ -16557,15 +16568,18 @@ table, so they run SIMD anyway:
   `cpu_has!`. (wasm32 is not affected: `detect()` does not read the variable
   there.)
 
+**Progress (2026-12-28).** Both merged JPEG upsampling routes now use the
+override captured by `decode_routines` when the decoder was constructed.
+The output stage selects the scalar H2V1 and H2V2 functions before entering
+the row loop for either an explicit merged request or eligible fast output.
+
 (A further `Decoder::idct_islow`, which called `neon_idct_islow` directly,
 had no caller and was deleted 2026-11-11.)
 
-This predates the consolidation (the dispatchers it replaced behaved the
-same) and does not change output where the kernels are bit-exact with their
-scalar twins. It does mean that `JSIMD_FORCENONE=1` cannot isolate a SIMD
-bug in any of these stages or measure the scalar decoder on aarch64, and any
-measurement taken under it that counted SIMD instructions in a decode ran
-these kernels.
+The remaining direct calls in IDCT, color conversion and fancy upsampling
+predate the consolidation. Where the kernels are bit-exact with their scalar
+twins the pixels agree, but `JSIMD_FORCENONE=1` still cannot isolate these
+kernels or measure a fully scalar decode on aarch64.
 
 **Acceptance criteria.** With `JSIMD_FORCENONE=1`, a decode runs no SIMD
 kernel: the routine table records whether SIMD was selected (or the strided
