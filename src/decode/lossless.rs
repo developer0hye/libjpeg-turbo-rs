@@ -42,7 +42,7 @@ pub fn undifference_row(
     // we don't panic and so a downstream bit-exactness comparison will
     // still catch the bad input rather than aborting the whole decode.
     //
-    // Undifferencing wraps modulo 0xFFFF regardless of frame precision —
+    // Undifferencing wraps modulo 2^16 regardless of frame precision —
     // C's jpeg_undifference1..7 (jdlossls.c) all compute
     // `(diff + PREDICTOR) & 0xFFFF`. Masking by `2^precision - 1` here
     // diverged from djpeg on every wrap (Fuzz Smoke run 29689718301,

@@ -93,12 +93,9 @@ off, to confirm the target still finds them or that a fix closed them:
 - **Excused after the comparison**, so the input still exercises the code: a
   scaled decode of coefficients no 8-bit image produces (the scaled IDCTs
   saturate by design), 0xFF fill before a stuffed byte in a sequential
-  Huffman frame (P4-248), raw output that equals libjpeg's with smoothing off
-  (P4-249), and a lossless mismatch whose every differing sample equals
-  libjpeg's masked to the precision (P4-66). P4-66 is only partly excused:
-  once a wrapped sample spreads through later predictions the mismatch still
-  fails, so lossless findings below 16 bits need replaying against a build
-  that wraps modulo 2^16.
+  Huffman frame (P4-248), and raw output that equals libjpeg's with smoothing off
+  (P4-249). Lossless sample comparisons are exact even when a reconstructed
+  sample wraps or contributes to a later prediction (P4-66 and P4-266).
 
 The lossless target also hands libjpeg a
 one-component frame's sampling factors as 1×1, which T.81 makes equivalent:
@@ -119,10 +116,10 @@ closed it. When an item closes, move its input into the target's corpus and
 delete the skip or excuse that named it. The first campaign (2026-10-17, one
 hour on a 20-core aarch64 host, about 44 million executions across the three
 targets) found the classes above. A later two-minute run on this tree's base
-found two more, which have no excuse yet, so their inputs fail with or without
-the switch: a scaled, fancy-upsampled, cropped YCbCr decode with two Cb
-samples wrong (P4-265), and an 8-bit RGB lossless frame with 18 samples wrong
-(P4-266). Their seeds come from
+found two more. The scaled, fancy-upsampled, cropped YCbCr case with two
+incorrect Cb samples (P4-265) still fails with or without the switch.
+The lossless RGB case (P4-266) and the P4-66 wrap case now live in
+`corpus/fuzz_lossless_diff_c/` as regressions. The initial seeds come from
 `fuzz/scripts/make_c_oracle_diff_seeds.py <cjpeg 3.x>`, which includes a small
 T.81 lossless encoder for layouts `cjpeg` cannot write; the
 `diffseed_lossless_*` files it writes into `fuzz_decompress_precision/` too.

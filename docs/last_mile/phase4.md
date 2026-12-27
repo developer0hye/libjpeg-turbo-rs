@@ -1366,15 +1366,23 @@ C expands instead of ignoring: `djpeg -rgb` on a `cjpeg -precision 12` grayscale
 
 **Status (2026-07-28): closed.** The 1-component arm of `decode_12bit_as_8bit` now expands through the same family as the 8-bit grayscale path: `Rgb`/`Bgr` triples, all eight 4bpp formats via `pad_alpha_offset` (the P4-57 construction, so a mis-grouping is unrepresentable), `Rgb565` packing, and a typed `Unsupported` error for `Cmyk`. Pinned by `tests/regression_issue_394_12bit_gray_output_format.rs` (GitHub #394): every format's returned `pixel_format`/dims/`data.len()` vs `output_buffer_size()`, per-offset channel placement against the Grayscale reference, and a C leg — `cjpeg -precision 12` + `djpeg -rgb` emits a maxval-4095 P6 whose samples, run through our documented `v * 255 / 4095` scaling, match our `Rgb` output **byte-exactly** (proving both the expansion and the underlying 12-bit sample parity). The 16-bit path has no twin: `Decoder` / `decompress_to` reject precision 16 before any format handling in `decode_image_inner` (now `src/decode/pipeline_impl/output.rs`), ahead of the lossless dispatch, so 16-bit lossless is reachable only through `decompress_16bit`, which returns an `Image16` of raw `Vec<u16>` samples with no `PixelFormat` to honour. (The 8-bit lossless grayscale expansion that `decode_lossless_image` does reach was fixed for all formats under P4-57 / #369.)
 
-## P4-66. 12-Bit Lossless Undifference Masks by Precision Where C Wraps Modulo 0xFFFF — **OPEN**
+## P4-66. Lossless Predictor Width Below 16 Bits — **CLOSED 2026-12-28**
 
-**Motivation.** Surfaced 2026-07-28 by the #382 docs audit while verifying the P4-38 attribution. `undifference_row_16` (`src/api/precision.rs`) computes `(diff + prediction) & ((1 << precision) - 1)`, but C's `jpeg_undifference1..7` (`jdlossls.c`) compute `(diff + PREDICTOR) & 0xFFFF` **unconditionally, regardless of frame precision** — the same contract whose 8-bit violation was P4-38 (Fuzz Smoke run 29689718301, fixed 2026-07-24 with `mask = 0xFFFF` in `decode/lossless.rs`). For `precision == 16` the two agree; for 12-bit or arbitrary-precision lossless streams we truncate at `2^precision - 1` where C keeps 16 bits until the output upscale stage.
+**Status (2026-12-28): closed.** The arbitrary-precision path masked each reconstructed sample to the
+frame precision before predicting its neighbours. The 8-bit decoder
+already kept 16-bit predictors (P4-38). Both paths now use
+`decode::lossless::undifference_row` and wrap modulo 2^16, as
+`jdlossls.c` does. Only the output step applies the point transform
+and casts to libjpeg's sample storage, 8 bits through precision 8 and
+16 bits above that. The 12-as-8 DCT route calls `decompress_12bit_impl`,
+which refuses lossless frames before reconstruction (P4-65).
 
-**Reachability.** Only observable when the undifference sum wraps outside `0..2^precision`, i.e. corrupt or adversarial diffs — exactly the class the P4-38 differential sweep produced for 8-bit. The new `fuzz_decompress_precision` target (issue #382) exercises this path but has no C oracle; `fuzz_decode_diff_c` drives the 8-bit `Decoder` pipeline, not `decompress_lossless_arbitrary`, so this divergence is not currently differential-fuzz-reachable.
-
-**Acceptance criteria.** `undifference_row_16` wraps modulo 0xFFFF like C, with the sample-type truncation left to the output upscale stage (mirroring the P4-38 fix); a crafted wrapping 12-bit lossless fixture cross-validated against `djpeg` (3.x decodes 12-bit lossless); a note in the fix on whether the 12-as-8 route (`decode_12bit_as_8bit`, P4-65) shares the defect.
-
-**Progress (2026-10-17).** Not 12-bit only: `decompress_lossless_arbitrary` masks every precision below 16 the same way, and differential fuzzing against libjpeg-turbo 3.2.0 hit it on 8-bit frames (11 findings in one hour on 20 cores). Because the masked sample predicts its neighbours, one wrapped sum changes later samples too, so the divergence spreads along the row and into later rows. An experimental build that wraps at 0xFFFF and masks only at output matched libjpeg byte for byte on all 11.
+`tests/lossless_predictor_width.rs` checks the saved 8-bit file and
+a 2×2 12-bit frame against libjpeg. The latter also matches `djpeg`.
+The old output [0, 856, 0, 2048] is now [0, 4952, 0, 0]. The C oracle
+also covers precisions 2–15 at Pt 0 and 1. `fuzz_lossless_diff_c` no
+longer masks differences. Its regression inputs include
+`p4_66_lossless_wrap_8bit.jpg` and the related P4-266 frame.
 
 ## P4-67. `apply_orientation` Strided Reads Are Cache-Hostile for Orientations 5-8 — **OPEN**
 
@@ -16197,22 +16205,19 @@ Acceptance: that input, and the crop matrix of
 `tests/regression_issue_683_ycbcr_output.rs` extended to 4×2/1×1/1×1 at every
 scale, byte-identical to `examples/ycbcr_decode_c_oracle.c`.
 
-## P4-266. An 8-Bit RGB Lossless Frame (Predictor 5) Differs From libjpeg in 18 Samples — **OPEN**
+## P4-266. RGB Lossless Predictor 5 Propagated a Truncated Sample — **CLOSED 2026-12-28**
 
-Found by `fuzz_lossless_diff_c` (#690) in the same run. A 61×45 three-component
-8-bit SOF3 frame (Adobe transform 0, components `R`, `G`, `B` at 1×1,
-predictor 5, Pt 0, no restart interval):
-`precision::decompress_lossless_arbitrary` differs from libjpeg's lossless
-decoder (`examples/lossless_decode_c_oracle.c`) in 18 of 8,235 samples, all
-of them from sample 2551 on (for example Rust 132 against libjpeg 4, 113
-against 241). The target's P4-66 check (every differing sample equal after
-masking to the precision) does not excuse it, and the differences are
-multiples of 64, not 256, so it is not plainly P4-66's wrap; untriaged.
-Reproducer:
-`fuzz/known_divergences/fuzz_lossless_diff_c/p4_266_lossless_rgb_predictor5.jpg`.
+**Status (2026-12-28): closed.** The 61×45 RGB frame found by `fuzz_lossless_diff_c` (#690) is a second
+case of P4-66. Predictor 5 adds half the difference of two neighbours
+to the left sample. Truncating a neighbour before that shift can change
+a later output by 128, then 64, even if the first wrapped sample still
+has the correct low byte. The first visible error was 132 instead of 4
+in red at zero-based pixel 2551 (interleaved index 7653).
 
-Acceptance: the cause identified, and that input decoded byte-identically to
-libjpeg, or the divergence shown to be P4-66 and folded into it.
+`tests/lossless_predictor_width.rs` checks all 8,235 samples against
+`examples/lossless_decode_c_oracle.c`. All 18 differences disappeared
+with full-width prediction. The file now lives at
+`fuzz/corpus/fuzz_lossless_diff_c/p4_266_lossless_rgb_predictor5.jpg`.
 
 ## P4-268. Raw Component Planes Cannot Be Decoded Into Caller-Owned Buffers — **PARTIAL: Rust strip reader landed; C ABI and progressive streaming outstanding**
 

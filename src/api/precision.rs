@@ -1459,7 +1459,7 @@ fn lossless_diff_16(
     pt: u8,
     precision: u8,
 ) -> i32 {
-    // Same clamp defense as undifference_row_16 (issue #382): callers
+    // Same clamp defense as lossless::undifference_row (issue #382): callers
     // validate `pt < precision`, this only prevents a panic path.
     let init_shift: i32 = (precision as i32)
         .saturating_sub(pt as i32)
@@ -1640,7 +1640,7 @@ pub fn decompress_16bit_with_limits(data: &[u8], limits: &DecodeLimits) -> Resul
             }
             // This row read past the end of its segment: refused (P4-254).
             check_segment_end(&br, false, false, rs, width * height, &mut Vec::new())?;
-            undifference_row_16(
+            lossless::undifference_row(
                 &diffs,
                 prev_row.as_deref(),
                 &mut output[rs..rs + width],
@@ -1684,7 +1684,7 @@ pub fn decompress_16bit_with_limits(data: &[u8], limits: &DecodeLimits) -> Resul
             // This row read past the end of its segment: refused (P4-254).
             check_segment_end(&br, false, false, rs, width * height, &mut Vec::new())?;
             for c in 0..nc {
-                undifference_row_16(
+                lossless::undifference_row(
                     &cd[c],
                     prev_rows[c].as_deref(),
                     &mut planes[c][rs..rs + width],
@@ -1722,42 +1722,6 @@ pub fn decompress_16bit_with_limits(data: &[u8], limits: &DecodeLimits) -> Resul
 /// scan's first row (T.81 H.1.2.1; `jddiffct.c` `process_restart`).
 fn starts_restart_interval(y: usize, restart_rows: Option<usize>) -> bool {
     restart_rows.is_some_and(|rows| y > 0 && y.is_multiple_of(rows))
-}
-
-fn undifference_row_16(
-    diffs: &[i16],
-    prev_row: Option<&[u16]>,
-    output: &mut [u16],
-    psv: u8,
-    precision: u8,
-    pt: u8,
-    is_first_row: bool,
-) {
-    let mask: i64 = (1i64 << precision as i64) - 1;
-    // Callers validate `pt < precision` (issue #382, mirroring
-    // jdlossls.c:247-261); clamp anyway so a future unvalidated caller
-    // cannot reintroduce the debug shift-overflow panic — same defense as
-    // `undifference_row` in decode/lossless.rs.
-    let init_shift: i32 = (precision as i32)
-        .saturating_sub(pt as i32)
-        .saturating_sub(1)
-        .clamp(0, 31);
-    let initial = 1i32 << init_shift;
-    for x in 0..diffs.len() {
-        let prediction = if is_first_row && x == 0 {
-            initial
-        } else if is_first_row {
-            output[x - 1] as i32
-        } else if x == 0 {
-            prev_row.unwrap()[0] as i32
-        } else {
-            let ra = output[x - 1] as i32;
-            let rb = prev_row.unwrap()[x] as i32;
-            let rc = prev_row.unwrap()[x - 1] as i32;
-            lossless::predict(psv, ra, rb, rc)
-        };
-        output[x] = ((diffs[x] as i32 + prediction) as i64 & mask) as u16;
-    }
 }
 
 fn decode_dc_wide(
@@ -2198,6 +2162,14 @@ fn decompress_lossless_arbitrary_impl(
         lossless::restart_interval_rows(metadata.restart_interval, width)?;
     let entropy = &data[metadata.entropy_data_offset..];
     let mut br = BitReader::new(entropy);
+    // jdlossls.c reconstructs and predicts with 16 bits at every precision.
+    // Truncate only when emitting a JSAMPLE (2–8 bits). J12SAMPLE and
+    // J16SAMPLE both carry all 16 bits, including out-of-range sums.
+    let output_mask = if precision <= 8 {
+        u8::MAX as u16
+    } else {
+        u16::MAX
+    };
     if nc == 1 {
         let mut output = vec![0u16; width * height];
         let mut prev_row: Option<Vec<u16>> = None;
@@ -2221,7 +2193,7 @@ fn decompress_lossless_arbitrary_impl(
                 });
             }
             check_segment_end(&br, segment_short, lenient, rs, width * height, warnings)?;
-            undifference_row_16(
+            lossless::undifference_row(
                 &diffs,
                 prev_row.as_deref(),
                 &mut output[rs..rs + width],
@@ -2232,9 +2204,9 @@ fn decompress_lossless_arbitrary_impl(
             );
             prev_row = Some(output[rs..rs + width].to_vec());
         }
-        if pt > 0 {
-            for v in output.iter_mut() {
-                *v = ((*v as u32) << pt) as u16;
+        if pt > 0 || precision <= 8 {
+            for v in &mut output {
+                *v = (*v << pt) & output_mask;
             }
         }
         Ok(Image16 {
@@ -2267,7 +2239,7 @@ fn decompress_lossless_arbitrary_impl(
             }
             check_segment_end(&br, segment_short, lenient, rs, width * height, warnings)?;
             for c in 0..nc {
-                undifference_row_16(
+                lossless::undifference_row(
                     &cd[c],
                     prev_rows[c].as_deref(),
                     &mut planes[c][rs..rs + width],
@@ -2282,12 +2254,7 @@ fn decompress_lossless_arbitrary_impl(
         let mut result = Vec::with_capacity(width * height * nc);
         for i in 0..width * height {
             for plane in planes.iter().take(nc) {
-                let v: u16 = if pt > 0 {
-                    ((plane[i] as u32) << pt) as u16
-                } else {
-                    plane[i]
-                };
-                result.push(v);
+                result.push((plane[i] << pt) & output_mask);
             }
         }
         Ok(Image16 {

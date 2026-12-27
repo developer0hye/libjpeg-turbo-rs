@@ -620,3 +620,8 @@ pub fn decode_with_cmyk12_c_oracle(oracle: &Path, jpeg: &[u8]) -> (usize, usize,
     );
     (fields[0], fields[1], fields[2], samples)
 }
+
+/// Stored lossless samples with no color conversion, at the frame precision.
+pub fn lossless_decode_c_oracle() -> Option<PathBuf> {
+    build_libjpeg_oracle("lossless_decode_c_oracle")
+}
