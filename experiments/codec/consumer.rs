@@ -140,15 +140,22 @@ fn main() {
                     .unwrap()
                 });
             }
-            "encar440" | "encar411" | "encarith" => {
+            "encar440" | "encar411" | "encarith" | "encarith444" => {
                 record(&|| base().subsampling(sub).arithmetic(true).encode().unwrap())
+            }
+            "encarithprog" => {
+                record(&|| base().arithmetic(true).progressive(true).encode().unwrap())
             }
             "encprog" => record(&|| base().progressive(true).encode().unwrap()),
             "encloss" => record(&|| compress_lossless(black_box(rgb), w, h, Rgb).unwrap()),
-            "dec420" | "dec444" | "dec422" | "decprog" | "decarith" | "decloss" => {
+            "dec420" | "dec444" | "dec422" | "decprog" | "decarith" | "decarithprog"
+            | "decarith444" | "decloss" => {
                 let src = match name {
                     "decprog" => base().progressive(true).encode().unwrap(),
-                    "decarith" => base().arithmetic(true).encode().unwrap(),
+                    "decarith" | "decarith444" => {
+                        base().subsampling(sub).arithmetic(true).encode().unwrap()
+                    }
+                    "decarithprog" => base().arithmetic(true).progressive(true).encode().unwrap(),
                     "decloss" => compress_lossless(rgb, w, h, Rgb).unwrap(),
                     _ => std::fs::read(format!("tests/fixtures/photo_{size}_{}.jpg", &name[3..]))
                         .unwrap(),
@@ -169,14 +176,28 @@ fn main() {
                     });
                 }
             }
-            "enc12" | "dec12" => {
-                let values = rgb.iter().map(|&b| i16::from(b) * 16).collect::<Vec<_>>();
-                if name == "enc12" {
-                    values.write_file("enc12.in");
-                    record(&|| compress_12bit(black_box(&values), w, h, 3, 85, S420).unwrap());
+            "enc12" | "dec12" | "enc12_444" | "dec12_444" | "enc12_gray" | "dec12_gray"
+            | "enc12_q100" | "dec12_q100" => {
+                let quality = if name.ends_with("q100") { 100 } else { 85 };
+                let channels = if name.ends_with("gray") { 1 } else { 3 };
+                let pixels = if channels == 1 {
+                    decompress_to(&jpeg, Grayscale).unwrap().data
                 } else {
-                    let src = compress_12bit(&values, w, h, 3, 85, S420).unwrap();
-                    save("dec12.in", &src);
+                    rgb.clone()
+                };
+                let values = pixels
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &b)| i16::from(b) * 16 + ((i * 17 + i / 19) % 16) as i16)
+                    .collect::<Vec<_>>();
+                if name.starts_with("enc") {
+                    values.write_file(&format!("{name}.in"));
+                    record(&|| {
+                        compress_12bit(black_box(&values), w, h, channels, quality, sub).unwrap()
+                    });
+                } else {
+                    let src = compress_12bit(&values, w, h, channels, quality, sub).unwrap();
+                    save(&format!("{name}.in"), &src);
                     measure(name, count, || {
                         decompress_12bit(black_box(&src)).unwrap().data
                     });

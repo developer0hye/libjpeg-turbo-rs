@@ -13,13 +13,13 @@ SRC = ROOT / "experiments/codec"
 TMP = Path(os.environ["RUNNER_TEMP"])
 BASE = "bf20b835487d4ec8cc15b46aebf305b83a2da131"
 GROUPS = {
-    "chroma": (
-        "2c6e67f738940cd4e9c4e93e5af176f0781b83b6",
-        "enc420 enc422 enc444 enc440 enc411 enc441 enc410 enc24 encfast encopt encopt440 encopt411 encopt420fast encopt420q100 encopt444q100 encar440 encar411 encarith encprog",
+    "arithmetic": (
+        "78ed3706c734d12752b0e6357f9c6ba18584fa19",
+        "encarith decarith encarithprog decarithprog encarith444 decarith444 enc420 dec420 encprog decprog",
     ),
-    "lossless": (
-        "3140466b13f592acb119de48907e06d6ac301577",
-        "encloss decloss dec16 enc420 encopt encprog dec420",
+    "precision": (
+        "19b68ca29e1d99edfb8900aee7ceb8547db9b584",
+        "enc12 dec12 enc12_444 dec12_444 enc12_gray dec12_gray enc12_q100 dec12_q100 encloss decloss dec16 enc420 dec420",
     ),
 }
 ROUNDS = 12

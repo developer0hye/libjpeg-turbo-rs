@@ -57,8 +57,12 @@ static void run(const char *test, int w, int ht, int iterations, int save) {
     pf = TJPF_BGR;
   if (strstr(test, "abgr"))
     pf = TJPF_ABGR;
-  if (CASE("enc12") || CASE("dec12"))
+  if (!strncmp(test, "enc12", 5) || !strncmp(test, "dec12", 5))
     bits = 12;
+  if (strstr(test, "_gray")) {
+    sub = TJSAMP_GRAY;
+    pf = TJPF_GRAY;
+  }
   if (CASE("enc16") || CASE("dec16"))
     bits = 16;
   char file[80];
@@ -121,7 +125,7 @@ static void run(const char *test, int w, int ht, int iterations, int save) {
     if (!strncmp(test, "encopt", 6)) {
       CHECK(tj3Set(h, TJPARAM_OPTIMIZE, 1));
     }
-    if (CASE("encprog")) {
+    if (CASE("encprog") || CASE("encarithprog")) {
       CHECK(tj3Set(h, TJPARAM_PROGRESSIVE, 1));
     }
     if (!strncmp(test, "encar", 5)) {
