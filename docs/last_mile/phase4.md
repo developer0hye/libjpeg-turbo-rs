@@ -14003,12 +14003,6 @@ previous one, while `main` already carries breaking changes since 0.8.0.
 
 ## P4-221. Encode-Path Allocations Still Need Fallible Storage and a Coverage Gate — **OPEN**
 
-**Update 2026-12-28.** The lossless encoders now reserve their row scratch
-and initial output storage fallibly. If optional compaction of a low-entropy
-JPEG fails, the original buffer is returned. The allocator-injection suite
-covers these requests. Writer growth and other encode allocations still need
-work, so the project-wide item remains open.
-
 **Found 2026-10-07** by the `docs-drift-auditor` pass on P4-217, while checking
 `docs/STABILITY.md`'s allocation sentence: `src/encode/` had 87
 `vec![x; n]` / `Vec::with_capacity(n)` sites (131 `vec!` uses of any shape)
@@ -14031,6 +14025,12 @@ of the input size, and a server encoding caller-sized uploads still wants a
 2. The decode allocation gate (or a sibling) covers `src/encode/` with an
    inventory of the bounded remainder.
 3. `tests/miri_alloc_failure.rs` gains an encode refusal case.
+
+**Update 2026-12-28.** The lossless encoders now reserve their row scratch
+and initial output storage fallibly. If optional compaction of a low-entropy
+JPEG fails, the original buffer is returned. The allocator-injection suite
+covers these requests. Writer growth and other encode allocations still need
+work, so the project-wide item remains open.
 
 ## P4-214. No Benchmark Measures a Default-Profile Downstream Consumer — **CLOSED 2026-10-07**
 
