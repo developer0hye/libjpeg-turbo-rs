@@ -178,6 +178,48 @@ pub(super) struct UpsampleWindow {
     pub(super) reinit_upsampler: bool,
 }
 
+// Count layout work on this test thread, independent of the machine's speed.
+#[cfg(all(test, feature = "std"))]
+std::thread_local! {
+    static IDCT_SPAN_CALCULATIONS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+}
+
+/// Destination geometry shared by every block in a component plane.
+/// Keep the fields private so the span always describes this size and stride.
+pub(super) struct IdctLayout {
+    size: usize,
+    stride: usize,
+    span: usize,
+}
+
+#[cold]
+fn invalid_idct_destination() -> JpegError {
+    JpegError::CorruptData(String::from("IDCT block does not fit its component plane"))
+}
+
+impl IdctLayout {
+    #[inline]
+    pub(super) fn new(size: usize, stride: usize) -> Result<Self> {
+        if !(1..=16).contains(&size) || stride < size {
+            return Err(invalid_idct_destination());
+        }
+        #[cfg(all(test, feature = "std"))]
+        IDCT_SPAN_CALCULATIONS.set(IDCT_SPAN_CALCULATIONS.get() + 1);
+        let span = (size - 1)
+            .checked_mul(stride)
+            .and_then(|bytes| bytes.checked_add(size))
+            .ok_or_else(invalid_idct_destination)?;
+        Ok(Self { size, stride, span })
+    }
+
+    /// The block coordinates are in the padded grid whose plane allocation
+    /// passed `checked_span`. The final slice is still checked on every write.
+    #[inline]
+    pub(super) fn offset(&self, block_x: usize, block_y: usize) -> usize {
+        (block_y * self.stride + block_x) * self.size
+    }
+}
+
 impl<'a> Decoder<'a> {
     /// Select the IDCT function based on the configured DCT method.
     #[inline(always)]
@@ -198,7 +240,8 @@ impl<'a> Decoder<'a> {
     ///
     /// Every kernel writes `block_size` rows of `block_size` samples, which
     /// span `(block_size - 1) * stride + block_size` bytes from `offset`.
-    /// That span is checked per block (8x8 ISLOW blocks are checked again
+    /// Baseline scans precompute the span once per component. Every block
+    /// still checks its destination (8x8 ISLOW blocks are checked again
     /// inside `simd::idct_islow_8x8_strided`, which guards its own raw
     /// store), so the decode loops need no `unsafe` and a block that does
     /// not fit is an error rather than a write outside the plane. Its cost
@@ -213,22 +256,28 @@ impl<'a> Decoder<'a> {
         stride: usize,
         block_size: usize,
     ) -> Result<()> {
-        let n: usize = block_size;
-        let span: Option<usize> = n
-            .checked_sub(1)
-            .and_then(|rows| rows.checked_mul(stride))
-            .and_then(|bytes| bytes.checked_add(n));
-        let dst: Option<&mut [u8]> = match span {
-            Some(span) if (1..=16).contains(&n) && stride >= n => offset
-                .checked_add(span)
-                .and_then(|end| plane.get_mut(offset..end)),
-            _ => None,
-        };
-        let Some(dst) = dst else {
-            return Err(JpegError::CorruptData(String::from(
-                "IDCT block does not fit its component plane",
-            )));
-        };
+        let layout = IdctLayout::new(block_size, stride)?;
+        self.idct_block_with_layout(coeffs, quant, plane, offset, &layout)
+    }
+
+    #[inline(always)]
+    pub(super) fn idct_block_with_layout(
+        &self,
+        coeffs: &[i16; 64],
+        quant: &[u16; 64],
+        plane: &mut [u8],
+        offset: usize,
+        layout: &IdctLayout,
+    ) -> Result<()> {
+        let IdctLayout {
+            size: n,
+            stride,
+            span,
+        } = *layout;
+        let dst = offset
+            .checked_add(span)
+            .and_then(|end| plane.get_mut(offset..end))
+            .ok_or_else(invalid_idct_destination)?;
         if n == 8 {
             if matches!(self.dct_method, DctMethod::IsLow)
                 && crate::simd::idct_islow_8x8_strided(coeffs, quant, dst, stride)
@@ -307,8 +356,8 @@ impl<'a> Decoder<'a> {
             6 => via_block!(6, |out| idct_extended::idct_6x6(coeffs, quant, &mut out)),
             5 => via_block!(5, |out| idct_extended::idct_5x5(coeffs, quant, &mut out)),
             3 => via_block!(3, |out| idct_extended::idct_3x3(coeffs, quant, &mut out)),
-            // `idct_block_into` handles 8, 4, 2 and 1 and refuses sizes
-            // outside 1..=16 before calling, so this arm is unreachable.
+            // `idct_block_with_layout` handles 8, 4, 2 and 1, and
+            // `IdctLayout` refuses sizes outside 1..=16.
             _ => {
                 return Err(JpegError::CorruptData(format!(
                     "IDCT block size {n} has no kernel"
@@ -1422,6 +1471,27 @@ mod idct_block_into_tests {
     use crate::decode::{idct_extended, idct_scaled};
     use alloc::vec;
     use alloc::vec::Vec;
+
+    /// Issue #793: the checked IDCT span is constant for each component.
+    /// Recomputing it for every source block is especially costly at 1/8.
+    #[cfg(feature = "std")]
+    #[test]
+    fn baseline_computes_one_idct_span_per_component() {
+        use super::IDCT_SPAN_CALCULATIONS;
+        use crate::{ScalingFactor, StreamingDecoder};
+
+        let jpeg = include_bytes!("../../../tests/fixtures/red_16x16_444.jpg");
+        for denom in [8, 4, 2, 1] {
+            let mut decoder = StreamingDecoder::new(jpeg).expect("baseline header");
+            decoder.set_output_format(PixelFormat::Rgb);
+            decoder.set_scale(ScalingFactor::try_new(1, denom).expect("standard scale"));
+            IDCT_SPAN_CALCULATIONS.set(0);
+            let image = decoder.decode().expect("baseline RGB");
+            // djpeg 3.2.0 -rgb -scale 1/D red_16x16_444.jpg at all four scales.
+            assert_eq!(image.data, [254, 0, 0].repeat((16 / denom as usize).pow(2)));
+            assert_eq!(IDCT_SPAN_CALCULATIONS.get(), 3, "scale 1/{denom}");
+        }
+    }
 
     const CANARY: u8 = 0xA5;
 

@@ -340,7 +340,7 @@ pub fn detect() -> SimdRoutines {
 /// then takes its safe path.
 ///
 /// This is the decoder's one `unsafe` IDCT store. Every 8-bit decode path
-/// that writes an 8x8 ISLOW block into a plane (`Decoder::idct_block_into`,
+/// that writes an 8x8 ISLOW block into a plane (`Decoder::idct_block_with_layout`,
 /// `ProgressiveDecoder::idct_block_into`) comes through here: the safe kernel
 /// into a stack block plus a row copy measured 8-17% slower on store-bound
 /// paths, so the store keeps its kernel and its bounds argument lives in one

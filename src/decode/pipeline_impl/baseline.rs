@@ -1,6 +1,8 @@
+use super::color::IdctLayout;
 use super::Decoder;
 use crate::common::error::{DecodeWarning, JpegError, Result, MAX_DECODE_WARNINGS};
 use crate::common::huffman_table::HuffmanTable;
+use crate::common::layout::checked_span;
 use crate::common::quant_table::QuantTable;
 use crate::common::try_alloc::{try_filled_vec, try_zeroed_bytes};
 use crate::common::types::FrameHeader;
@@ -141,7 +143,7 @@ impl<'a> Decoder<'a> {
             .map(|(ci, comp)| {
                 let comp_w = mcus_x * comp.horizontal_sampling as usize * comp_block_sizes[ci];
                 let comp_h = mcus_y * comp.vertical_sampling as usize * comp_block_sizes[ci];
-                let size: usize = comp_w * comp_h;
+                let size: usize = checked_span(&[comp_w, comp_h], "baseline component plane")?;
                 // P4-209: frame-geometry sized, so refusal must be an error.
                 try_zeroed_bytes(size, "baseline component plane")
             })
@@ -165,22 +167,24 @@ impl<'a> Decoder<'a> {
         }
 
         struct CompLayout {
-            comp_w: usize,
             h_blocks: usize,
             v_blocks: usize,
-            block_size: usize,
+            idct: IdctLayout,
         }
         let comp_layouts: Vec<CompLayout> = frame
             .components
             .iter()
             .enumerate()
-            .map(|(ci, comp)| CompLayout {
-                comp_w: mcus_x * comp.horizontal_sampling as usize * comp_block_sizes[ci],
-                h_blocks: comp.horizontal_sampling as usize,
-                v_blocks: comp.vertical_sampling as usize,
-                block_size: comp_block_sizes[ci],
+            .map(|(ci, comp)| {
+                let h_blocks = comp.horizontal_sampling as usize;
+                let size = comp_block_sizes[ci];
+                Ok(CompLayout {
+                    h_blocks,
+                    v_blocks: comp.vertical_sampling as usize,
+                    idct: IdctLayout::new(size, mcus_x * h_blocks * size)?,
+                })
             })
-            .collect();
+            .collect::<Result<_>>()?;
 
         let entropy_data = &self.raw_data[self.metadata.entropy_data_offset..];
         let mut bit_reader = BitReader::new(entropy_data);
@@ -226,18 +230,17 @@ impl<'a> Decoder<'a> {
                                     )
                                     .map_err(|e| short_segment_error(&bit_reader, e))?;
 
-                                let bs: usize = layout.block_size;
-                                let block_x: usize = (mcu_x * layout.h_blocks + h) * bs;
-                                let block_y: usize = (mcu_y * layout.v_blocks + v) * bs;
-                                let dst_offset: usize = block_y * layout.comp_w + block_x;
+                                let dst_offset = layout.idct.offset(
+                                    mcu_x * layout.h_blocks + h,
+                                    mcu_y * layout.v_blocks + v,
+                                );
 
-                                self.idct_block_into(
+                                self.idct_block_with_layout(
                                     &coeffs,
                                     qt_values,
                                     &mut component_planes[comp_idx],
                                     dst_offset,
-                                    layout.comp_w,
-                                    bs,
+                                    &layout.idct,
                                 )?;
                             }
                         }
@@ -302,18 +305,17 @@ impl<'a> Decoder<'a> {
                                 }
 
                                 if mcu_y >= mcu_y_start && mcu_y < mcu_y_end {
-                                    let bs: usize = layout.block_size;
-                                    let block_x: usize = (mcu_x * layout.h_blocks + h) * bs;
-                                    let block_y: usize = (mcu_y * layout.v_blocks + v) * bs;
-                                    let dst_offset: usize = block_y * layout.comp_w + block_x;
+                                    let dst_offset = layout.idct.offset(
+                                        mcu_x * layout.h_blocks + h,
+                                        mcu_y * layout.v_blocks + v,
+                                    );
 
-                                    self.idct_block_into(
+                                    self.idct_block_with_layout(
                                         &coeffs,
                                         qt_values,
                                         &mut component_planes[comp_idx],
                                         dst_offset,
-                                        layout.comp_w,
-                                        bs,
+                                        &layout.idct,
                                     )?;
                                 }
                             }
@@ -368,7 +370,7 @@ impl<'a> Decoder<'a> {
                 let comp_w: usize =
                     mcus_x * comp.horizontal_sampling as usize * comp_block_sizes[ci];
                 let comp_h: usize = mcus_y * comp.vertical_sampling as usize * comp_block_sizes[ci];
-                let size: usize = comp_w * comp_h;
+                let size: usize = checked_span(&[comp_w, comp_h], "baseline component plane")?;
                 try_filled_vec(size, 128u8, "baseline component plane")
             })
             .collect::<Result<Vec<Vec<u8>>>>()?;
@@ -429,7 +431,7 @@ impl<'a> Decoder<'a> {
             // which may have more blocks than the encoded data.
             let plane_blocks_x: usize = mcus_x * h_samp;
             let bs: usize = comp_block_sizes[comp_idx];
-            let comp_w: usize = plane_blocks_x * bs;
+            let idct = IdctLayout::new(bs, plane_blocks_x * bs)?;
 
             // Resolve Huffman tables for this scan
             let dc_table: &HuffmanTable =
@@ -522,17 +524,12 @@ impl<'a> Decoder<'a> {
                     }
 
                     // IDCT and store into the component plane
-                    let block_x: usize = bx * bs;
-                    let block_y: usize = by * bs;
-                    let dst_offset: usize = block_y * comp_w + block_x;
-
-                    self.idct_block_into(
+                    self.idct_block_with_layout(
                         &coeffs,
                         qt_values,
                         &mut component_planes[comp_idx],
-                        dst_offset,
-                        comp_w,
-                        bs,
+                        idct.offset(bx, by),
+                        &idct,
                     )?;
 
                     // This block read past the end of its segment (djpeg's
