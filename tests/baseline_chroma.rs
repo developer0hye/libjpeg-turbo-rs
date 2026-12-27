@@ -156,17 +156,17 @@ fn gathered_chroma_matches_cjpeg_at_partial_mcus() {
     }
 }
 
-/// The two-pass encoder holds three padded sample planes, two bytes
-/// per pixel of initial entropy space, and one set of i16 blocks.
-/// One extra plane covers headers, tables and the flat image's JPEG.
+/// The two-pass encoder holds three padded sample planes and a single
+/// set of i16 blocks. One extra plane covers headers, tables and a flat
+/// image's entropy data. A two-byte-per-pixel staging buffer exceeds it.
 #[test]
 fn optimized_huffman_reserves_the_coefficient_grid_once() {
     let (width, height) = (640, 480);
     for (sampling, bytes_per_pixel) in [
-        (Subsampling::S420, 9),
-        (Subsampling::S444, 12),
-        (Subsampling::S440, 10),
-        (Subsampling::S410, 9),
+        (Subsampling::S420, 7),
+        (Subsampling::S444, 10),
+        (Subsampling::S440, 8),
+        (Subsampling::S410, 7),
     ] {
         let pixels = vec![141; width * height * 3];
         let bytes = allocation_bytes::measure_bytes(move || {
@@ -183,4 +183,21 @@ fn optimized_huffman_reserves_the_coefficient_grid_once() {
             "{sampling:?} requested {bytes} bytes, budget {budget}"
         );
     }
+}
+
+#[test]
+fn tiny_smoothed_image_leaves_room_for_its_first_entropy_block() {
+    // Smoothing also uses the two-pass writer. Its standard Huffman
+    // tables need more header space than the optimized flat-image ones.
+    let jpeg = Encoder::new(&[64, 95, 174], 1, 1, PixelFormat::Rgb)
+        .subsampling(Subsampling::S420)
+        .smoothing_factor(12)
+        .encode()
+        .unwrap();
+    assert!(jpeg.len() > 512);
+    assert!(
+        jpeg.capacity() < 2048,
+        "unexpected growth to {} bytes",
+        jpeg.capacity()
+    );
 }

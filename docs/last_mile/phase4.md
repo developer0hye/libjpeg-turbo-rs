@@ -8047,9 +8047,9 @@ an infallible constructor and so needs an API decision (panic, or a fallible
 
 * **Criterion 3 — done, and it is the load-bearing one.** The rule is enforced
   by `tests/sizing_arithmetic_gate.rs` against
-  `docs/sizing_arithmetic_inventory.tsv`. On 2026-12-27 it classified 102
-  `saturating_*` occurrences in 87 inventory rows after removal of the four
-  baseline chroma padding clamps. A new one fails the build until
+  `docs/sizing_arithmetic_inventory.tsv`. It records each remaining
+  `saturating_*` use in the scanned library sources, its count and its
+  classification. A new one fails the build until
   a human classifies it; a stale row fails until it is removed. **Naming the
   mechanism was part of the criterion, so: it is a test, not a grep or a review
   checklist** — a test runs on every CI leg and cannot be skipped by a reviewer
@@ -11819,9 +11819,9 @@ sub-invariant or a CI leg, not an untested site) and are context.
 
 1. **Three uncalled functions holding `unsafe` (7 sites between them)** are
    deleted, or given a caller *and* a test:
-   `encode_ac_sparse_lsb` (`src/encode/huffman_encode.rs:957`, 2 sites,
+   `encode_ac_sparse_lsb` (`src/encode/huffman_encode.rs`, 2 sites,
    `#[allow(dead_code)]`), `encode_mcu_420_half_chroma`
-   (`src/encode/pipeline_impl/mcu.rs:1351`, 4 sites, `pub(super)`, never
+   (`src/encode/pipeline_impl/mcu.rs`, 4 sites, `pub(super)`, never
    called) and `transpose_8x8_i16` (`src/simd/x86_64/avx2_idct.rs:481`, 1
    site, `#[allow(dead_code)]`, carrying `#[target_feature(enable = "avx2")]`
    over SSE2-only intrinsics). Verified by `grep -rn <name> src/ crates/
@@ -13989,13 +13989,15 @@ previous one, while `main` already carries breaking changes since 0.8.0.
    `project.yaml` (it names a work address), run `helper.py build_fuzzers`, and
    submit to `google/oss-fuzz` — or run an equivalent sustained campaign.
 
-## P4-221. Encode-Path Allocations Are All Infallible and No Gate Tracks Them — **OPEN**
+<a id="p4-221-encode-path-allocations-are-all-infallible-and-no-gate-tracks-them--open"></a>
+
+## P4-221. Encode-Path Allocations Still Need Fallible Storage and a Coverage Gate — **OPEN**
 
 **Found 2026-10-07** by the `docs-drift-auditor` pass on P4-217, while checking
-`docs/STABILITY.md`'s allocation sentence: `src/encode/` has 87
+`docs/STABILITY.md`'s allocation sentence: `src/encode/` had 87
 `vec![x; n]` / `Vec::with_capacity(n)` sites (131 `vec!` uses of any shape)
-and no `common::try_alloc` call, so an
-allocator refusal during an encode aborts the process. P4-209 and its gate
+and no `common::try_alloc` call. At the time an allocation failure
+during encoding aborted the process. P4-209 and its gate
 (`tests/decode_alloc_gate.rs`) cover `src/decode/` only; P4-216 covers the
 12/16-bit decode entry points in `src/api/`.
 
@@ -14005,6 +14007,11 @@ the amplification a hostile file gets on decode does not exist here — but the
 coefficient buffers of the progressive and optimised encoders are a multiple
 of the input size, and a server encoding caller-sized uploads still wants a
 `Result`, not an abort.
+
+**Update 2026-12-28.** The two-pass Huffman path now uses
+`try_with_capacity` for the coefficient grid and `try_reserved_vec` for
+the initial JPEG buffer in `compress_optimized_with_params`. The entropy
+writer can still grow, for example when byte stuffing exceeds the estimate.
 
 **Acceptance criteria.**
 

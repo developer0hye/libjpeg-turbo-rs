@@ -2,10 +2,11 @@ use super::{
     build_huff_table, checked_span, compress_cmyk, convert_to_ycbcr_padded,
     downsample_chroma_block, extract_block, format, fullsize_smooth_plane,
     h2v2_smooth_downsample_plane, marker_writer, may_use_islow_simd_kernel, scale_quant_for_fdct,
-    scale_quant_for_ifast, tables, vec, BitWriter, CompressParams, DctMethod, HuffmanEncoder,
+    scale_quant_for_ifast, tables, BitWriter, CompressParams, DctMethod, HuffmanEncoder,
     ImageLayout, JpegError, PixelFormat, QuantDivisors, ResolvedHuffman, Result, Subsampling,
     ToString, Vec,
 };
+use crate::encode::huffman_encode::HuffTable;
 
 /// Compress with optimized Huffman tables (2-pass encoding).
 ///
@@ -36,12 +37,10 @@ pub fn compress_optimized(
     )
 }
 
-/// Two-pass optimized-Huffman encode, and the only path that applies
-/// `smoothing_factor` — it needs full-plane buffering.
-///
-/// Custom Huffman tables are deliberately ignored: `optimize_coding` derives
-/// tables from the actual symbol statistics, which is the point of the pass,
-/// and matches libjpeg when both are supplied.
+/// Two-pass encoding for optimized Huffman coding or full-plane smoothing.
+/// CMYK has a separate implementation. When optimization is enabled, the
+/// symbol histogram takes precedence over custom tables, as in libjpeg.
+/// Smoothing alone uses the caller's tables or the Annex K defaults.
 pub fn compress_optimized_with_params(params: &CompressParams<'_>) -> Result<Vec<u8>> {
     let CompressParams {
         pixels,
@@ -782,8 +781,95 @@ pub fn compress_optimized_with_params(params: &CompressParams<'_>) -> Result<Vec
     } = resolved;
 
     debug_assert_eq!(all_blocks.len(), block_count);
-    // === Pass 2: Encode all buffered blocks with optimal tables ===
-    let mut bit_writer = BitWriter::for_frame(width, height);
+    // The histogram already includes DC resets at restart boundaries.
+    // Use its exact bit count before stuffing instead of reserving two
+    // bytes per pixel. Allow one padding byte and two marker bytes per
+    // restart plus 1/16 slack for stuffing. The writer can still grow.
+    let bits = entropy_bits(&dc_luma_freq, &dc_luma_table)
+        + entropy_bits(&ac_luma_freq, &ac_luma_table)
+        + entropy_bits(&dc_chroma_freq, &dc_chroma_table)
+        + entropy_bits(&ac_chroma_freq, &ac_chroma_table);
+    let bytes = bits.div_ceil(8);
+    let restarts = (mcus_x as u64 * mcus_y as u64 - 1)
+        .checked_div(u64::from(restart_interval))
+        .unwrap_or(0);
+    // Leave 512 bytes for the writer's per-block reserve and 512 for
+    // fixed headers (including two wide DQTs). Budget for all four DHT
+    // symbol lists even though grayscale writes only two. Smoothing
+    // without optimization can use larger tables.
+    let symbols: u64 = [
+        &dc_luma_bits,
+        &ac_luma_bits,
+        &dc_chroma_bits,
+        &ac_chroma_bits,
+    ]
+    .into_iter()
+    .flat_map(|counts| &counts[1..])
+    .map(|&n| u64::from(n))
+    .sum();
+    let estimate = bytes + bytes / 16 + restarts * 3 + 1024 + symbols;
+    let capacity = usize::try_from(estimate).map_err(|_| JpegError::LimitExceeded {
+        what: "two-pass encode output",
+        actual: estimate,
+        limit: isize::MAX as u64,
+    })?;
+    let mut output =
+        crate::common::try_alloc::try_reserved_vec(capacity, "two-pass encode output")?;
+
+    marker_writer::write_soi(&mut output);
+    marker_writer::write_app0_jfif(&mut output);
+
+    // Quantization tables
+    marker_writer::write_dqt(&mut output, 0, &luma_quant);
+    if !is_grayscale {
+        marker_writer::write_dqt(&mut output, 1, &chroma_quant);
+    }
+
+    // Frame header
+    if is_grayscale {
+        let components = [(1, 1, 1, 0)];
+        marker_writer::write_sof0(
+            &mut output,
+            original_width as u16,
+            original_height as u16,
+            &components,
+        );
+    } else {
+        let (h_samp, v_samp) = subsampling.sampling_factors();
+        let components = [(1, h_samp, v_samp, 0), (2, 1, 1, 1), (3, 1, 1, 1)];
+        marker_writer::write_sof0(
+            &mut output,
+            original_width as u16,
+            original_height as u16,
+            &components,
+        );
+    }
+
+    // Write the selected Huffman tables.
+    marker_writer::write_dht(&mut output, 0, 0, &dc_luma_bits, &dc_luma_values);
+    marker_writer::write_dht(&mut output, 1, 0, &ac_luma_bits, &ac_luma_values);
+    if !is_grayscale {
+        marker_writer::write_dht(&mut output, 0, 1, &dc_chroma_bits, &dc_chroma_values);
+        marker_writer::write_dht(&mut output, 1, 1, &ac_chroma_bits, &ac_chroma_values);
+    }
+
+    // DRI marker — emitted from `write_scan_header` in C
+    // (jcmarker.c::emit_dri), i.e. right before SOS in the only scan.
+    if restart_interval > 0 {
+        marker_writer::write_dri(&mut output, restart_interval);
+    }
+
+    // Scan header
+    if is_grayscale {
+        let scan_components = [(1, 0, 0)];
+        marker_writer::write_sos(&mut output, &scan_components);
+    } else {
+        let scan_components = [(1, 0, 0), (2, 1, 1), (3, 1, 1)];
+        marker_writer::write_sos(&mut output, &scan_components);
+    }
+
+    // === Pass 2: Append the scan to the final JPEG buffer ===
+    let mut bit_writer = BitWriter::from_prefix(output);
     let mut prev_dc_y: i16 = 0;
     let mut prev_dc_cb: i16 = 0;
     let mut prev_dc_cr: i16 = 0;
@@ -796,7 +882,7 @@ pub fn compress_optimized_with_params(params: &CompressParams<'_>) -> Result<Vec
         for _mcu_col in 0..mcus_x {
             if ri_enc > 0 && mcu_count_enc > 0 && mcu_count_enc.is_multiple_of(ri_enc) {
                 // Insert RST marker, reset DC predictors per
-                // C jchuff.c::flush_packet.
+                // C jchuff.c::emit_restart.
                 bit_writer.flush_restart();
                 bit_writer.write_restart_marker(rst_count_enc);
                 rst_count_enc = (rst_count_enc + 1) & 7;
@@ -988,65 +1074,7 @@ pub fn compress_optimized_with_params(params: &CompressParams<'_>) -> Result<Vec
         }
     }
 
-    bit_writer.flush();
-
-    // Assemble output with optimal DHT markers
-    let mut output = Vec::with_capacity(bit_writer.data().len() + 1024);
-
-    marker_writer::write_soi(&mut output);
-    marker_writer::write_app0_jfif(&mut output);
-
-    // Quantization tables
-    marker_writer::write_dqt(&mut output, 0, &luma_quant);
-    if !is_grayscale {
-        marker_writer::write_dqt(&mut output, 1, &chroma_quant);
-    }
-
-    // Frame header
-    if is_grayscale {
-        let components = vec![(1, 1, 1, 0)];
-        marker_writer::write_sof0(
-            &mut output,
-            original_width as u16,
-            original_height as u16,
-            &components,
-        );
-    } else {
-        let (h_samp, v_samp) = subsampling.sampling_factors();
-        let components = vec![(1, h_samp, v_samp, 0), (2, 1, 1, 1), (3, 1, 1, 1)];
-        marker_writer::write_sof0(
-            &mut output,
-            original_width as u16,
-            original_height as u16,
-            &components,
-        );
-    }
-
-    // Write optimal Huffman tables
-    marker_writer::write_dht(&mut output, 0, 0, &dc_luma_bits, &dc_luma_values);
-    marker_writer::write_dht(&mut output, 1, 0, &ac_luma_bits, &ac_luma_values);
-    if !is_grayscale {
-        marker_writer::write_dht(&mut output, 0, 1, &dc_chroma_bits, &dc_chroma_values);
-        marker_writer::write_dht(&mut output, 1, 1, &ac_chroma_bits, &ac_chroma_values);
-    }
-
-    // DRI marker — emitted from `write_scan_header` in C
-    // (jcmarker.c::emit_dri), i.e. right before SOS in the only scan.
-    if restart_interval > 0 {
-        marker_writer::write_dri(&mut output, restart_interval);
-    }
-
-    // Scan header
-    if is_grayscale {
-        let scan_components = vec![(1, 0, 0)];
-        marker_writer::write_sos(&mut output, &scan_components);
-    } else {
-        let scan_components = vec![(1, 0, 0), (2, 1, 1), (3, 1, 1)];
-        marker_writer::write_sos(&mut output, &scan_components);
-    }
-
-    // Entropy-coded data
-    output.extend_from_slice(bit_writer.data());
+    let mut output = bit_writer.into_vec();
     marker_writer::write_eoi(&mut output);
 
     Ok(output)
@@ -1302,4 +1330,17 @@ pub(super) fn gather_downsampled_block(
     let mut quantized = [0i16; 64];
     fdct_quantize_fn(&mut block, quant_table, &mut quantized);
     quantized
+}
+
+/// The low nibble gives the magnitude length for AC run/size symbols
+/// (including EOB and ZRL), and the category for sequential DC. Ignore
+/// the optimizer's pseudo-symbol at 256. Even four tables of u32::MAX
+/// counts with 16-bit prefixes and 15 magnitude bits fit in u64.
+fn entropy_bits(frequencies: &[u32; 257], table: &HuffTable) -> u64 {
+    frequencies
+        .iter()
+        .zip(&table.ehufsi)
+        .enumerate()
+        .map(|(symbol, (&count, &len))| u64::from(count) * (u64::from(len) + (symbol & 15) as u64))
+        .sum()
 }
