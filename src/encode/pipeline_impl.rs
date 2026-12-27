@@ -46,10 +46,8 @@ mod sampling;
 #[cfg(test)]
 mod tests;
 
-use dispatch::{
-    may_use_islow_simd_kernel, resolve_quant_tables, select_bgr_to_ycbcr_fn,
-    select_bgra_to_ycbcr_fn, select_rgba_to_ycbcr_fn, ColorConvertRowFn,
-};
+use dispatch::{may_use_islow_simd_kernel, resolve_quant_tables};
+pub(crate) use dispatch::{select_color_row, ColorConvertRowFn};
 use huffman_tables::ResolvedHuffman;
 use mcu::{encode_color_mcu, encode_color_mcu_with_dummies, encode_single_block, is_y_dummy};
 pub use params::CompressParams;

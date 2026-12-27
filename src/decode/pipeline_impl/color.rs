@@ -385,8 +385,7 @@ impl<'a> Decoder<'a> {
     }
 
     #[inline(always)]
-    pub(super) fn ycbcr_to_rgba_row(
-        &self,
+    fn ycbcr_to_rgba_row<const SIMD: bool>(
         y: &[u8],
         cb: &[u8],
         cr: &[u8],
@@ -394,13 +393,13 @@ impl<'a> Decoder<'a> {
         width: usize,
     ) {
         #[cfg(all(target_arch = "aarch64", feature = "simd"))]
-        {
+        if SIMD {
             return crate::simd::aarch64::color::neon_ycbcr_to_rgba_row(y, cb, cr, out, width);
         }
 
         #[cfg(all(target_arch = "x86_64", feature = "simd"))]
         {
-            if crate::cpu_has!("avx2") {
+            if SIMD && crate::cpu_has!("avx2") {
                 return crate::simd::x86_64::avx2_color::avx2_ycbcr_to_rgba_row(
                     y, cb, cr, out, width,
                 );
@@ -408,17 +407,15 @@ impl<'a> Decoder<'a> {
         }
 
         #[cfg(all(target_arch = "wasm32", feature = "simd", target_feature = "simd128"))]
-        {
+        if SIMD {
             return crate::simd::wasm32::color::wasm_ycbcr_to_rgba_row(y, cb, cr, out, width);
         }
 
-        #[allow(unreachable_code)]
         crate::decode::color::ycbcr_to_rgba_row(y, cb, cr, out, width)
     }
 
     #[inline(always)]
-    pub(super) fn ycbcr_to_bgr_row(
-        &self,
+    fn ycbcr_to_bgr_row<const SIMD: bool>(
         y: &[u8],
         cb: &[u8],
         cr: &[u8],
@@ -426,13 +423,13 @@ impl<'a> Decoder<'a> {
         width: usize,
     ) {
         #[cfg(all(target_arch = "aarch64", feature = "simd"))]
-        {
+        if SIMD {
             return crate::simd::aarch64::color::neon_ycbcr_to_bgr_row(y, cb, cr, out, width);
         }
 
         #[cfg(all(target_arch = "x86_64", feature = "simd"))]
         {
-            if crate::cpu_has!("avx2") {
+            if SIMD && crate::cpu_has!("avx2") {
                 return crate::simd::x86_64::avx2_color::avx2_ycbcr_to_bgr_row(
                     y, cb, cr, out, width,
                 );
@@ -440,17 +437,15 @@ impl<'a> Decoder<'a> {
         }
 
         #[cfg(all(target_arch = "wasm32", feature = "simd", target_feature = "simd128"))]
-        {
+        if SIMD {
             return crate::simd::wasm32::color::wasm_ycbcr_to_bgr_row(y, cb, cr, out, width);
         }
 
-        #[allow(unreachable_code)]
         crate::decode::color::ycbcr_to_bgr_row(y, cb, cr, out, width)
     }
 
     #[inline(always)]
-    pub(super) fn ycbcr_to_bgra_row(
-        &self,
+    fn ycbcr_to_bgra_row<const SIMD: bool>(
         y: &[u8],
         cb: &[u8],
         cr: &[u8],
@@ -458,13 +453,13 @@ impl<'a> Decoder<'a> {
         width: usize,
     ) {
         #[cfg(all(target_arch = "aarch64", feature = "simd"))]
-        {
+        if SIMD {
             return crate::simd::aarch64::color::neon_ycbcr_to_bgra_row(y, cb, cr, out, width);
         }
 
         #[cfg(all(target_arch = "x86_64", feature = "simd"))]
         {
-            if crate::cpu_has!("avx2") {
+            if SIMD && crate::cpu_has!("avx2") {
                 return crate::simd::x86_64::avx2_color::avx2_ycbcr_to_bgra_row(
                     y, cb, cr, out, width,
                 );
@@ -472,11 +467,10 @@ impl<'a> Decoder<'a> {
         }
 
         #[cfg(all(target_arch = "wasm32", feature = "simd", target_feature = "simd128"))]
-        {
+        if SIMD {
             return crate::simd::wasm32::color::wasm_ycbcr_to_bgra_row(y, cb, cr, out, width);
         }
 
-        #[allow(unreachable_code)]
         crate::decode::color::ycbcr_to_bgra_row(y, cb, cr, out, width)
     }
 
@@ -494,15 +488,40 @@ impl<'a> Decoder<'a> {
         width: usize,
         row_index: usize,
     ) {
+        if format == PixelFormat::Rgb {
+            self.ycbcr_to_rgb_row(y, cb, cr, out, width);
+        } else {
+            Self::convert_other_packed_row::<true>(
+                format,
+                y,
+                cb,
+                cr,
+                out,
+                width,
+                self.dither_565.then_some(row_index),
+            );
+        }
+    }
+
+    // RGB has a separate fast path, including merged upsampling. All other
+    // packed layouts share this dispatch with the standalone YUV API.
+    #[inline(always)]
+    pub(crate) fn convert_other_packed_row<const SIMD: bool>(
+        format: PixelFormat,
+        y: &[u8],
+        cb: &[u8],
+        cr: &[u8],
+        out: &mut [u8],
+        width: usize,
+        dither_row: Option<usize>,
+    ) {
         match format {
-            PixelFormat::Rgb => self.ycbcr_to_rgb_row(y, cb, cr, out, width),
-            PixelFormat::Rgba => self.ycbcr_to_rgba_row(y, cb, cr, out, width),
-            PixelFormat::Bgr => self.ycbcr_to_bgr_row(y, cb, cr, out, width),
-            PixelFormat::Bgra => self.ycbcr_to_bgra_row(y, cb, cr, out, width),
-            #[allow(unreachable_code)]
+            PixelFormat::Rgba => Self::ycbcr_to_rgba_row::<SIMD>(y, cb, cr, out, width),
+            PixelFormat::Bgr => Self::ycbcr_to_bgr_row::<SIMD>(y, cb, cr, out, width),
+            PixelFormat::Bgra => Self::ycbcr_to_bgra_row::<SIMD>(y, cb, cr, out, width),
             PixelFormat::Rgbx => {
                 #[cfg(all(target_arch = "aarch64", feature = "simd"))]
-                {
+                if SIMD {
                     return crate::simd::aarch64::color::neon_ycbcr_to_rgbx_row(
                         y, cb, cr, out, width,
                     );
@@ -510,7 +529,7 @@ impl<'a> Decoder<'a> {
 
                 #[cfg(all(target_arch = "x86_64", feature = "simd"))]
                 {
-                    if crate::cpu_has!("avx2") {
+                    if SIMD && crate::cpu_has!("avx2") {
                         return crate::simd::x86_64::avx2_color::avx2_ycbcr_to_rgbx_row(
                             y, cb, cr, out, width,
                         );
@@ -518,10 +537,9 @@ impl<'a> Decoder<'a> {
                 }
                 crate::decode::color::ycbcr_to_generic_4bpp_row(y, cb, cr, out, width, 0, 1, 2, 3)
             }
-            #[allow(unreachable_code)]
             PixelFormat::Bgrx => {
                 #[cfg(all(target_arch = "aarch64", feature = "simd"))]
-                {
+                if SIMD {
                     return crate::simd::aarch64::color::neon_ycbcr_to_bgrx_row(
                         y, cb, cr, out, width,
                     );
@@ -529,7 +547,7 @@ impl<'a> Decoder<'a> {
 
                 #[cfg(all(target_arch = "x86_64", feature = "simd"))]
                 {
-                    if crate::cpu_has!("avx2") {
+                    if SIMD && crate::cpu_has!("avx2") {
                         return crate::simd::x86_64::avx2_color::avx2_ycbcr_to_bgrx_row(
                             y, cb, cr, out, width,
                         );
@@ -537,10 +555,9 @@ impl<'a> Decoder<'a> {
                 }
                 crate::decode::color::ycbcr_to_generic_4bpp_row(y, cb, cr, out, width, 2, 1, 0, 3)
             }
-            #[allow(unreachable_code)]
             PixelFormat::Xrgb => {
                 #[cfg(all(target_arch = "aarch64", feature = "simd"))]
-                {
+                if SIMD {
                     return crate::simd::aarch64::color::neon_ycbcr_to_xrgb_row(
                         y, cb, cr, out, width,
                     );
@@ -548,7 +565,7 @@ impl<'a> Decoder<'a> {
 
                 #[cfg(all(target_arch = "x86_64", feature = "simd"))]
                 {
-                    if crate::cpu_has!("avx2") {
+                    if SIMD && crate::cpu_has!("avx2") {
                         return crate::simd::x86_64::avx2_color::avx2_ycbcr_to_xrgb_row(
                             y, cb, cr, out, width,
                         );
@@ -556,10 +573,9 @@ impl<'a> Decoder<'a> {
                 }
                 crate::decode::color::ycbcr_to_generic_4bpp_row(y, cb, cr, out, width, 1, 2, 3, 0)
             }
-            #[allow(unreachable_code)]
             PixelFormat::Xbgr => {
                 #[cfg(all(target_arch = "aarch64", feature = "simd"))]
-                {
+                if SIMD {
                     return crate::simd::aarch64::color::neon_ycbcr_to_xbgr_row(
                         y, cb, cr, out, width,
                     );
@@ -567,7 +583,7 @@ impl<'a> Decoder<'a> {
 
                 #[cfg(all(target_arch = "x86_64", feature = "simd"))]
                 {
-                    if crate::cpu_has!("avx2") {
+                    if SIMD && crate::cpu_has!("avx2") {
                         return crate::simd::x86_64::avx2_color::avx2_ycbcr_to_xbgr_row(
                             y, cb, cr, out, width,
                         );
@@ -575,10 +591,9 @@ impl<'a> Decoder<'a> {
                 }
                 crate::decode::color::ycbcr_to_generic_4bpp_row(y, cb, cr, out, width, 3, 2, 1, 0)
             }
-            #[allow(unreachable_code)]
             PixelFormat::Argb => {
                 #[cfg(all(target_arch = "aarch64", feature = "simd"))]
-                {
+                if SIMD {
                     return crate::simd::aarch64::color::neon_ycbcr_to_argb_row(
                         y, cb, cr, out, width,
                     );
@@ -586,7 +601,7 @@ impl<'a> Decoder<'a> {
 
                 #[cfg(all(target_arch = "x86_64", feature = "simd"))]
                 {
-                    if crate::cpu_has!("avx2") {
+                    if SIMD && crate::cpu_has!("avx2") {
                         return crate::simd::x86_64::avx2_color::avx2_ycbcr_to_argb_row(
                             y, cb, cr, out, width,
                         );
@@ -594,10 +609,9 @@ impl<'a> Decoder<'a> {
                 }
                 crate::decode::color::ycbcr_to_generic_4bpp_row(y, cb, cr, out, width, 1, 2, 3, 0)
             }
-            #[allow(unreachable_code)]
             PixelFormat::Abgr => {
                 #[cfg(all(target_arch = "aarch64", feature = "simd"))]
-                {
+                if SIMD {
                     return crate::simd::aarch64::color::neon_ycbcr_to_abgr_row(
                         y, cb, cr, out, width,
                     );
@@ -605,7 +619,7 @@ impl<'a> Decoder<'a> {
 
                 #[cfg(all(target_arch = "x86_64", feature = "simd"))]
                 {
-                    if crate::cpu_has!("avx2") {
+                    if SIMD && crate::cpu_has!("avx2") {
                         return crate::simd::x86_64::avx2_color::avx2_ycbcr_to_abgr_row(
                             y, cb, cr, out, width,
                         );
@@ -614,7 +628,7 @@ impl<'a> Decoder<'a> {
                 crate::decode::color::ycbcr_to_generic_4bpp_row(y, cb, cr, out, width, 3, 2, 1, 0)
             }
             PixelFormat::Rgb565 => {
-                if self.dither_565 {
+                if let Some(row_index) = dither_row {
                     crate::decode::color::ycbcr_to_rgb565_dithered_row(
                         y, cb, cr, out, width, row_index,
                     )
@@ -622,15 +636,15 @@ impl<'a> Decoder<'a> {
                     crate::decode::color::ycbcr_to_rgb565_row(y, cb, cr, out, width)
                 }
             }
-            PixelFormat::Grayscale | PixelFormat::Cmyk => {
-                unreachable!("grayscale/cmyk handled separately")
+            PixelFormat::Grayscale | PixelFormat::Cmyk | PixelFormat::Rgb => {
+                unreachable!("handled separately")
             }
         }
     }
 
     /// Merged H2V1 upsample + color convert dispatch.
     #[inline(always)]
-    pub(super) fn merged_h2v1(
+    pub(crate) fn merged_h2v1(
         y_row: &[u8],
         cb_row: &[u8],
         cr_row: &[u8],
@@ -670,7 +684,7 @@ impl<'a> Decoder<'a> {
 
     /// Merged H2V2 upsample + color convert dispatch.
     #[inline(always)]
-    pub(super) fn merged_h2v2(
+    pub(crate) fn merged_h2v2(
         y_row0: &[u8],
         y_row1: &[u8],
         cb_row: &[u8],

@@ -8018,6 +8018,11 @@ Families converted in chunk 2, all behaviour-neutral except where noted above:
   and `compress_from_yuv` through a new `checked_sum_of_planes` — three plane
   sizes each bounded by `isize::MAX` can still exceed it together, and both
   totals bound a caller-supplied buffer.
+  On 2026-12-27 the standalone YUV converters also adopted a checked
+  `YuvLayout` for padded planes. The packed encoder checks the sum before
+  allocating. The decoder checks the active span of each borrowed plane
+  before allocating the output, including the one-plane grayscale case.
+  `tests/yuv_conversion.rs` exercises short planes and overflow.
 * **`crop_scanline` now measures in output space.** Its bounds and its iMCU
   alignment used `header.width` and a hard-coded block size 8, but `set_crop`'s
   coordinates are post-scale (`output.rs`'s `scaled_imcu_w`). At 1/1 the two
@@ -10478,10 +10483,10 @@ an `in_color_space` that is neither ExtRGB nor YCbCr and raises
 -1 with "Unsupported color conversion request".
 
 **Root cause.** `encode_yuv_planes` derives its plane count from the
-*pixel format* (`src/api/yuv.rs:143`, grayscale ⇒ one plane) while the
+*pixel format* (`src/api/yuv.rs`, grayscale ⇒ one plane) while the
 destination is sized from the *subsampling*. The C-ABI layer reconciles
 the two by clamping — `current_plane_count(inst).min(planes.len())` at
-`yuv.rs:391` and `:505` — which turns the mismatch into a short write.
+`yuv.rs:406` and `:520` — which turns the mismatch into a short write.
 This is pre-existing: before P4-165 the same shape produced the same
 one-plane output, because `pack_yuv_planes` iterated whatever it was
 handed. P4-165 made the clamp explicit without changing what it does, and
@@ -16535,7 +16540,7 @@ windowed) ones that starve.
 
 Found 2026-11-11 by the reviews of the P4-141 IDCT consolidation. `detect()`
 (`src/simd/mod.rs`) returns the scalar routine table when `JSIMD_FORCENONE=1`,
-and the module docs promise that this forces the scalar fallback. The
+and the module docs originally promised a global scalar fallback. The
 decoder's hot paths choose their kernels by architecture instead of from that
 table, so they run SIMD anyway:
 
@@ -16545,17 +16550,18 @@ table, so they run SIMD anyway:
   through, picks NEON, AVX2 or SSE2 by `cfg` and `cpu_has!`.
 - **Color conversion, merged upsampling and fancy upsampling, aarch64 and
   x86_64.** On aarch64, `Decoder::ycbcr_to_{rgb,rgba,bgr,bgra}_row` and
-  `color_convert_row` (its six extended 4-byte formats), `merged_h2v1` /
+  `convert_other_packed_row` (its six extended 4-byte formats), `merged_h2v1` /
   `merged_h2v2`, `fancy_upsample_h2v1`, `fancy_h2v2` and (since P4-285)
   `fancy_h2v2_row_dispatch` in
   `src/decode/pipeline_impl/color.rs`, and `ProgressiveDecoder`'s color and
   upsample helpers in `src/api/progressive_output.rs`, call the `neon_*`
   kernels directly under `cfg(target_arch = "aarch64")`. On x86_64,
   `fancy_h2v2_row_dispatch` (and through it `fancy_h2v2_strided_dispatch`),
-  `ycbcr_to_{rgba,bgr,bgra}_row`, the same six arms of `color_convert_row`,
+  `ycbcr_to_{rgba,bgr,bgra}_row`, the same six arms of `convert_other_packed_row`,
   `merged_h2v1` / `merged_h2v2` and `fancy_h2v2` pick AVX2 or SSE2 by
-  `cpu_has!`. (wasm32 is not affected: `detect()` does not read the variable
-  there.)
+  `cpu_has!`. Standalone RGB/YUV conversion checks `scalar_requested()`
+  before using these kernels. The JPEG pipelines still need this work.
+  Wasm32 does not read this environment variable.
 
 (A further `Decoder::idct_islow`, which called `neon_idct_islow` directly,
 had no caller and was deleted 2026-11-11.)

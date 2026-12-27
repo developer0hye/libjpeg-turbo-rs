@@ -1,9 +1,9 @@
-//! Builds and runs the C reference oracles that the stock tools cannot
-//! stand in for: the four-component CMYK oracle, and the gray→4bpp
-//! TurboJPEG oracle added for issue #369.
+//! Builds C reference oracles for four-component CMYK, gray→4bpp
+//! (issue #369), and full-resolution TurboJPEG color conversions for
+//! the standalone YUV APIs.
 //!
-//! Issues #313 / #339. Every other encode cross-check shells out to `cjpeg`,
-//! but cjpeg reads only PNM/BMP/GIF/Targa — it cannot ingest CMYK at all. The
+//! Issues #313 / #339. The `cjpeg` CLI reads only PNM/BMP/GIF/Targa,
+//! so it cannot ingest CMYK at all. The
 //! four-component path therefore had no C reference and its options were only
 //! ever compared against themselves, which is how an 18-byte spurious JFIF
 //! marker survived in every CMYK file we ever wrote.
@@ -329,10 +329,19 @@ pub fn decode_with_ycbcr_c_oracle(
 
 /// Shared build-and-cache for the `libjpeg`-linked oracles under `examples/`.
 fn build_libjpeg_oracle(stem: &str) -> Option<PathBuf> {
-    let artifact_dir: PathBuf = artifact_dir()?;
-    // Different pinned releases must never share a cached executable.
+    build_linked_oracle(stem, find_libjpeg_dev()?, "jpeg", "jpeglib.h")
+}
+
+// Include the selected development prefix in the cache key for both
+// libraries. A previous build must never hide a missing pinned installation.
+fn build_linked_oracle(
+    stem: &str,
+    install: LibjpegDevInstall,
+    library_name: &str,
+    header_name: &str,
+) -> Option<PathBuf> {
     use std::hash::{Hash, Hasher};
-    let install: LibjpegDevInstall = find_libjpeg_dev()?;
+    let artifact_dir = artifact_dir()?;
     let mut key = std::collections::hash_map::DefaultHasher::new();
     install.include_dir.hash(&mut key);
     install.lib_dir.hash(&mut key);
@@ -348,12 +357,19 @@ fn build_libjpeg_oracle(stem: &str) -> Option<PathBuf> {
     if !source.exists() {
         return None;
     }
-    let headers = install.include_dir.join("jpeglib.h");
-    let library = ["libjpeg.a", "libjpeg.so", "libjpeg.dylib"]
-        .iter()
-        .map(|name| install.lib_dir.join(name))
-        .find(|path| path.exists())?;
-    if is_newer(&oracle, &source) && is_newer(&oracle, &headers) && is_newer(&oracle, &library) {
+    let headers = install.include_dir.join(header_name);
+    let mut libraries = ["a", "so", "dylib"]
+        .into_iter()
+        .map(|extension| {
+            install
+                .lib_dir
+                .join(format!("lib{library_name}.{extension}"))
+        })
+        .filter(|path| path.exists());
+    if is_newer(&oracle, &source)
+        && is_newer(&oracle, &headers)
+        && libraries.all(|library| is_newer(&oracle, &library))
+    {
         return Some(oracle);
     }
 
@@ -366,7 +382,7 @@ fn build_libjpeg_oracle(stem: &str) -> Option<PathBuf> {
         .arg(&source)
         .arg(format!("-I{}", install.include_dir.display()))
         .arg(format!("-L{}", install.lib_dir.display()))
-        .arg("-ljpeg")
+        .arg(format!("-l{library_name}"))
         .arg(format!("-Wl,-rpath,{}", install.lib_dir.display()))
         .output()
         .ok()?;
@@ -417,51 +433,16 @@ fn find_turbojpeg_dev() -> Option<LibjpegDevInstall> {
 /// `libturbojpeg` (tj3 API) rather than `libjpeg`, and with no prebuilt-binary
 /// environment override.
 pub fn gray_argb_c_oracle() -> Option<PathBuf> {
-    let artifact_dir: PathBuf = artifact_dir()?;
-    let oracle: PathBuf = artifact_dir.join("gray_argb_c_oracle");
-    let _guard = BUILD_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    build_turbojpeg_oracle("gray_argb_c_oracle")
+}
 
-    let source: PathBuf = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("examples")
-        .join("gray_argb_c_oracle.c");
-    if !source.exists() {
-        return None;
-    }
-    if is_newer(&oracle, &source) {
-        return Some(oracle);
-    }
+/// Convert RGB to or from full-resolution YCbCr using stock TurboJPEG.
+pub fn yuv_conversion_c_oracle() -> Option<PathBuf> {
+    build_turbojpeg_oracle("yuv_conversion_c_oracle")
+}
 
-    let install: LibjpegDevInstall = find_turbojpeg_dev()?;
-
-    let staging: PathBuf =
-        artifact_dir.join(format!("gray_argb_c_oracle.{}.tmp", std::process::id()));
-    let compiler: String = std::env::var("CC").unwrap_or_else(|_| "cc".to_string());
-    let output = Command::new(&compiler)
-        .arg("-O2")
-        .arg("-o")
-        .arg(&staging)
-        .arg(&source)
-        .arg(format!("-I{}", install.include_dir.display()))
-        .arg(format!("-L{}", install.lib_dir.display()))
-        .arg("-lturbojpeg")
-        .arg(format!("-Wl,-rpath,{}", install.lib_dir.display()))
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        let _ = std::fs::remove_file(&staging);
-        panic!(
-            "failed to build the gray-ARGB C oracle with {compiler} against {:?}:\n{}",
-            install.include_dir,
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
-    if std::fs::rename(&staging, &oracle).is_err() {
-        let _ = std::fs::remove_file(&staging);
-        return oracle.exists().then_some(oracle);
-    }
-    Some(oracle)
+fn build_turbojpeg_oracle(stem: &str) -> Option<PathBuf> {
+    build_linked_oracle(stem, find_turbojpeg_dev()?, "turbojpeg", "turbojpeg.h")
 }
 
 /// Decode `jpeg_path` through the gray-ARGB oracle to `format_name`
