@@ -6,6 +6,8 @@
 #include <string.h>
 #include <time.h>
 #include <turbojpeg.h>
+
+#include <jpeglib.h>
 static double now_us(void) {
   struct timespec tm;
   if (clock_gettime(CLOCK_MONOTONIC, &tm))
@@ -24,6 +26,47 @@ static int cmp(const void *l, const void *r) {
       exit(2);                                                                 \
     }                                                                          \
   } while (0)
+// The classic API also exposes the floating-point IDCT and RGB565.
+static void classic_decode(const char *test, const unsigned char *data,
+                           size_t len, unsigned char *dest, size_t size) {
+  struct jpeg_decompress_struct dec;
+  struct jpeg_error_mgr err;
+  dec.err = jpeg_std_error(&err);
+  jpeg_create_decompress(&dec);
+  jpeg_mem_src(&dec, data, len);
+  if (jpeg_read_header(&dec, TRUE) != JPEG_HEADER_OK)
+    exit(12);
+  int packed = strstr(test, "_565") != NULL;
+  dec.out_color_space =
+      packed ? JCS_RGB565 : (strstr(test, "_rgba") ? JCS_EXT_RGBA : JCS_RGB);
+  dec.dither_mode = JDITHER_NONE;
+  dec.do_fancy_upsampling = CASE("decfloat") || CASE("decproghalf");
+  if (CASE("decfast"))
+    dec.dct_method = JDCT_IFAST;
+  if (CASE("decfloat"))
+    dec.dct_method = JDCT_FLOAT;
+  if (CASE("decproghalf")) {
+    dec.scale_num = 1;
+    dec.scale_denom = 2;
+  }
+  if (!jpeg_start_decompress(&dec))
+    exit(12);
+  size_t stride =
+      (size_t)dec.output_width * (packed ? 2 : dec.output_components);
+  if (stride * dec.output_height != size)
+    exit(12);
+  while (dec.output_scanline < dec.output_height) {
+    // Offer row pairs so merged H2V2 never has to copy its spare row.
+    JSAMPROW row = dest + dec.output_scanline * stride;
+    JDIMENSION available = dec.output_height - dec.output_scanline > 1 ? 2 : 1;
+    JSAMPROW rows[2] = {row, available == 2 ? row + stride : NULL};
+    if (!jpeg_read_scanlines(&dec, rows, available))
+      exit(12);
+  }
+  if (!jpeg_finish_decompress(&dec) || err.num_warnings)
+    exit(12);
+  jpeg_destroy_decompress(&dec);
+}
 static void run(const char *test, int w, int ht, int iterations, int save) {
   if (strlen(test) > 50 ||
       strspn(test, "_abcdefghijklmnopqrstuvwxyz0123456789") != strlen(test))
@@ -84,6 +127,12 @@ static void run(const char *test, int w, int ht, int iterations, int save) {
     exit(4);
   fclose(in);
   size_t pixels = (size_t)w * ht * tjPixelSize[pf] * (bits == 8 ? 1 : 2);
+  int classic = !strncmp(test, "decnear", 7) || CASE("decfast") ||
+                CASE("decfloat") || CASE("decproghalf");
+  if (strstr(test, "_565"))
+    pixels = (size_t)w * ht * 2;
+  if (CASE("decproghalf"))
+    pixels /= 4;
   size_t planar = tj3YUVBufSize(w, 1, ht, sub);
   if ((enc || to) && len != pixels)
     exit(10);
@@ -107,8 +156,10 @@ static void run(const char *test, int w, int ht, int iterations, int save) {
     double start = now_us();
     unsigned char *dest = NULL;
     size_t size = 0;
-    tjhandle h = tj3Init(enc || to ? TJINIT_COMPRESS : TJINIT_DECOMPRESS);
-    if (!h)
+    tjhandle h = classic
+                     ? NULL
+                     : tj3Init(enc || to ? TJINIT_COMPRESS : TJINIT_DECOMPRESS);
+    if (!classic && !h)
       exit(5);
     if (enc || to || from) {
       CHECK(tj3Set(h, TJPARAM_SUBSAMP, sub));
@@ -125,7 +176,7 @@ static void run(const char *test, int w, int ht, int iterations, int save) {
     if (!strncmp(test, "encopt", 6)) {
       CHECK(tj3Set(h, TJPARAM_OPTIMIZE, 1));
     }
-    if (CASE("encprog") || CASE("encarithprog")) {
+    if (!strncmp(test, "encprog", 7) || CASE("encarithprog")) {
       CHECK(tj3Set(h, TJPARAM_PROGRESSIVE, 1));
     }
     if (!strncmp(test, "encar", 5)) {
@@ -148,7 +199,9 @@ static void run(const char *test, int w, int ht, int iterations, int save) {
       dest = tj3Alloc(size);
       if (!dest)
         exit(6);
-      if (to) {
+      if (classic) {
+        classic_decode(test, data, len, dest, size);
+      } else if (to) {
         CHECK(tj3EncodeYUV8(h, data, w, 0, ht, pf, dest, 1));
       } else if (from) {
         CHECK(tj3DecodeYUV8(h, data, 1, dest, w, 0, ht, pf));
@@ -160,7 +213,8 @@ static void run(const char *test, int w, int ht, int iterations, int save) {
         CHECK(tj3Decompress16(h, data, len, (unsigned short *)dest, 0, pf));
       }
     }
-    tj3Destroy(h);
+    if (h)
+      tj3Destroy(h);
     double end = now_us();
     if (i >= 0)
       times[i] = end - start;

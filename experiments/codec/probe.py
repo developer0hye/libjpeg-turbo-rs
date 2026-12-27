@@ -1,4 +1,4 @@
-"""Time one pinned released build, the named topic branches and TurboJPEG."""
+"""Time one pinned released build, topic branches, libjpeg and TurboJPEG."""
 
 from collections import defaultdict
 from itertools import permutations
@@ -13,13 +13,13 @@ SRC = ROOT / "experiments/codec"
 TMP = Path(os.environ["RUNNER_TEMP"])
 BASE = "bf20b835487d4ec8cc15b46aebf305b83a2da131"
 GROUPS = {
-    "arithmetic": (
-        "78ed3706c734d12752b0e6357f9c6ba18584fa19",
-        "encarith decarith encarithprog decarithprog encarith444 decarith444 enc420 dec420 encprog decprog",
+    "alternate": (
+        "bd229a9e7637784b7ae1785b140209f001454fd3",
+        "decfast decfloat dec420 dec444 decprog",
     ),
-    "precision": (
-        "19b68ca29e1d99edfb8900aee7ceb8547db9b584",
-        "enc12 dec12 enc12_444 dec12_444 enc12_gray dec12_gray enc12_q100 dec12_q100 encloss decloss dec16 enc420 dec420",
+    "nearest": (
+        "d66dc7038b8d3c71092c1578546a062d7c258823",
+        "decnear420 decnear420_rgba decnear420_565 decnear422 decnear422_rgba decnear422_565 decnear440 decnear411 dec420 dec422 decfast",
     ),
 }
 ROUNDS = 12
@@ -118,6 +118,22 @@ def compare(tag, base, choice, names, size, rounds=ROUNDS, iters=ITERS):
                         pos += 1
             assert pos == len(first)
             print("verified independent 4:2:0 rounding", name, size)
+        elif name == "decfloat":
+            # Report the release-to-C difference on this CPU. Float rounding
+            # depends on the C SIMD backend. On Apple M2 the maximum was 2
+            # for 19 and 36 differing sample bytes on these two photos.
+            # No tolerance for the candidate: it must match the release
+            # above, including every location and delta relative to C.
+            assert len(first) == len(reference)
+            deltas = {
+                i: x - y for i, (x, y) in enumerate(zip(first, reference)) if x != y
+            }
+            largest = max(map(abs, deltas.values()), default=0)
+            print("release float vs C", size, "max", largest, "different", len(deltas))
+            candidate = (after / name).read_bytes()
+            assert deltas == {
+                i: x - y for i, (x, y) in enumerate(zip(candidate, reference)) if x != y
+            }
         elif first != reference:
             raise AssertionError(
                 f"{name} {size} C mismatch {len(first)} vs {len(reference)}"

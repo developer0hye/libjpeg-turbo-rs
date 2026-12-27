@@ -30,8 +30,9 @@ jobs:
           echo "$prefix/bin" >> "$GITHUB_PATH"
           echo "LD_LIBRARY_PATH=$prefix/lib64" >> "$GITHUB_ENV"
           flags=("-I$prefix/include" "-L$prefix/lib64" "-Wl,-rpath,$prefix/lib64")
-          cc -Wall -Wextra -Werror -O2 experiments/codec/reference.c "${flags[@]}" -lturbojpeg -o "$RUNNER_TEMP/reference"
-          ldd "$RUNNER_TEMP/reference" | grep -F "$prefix/lib64/libturbojpeg"
+          cc -Wall -Wextra -Werror -O2 experiments/codec/reference.c "${flags[@]}" -lturbojpeg -ljpeg -o "$RUNNER_TEMP/reference"
+          ldd "$RUNNER_TEMP/reference" | grep -F "$prefix/lib64/libturbojpeg.so"
+          ldd "$RUNNER_TEMP/reference" | grep -F "$prefix/lib64/libjpeg.so"
       - name: Check frequency controls on this hosted runner
         run: |
           shopt -s nullglob

@@ -119,6 +119,60 @@ fn main() {
         } else {
             S420
         };
+        if name.starts_with("decnear") || matches!(name, "decfast" | "decfloat") {
+            let src = if name.contains("422") {
+                std::fs::read(format!("tests/fixtures/photo_{size}_422.jpg")).unwrap()
+            } else if name.contains("411") || name.contains("440") {
+                base().subsampling(sub).encode().unwrap()
+            } else {
+                jpeg.clone()
+            };
+            let format = if name.ends_with("_565") {
+                Rgb565
+            } else if name.ends_with("_rgba") {
+                Rgba
+            } else {
+                Rgb
+            };
+            save(&format!("{name}.in"), &src);
+            record(&|| {
+                let mut d = Decoder::new(black_box(&src)).unwrap();
+                d.set_output_format(format);
+                d.set_fast_upsample(name != "decfloat");
+                if name == "decfast" {
+                    d.set_fast_dct(true);
+                } else if name == "decfloat" {
+                    d.set_dct_method(DctMethod::Float);
+                }
+                d.decode_image().unwrap().data
+            });
+            continue;
+        }
+        if name.starts_with("encprog") || name.starts_with("decprog") {
+            let quality = if name.ends_with("q100") { 100 } else { 85 };
+            let encode = || {
+                base()
+                    .quality(quality)
+                    .subsampling(sub)
+                    .progressive(true)
+                    .encode()
+                    .unwrap()
+            };
+            if name.starts_with("enc") {
+                record(&encode);
+            } else {
+                let src = encode();
+                save(&format!("{name}.in"), &src);
+                record(&|| {
+                    let mut d = Decoder::new(black_box(&src)).unwrap();
+                    if name == "decproghalf" {
+                        d.set_scale(ScalingFactor::try_new(1, 2).unwrap());
+                    }
+                    d.decode_image().unwrap().data
+                });
+            }
+            continue;
+        }
         match name {
             "enc420" | "enc422" | "enc444" | "enc440" | "enc411" | "enc441" | "enc410"
             | "enc24" => record(&|| compress(black_box(rgb), w, h, Rgb, 75, sub).unwrap()),
@@ -146,12 +200,10 @@ fn main() {
             "encarithprog" => {
                 record(&|| base().arithmetic(true).progressive(true).encode().unwrap())
             }
-            "encprog" => record(&|| base().progressive(true).encode().unwrap()),
             "encloss" => record(&|| compress_lossless(black_box(rgb), w, h, Rgb).unwrap()),
-            "dec420" | "dec444" | "dec422" | "decprog" | "decarith" | "decarithprog"
-            | "decarith444" | "decloss" => {
+            "dec420" | "dec444" | "dec422" | "decarith" | "decarithprog" | "decarith444"
+            | "decloss" => {
                 let src = match name {
-                    "decprog" => base().progressive(true).encode().unwrap(),
                     "decarith" | "decarith444" => {
                         base().subsampling(sub).arithmetic(true).encode().unwrap()
                     }
