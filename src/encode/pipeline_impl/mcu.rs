@@ -3,7 +3,7 @@ use super::downsample_chroma_block_h2v1_ssse3;
 #[cfg(all(target_arch = "x86_64", feature = "simd"))]
 use super::AcTier;
 use super::{
-    downsample_chroma_block, extract_block, may_use_islow_simd_kernel, vec, BitWriter, HuffTable,
+    downsample_chroma_block, extract_block, may_use_islow_simd_kernel, BitWriter, HuffTable,
     HuffmanEncoder, QuantDivisors, Subsampling,
 };
 
@@ -1494,10 +1494,12 @@ pub(super) fn encode_mcu_420_half_chroma(
     }
 }
 
-/// Encode a downsampled chroma block through the full pipeline.
+// The caller supplies an MCU-padded row strip or whole plane, including
+// for partial right/bottom MCUs with dummy Y blocks. All chroma blocks
+// thus remain eligible for the same fused kernels at image edges.
 #[allow(clippy::too_many_arguments)]
 #[inline]
-pub(super) fn encode_downsampled_chroma_block(
+fn encode_downsampled_chroma_block(
     plane: &[u8],
     plane_width: usize,
     plane_height: usize,
@@ -1512,7 +1514,10 @@ pub(super) fn encode_downsampled_chroma_block(
     prev_dc: &mut i16,
     fdct_quantize_fn: fn(&mut [i16; 64], &QuantDivisors, &mut [i16; 64]),
 ) {
+    debug_assert!(block_x + 8 * h_factor <= plane_width);
+    debug_assert!(block_y + 8 * v_factor <= plane_height);
     // The fused SIMD paths use islow FDCT; skip for ifast/float.
+    #[cfg(all(feature = "simd", any(target_arch = "aarch64", target_arch = "x86_64")))]
     let use_fused_simd: bool = may_use_islow_simd_kernel(fdct_quantize_fn);
 
     // Fused NEON path: downsample + FDCT + quantize + zigzag in one pass,
@@ -1522,10 +1527,14 @@ pub(super) fn encode_downsampled_chroma_block(
         let src_w: usize = 8 * h_factor;
         let src_h: usize = 8 * v_factor;
         if block_x + src_w <= plane_width && block_y + src_h <= plane_height {
+            // SAFETY: The caller supplies a complete plane. The rectangle
+            // above contains all samples of the current block.
             let plane_ptr: *const u8 =
                 unsafe { plane.as_ptr().add(block_y * plane_width + block_x) };
             let mut quantized = [0i16; 64];
             if h_factor == 2 && v_factor == 2 {
+                // SAFETY: AArch64 provides NEON. The complete
+                // 16×16 source rectangle fits in the caller's plane.
                 unsafe {
                     crate::simd::aarch64::neon_downsample_h2v2_fdct_quantize(
                         plane_ptr,
@@ -1538,6 +1547,8 @@ pub(super) fn encode_downsampled_chroma_block(
                 return;
             }
             if h_factor == 2 && v_factor == 1 {
+                // SAFETY: AArch64 provides NEON. The complete
+                // 16×8 source rectangle fits in the caller's plane.
                 unsafe {
                     crate::simd::aarch64::neon_downsample_h2v1_fdct_quantize(
                         plane_ptr,
@@ -1564,6 +1575,8 @@ pub(super) fn encode_downsampled_chroma_block(
             // Fused downsample+FDCT+quantize for H2V2
             if h_factor == 2 && v_factor == 2 {
                 let mut quantized = [0i16; 64];
+                // SAFETY: AVX2 was detected above. The complete
+                // 16×16 source rectangle fits in the caller's plane.
                 unsafe {
                     crate::simd::x86_64::avx2_downsample_h2v2_fdct_quantize(
                         plane.as_ptr().add(block_y * plane_width + block_x),
@@ -1578,6 +1591,8 @@ pub(super) fn encode_downsampled_chroma_block(
             // Fused downsample+FDCT+quantize for H2V1
             if h_factor == 2 && v_factor == 1 {
                 let mut quantized = [0i16; 64];
+                // SAFETY: AVX2 was detected above. The complete
+                // 16×8 source rectangle fits in the caller's plane.
                 unsafe {
                     crate::simd::x86_64::avx2_downsample_h2v1_fdct_quantize(
                         plane.as_ptr().add(block_y * plane_width + block_x),
@@ -1592,100 +1607,20 @@ pub(super) fn encode_downsampled_chroma_block(
         }
     }
 
-    // Edge block: pad source area locally and use NEON/AVX2 fused path.
-    // This matches C libjpeg-turbo's expand_right_edge + SIMD downsample behavior.
-    let src_w: usize = 8 * h_factor;
-    let src_h: usize = 8 * v_factor;
-    let active_rows: usize = plane_height.saturating_sub(block_y).min(src_h);
-    let last_downsample_group_start: usize = active_rows
-        .div_ceil(v_factor)
-        .saturating_sub(1)
-        .saturating_mul(v_factor);
-    let mut local_buf = vec![0u8; src_w * src_h];
-    for row in 0..src_h {
-        let source_row: usize = if row < active_rows || v_factor == 1 {
-            row.min(active_rows.saturating_sub(1))
-        } else {
-            // C pads the input only to complete the final vertical row group,
-            // downsamples it, then replicates that final downsampled row to
-            // the bottom of the iMCU. Repeating the final input group here is
-            // equivalent and avoids downsampling duplicated last samples.
-            let group_offset: usize = (row - last_downsample_group_start) % v_factor;
-            (last_downsample_group_start + group_offset).min(active_rows - 1)
-        };
-        let src_y: usize = block_y + source_row;
-        for col in 0..src_w {
-            let src_x: usize = (block_x + col).min(plane_width - 1);
-            local_buf[row * src_w + col] = plane[src_y * plane_width + src_x];
-        }
-    }
-
-    // Try NEON/AVX2 fused downsample+FDCT+quantize on the padded local buffer
-    if use_fused_simd {
-        #[cfg(all(target_arch = "aarch64", feature = "simd"))]
-        {
-            let mut quantized = [0i16; 64];
-            if h_factor == 2 && v_factor == 2 {
-                unsafe {
-                    crate::simd::aarch64::neon_downsample_h2v2_fdct_quantize(
-                        local_buf.as_ptr(),
-                        src_w,
-                        quant_table,
-                        &mut quantized,
-                    );
-                }
-                HuffmanEncoder::encode_block(writer, &quantized, prev_dc, dc_table, ac_table);
-                return;
-            }
-            if h_factor == 2 && v_factor == 1 {
-                unsafe {
-                    crate::simd::aarch64::neon_downsample_h2v1_fdct_quantize(
-                        local_buf.as_ptr(),
-                        src_w,
-                        quant_table,
-                        &mut quantized,
-                    );
-                }
-                HuffmanEncoder::encode_block(writer, &quantized, prev_dc, dc_table, ac_table);
-                return;
-            }
-        }
-        #[cfg(all(target_arch = "x86_64", feature = "simd"))]
-        {
-            if crate::cpu_has!("avx2") {
-                let mut quantized = [0i16; 64];
-                if h_factor == 2 && v_factor == 2 {
-                    unsafe {
-                        crate::simd::x86_64::avx2_downsample_h2v2_fdct_quantize(
-                            local_buf.as_ptr(),
-                            src_w,
-                            quant_table,
-                            &mut quantized,
-                        );
-                    }
-                    HuffmanEncoder::encode_block(writer, &quantized, prev_dc, dc_table, ac_table);
-                    return;
-                }
-                if h_factor == 2 && v_factor == 1 {
-                    unsafe {
-                        crate::simd::x86_64::avx2_downsample_h2v1_fdct_quantize(
-                            local_buf.as_ptr(),
-                            src_w,
-                            quant_table,
-                            &mut quantized,
-                        );
-                    }
-                    HuffmanEncoder::encode_block(writer, &quantized, prev_dc, dc_table, ac_table);
-                    return;
-                }
-            }
-        }
-    }
-
-    // Scalar fallback (non-SIMD platforms): downsample from padded buffer
+    // Read the padded rows at their real stride instead of allocating
+    // and copying a second tile for each Cb/Cr block. Uncommon
+    // sampling reaches this fallback throughout the image, as do IFAST
+    // and FLOAT on targets without a separate MCU encoder.
     let mut block = [0i16; 64];
     downsample_chroma_block(
-        &local_buf, src_w, src_h, 0, 0, h_factor, v_factor, &mut block,
+        plane,
+        plane_width,
+        plane_height,
+        block_x,
+        block_y,
+        h_factor,
+        v_factor,
+        &mut block,
     );
 
     let mut quantized = [0i16; 64];

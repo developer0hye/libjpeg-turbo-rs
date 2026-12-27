@@ -109,10 +109,6 @@ src/decode/pipeline_impl/output.rs	1	clamped-difference	let last_cy: usize = act
 src/decode/pipeline_impl/progressive.rs	1	clamped-difference	let mcu_start = mcu_start.saturating_sub(1);
 src/decode/toggles.rs	1	bounds-check	if cw < out_width || component_planes[0].len() < out_height.saturating_mul(cw) {
 src/encode/pipeline_impl/arithmetic.rs	1	geometry-count	.saturating_mul(mcus_per_row)
-src/encode/pipeline_impl/mcu.rs	1	clamped-difference	.saturating_sub(1)
-src/encode/pipeline_impl/mcu.rs	1	clamped-difference	let active_rows: usize = plane_height.saturating_sub(block_y).min(src_h);
-src/encode/pipeline_impl/mcu.rs	1	clamped-difference	row.min(active_rows.saturating_sub(1))
-src/encode/pipeline_impl/mcu.rs	1	geometry-count	.saturating_mul(v_factor);
 src/encode/pipeline_impl/progressive.rs	1	geometry-count	.saturating_mul(mcus_per_row)
 src/encode/pipeline_impl/sampling.rs	1	clamped-difference	(first_chroma_row + row).min(chroma_rows.saturating_sub(1)) * v_factor;
 src/encode/pipeline_impl/sampling.rs	1	clamped-difference	let middle_end: usize = out_width.saturating_sub(1);

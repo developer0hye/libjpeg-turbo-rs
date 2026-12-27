@@ -156,6 +156,33 @@ fn bench_full_encode(c: &mut Criterion) {
     }
 }
 
+// Non-fused paths used to repack Cb and Cr for each MCU. Use the same
+// full-color fixture for all sampling factors and DCT methods.
+fn bench_baseline_chroma(c: &mut Criterion) {
+    use libjpeg_turbo_rs::{decompress, DctMethod, Encoder, PixelFormat, Subsampling};
+
+    let jpeg = std::fs::read("tests/fixtures/photo_1920x1080_420.jpg").expect("benchmark fixture");
+    let rgb = decompress(&jpeg).expect("decode benchmark fixture");
+    for (sampling, method) in [
+        (Subsampling::S420, DctMethod::IsFast),
+        (Subsampling::S420, DctMethod::Float),
+        (Subsampling::S440, DctMethod::IsLow),
+        (Subsampling::S411, DctMethod::IsLow),
+        (Subsampling::S441, DctMethod::IsLow),
+        (Subsampling::S410, DctMethod::IsLow),
+        (Subsampling::S24, DctMethod::IsLow),
+    ] {
+        let encoder = Encoder::new(&rgb.data, rgb.width, rgb.height, PixelFormat::Rgb)
+            .quality(if method == DctMethod::IsLow { 75 } else { 85 })
+            .subsampling(sampling)
+            .dct_method(method);
+        c.bench_function(
+            &format!("baseline_chroma/1920x1080_{sampling:?}_{method:?}"),
+            |b| b.iter(|| black_box(encoder.encode().expect("encode color"))),
+        );
+    }
+}
+
 fn bench_baseline_grayscale(c: &mut Criterion) {
     use libjpeg_turbo_rs::{decompress_to, Encoder, PixelFormat};
 
@@ -176,6 +203,7 @@ criterion_group!(
     bench_fdct_quantize_8x8,
     bench_rgb_to_ycbcr_row,
     bench_full_encode,
+    bench_baseline_chroma,
     bench_baseline_grayscale,
 );
 criterion_main!(benches);
