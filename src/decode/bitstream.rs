@@ -105,9 +105,10 @@ pub struct BitReader<'a> {
 /// `bit_buffer` must not be adjacent, in either order. Adjacent, LLVM's SLP
 /// vectorizer merged `HotBits`' paired copy of the two into one 128-bit load
 /// and store and kept the cursor in a stack slot, which cost `decode_raw`
-/// about 13% on aarch64 while it decoded through `HotBits`, as every 8-bit
-/// sequential Huffman decode does again since P4-282 (in the out-of-line
-/// `McuDecoder::decode_block`). The assertion below pins the order `pos`,
+/// about 13% on aarch64 while it decoded through `HotBits`. The general
+/// sequential Huffman path uses this cursor in `McuDecoder::decode_block`
+/// (P4-282). Short DC + EOB hits can bypass that call (#793).
+/// The assertion below pins the order `pos`,
 /// `bits_left`, `bit_buffer`, so a reordering or a new field cannot undo
 /// that silently.
 #[repr(C)]

@@ -186,6 +186,7 @@ std::thread_local! {
 
 /// Destination geometry shared by every block in a component plane.
 /// Keep the fields private so the span always describes this size and stride.
+#[derive(Clone, Copy)]
 pub(super) struct IdctLayout {
     size: usize,
     stride: usize,

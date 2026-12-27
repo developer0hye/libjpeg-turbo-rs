@@ -5,9 +5,10 @@ use crate::common::huffman_table::HuffmanTable;
 use crate::common::layout::checked_span;
 use crate::common::quant_table::QuantTable;
 use crate::common::try_alloc::{try_filled_vec, try_zeroed_bytes};
-use crate::common::types::FrameHeader;
+use crate::common::types::{FrameHeader, MAX_COMPONENTS};
 use crate::decode::bitstream::{short_segment_error, BitReader};
 use crate::decode::entropy::{self, McuDecoder};
+use crate::decode::huffman::DcOnlyTable;
 use alloc::{format, string::ToString, vec::Vec};
 
 /// A lenient decode's warnings, holding at most [`MAX_DECODE_WARNINGS`]
@@ -166,27 +167,50 @@ impl<'a> Decoder<'a> {
             )));
         }
 
-        struct CompLayout {
+        let entropy_data = &self.raw_data[self.metadata.entropy_data_offset..];
+        let blocks_per_mcu: usize = mcu_plan.iter().map(|plan| plan.num_blocks).sum();
+        let total_blocks = mcus_x * mcus_y * blocks_per_mcu;
+        let full_scan = !self.lenient && mcu_y_start == 0 && mcu_y_end == mcus_y;
+        // Keep the small layout records contiguous, separate from the
+        // 512-byte short-block tables. Neither needs a heap allocation.
+        let mut short_blocks: [Option<DcOnlyTable>; MAX_COMPONENTS] = Default::default();
+        if full_scan {
+            for (slot, plan) in short_blocks.iter_mut().zip(&mcu_plan) {
+                *slot = DcOnlyTable::for_scan(
+                    plan.dc_table,
+                    plan.ac_table,
+                    total_blocks,
+                    entropy_data.len(),
+                );
+            }
+        }
+
+        #[derive(Clone, Copy)]
+        struct CompLayout<'a> {
             h_blocks: usize,
             v_blocks: usize,
             idct: IdctLayout,
+            short_blocks: Option<&'a DcOnlyTable>,
         }
-        let comp_layouts: Vec<CompLayout> = frame
-            .components
-            .iter()
-            .enumerate()
-            .map(|(ci, comp)| {
-                let h_blocks = comp.horizontal_sampling as usize;
-                let size = comp_block_sizes[ci];
-                Ok(CompLayout {
-                    h_blocks,
-                    v_blocks: comp.vertical_sampling as usize,
-                    idct: IdctLayout::new(size, mcus_x * h_blocks * size)?,
-                })
+        let layout_for = |ci: usize| -> Result<CompLayout<'_>> {
+            let comp = &frame.components[ci];
+            let h_blocks = comp.horizontal_sampling as usize;
+            let size = comp_block_sizes[ci];
+            Ok(CompLayout {
+                h_blocks,
+                v_blocks: comp.vertical_sampling as usize,
+                idct: IdctLayout::new(size, mcus_x * h_blocks * size)?,
+                short_blocks: short_blocks[ci].as_ref(),
             })
-            .collect::<Result<_>>()?;
+        };
+        // A frame has 1..=MAX_COMPONENTS components. Seed the array with
+        // the first valid layout so no uninitialized slot is ever exposed.
+        let mut layouts = [layout_for(0)?; MAX_COMPONENTS];
+        let comp_layouts = &mut layouts[..frame.components.len()];
+        for (ci, layout) in comp_layouts.iter_mut().enumerate().skip(1) {
+            *layout = layout_for(ci)?;
+        }
 
-        let entropy_data = &self.raw_data[self.metadata.entropy_data_offset..];
         let mut bit_reader = BitReader::new(entropy_data);
         let mut mcu_decoder = McuDecoder::new(num_components);
         let mut mcu_count: u32 = 0;
@@ -196,7 +220,7 @@ impl<'a> Decoder<'a> {
 
         // Fast path: non-lenient, no cropping — tight loop with minimal branching.
         // The lenient/crop path is below with full error recovery support.
-        if !self.lenient && mcu_y_start == 0 && mcu_y_end == mcus_y {
+        if full_scan {
             let restart_interval: u32 = self.metadata.restart_interval as u32;
             let mut expected_rst: u8 = 0;
             for mcu_y in 0..mcus_y {
@@ -221,12 +245,13 @@ impl<'a> Decoder<'a> {
                         for v in 0..layout.v_blocks {
                             for h in 0..layout.h_blocks {
                                 mcu_decoder
-                                    .decode_block(
+                                    .decode_block_with_lookup(
                                         &mut bit_reader,
                                         plan.comp_idx,
                                         plan.dc_table,
                                         plan.ac_table,
                                         &mut coeffs,
+                                        layout.short_blocks,
                                     )
                                     .map_err(|e| short_segment_error(&bit_reader, e))?;
 
@@ -442,6 +467,14 @@ impl<'a> Decoder<'a> {
             let qt_values: &[u16; 64] = &quant_tables[comp_idx].values;
 
             let entropy_data: &[u8] = &self.raw_data[scan_info.data_offset..];
+            // The remaining data can include later scans. Overestimating
+            // the length just selects the ordinary block decoder.
+            let short_blocks = DcOnlyTable::for_scan(
+                dc_table,
+                ac_table,
+                encoded_blocks_x * encoded_blocks_y,
+                entropy_data.len(),
+            );
             let mut bit_reader: BitReader = BitReader::new(entropy_data);
             // Fresh DC prediction per scan (each non-interleaved scan starts at 0)
             let mut mcu_decoder: McuDecoder = McuDecoder::new(frame.components.len());
@@ -492,12 +525,13 @@ impl<'a> Decoder<'a> {
                         coeffs = [0i16; 64];
                         Ok(())
                     } else {
-                        mcu_decoder.decode_block(
+                        mcu_decoder.decode_block_with_lookup(
                             &mut bit_reader,
                             comp_idx,
                             dc_table,
                             ac_table,
                             &mut coeffs,
+                            short_blocks.as_ref(),
                         )
                     };
                     match decode_result {

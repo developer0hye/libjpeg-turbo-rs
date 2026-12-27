@@ -121,10 +121,12 @@ fn c_xval_extended_scaling_odd_dimensions() {
 fn baseline_rgb_thumbnails_with_restarts_match_djpeg() {
     let cjpeg = require_c_tool!("cjpeg");
     let djpeg = require_c_tool!("djpeg");
-    let (width, height) = (97, 67);
+    // Large enough to use the scan-local DC + EOB table. The right edge
+    // keeps ordinary AC blocks interspersed with the short ones.
+    let (width, height) = (641, 513);
     let mut rgb = helpers::generate_gradient(width, height);
     for row in rgb.chunks_exact_mut(width * 3) {
-        for pixel in row[..48 * 3].chunks_exact_mut(3) {
+        for pixel in row[..576 * 3].chunks_exact_mut(3) {
             pixel.copy_from_slice(&[31, 123, 204]);
         }
     }
