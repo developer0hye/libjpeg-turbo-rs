@@ -81,3 +81,106 @@ fn chroma_edges_and_restart_boundaries_match_cjpeg() {
         }
     }
 }
+
+/// Optimized Huffman and arithmetic coding also gather downsampled
+/// coefficients. They need full planes, but no heap scratch per block.
+#[test]
+fn gathering_coefficients_does_not_allocate_per_chroma_block() {
+    let (width, height) = (257, 255);
+    for (sampling, method, arithmetic) in [
+        (Subsampling::S420, DctMethod::IsFast, false),
+        (Subsampling::S422, DctMethod::Float, false),
+        (Subsampling::S440, DctMethod::IsLow, false),
+        (Subsampling::S411, DctMethod::IsLow, true),
+        (Subsampling::S410, DctMethod::IsLow, true),
+    ] {
+        let pixels = vec![141; width * height * 3];
+        let (requests, _) = allocation_bytes::measure_totals(move || {
+            let jpeg = Encoder::new(&pixels, width, height, PixelFormat::Rgb)
+                .subsampling(sampling)
+                .dct_method(method)
+                .optimize_huffman(!arithmetic)
+                .arithmetic(arithmetic)
+                .encode()
+                .unwrap();
+            std::hint::black_box(jpeg);
+        });
+        // Fewer than 40 requests on the measured host. Even the widest
+        // sampling here has 288 chroma blocks, leaving a clear separation.
+        assert!(
+            requests < 128,
+            "{sampling:?} {method:?}, arithmetic={arithmetic}: {requests} requests"
+        );
+    }
+}
+
+#[test]
+fn gathered_chroma_matches_cjpeg_at_partial_mcus() {
+    let cjpeg = require_c_tool!("cjpeg");
+    let (width, height) = (65, 34);
+    let pixels: Vec<u8> = (0..width * height * 3)
+        .map(|i| (i * 31 + i / 7 + 91 * (i / (width * 3))) as u8)
+        .collect();
+    let ppm = helpers::build_ppm(&pixels, width, height);
+    for (sampling, sample) in [
+        (Subsampling::S420, "2x2"),
+        (Subsampling::S422, "2x1"),
+        (Subsampling::S440, "1x2"),
+        (Subsampling::S411, "4x1"),
+        (Subsampling::S441, "1x4"),
+        (Subsampling::S410, "4x2"),
+        (Subsampling::S24, "2x4"),
+    ] {
+        for (flag, arithmetic, method, dct) in [
+            ("-optimize", false, DctMethod::IsLow, "int"),
+            ("-optimize", false, DctMethod::IsFast, "fast"),
+            ("-arithmetic", true, DctMethod::IsLow, "int"),
+        ] {
+            let jpeg = Encoder::new(&pixels, width, height, PixelFormat::Rgb)
+                .subsampling(sampling)
+                .quality(85)
+                .dct_method(method)
+                .optimize_huffman(!arithmetic)
+                .arithmetic(arithmetic)
+                .encode()
+                .unwrap();
+            let label = format!("gather_{sample}_{dct}_{flag}");
+            let reference = helpers::encode_with_c_cjpeg(
+                &cjpeg,
+                &ppm,
+                &["-quality", "85", "-dct", dct, "-sample", sample, flag],
+                &label,
+            );
+            assert_eq!(jpeg, reference, "{label}");
+        }
+    }
+}
+
+/// The two-pass encoder holds three padded sample planes, two bytes
+/// per pixel of initial entropy space, and one set of i16 blocks.
+/// One extra plane covers headers, tables and the flat image's JPEG.
+#[test]
+fn optimized_huffman_reserves_the_coefficient_grid_once() {
+    let (width, height) = (640, 480);
+    for (sampling, bytes_per_pixel) in [
+        (Subsampling::S420, 9),
+        (Subsampling::S444, 12),
+        (Subsampling::S440, 10),
+        (Subsampling::S410, 9),
+    ] {
+        let pixels = vec![141; width * height * 3];
+        let bytes = allocation_bytes::measure_bytes(move || {
+            let jpeg = Encoder::new(&pixels, width, height, PixelFormat::Rgb)
+                .subsampling(sampling)
+                .optimize_huffman(true)
+                .encode()
+                .unwrap();
+            std::hint::black_box(jpeg);
+        });
+        let budget = width * height * bytes_per_pixel;
+        assert!(
+            bytes <= budget,
+            "{sampling:?} requested {bytes} bytes, budget {budget}"
+        );
+    }
+}

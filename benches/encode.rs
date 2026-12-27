@@ -183,6 +183,37 @@ fn bench_baseline_chroma(c: &mut Criterion) {
     }
 }
 
+fn bench_gathered_chroma(c: &mut Criterion) {
+    use libjpeg_turbo_rs::{decompress, DctMethod, Encoder, PixelFormat, Subsampling};
+
+    let jpeg = std::fs::read("tests/fixtures/photo_1920x1080_420.jpg").expect("benchmark fixture");
+    let rgb = decompress(&jpeg).expect("decode benchmark fixture");
+    for (sampling, method, arithmetic) in [
+        (Subsampling::S420, DctMethod::IsLow, false),
+        (Subsampling::S420, DctMethod::IsFast, false),
+        (Subsampling::S420, DctMethod::Float, false),
+        (Subsampling::S440, DctMethod::IsLow, false),
+        (Subsampling::S411, DctMethod::IsLow, false),
+        (Subsampling::S440, DctMethod::IsLow, true),
+        (Subsampling::S411, DctMethod::IsLow, true),
+    ] {
+        let encoder = Encoder::new(&rgb.data, rgb.width, rgb.height, PixelFormat::Rgb)
+            .quality(85)
+            .subsampling(sampling)
+            .dct_method(method)
+            .optimize_huffman(!arithmetic)
+            .arithmetic(arithmetic);
+        let mode = if arithmetic {
+            "arithmetic"
+        } else {
+            "optimized"
+        };
+        c.bench_function(&format!("chroma/{mode}/{sampling:?}_{method:?}"), |b| {
+            b.iter(|| black_box(encoder.encode().expect("encode color")))
+        });
+    }
+}
+
 fn bench_baseline_grayscale(c: &mut Criterion) {
     use libjpeg_turbo_rs::{decompress_to, Encoder, PixelFormat};
 
@@ -204,6 +235,7 @@ criterion_group!(
     bench_rgb_to_ycbcr_row,
     bench_full_encode,
     bench_baseline_chroma,
+    bench_gathered_chroma,
     bench_baseline_grayscale,
 );
 criterion_main!(benches);
