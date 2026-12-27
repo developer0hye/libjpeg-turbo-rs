@@ -17133,10 +17133,16 @@ the P4-58 incremental decode (`baseline_stream_step`,
 P4-271, its narrowing and P4-282, and were measured none of those times;
 since P4-282 they call the out-of-line `decode_block` on `HotBits`, and
 since P4-284 every refill, the 12-bit loops' included, takes the word path
-first; none of these was measured for it either. Lossless
-(`pipeline_impl/lossless.rs`) and progressive DC-first
-(`progressive.rs`) also decode DC through the wrapper, with a shorter
-chain per block.
+first; none of these was measured for it either. Progressive DC-first
+(`progressive.rs`) still decodes DC through the wrapper. Lossless
+Huffman decoding now shares `HotBits` across a run of differences
+(`decode/lossless.rs`).
+
+On 2026-12-28, a preliminary downstream M2 test of `HotBits` with an
+out-of-line AC loop in the shared 12-bit strip decoder slowed packed
+4:2:0 at both tested sizes. The trial was dropped. See
+`experiments/precision.tsv` for the thread CPU times. The full
+comparison below remains open.
 
 Acceptance: benchmarks in-tree and in a build without LTO, on aarch64 and
 x86_64, recorded in `experiments/pipeline.tsv`: the 12-bit sequential
