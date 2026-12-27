@@ -730,8 +730,7 @@ impl<'a> Decoder<'a> {
         (self.routines.fancy_upsample_h2v1)(input, in_width, output)
     }
 
-    /// Fancy h2v2 upsample. On aarch64 this uses a dedicated helper that
-    /// fuses the two vertical blends into one pass before the h2v1 stage.
+    /// Fancy H2V2 for a tightly packed input plane.
     pub(super) fn fancy_h2v2(
         &self,
         input: &[u8],
@@ -742,9 +741,9 @@ impl<'a> Decoder<'a> {
     ) {
         #[cfg(all(target_arch = "aarch64", feature = "simd"))]
         {
-            crate::simd::aarch64::upsample::neon_fancy_upsample_h2v2(
+            return crate::simd::aarch64::upsample::neon_fancy_upsample_h2v2(
                 input, in_width, in_height, output, out_width,
-            )
+            );
         }
 
         #[cfg(all(target_arch = "wasm32", feature = "simd", target_feature = "simd128"))]
@@ -981,8 +980,11 @@ impl<'a> Decoder<'a> {
             active.extend_from_slice(&component_plane[start..start + active_width]);
         }
 
-        let mut full: Vec<u8> =
-            try_zeroed_bytes(full_width * full_height, "upsampled component plane")?;
+        let full_len = crate::common::layout::checked_span(
+            &[full_width, full_height],
+            "upsampled component plane",
+        )?;
+        let mut full: Vec<u8> = try_zeroed_bytes(full_len, "upsampled component plane")?;
         // C disables fancy upsampling for a 1x1 scaled IDCT, and for the
         // horizontal 2:1 kernels when the input is at most two pixels wide
         // (`jinit_upsampler`). That choice sees the uncropped width unless the
@@ -1021,14 +1023,7 @@ impl<'a> Decoder<'a> {
                 );
             }
         } else if horizontal_factor == 2 && vertical_factor == 2 {
-            fancy_h2v2_strided_dispatch(
-                &active,
-                active_width,
-                active_width,
-                active_height,
-                &mut full,
-                full_width,
-            );
+            self.fancy_h2v2(&active, active_width, active_height, &mut full, full_width);
         } else if horizontal_factor == 1 && vertical_factor == 2 {
             self.fancy_h1v2(&active, active_width, active_height, &mut full, full_width);
         } else {
@@ -1236,7 +1231,7 @@ impl<'a> Decoder<'a> {
     /// cropped widths. A component's width is the output width divided,
     /// rounding up, by its upsampling ratio, as in
     /// [`Self::upsample_component_window`].
-    fn crop_reinitialises_upsampler(
+    pub(super) fn crop_reinitialises_upsampler(
         frame: &FrameHeader,
         mcus_x: usize,
         comp_block_sizes: &[usize],

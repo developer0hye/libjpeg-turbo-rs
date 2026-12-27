@@ -464,3 +464,35 @@ fn issue_716_uniform_four_component_frame_still_decodes() {
         assert_eq!(ours_as_rgb, c_rgb, "{sampling:?}: differs from djpeg");
     }
 }
+
+#[test]
+fn fractional_cmyk_requires_upsampling_only_for_packed_output() {
+    // P4-294. Raw samples are independent planes. Neither decoder
+    // should try to expand them to a common grid under raw_data_out.
+    let jpeg = minimal_progressive(37, 21, &[(3, 1), (2, 1), (2, 1), (2, 1)]);
+    let packed = Decoder::new(&jpeg).unwrap().decode_image();
+    assert!(matches!(packed, Err(JpegError::Unsupported(ref s)) if s.contains("fractional")));
+    if let Some((stderr, status)) = djpeg_stderr_and_status(&jpeg, "fractional_cmyk") {
+        assert_ne!(status, 0);
+        assert!(stderr.to_lowercase().contains("fractional"), "{stderr}");
+    }
+
+    let raw = Decoder::new(&jpeg).unwrap().decode_raw().unwrap();
+    assert_eq!(raw.planes.len(), 4);
+    let Some(oracle) = helpers::c_oracle::raw_decode_c_oracle() else {
+        assert!(!helpers::is_ci(), "CI requires the C raw oracle");
+        return;
+    };
+    let expected = helpers::c_oracle::decode_with_raw_c_oracle(&oracle, &jpeg, true).unwrap();
+    assert_eq!(expected.len(), 4);
+    for (ci, plane) in expected.iter().enumerate() {
+        let stride = raw.plane_widths[ci];
+        for y in 0..plane.height {
+            assert_eq!(
+                &raw.planes[ci][y * stride..y * stride + plane.width],
+                &plane.samples[y * plane.width..(y + 1) * plane.width],
+                "raw component {ci}, row {y}"
+            );
+        }
+    }
+}

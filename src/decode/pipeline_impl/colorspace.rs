@@ -1,5 +1,7 @@
-use super::{upsample_generic_nearest, Decoder, Image};
+use super::color::UpsampleWindow;
+use super::{Decoder, Image};
 use crate::common::error::{DecodeWarning, JpegError, Result};
+use crate::common::layout::checked_span;
 use crate::common::try_alloc::{
     try_clone_opt, try_clone_opt_string, try_clone_saved_markers, try_zeroed_bytes,
 };
@@ -46,8 +48,8 @@ impl<'a> Decoder<'a> {
         height: usize,
         mcus_x: usize,
         mcus_y: usize,
-        _max_h: usize,
-        _max_v: usize,
+        output_x_offset: usize,
+        uncropped_width: usize,
         full_width: usize,
         full_height: usize,
         comp_block_sizes: &[usize],
@@ -64,143 +66,57 @@ impl<'a> Decoder<'a> {
             ));
         }
 
-        // Component 0 is always full-resolution (Y or C).
-        let comp0_w =
-            mcus_x * frame.components[0].horizontal_sampling as usize * comp_block_sizes[0];
-
-        // For YCCK, components 1-2 may be subsampled (chroma), component 3 (K) is full.
-        // For CMYK, all components are typically the same resolution.
-        let comp1 = &frame.components[1];
-        let comp1_w = mcus_x * comp1.horizontal_sampling as usize * comp_block_sizes[1];
-        let comp1_h = mcus_y * comp1.vertical_sampling as usize * comp_block_sizes[1];
-        let comp3_w =
-            mcus_x * frame.components[3].horizontal_sampling as usize * comp_block_sizes[3];
-
-        let h_factor = comp0_w / comp1_w;
-        let v_factor =
-            (mcus_y * frame.components[0].vertical_sampling as usize * comp_block_sizes[0])
-                / (mcus_y * comp1.vertical_sampling as usize * comp_block_sizes[1]);
-
-        // Upsample chroma if needed (for YCCK subsampled images)
-        let (plane1, plane2, p1_stride, p2_stride): (&[u8], &[u8], usize, usize);
-
-        if h_factor == 1 && v_factor == 1 {
-            plane1 = &component_planes[1];
-            plane2 = &component_planes[2];
-            p1_stride = comp1_w;
-            p2_stride = comp1_w;
-        } else {
-            let alloc_size = full_width * full_height;
-            let mut p1_full: Vec<u8> = try_zeroed_bytes(alloc_size, "upsampled YCCK chroma plane")?;
-            let mut p2_full: Vec<u8> = try_zeroed_bytes(alloc_size, "upsampled YCCK chroma plane")?;
-
-            // Honor TJPARAM_FASTUPSAMPLE: when set, use the box-filter
-            // (nearest-neighbor) upsample instead of the fancy triangle
-            // filter. The 3-component path already checks self.fast_upsample;
-            // the 4-component (CMYK/YCCK) path was not, so tjunittest CMYK
-            // 4:2:2/4:2:0/4:4:0 subtests at scaled output saw the fancy
-            // filter blend chroma values across checker boundaries (191
-            // instead of 255 / 64 instead of 0), failing the per-pixel
-            // CHECKVAL with tolerance=1.
-            if self.fast_upsample {
-                upsample_generic_nearest(
-                    &component_planes[1],
-                    comp1_w,
-                    comp1_h,
-                    &mut p1_full,
-                    full_width,
-                    h_factor,
-                    v_factor,
-                );
-                upsample_generic_nearest(
-                    &component_planes[2],
-                    comp1_w,
-                    comp1_h,
-                    &mut p2_full,
-                    full_width,
-                    h_factor,
-                    v_factor,
-                );
-            } else if h_factor == 2 && v_factor == 1 {
-                for row in 0..comp1_h {
-                    self.fancy_upsample_h2v1(
-                        &component_planes[1][row * comp1_w..],
-                        comp1_w,
-                        &mut p1_full[row * full_width..],
-                    );
-                    self.fancy_upsample_h2v1(
-                        &component_planes[2][row * comp1_w..],
-                        comp1_w,
-                        &mut p2_full[row * full_width..],
-                    );
-                }
-            } else if h_factor == 2 && v_factor == 2 {
-                self.fancy_h2v2(
-                    &component_planes[1],
-                    comp1_w,
-                    comp1_h,
-                    &mut p1_full,
-                    full_width,
-                );
-                self.fancy_h2v2(
-                    &component_planes[2],
-                    comp1_w,
-                    comp1_h,
-                    &mut p2_full,
-                    full_width,
-                );
-            } else {
-                // Generic fallback for non-standard 4-component sampling factors.
-                upsample_generic_nearest(
-                    &component_planes[1],
-                    comp1_w,
-                    comp1_h,
-                    &mut p1_full,
-                    full_width,
-                    h_factor,
-                    v_factor,
-                );
-                upsample_generic_nearest(
-                    &component_planes[2],
-                    comp1_w,
-                    comp1_h,
-                    &mut p2_full,
-                    full_width,
-                    h_factor,
-                    v_factor,
-                );
-            }
-
-            return self.convert_4comp_output(
-                color_space,
-                out_format,
-                &component_planes[0],
-                comp0_w,
-                &p1_full,
+        // Sampling factors are independent in CMYK and YCCK. In particular
+        // K can be subsampled, and components 1 and 2 can have different
+        // strides. Use the per-component selection in jdsample.c, including
+        // any expansion already absorbed by the scaled IDCT.
+        let window = UpsampleWindow {
+            x: output_x_offset,
+            width,
+            uncropped_width,
+            reinit_upsampler: Self::crop_reinitialises_upsampler(
+                frame,
+                mcus_x,
+                comp_block_sizes,
                 full_width,
-                &p2_full,
-                full_width,
-                &component_planes[3],
-                comp3_w,
                 width,
+                uncropped_width,
+            ),
+        };
+        let upsample = |ci: usize| {
+            let plane = component_planes.get(ci).ok_or_else(|| {
+                JpegError::CorruptData(format!("missing four-component plane {ci}"))
+            })?;
+            self.upsample_component_window(
+                plane,
+                ci,
+                frame,
+                mcus_x,
+                mcus_y,
+                comp_block_sizes,
+                full_width,
+                full_height,
+                window,
                 height,
-                icc_profile,
-                exif_data,
-                warnings,
-            );
-        }
+                self.scale.block_size(),
+            )
+        };
+        let (p0, s0) = upsample(0)?;
+        let (p1, s1) = upsample(1)?;
+        let (p2, s2) = upsample(2)?;
+        let (p3, s3) = upsample(3)?;
 
         self.convert_4comp_output(
             color_space,
             out_format,
-            &component_planes[0],
-            comp0_w,
-            plane1,
-            p1_stride,
-            plane2,
-            p2_stride,
-            &component_planes[3],
-            comp3_w,
+            &p0,
+            s0,
+            &p1,
+            s1,
+            &p2,
+            s2,
+            &p3,
+            s3,
             width,
             height,
             icc_profile,
@@ -209,7 +125,6 @@ impl<'a> Decoder<'a> {
         )
     }
 
-    /// Color-convert 4 component planes to the output format.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn convert_4comp_output(
         &self,
@@ -232,7 +147,7 @@ impl<'a> Decoder<'a> {
         use crate::decode::color;
 
         let bpp = out_format.bytes_per_pixel();
-        let data_size = width * height * bpp;
+        let data_size = checked_span(&[width, height, bpp], "4-component output")?;
         let mut data: Vec<u8> = try_zeroed_bytes(data_size, "4-component output")?;
 
         for y in 0..height {
