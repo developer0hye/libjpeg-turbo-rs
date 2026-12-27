@@ -28,13 +28,13 @@ ITERS = 5
 def build(tag, sha):
     dest = TMP / tag
     dest.mkdir()
-    product = dest / "product"
+    product = TMP / f"source-{tag}"
     subprocess.run(
         ["git", "worktree", "add", "--detach", str(product), sha], check=True
     )
     (dest / "Cargo.toml").write_text(
         '[package]\nname="codec_probe"\nversion="0.1.0"\nedition="2021"\n'
-        '[workspace]\n[dependencies]\nlibjpeg-turbo-rs={path="product"}\n'
+        f'[workspace]\n[dependencies]\nlibjpeg-turbo-rs={{path="../source-{tag}"}}\n'
         '[[bin]]\nname="codec_probe"\npath="consumer.rs"\n'
     )
     shutil.copyfile(SRC / "consumer.lock", dest / "Cargo.lock")
