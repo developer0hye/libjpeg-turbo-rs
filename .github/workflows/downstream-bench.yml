@@ -1,106 +1,48 @@
+# Manual measurements on a temporary branch outside the merge queue.
 name: Downstream consumer benchmark
-
-# P4-214 (#640): libjpeg-turbo-rs measured the way an application builds it.
-#
-# The workspace's `[profile.release] lto = true` and `.cargo/config.toml`
-# reach every in-tree benchmark but no downstream crate: Cargo ignores a
-# dependency's profiles and reads config only from the build directory's
-# ancestors. experiments/downstream/run.sh therefore copies the consumer crate
-# to a temporary directory outside the checkout, builds it on Cargo's stock
-# release profile with `--locked`, and compares the published 0.8.0 release,
-# this checkout, the image adapter, image's built-in decoder and zune-jpeg.
-#
-# Manual only. Hosted runners are shared and their CPU model, frequency and
-# neighbours vary between runs, so a single dispatch is evidence of within-run
-# ratios, not an absolute number; see experiments/downstream/README.md
-# ("Hosted-runner noise"). The harness runs with `--no-c-oracle`, which
-# turns off both C tools (`djpeg` for decode, `cjpeg` for encode): this job
-# provisions no C reference, and whatever a runner image happens to carry is
-# an unpinned release, so the reports carry no candidate-vs-C rows and say so.
-
 on:
   workflow_dispatch:
-    inputs:
-      variant:
-        description: "Build variant (labelled in the report)"
-        type: choice
-        options:
-          - default
-          - thin-lto
-          - fat-lto
-          - native
-        default: default
-      iterations:
-        description: "Timed iterations per row"
-        type: string
-        default: "30"
-      warmup:
-        description: "Warmup iterations per row"
-        type: string
-        default: "5"
-
-env:
-  CARGO_TERM_COLOR: always
 
 permissions:
   contents: read
 
 jobs:
-  downstream-bench:
-    name: Downstream bench (${{ matrix.label }})
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-latest
-            label: x86_64-linux
-          - os: macos-latest
-            label: aarch64-macos
-    defaults:
-      run:
-        # `bash -eo pipefail`: a harness that dies mid-report must fail the
-        # job rather than upload a partial file behind a green tick.
-        shell: bash
+  measure:
+    name: Linux x64 release consumer and C reference
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      RUSTUP_TOOLCHAIN: nightly-2026-12-25
     steps:
-      # The upstream test images (testorig.jpg, testimgint.jpg) live in the
-      # references submodule.
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          submodules: true
-      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
-        with:
-          toolchain: stable
-          components: clippy, rustfmt
-      # No rust-cache: the report's clean build time is only true for a
-      # build that starts from nothing.
-      - name: Validate inputs
-        env:
-          ITERATIONS: ${{ inputs.iterations }}
-          WARMUP: ${{ inputs.warmup }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Prepare libjpeg-turbo 3.2.0 and the matching nightly toolchain
         run: |
-          [[ "$ITERATIONS" =~ ^[1-9][0-9]*$ ]] || { echo "iterations must be a positive integer"; exit 1; }
-          [[ "$WARMUP" =~ ^[0-9]+$ ]] || { echo "warmup must be a non-negative integer"; exit 1; }
-      # fmt, clippy -D warnings and the unit tests on the copied consumer, in
-      # its own work dir so the benchmark's build below still starts clean.
-      - name: Check the consumer crate
-        env:
-          DOWNSTREAM_WORK_DIR: ${{ runner.temp }}/downstream-check
-        run: experiments/downstream/run.sh --check
-      - name: Run the downstream benchmark
-        env:
-          VARIANT: ${{ inputs.variant }}
-          ITERATIONS: ${{ inputs.iterations }}
-          WARMUP: ${{ inputs.warmup }}
-          DOWNSTREAM_WORK_DIR: ${{ runner.temp }}/downstream-work
-          DOWNSTREAM_OUT_DIR: ${{ runner.temp }}/downstream-report
+          lscpu
+          rustup toolchain install nightly-2026-12-25 --profile minimal --no-self-update
+          rustc -Vv
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/ljt.deb" https://github.com/libjpeg-turbo/libjpeg-turbo/releases/download/3.2.0/libjpeg-turbo-official_3.2.0_amd64.deb
+          echo "21297da4a4eb34ebefc54afca5d8dd86c0fdd6a9dfe49b1b962c5d1eeeafd8ec  $RUNNER_TEMP/ljt.deb" | sha256sum -c -
+          dpkg-deb -x "$RUNNER_TEMP/ljt.deb" "$RUNNER_TEMP/ljt"
+          prefix="$RUNNER_TEMP/ljt/opt/libjpeg-turbo"
+          echo "$prefix/bin" >> "$GITHUB_PATH"
+          echo "LD_LIBRARY_PATH=$prefix/lib64" >> "$GITHUB_ENV"
+          flags=("-I$prefix/include" "-L$prefix/lib64" "-Wl,-rpath,$prefix/lib64")
+          cc -Wall -Wextra -Werror -O2 experiments/codec/reference.c "${flags[@]}" -lturbojpeg -o "$RUNNER_TEMP/reference"
+          ldd "$RUNNER_TEMP/reference" | grep -F "$prefix/lib64/libturbojpeg"
+      - name: Check frequency controls on this hosted runner
         run: |
-          experiments/downstream/run.sh --iterations "$ITERATIONS" --warmup "$WARMUP" --no-c-oracle
-          cat "$DOWNSTREAM_OUT_DIR/report.md" >> "$GITHUB_STEP_SUMMARY"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: always()
-        with:
-          name: downstream-report-${{ matrix.label }}-${{ inputs.variant }}
-          path: ${{ runner.temp }}/downstream-report
-          if-no-files-found: error
+          shopt -s nullglob
+          governors=(/sys/devices/system/cpu/cpu*/cpufreq/scaling_governor)
+          if (( ${#governors[@]} )); then
+            echo performance | sudo tee "${governors[@]}" || echo "Governor control unavailable"
+          else
+            echo "Frequency controls unavailable"
+          fi
+          if [[ -e /sys/devices/system/cpu/intel_pstate/no_turbo ]]; then
+            echo 1 | sudo tee /sys/devices/system/cpu/intel_pstate/no_turbo || echo "Turbo control unavailable"
+          fi
+      - name: Check Rust byte equality, compare C outputs and time consumers sequentially
+        run: python3 -u experiments/codec/probe.py
