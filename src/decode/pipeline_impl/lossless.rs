@@ -6,7 +6,7 @@ use crate::common::try_alloc::{
 };
 use crate::common::types::{FrameHeader, PixelFormat};
 use crate::decode::arithmetic::{ArithDecoder, NUM_ARITH_TBLS};
-use crate::decode::lossless::{reconstruct, HuffmanRows};
+use crate::decode::lossless::{reconstruct, restart_interval_rows, HuffmanRows};
 use alloc::{format, string::ToString, vec::Vec};
 
 impl<'a> Decoder<'a> {
@@ -60,18 +60,28 @@ impl<'a> Decoder<'a> {
                 arith.set_dc_conditioning(i, l, u);
                 arith.set_ac_conditioning(i, self.metadata.arith_ac_params[i]);
             }
-            // SOF11 restart support is tracked separately by P4-253.
-            let mut block = [0i16; 64];
-            collect_rows(layout, components, out_format, pt, |_, row, previous| {
+            let interval = restart_interval_rows(self.metadata.restart_interval, width)?;
+            let mut next_rst = 0;
+            collect_rows(layout, components, out_format, pt, |y, row, previous| {
+                let restart = interval.is_some_and(|n| y != 0 && y.is_multiple_of(n));
+                if restart {
+                    arith.restart_lossless(next_rst)?;
+                    next_rst = (next_rst + 1) & 7;
+                }
                 for pixel in row.chunks_exact_mut(components) {
                     for (c, sample) in pixel.iter_mut().enumerate() {
                         let table = usize::from(scan.components[c].dc_table_index);
-                        let before = arith.last_dc_val[c];
-                        arith.decode_dc_sequential(&mut block, c, table)?;
-                        *sample = arith.last_dc_val[c].wrapping_sub(before) as u16;
+                        *sample = arith.decode_lossless_difference(c, table)?;
                     }
                 }
-                reconstruct(row, previous, components, predictor, frame.precision, pt);
+                reconstruct(
+                    row,
+                    if restart { None } else { previous },
+                    components,
+                    predictor,
+                    frame.precision,
+                    pt,
+                );
                 Ok(())
             })?
         } else {

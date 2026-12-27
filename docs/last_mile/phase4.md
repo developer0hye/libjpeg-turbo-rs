@@ -15397,7 +15397,7 @@ and 20 rows — through `decompress_lossless_arbitrary` and, at 16 bits,
 marker inside the image failed (60 failing decoder results); the 20-row
 interval is longer than the image, so its 24 streams pass either way. It also
 pins the partial-row refusal next to `djpeg`'s. The encoder side closed as
-P4-121; arithmetic-coded (SOF11) restarts are P4-253. Parts 2 and 3 remain.
+P4-121. Arithmetic-coded (SOF11) restarts were fixed in P4-253. Parts 2 and 3 remain.
 Every Huffman lossless decoder still treats each sample position as one MCU,
 so part 2's fix must revisit their restart arithmetic too.
 
@@ -15544,23 +15544,20 @@ Acceptance: the 12- and 16-bit paths honour both restart parameters with the
 interval upstream computes (lossless: whole MCU rows only, as P4-121), pinned
 by a test against TurboJPEG or `cjpeg`.
 
-## P4-253. Arithmetic-Coded (SOF11) Lossless Decode Ignores Restart Intervals — **OPEN**
+## P4-253. Arithmetic-Coded (SOF11) Lossless Decode Ignores Restart Intervals — **CLOSED 2026-12-28**
 
-Found by reading on 2026-10-17, while fixing P4-247 part 1:
-`Decoder::decode_lossless_arithmetic` never resets the arithmetic decoder's
-statistics or the prediction at a restart interval. T.81 H.1.1: "When the
-encoder is reset in the restart interval control procedure (see E.1.4), the
-prediction is reset to a default value. If arithmetic coding is used, the
-statistics are also reset."
+The former SOF11 path kept both the predictor history and the arithmetic
+statistics across restart intervals. Found while checking P4-247 in October.
+A manually assembled frame with consecutive independently encoded two-row
+segments reproduced an incorrect sample at the first restart. libjpeg-turbo
+3.2.0 rejects this mode with `JERR_ARITH_NOTIMPL`.
 
-Not reproduced, and there is no libjpeg oracle: libjpeg-turbo 3.2.0 has no
-arithmetic-coded lossless mode (`jdmaster.c:673-674` and `jcinit.c:74-75`
-raise `JERR_ARITH_NOTIMPL`), and our own SOF11 lossless encoder writes no
-restart interval.
-
-Acceptance: SOF11 lossless restart intervals decode per T.81 H.1.1 and
-H.1.2.1, proven by a hand-built stream, or SOF11 lossless decode is refused
-like libjpeg's, as a documented decision.
+**Status (2026-12-28): closed.** `decode_lossless_image` now validates
+whole-row intervals, consumes the expected marker even when the coder
+has not read ahead to it, and resets prediction and QM state together.
+`cargo test --test lossless_arithmetic_roundtrip` exercises grayscale,
+RGB, point transforms, the RST7 to RST0 transition, fill bytes, a short
+last segment, and malformed intervals and markers (T.81 H.1.1 and H.1.2.1).
 
 ## P4-254. A Short Entropy-Coded Segment Decodes Silently from Stuffed Zero Bits — **CLOSED 2026-10-19**
 
@@ -19140,7 +19137,7 @@ section does not mention it.
 
 **Why deferred.** An ABI change on one platform, outside P4-333's scope.
 
-## P4-335. SOF11 Encoder Accumulates Lossless Differences in a Signed DC Coefficient — **OPEN**
+## P4-335. SOF11 Encoder Accumulates Lossless Differences in a Signed DC Coefficient — **CLOSED 2026-12-28**
 
 A 640×480 RGB round trip of `photo_640x480_420.jpg` through
 `compress_lossless_arithmetic` with predictor 1 changed 583,778 channel
@@ -19153,3 +19150,10 @@ the arithmetic decoder's magnitude limit and stops the rest of the scan.
 **Acceptance criteria.** Code the predictor differences directly. Verify both
 signs at the boundary, grayscale and RGB, every predictor, and the photo
 round trip. libjpeg-turbo does not support arithmetic lossless JPEG.
+
+**Status (2026-12-28): closed.** SOF11 now encodes the predictor difference
+directly. Only SOF11 decoding accepts the extra magnitude bit needed for
+the old wrapped jumps. `cargo test --test lossless_arithmetic_roundtrip`
+reproduced the defect at grayscale sample 259 and RGB sample 337062,
+checks the payload against independent zero-based DC encoding and recovers
+the 132-byte `tests/inputs/sof11_wrapped_dc_2x133.jpg` from v0.10.2.

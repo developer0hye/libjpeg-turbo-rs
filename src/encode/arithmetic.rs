@@ -206,8 +206,15 @@ impl ArithEncoder {
     ///   [20..]   = magnitude category encoding (X1=20)
     pub fn encode_dc_sequential(&mut self, block: &[i16; 64], comp_idx: usize, dc_tbl: usize) {
         let dc_val = block[0] as i32;
-        let mut v: i32 = dc_val - self.last_dc_val[comp_idx];
+        let diff = dc_val - self.last_dc_val[comp_idx];
+        self.last_dc_val[comp_idx] = dc_val;
+        self.encode_dc_difference(diff, comp_idx, dc_tbl);
+    }
 
+    /// SOF11 already supplies the prediction error. Accumulating it into
+    /// a synthetic signed coefficient would turn a wrap into a spurious
+    /// difference near 65536 (P4-335).
+    pub(crate) fn encode_dc_difference(&mut self, mut v: i32, comp_idx: usize, dc_tbl: usize) {
         // S0 = dc_stats[tbl][dc_context[ci]]
         let s0 = self.dc_context[comp_idx];
 
@@ -218,7 +225,6 @@ impl ArithEncoder {
             return;
         }
 
-        self.last_dc_val[comp_idx] = dc_val;
         self.encode(StatRef::Dc(dc_tbl, s0), 1); // nonzero
 
         // Sign encoding + stat pointer selection (Table F.4)

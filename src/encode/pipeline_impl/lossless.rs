@@ -551,10 +551,7 @@ fn compress_lossless_arithmetic_grayscale(
                 point_transform,
                 precision,
             );
-            // Pack the difference into block[0] and encode as DC-only
-            let mut block: [i16; 64] = [0i16; 64];
-            block[0] = signed_diff.wrapping_add(arith_enc.last_dc_val[0] as i16);
-            arith_enc.encode_dc_sequential(&block, 0, 0);
+            arith_enc.encode_dc_difference(i32::from(signed_diff), 0, 0);
         }
     }
 
@@ -638,10 +635,7 @@ fn compress_lossless_arithmetic_rgb(
                     point_transform,
                     precision,
                 );
-                // Pack the difference into block[0] and encode as DC-only
-                let mut block: [i16; 64] = [0i16; 64];
-                block[0] = signed_diff.wrapping_add(arith_enc.last_dc_val[c] as i16);
-                arith_enc.encode_dc_sequential(&block, c, dc_tbls[c]);
+                arith_enc.encode_dc_difference(i32::from(signed_diff), c, dc_tbls[c]);
             }
         }
     }

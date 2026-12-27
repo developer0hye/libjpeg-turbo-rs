@@ -15,7 +15,7 @@
 - [x] SOF3 — Lossless, Huffman (grayscale + color, predictor 1-7, pt 0-15)
 - [x] SOF9 — Sequential DCT, Arithmetic
 - [x] SOF10 — Progressive DCT, Arithmetic
-- [x] SOF11 — Lossless, Arithmetic
+- [x] SOF11 — Lossless, Arithmetic (direct prediction differences, P4-335)
 
 ### Decode
 - [x] SOF0 — Baseline DCT, Huffman
@@ -23,7 +23,7 @@
 - [x] SOF3 — Lossless, Huffman (1 and 3 component)
 - [x] SOF9 — Sequential DCT, Arithmetic
 - [x] SOF10 — Progressive DCT, Arithmetic
-- [x] SOF11 — Lossless, Arithmetic
+- [x] SOF11 — Lossless, Arithmetic (including whole-row restart intervals, P4-253)
 
 ---
 
