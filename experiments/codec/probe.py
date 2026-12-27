@@ -2,6 +2,7 @@
 
 from collections import defaultdict
 import os
+import resource
 from pathlib import Path
 import shutil
 from statistics import median
@@ -12,17 +13,10 @@ SRC = ROOT / "experiments/codec"
 TMP = Path(os.environ["RUNNER_TEMP"])
 BASE = "bf20b835487d4ec8cc15b46aebf305b83a2da131"
 CANDIDATE = "c6da5240b813bf4f49d5c0e832692dbe908bbda4"
-CASES = "enc420 encopt encopt440 encopt411 encopt420fast encopt420q100 encopt444q100"
+CASES = "enc420 encopt encopt440 encopt411 encopt420fast encopt420q100 encopt444q100 enc444 enc422"
 GROUPS = {
-    k: (CANDIDATE, CASES)
-    for k in (
-        "unreserved",
-        "reserved",
-        "scalar_mask",
-        "scalar_growth",
-        "sse2_mask",
-        "sse2_growth",
-    )
+    name: (CANDIDATE, CASES)
+    for name in ("mask", "prefix", "packed", "prefix_packed", "prefix_direct")
 }
 ROUNDS = 12
 ITERS = 5
@@ -35,27 +29,40 @@ def build(tag, sha):
     subprocess.run(
         ["git", "worktree", "add", "--detach", str(product), sha], check=True
     )
-    # Isolate coefficient storage and sparse AC counting in the same build.
-    huff = product / "src/encode/huff_opt.rs"
-    if tag in ("unreserved", "reserved"):
-        huff.write_bytes(
-            subprocess.check_output(["git", "show", f"{BASE}:src/encode/huff_opt.rs"])
-        )
-    elif tag in ("sse2_mask", "sse2_growth"):
+    if sha == CANDIDATE:
+        huff = product / "src/encode/huff_opt.rs"
         source = huff.read_text()
         a = source.index("#[inline]\nfn ac_bitmap(")
         b = source.index("/// Gather AC symbol", a)
         huff.write_text(source[:a] + (SRC / "x86_mask.rs").read_text() + source[b:])
-    if tag in ("unreserved", "scalar_growth", "sse2_growth"):
-        opt = product / "src/encode/pipeline_impl/optimized.rs"
-        source = opt.read_text()
-        a = source.index("    let mut all_blocks:")
-        b = source.index("    let mut prev_dc_y", a)
-        opt.write_text(
-            source[:a]
-            + "    let mut all_blocks: Vec<[i16; 64]> = Vec::new();\n"
-            + source[b:]
-        )
+        if tag.startswith("prefix"):
+            subprocess.run(
+                ["git", "apply", "--unidiff-zero", str(SRC / "prefixed.patch")],
+                cwd=product,
+                check=True,
+            )
+        if tag.endswith(("packed", "direct")):
+            encoder = product / "src/encode/huffman_encode.rs"
+            source = encoder.read_text()
+            a = source.index(
+                "        let mut bitmap: u64 = 0;",
+                source.index("unsafe fn encode_ac_x86_64_body("),
+            )
+            b = source.index("        if bitmap == 0 {", a)
+            replacement = (SRC / "packed_mask.rs").read_text()
+            source = source[:a] + replacement + source[b:]
+            if tag.endswith("direct"):
+                # Inline both walks into the same selected BMI feature tier.
+                needle = "unsafe fn encode_ac_sparse_lsb("
+                assert source.count(needle) == 1
+                source = source.replace(needle, "#[inline(always)]\n" + needle, 1)
+                # The compiler eliminates the unused corrected stores.
+                source = source.replace(
+                    "encode_ac_corrected_lsb(pb, fb, buf, &t, bitmap, ac_table);",
+                    "encode_ac_sparse_lsb(pb, fb, buf, coeffs_zigzag, bitmap, ac_table);",
+                    1,
+                )
+            encoder.write_text(source)
     (dest / "Cargo.toml").write_text(
         '[package]\nname="codec_probe"\nversion="0.1.0"\nedition="2021"\n'
         f'[workspace]\n[dependencies]\nlibjpeg-turbo-rs={{path="../source-{tag}"}}\n'
@@ -72,12 +79,12 @@ def build(tag, sha):
 
 
 def compare(tag, base, choice, names, size, rounds=ROUNDS, iters=ITERS):
-    scratch = TMP / f"{tag}-{size}"
+    scratch = TMP / f"{tag}-{size}-{names[0]}"
     before = scratch / "before"
     before.mkdir(parents=True)
     programs = {"base": base, **choice, "C": TMP / "reference"}
 
-    def run(arm, export):
+    def run(arm, export, trial=None):
         is_c = arm == "C"
         args = [programs[arm], ",".join(names), str(1 if export else iters), size]
         env = dict(os.environ)
@@ -86,9 +93,20 @@ def compare(tag, base, choice, names, size, rounds=ROUNDS, iters=ITERS):
                 args.append("save")
             else:
                 env["OUTFILES"] = str(before if arm == "base" else scratch / arm)
+        start = resource.getrusage(resource.RUSAGE_CHILDREN).ru_minflt
         result = subprocess.check_output(
             args, cwd=before if is_c else ROOT, env=env, text=True
         )
+        if not export:
+            print(
+                "process_minor_faults",
+                tag,
+                size,
+                args[1],
+                trial,
+                arm,
+                resource.getrusage(resource.RUSAGE_CHILDREN).ru_minflt - start,
+            )
         values = {}
         for row in result.splitlines():
             name, best, mid, worst = row.split()
@@ -154,18 +172,31 @@ def compare(tag, base, choice, names, size, rounds=ROUNDS, iters=ITERS):
         shift = (i // 2) % len(order)
         order = order[shift:] + order[:shift]
         for arm in order if i % 2 == 0 else reversed(order):
-            values = run(arm, False)
+            values = run(arm, False, i)
             for key, value in values.items():
                 data[key][arm].append(value)
-            print("trial", tag, size, i, arm, " ".join(str(x) for x in values.values()))
+            print(
+                "trial",
+                tag,
+                size,
+                ",".join(names),
+                i,
+                arm,
+                " ".join(str(x) for x in values.values()),
+            )
     for name in names:
         by_arm = data[name]
         a, c = median(by_arm["base"]), median(by_arm["C"])
         for arm in choice:
             b = median(by_arm[arm])
             wins = sum(y < x for x, y in zip(by_arm["base"], by_arm[arm]))
+            previous = median(by_arm["mask"])
+            paired = sum(y < x for x, y in zip(by_arm["mask"], by_arm[arm]))
             print(
-                f"result {arm} {size} {name} {a:.1f} {b:.1f} {c:.1f} {(b / a - 1) * 100:+.1f}% {wins}/{rounds} {b / c:.3f}"
+                f"vs_mask {tag} {arm} {size} {name} {previous:.1f} {b:.1f} {(b / previous - 1) * 100:+.1f}% {paired}/{rounds}"
+            )
+            print(
+                f"result {tag} {arm} {size} {name} {a:.1f} {b:.1f} {c:.1f} {(b / a - 1) * 100:+.1f}% {wins}/{rounds} {b / c:.3f}"
             )
 
 
@@ -176,7 +207,10 @@ def main():
     os.sched_setaffinity(0, {core})
     print("timing core", core)
     for size in ("640x480", "1920x1080"):
-        compare("x86", base, candidates, CASES.split(), size)
+        compare("mixed", base, candidates, CASES.split(), size)
+        if size == "1920x1080":
+            for name in ["encopt420q100", "encopt", "enc420"]:
+                compare("isolated", base, candidates, [name], size, rounds=10, iters=5)
 
 
 if __name__ == "__main__":
