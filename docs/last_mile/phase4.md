@@ -13997,9 +13997,9 @@ previous one, while `main` already carries breaking changes since 0.8.0.
 `docs/STABILITY.md`'s allocation sentence: `src/encode/` had 87
 `vec![x; n]` / `Vec::with_capacity(n)` sites (131 `vec!` uses of any shape)
 and no `common::try_alloc` call. At the time an allocation failure
-during encoding aborted the process. P4-209 and its gate
-(`tests/decode_alloc_gate.rs`) cover `src/decode/` only; P4-216 covers the
-12/16-bit decode entry points in `src/api/`.
+during encoding aborted the process. At filing the P4-209 gate
+(`tests/decode_alloc_gate.rs`) covered only `src/decode/`. P4-216
+tracks the precision API modules.
 
 **Why it is lower priority than P4-209.** An encode's buffers are sized from
 the caller's own pixel buffer and options, not from an untrusted stream, so
