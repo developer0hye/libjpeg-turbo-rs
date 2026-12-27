@@ -2,7 +2,7 @@
 /// Arithmetic entropy encoder for JPEG (ITU-T T.81).
 ///
 /// Implements the QM-coder binary arithmetic encoder used for
-/// SOF9 (sequential arithmetic) JPEG encoding.
+/// sequential and progressive JPEG encoding.
 use crate::common::arith_tables::*;
 use crate::decode::arithmetic::NUM_ARITH_TBLS;
 #[allow(unused_imports)]
@@ -14,6 +14,14 @@ enum StatRef {
     Dc(usize, usize),
     Ac(usize, usize),
     Fixed(usize),
+}
+
+/// Bits needed to put the top set bit of a nonzero QM interval in bit 15.
+/// Subtracting Qe from the initial 0x10000 leaves at most 0xffff.
+#[inline]
+fn normalization_shift(interval: u16) -> i32 {
+    debug_assert_ne!(interval, 0);
+    interval.leading_zeros() as i32
 }
 
 /// Arithmetic entropy encoder state.
@@ -85,25 +93,16 @@ impl ArithEncoder {
         self.output.push(val);
     }
 
-    fn get_stat(&self, r: StatRef) -> u8 {
-        match r {
-            StatRef::Dc(tbl, idx) => self.dc_stats[tbl][idx],
-            StatRef::Ac(tbl, idx) => self.ac_stats[tbl][idx],
-            StatRef::Fixed(idx) => self.fixed_bin[idx],
-        }
-    }
-
-    fn set_stat(&mut self, r: StatRef, val: u8) {
-        match r {
-            StatRef::Dc(tbl, idx) => self.dc_stats[tbl][idx] = val,
-            StatRef::Ac(tbl, idx) => self.ac_stats[tbl][idx] = val,
-            StatRef::Fixed(idx) => self.fixed_bin[idx] = val,
-        }
-    }
-
-    /// Core binary arithmetic encode using a StatRef.
+    /// Inline the decision so that each call selects its statistics
+    /// table once. The carry and byte-stuffing path stays out of line.
+    #[inline(always)]
     fn encode(&mut self, r: StatRef, val: u8) {
-        let sv = self.get_stat(r);
+        let stat = match r {
+            StatRef::Dc(tbl, idx) => &mut self.dc_stats[tbl][idx],
+            StatRef::Ac(tbl, idx) => &mut self.ac_stats[tbl][idx],
+            StatRef::Fixed(idx) => &mut self.fixed_bin[idx],
+        };
+        let sv = *stat;
         let state_idx = (sv & 0x7F) as usize;
         let entry = ARITAB[state_idx];
         let qe = qe_value(entry);
@@ -119,7 +118,7 @@ impl ArithEncoder {
                 self.c += self.a;
                 self.a = qe;
             }
-            self.set_stat(r, (sv & 0x80) ^ nl_byte);
+            *stat = (sv & 0x80) ^ nl_byte;
         } else {
             // MPS
             if self.a >= 0x8000 {
@@ -129,69 +128,76 @@ impl ArithEncoder {
                 self.c += self.a;
                 self.a = qe;
             }
-            self.set_stat(r, (sv & 0x80) | nm);
+            *stat = (sv & 0x80) | nm;
         }
 
-        // Renormalization & data output per section D.1.6
-        // Matches jcarith.c arith_encode() renormalization exactly.
-        loop {
-            self.a <<= 1;
-            self.c <<= 1;
-            self.ct -= 1;
+        self.renormalize();
+    }
 
-            if self.ct == 0 {
-                let temp = self.c >> 19;
-                if temp > 0xFF {
-                    // Handle overflow over all stacked 0xFF bytes
-                    if self.buffer >= 0 {
-                        while self.zc > 0 {
-                            self.emit_byte(0x00);
-                            self.zc -= 1;
-                        }
-                        let byte = (self.buffer + 1) as u8;
-                        self.emit_byte(byte);
-                        if byte == 0xFF {
-                            self.emit_byte(0x00);
-                        }
-                    }
-                    // Carry-over converts stacked 0xFF bytes to 0x00
-                    self.zc += self.sc;
-                    self.sc = 0;
-                    self.buffer = (temp & 0xFF) as i32;
-                } else if temp == 0xFF {
-                    self.sc += 1;
-                } else {
-                    // Output all stacked 0xFF bytes, they will not overflow
-                    if self.buffer == 0 {
-                        self.zc += 1;
-                    } else if self.buffer >= 0 {
-                        while self.zc > 0 {
-                            self.emit_byte(0x00);
-                            self.zc -= 1;
-                        }
-                        self.emit_byte(self.buffer as u8);
-                    }
-                    if self.sc > 0 {
-                        while self.zc > 0 {
-                            self.emit_byte(0x00);
-                            self.zc -= 1;
-                        }
-                        while self.sc > 0 {
-                            self.emit_byte(0xFF);
-                            self.emit_byte(0x00);
-                            self.sc -= 1;
-                        }
-                    }
-                    self.buffer = (temp & 0xFF) as i32;
+    /// D.1.6. Shift to the next byte boundary or the normalized interval,
+    /// whichever comes first. A single decision can cross two boundaries.
+    #[inline]
+    fn renormalize(&mut self) {
+        let mut bits = normalization_shift(self.a as u16);
+        self.a <<= bits;
+        while bits >= self.ct {
+            self.c <<= self.ct;
+            bits -= self.ct;
+            self.byte_out();
+        }
+        self.c <<= bits;
+        self.ct -= bits;
+    }
+
+    /// Emit a pending byte using jcarith.c carry propagation and stuffing.
+    #[inline(never)]
+    fn byte_out(&mut self) {
+        let temp = self.c >> 19;
+        if temp > 0xFF {
+            // Handle overflow over all stacked 0xFF bytes
+            if self.buffer >= 0 {
+                while self.zc > 0 {
+                    self.emit_byte(0x00);
+                    self.zc -= 1;
                 }
-                self.c &= 0x7FFFF;
-                self.ct += 8;
+                let byte = (self.buffer + 1) as u8;
+                self.emit_byte(byte);
+                if byte == 0xFF {
+                    self.emit_byte(0x00);
+                }
             }
-
-            if self.a >= 0x8000 {
-                break;
+            // Carry-over converts stacked 0xFF bytes to 0x00
+            self.zc += self.sc;
+            self.sc = 0;
+            self.buffer = (temp & 0xFF) as i32;
+        } else if temp == 0xFF {
+            self.sc += 1;
+        } else {
+            // Output all stacked 0xFF bytes, they will not overflow
+            if self.buffer == 0 {
+                self.zc += 1;
+            } else if self.buffer >= 0 {
+                while self.zc > 0 {
+                    self.emit_byte(0x00);
+                    self.zc -= 1;
+                }
+                self.emit_byte(self.buffer as u8);
             }
+            if self.sc > 0 {
+                while self.zc > 0 {
+                    self.emit_byte(0x00);
+                    self.zc -= 1;
+                }
+                while self.sc > 0 {
+                    self.emit_byte(0xFF);
+                    self.emit_byte(0x00);
+                    self.sc -= 1;
+                }
+            }
+            self.buffer = (temp & 0xFF) as i32;
         }
+        self.c &= 0x7FFFF;
+        self.ct = 8;
     }
 
     /// Encode DC coefficient for one block (sequential arithmetic).
@@ -866,5 +872,74 @@ mod tests {
         assert_eq!(enc.arith_dc_l[10], 10);
         assert_eq!(enc.arith_dc_u[10], 11);
         assert_eq!(enc.arith_ac_k[12], 13);
+    }
+
+    #[test]
+    fn carry_into_fe_stuffs_the_result_and_defers_stacked_zeros() {
+        let mut encoder = ArithEncoder::new(0);
+        encoder.buffer = 0xFE;
+        encoder.zc = 1;
+        encoder.sc = 2;
+        encoder.ct = 1;
+        encoder.a = 0x4000;
+        encoder.c = 0x100 << 18;
+        encoder.renormalize();
+        assert_eq!(encoder.data(), &[0x00, 0xFF, 0x00]);
+        assert_eq!((encoder.buffer, encoder.zc, encoder.sc), (0, 2, 0));
+        assert_eq!((encoder.a, encoder.c, encoder.ct), (0x8000, 0, 8));
+    }
+
+    #[test]
+    fn renormalization_carries_and_stuffs_at_byte_boundaries() {
+        // Use the one-bit-at-a-time loop from jcarith.c as the reference.
+        for ct in (1..=11).step_by(if cfg!(miri) { 5 } else { 1 }) {
+            for shift in (1..=15).step_by(if cfg!(miri) { 7 } else { 1 }) {
+                for buffer in [-1, 0, 0x31, 0xFE] {
+                    for prefix in [0, 0xA7, 0xFF, 0x100, 0x101] {
+                        let init = || {
+                            let mut e = ArithEncoder::new(0);
+                            e.a = 0xffff >> shift;
+                            e.ct = ct;
+                            e.buffer = buffer;
+                            e.c = (prefix << (19 - ct)) | 0xA5;
+                            e.sc = 2;
+                            e.zc = 1;
+                            e
+                        };
+                        let mut expected = init();
+                        let mut actual = init();
+                        while expected.a < 0x8000 {
+                            expected.a <<= 1;
+                            expected.c <<= 1;
+                            expected.ct -= 1;
+                            if expected.ct == 0 {
+                                expected.byte_out();
+                            }
+                        }
+                        actual.renormalize();
+                        assert_eq!(actual.a, expected.a);
+                        assert_eq!(actual.c, expected.c);
+                        assert_eq!(actual.ct, expected.ct);
+                        assert_eq!(actual.sc, expected.sc);
+                        assert_eq!(actual.zc, expected.zc);
+                        assert_eq!(actual.buffer, expected.buffer);
+                        assert_eq!(actual.data(), expected.data());
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn normalization_shift_matches_bit_at_a_time() {
+        for interval in (1..=u16::MAX).step_by(if cfg!(miri) { 47 } else { 1 }) {
+            let mut normalized = interval;
+            let mut shifts = 0;
+            while normalized < 0x8000 {
+                normalized <<= 1;
+                shifts += 1;
+            }
+            assert_eq!(normalization_shift(interval), shifts, "{interval}");
+        }
     }
 }
