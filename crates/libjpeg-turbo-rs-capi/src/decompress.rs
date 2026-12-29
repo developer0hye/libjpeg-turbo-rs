@@ -49,6 +49,43 @@ pub unsafe extern "C" fn tj3Decompress8(
     pixel_format: c_int,
 ) -> c_int {
     crate::unwind_guard!(-1, {
+        // SAFETY: the caller's contract, passed on unchanged.
+        unsafe {
+            decompress8_within(
+                handle,
+                jpeg_buf,
+                jpeg_size,
+                dst_buf,
+                pitch,
+                pixel_format,
+                None,
+            )
+        }
+    })
+}
+
+/// [`tj3Decompress8`] into a buffer that is known to hold `largest` pixels.
+///
+/// `tj3Decompress8` is not told how large its buffer is: the contract is the
+/// size `turbojpeg.h` derives from the header, the scaling factor and the
+/// cropping region. `tjDecompress2` is told, in its `width` and `height`, and
+/// passes them on here. The decoded size is compared with them right before
+/// the first write, so a factor that was chosen or applied wrongly is an error
+/// and not an overrun (P4-351).
+///
+/// # Safety
+///
+/// That of [`tj3Decompress8`].
+pub(crate) unsafe fn decompress8_within(
+    handle: *mut c_void,
+    jpeg_buf: *const u8,
+    jpeg_size: usize,
+    dst_buf: *mut u8,
+    pitch: c_int,
+    pixel_format: c_int,
+    largest: Option<(usize, usize)>,
+) -> c_int {
+    crate::unwind_guard!(-1, {
         // Defined outside the `unsafe` block below so the body's own `unsafe`
         // blocks stay meaningful rather than nesting inside a blanket one.
         let body = |inst: &mut crate::tj3::TjInstance| -> c_int {
@@ -113,6 +150,19 @@ pub unsafe extern "C" fn tj3Decompress8(
             let dst_bpp: usize = pf.bytes_per_pixel();
             let w: usize = img.width;
             let h: usize = img.height;
+
+            if let Some((width, height)) = largest {
+                if w > width || h > height {
+                    inst.set_error(
+                        format!(
+                            "tj3Decompress8: the decoded image is {w}x{h}, but the buffer holds \
+                             {width}x{height}"
+                        ),
+                        TJERR_FATAL,
+                    );
+                    return -1;
+                }
+            }
 
             let effective_pitch: usize = if pitch == 0 {
                 w * dst_bpp
@@ -317,6 +367,50 @@ fn repack_into_pitched(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// P4-351: the bound is checked against what was decoded, whatever chose
+    /// the scaling factor. Nothing else stands between a wrong choice and the
+    /// caller's buffer.
+    #[test]
+    fn an_image_larger_than_the_buffer_is_refused_before_the_first_write() {
+        let (width, height): (usize, usize) = (24, 17);
+        let rgb: Vec<u8> = (0..width * height * 3).map(|i: usize| i as u8).collect();
+        let jpeg: Vec<u8> = libjpeg_turbo_rs::Encoder::new(&rgb, width, height, PixelFormat::Rgb)
+            .encode()
+            .expect("encode");
+        let decode = |largest: Option<(usize, usize)>| -> (c_int, Vec<u8>) {
+            let mut buffer: Vec<u8> = vec![0xA5; width * height * 3];
+            let handle: *mut c_void = crate::tj3::tj3Init(1);
+            // SAFETY: a live handle and stream, and a buffer for the whole
+            // image, whatever `largest` says about it.
+            let rc: c_int = unsafe {
+                let rc: c_int = decompress8_within(
+                    handle,
+                    jpeg.as_ptr(),
+                    jpeg.len(),
+                    buffer.as_mut_ptr(),
+                    0,
+                    0,
+                    largest,
+                );
+                crate::tj3::tj3Destroy(handle);
+                rc
+            };
+            (rc, buffer)
+        };
+        let whole: (c_int, Vec<u8>) = decode(None);
+        assert_eq!(whole.0, 0);
+        assert_eq!(decode(Some((width, height))), whole);
+        assert_eq!(decode(Some((width + 1, height + 1))), whole);
+        for too_small in [(width - 1, height), (width, height - 1), (0, 0)] {
+            let (rc, buffer): (c_int, Vec<u8>) = decode(Some(too_small));
+            assert_eq!(rc, -1, "{too_small:?}");
+            assert!(
+                buffer.iter().all(|&byte: &u8| byte == 0xA5),
+                "{too_small:?} was refused after a write"
+            );
+        }
+    }
 
     fn gray_src(samples: &[u8]) -> Vec<u8> {
         samples.to_vec()

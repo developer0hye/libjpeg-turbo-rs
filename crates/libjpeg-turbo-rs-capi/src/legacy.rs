@@ -9,15 +9,18 @@
 //! Entry points covered:
 //! - `tjInitCompress`, `tjInitDecompress`, `tjInitTransform`
 //! - `tjDestroy`
-//! - `tjCompress2`, `tjDecompress2`
+//! - `tjCompress2`
+//! - `tjDecompress2` — chooses the scaling factor that makes the image fit
+//!   the caller's `width` x `height` and sets it on the handle, then decodes
+//!   as `tj3Decompress8` does
 //! - `tjDecompressHeader3`
 //! - `tjTransform`
 //! - `tjEncodeYUV3`, `tjDecodeYUV` — forward to `tj3EncodeYUV8` /
 //!   `tj3DecodeYUV8` after setting `TJPARAM_SUBSAMP` from `subsamp`
-//!   and propagating legacy `flags` (`TJFLAG_BOTTOMUP`,
-//!   `TJFLAG_FASTUPSAMPLE` (decode only), `TJFLAG_FASTDCT`,
-//!   `TJFLAG_PROGRESSIVE` (encode only)) onto their `TJPARAM_*`
-//!   counterparts via `process_legacy_*_flags`, mirroring upstream
+//!   and propagating legacy `flags` (`TJFLAG_BOTTOMUP`, `TJFLAG_FASTDCT`,
+//!   `TJFLAG_PROGRESSIVE`, and on the decode side the others that upstream
+//!   maps) onto their `TJPARAM_*` counterparts via
+//!   `process_legacy_*_flags`, mirroring upstream
 //!   `turbojpeg.c::processFlags`. The 4th arg of `tjEncodeYUV3` is
 //!   `pitch` (input row stride; `0` = tight `width * bpp`), per
 //!   the upstream ABI — it is **not** YUV alignment. The dedicated
@@ -34,12 +37,13 @@
 
 use std::ffi::{c_char, c_int, c_void};
 
-use libjpeg_turbo_rs::{calc_jpeg_dimensions, Subsampling};
+use libjpeg_turbo_rs::tj3::{FrameInfo, TjHandle, TjParam};
+use libjpeg_turbo_rs::{calc_jpeg_dimensions, ScalingFactor, Subsampling};
 
 use crate::compress::tj3Compress8;
-use crate::decompress::tj3Decompress8;
+use crate::decompress::decompress8_within;
 use crate::header::{tj3DecompressHeader, TjRegion};
-use crate::tj3::{tj3Destroy, tj3GetErrorStr, tj3Init, tj3Set, with_handle};
+use crate::tj3::{tj3Destroy, tj3GetErrorStr, tj3Init, tj3Set, with_handle, TJERR_FATAL};
 use crate::transform::{tj3Transform, TjTransform};
 
 // --- TJINIT values (matching turbojpeg.h `enum TJINIT`) ---
@@ -231,9 +235,16 @@ pub unsafe extern "C" fn tjCompress2(
 /// `tjDecompress2(handle, jpegBuf, jpegSize, dstBuf, width, pitch,
 ///                height, pixelFormat, flags)`.
 ///
-/// The `width`/`height` parameters are legacy artifacts; TJ3 reads them
-/// from the header. We honor them as an upper-bound sanity check but do
-/// not override the JPEG's real dimensions.
+/// `width` and `height` are the size of the caller's buffer, 0 for the
+/// image's own. The image is decoded with the first of the
+/// `tj3GetScalingFactors` factors, which run from 2/1 down to 1/8, whose
+/// result fits into both. When none fits, or when the frame is lossless and
+/// the first that fits is not the image's size, nothing is written and the
+/// result is -1 (`turbojpeg.c:2121-2170`). A size larger than the image
+/// therefore enlarges it, as it does upstream.
+///
+/// As upstream, the call leaves the factor and the parameters that `flags`
+/// stand for on the handle, and removes the cropping region.
 ///
 /// # Safety
 ///
@@ -249,15 +260,111 @@ pub unsafe extern "C" fn tjDecompress2(
     jpeg_buf: *const u8,
     jpeg_size: usize,
     dst_buf: *mut u8,
-    _width: c_int,
+    width: c_int,
     pitch: c_int,
-    _height: c_int,
+    height: c_int,
     pixel_format: c_int,
-    _flags: c_int,
+    flags: c_int,
 ) -> c_int {
     crate::unwind_guard!(-1, {
-        unsafe { tj3Decompress8(handle, jpeg_buf, jpeg_size, dst_buf, pitch, pixel_format) }
+        let choose_factor = |inst: &mut crate::tj3::TjInstance| -> Option<FittingFactor> {
+            let (Ok(width), Ok(height)) = (usize::try_from(width), usize::try_from(height)) else {
+                inst.set_error("tjDecompress2(): Invalid argument", TJERR_FATAL);
+                return None;
+            };
+            if jpeg_buf.is_null() || jpeg_size == 0 {
+                inst.set_error("tjDecompress2(): Invalid argument", TJERR_FATAL);
+                return None;
+            }
+            // SAFETY: caller guarantees `jpeg_buf` is valid for `jpeg_size` bytes.
+            let jpeg: &[u8] = unsafe { std::slice::from_raw_parts(jpeg_buf, jpeg_size) };
+            match factor_that_fits(jpeg, width, height) {
+                Ok(fitting) => Some(fitting),
+                Err(refusal) => {
+                    inst.set_error(format!("tjDecompress2(): {refusal}"), TJERR_FATAL);
+                    None
+                }
+            }
+        };
+        // SAFETY: `with_handle` NULL-checks; the caller owns handle validity
+        // and exclusivity per its contract.
+        let Some(Some(fitting)) = (unsafe { with_handle(handle, choose_factor) }) else {
+            return -1;
+        };
+
+        // The handle is changed only now, and before the decode, in
+        // upstream's order (`turbojpeg.c:2155-2161`): a refusal above leaves
+        // it alone, and a decode that fails has changed it.
+        process_legacy_decompress_flags(handle, flags);
+        // SAFETY: as above.
+        let applied: Option<bool> = unsafe {
+            with_handle(handle, |inst: &mut crate::tj3::TjInstance| -> bool {
+                inst.inner.set_cropping_region(None);
+                inst.inner
+                    .set_scaling_factor(fitting.factor.num(), fitting.factor.denom())
+                    .is_ok()
+            })
+        };
+        if applied != Some(true) {
+            return -1;
+        }
+        // SAFETY: the caller's contract for the pointers, passed on.
+        unsafe {
+            decompress8_within(
+                handle,
+                jpeg_buf,
+                jpeg_size,
+                dst_buf,
+                pitch,
+                pixel_format,
+                Some(fitting.bounds),
+            )
+        }
     })
+}
+
+/// What [`factor_that_fits`] found: the factor, and the size of the buffer it
+/// was chosen for, with the image's own size in place of a 0.
+struct FittingFactor {
+    factor: ScalingFactor,
+    bounds: (usize, usize),
+}
+
+/// The scaling factor `tjDecompress2` decodes `jpeg` with to stay inside
+/// `width` x `height`, or the text of its refusal (`turbojpeg.c:2135-2153`).
+fn factor_that_fits(jpeg: &[u8], width: usize, height: usize) -> Result<FittingFactor, String> {
+    // Upstream reads the header here without `setDecompParameters`, so the
+    // caller's handle publishes nothing until the decode reads it again. A
+    // handle of our own does the same. It has no use for an ICC profile.
+    let mut probe: TjHandle = TjHandle::new();
+    probe
+        .set(TjParam::SaveMarkers, 0)
+        .map_err(|error| error.to_string())?;
+    let frame: FrameInfo = probe
+        .decompress_header_info(jpeg)
+        .map_err(|error| error.to_string())?;
+    let bounds: (usize, usize) = (
+        if width == 0 { frame.width } else { width },
+        if height == 0 { frame.height } else { height },
+    );
+    let scaled = |factor: &ScalingFactor| -> (usize, usize) {
+        (
+            factor.scale_dim(frame.width),
+            factor.scale_dim(frame.height),
+        )
+    };
+    let factor: ScalingFactor = ScalingFactor::SUPPORTED
+        .into_iter()
+        .find(|factor: &ScalingFactor| {
+            let (scaled_width, scaled_height): (usize, usize) = scaled(factor);
+            scaled_width <= bounds.0 && scaled_height <= bounds.1
+        })
+        .ok_or("Could not scale down to desired image dimensions")?;
+    // A lossless decode ignores the factor and returns the whole image.
+    if probe.get(TjParam::Lossless) != 0 && scaled(&factor) != (frame.width, frame.height) {
+        return Err("Cannot use decompression scaling with lossless JPEG images".into());
+    }
+    Ok(FittingFactor { factor, bounds })
 }
 
 /// `tjDecompressHeader3(handle, jpegBuf, jpegSize, width, height,
@@ -733,12 +840,16 @@ pub unsafe extern "C" fn tjDecodeYUV(
 const TJFLAG_FASTUPSAMPLE: c_int = 256;
 const TJFLAG_FASTDCT: c_int = 2048;
 const TJFLAG_ACCURATEDCT: c_int = 4096;
+const TJFLAG_STOPONWARNING: c_int = 8192;
 const TJFLAG_PROGRESSIVE: c_int = 16384;
+const TJFLAG_LIMITSCANS: c_int = 32768;
 // `TJFLAG_BOTTOMUP` is also defined module-locally near the
 // load/save wrappers; keep that single canonical declaration.
 const TJPARAM_PROGRESSIVE: c_int = 12;
 const TJPARAM_FASTUPSAMPLE: c_int = 9;
 const TJPARAM_FASTDCT: c_int = 10;
+const TJPARAM_STOPONWARNING: c_int = 0;
+const TJPARAM_SCANLIMIT: c_int = 13;
 
 /// Mirror of upstream `turbojpeg.c::processFlags(handle, flags,
 /// COMPRESS)`. Sets the `TJPARAM_*` counterparts of legacy
@@ -775,32 +886,29 @@ fn process_legacy_compress_flags(handle: *mut c_void, flags: c_int) {
 }
 
 /// Mirror of upstream `turbojpeg.c::processFlags(handle, flags,
-/// DECOMPRESS)`. On the decompress side, `fastDCT` is driven
+/// DECOMPRESS)` (`:539-570`). On the decompress side, `fastDCT` is driven
 /// directly by `TJFLAG_FASTDCT` (no quality/ACCURATEDCT interplay
 /// applies — there is no compression quality knob to balance
 /// against).
 fn process_legacy_decompress_flags(handle: *mut c_void, flags: c_int) {
-    let _ = unsafe {
-        tj3Set(
-            handle,
-            TJPARAM_BOTTOMUP,
-            (flags & TJFLAG_BOTTOMUP != 0) as c_int,
-        )
-    };
-    let _ = unsafe {
-        tj3Set(
-            handle,
-            TJPARAM_FASTUPSAMPLE,
-            (flags & TJFLAG_FASTUPSAMPLE != 0) as c_int,
-        )
-    };
-    let _ = unsafe {
-        tj3Set(
-            handle,
-            TJPARAM_FASTDCT,
-            (flags & TJFLAG_FASTDCT != 0) as c_int,
-        )
-    };
+    // Each flag sets its parameter or clears it: a legacy call has no other
+    // way to say "off".
+    for (param, flag) in [
+        (TJPARAM_BOTTOMUP, TJFLAG_BOTTOMUP),
+        (TJPARAM_FASTUPSAMPLE, TJFLAG_FASTUPSAMPLE),
+        (TJPARAM_NOREALLOC, TJFLAG_NOREALLOC),
+        (TJPARAM_FASTDCT, TJFLAG_FASTDCT),
+        (TJPARAM_STOPONWARNING, TJFLAG_STOPONWARNING),
+        (TJPARAM_PROGRESSIVE, TJFLAG_PROGRESSIVE),
+    ] {
+        // SAFETY: the caller's handle, on which `tj3Set` is a legal call.
+        let _ = unsafe { tj3Set(handle, param, (flags & flag != 0) as c_int) };
+    }
+    // The limit is only ever set, so one from `tj3Set` stays (`:568`).
+    if flags & TJFLAG_LIMITSCANS != 0 {
+        // SAFETY: as above.
+        let _ = unsafe { tj3Set(handle, TJPARAM_SCANLIMIT, 500) };
+    }
 }
 
 // ---------------------------------------------------------------------------

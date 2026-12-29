@@ -19818,3 +19818,49 @@ than its own length, but a valid PNG of 1 MB can hold 1 GB of pixels, and that
 parameter is the way to refuse it. A BMP whose pixel offset points into its
 headers is still read, where upstream says "Invalid BMP file: bad header
 length".
+
+## P4-351. `tjDecompress2` Wrote the Whole Image Whatever Size Its Caller Gave — **CLOSED 2026-12-29**
+
+**GitHub:** none. Found by an audit of the decoders against upstream's own
+tests and handled privately until a release contains the fix (`SECURITY.md`).
+
+**What it was.** In the TurboJPEG 2.x API the destination's size is an
+argument: `tjDecompress2(..., width, pitch, height, ...)` decodes the image
+with the largest scaling factor whose result fits `width` x `height`, and
+fails when none does (`turbojpeg.c:2121-2170`). This export named the two
+arguments `_width` and `_height`, called them "legacy artifacts", and handed
+the rest to `tj3Decompress8`, which wrote the whole image at the handle's own
+factor. A 128x95 file decoded into a buffer for 64x48 RGB pixels wrote 27,264
+bytes past its 9,216 and returned 0. Clients of that API ask for a thumbnail
+this way, or pass the size of a fixed buffer, so the file alone decides how
+far the write goes. Builds of the release tags `v0.6.1`, `v0.8.0`, `v0.9.0`
+and `v0.10.2` do the same (SIGBUS under libgmalloc).
+
+`flags` was ignored too: with `TJFLAG_BOTTOMUP` the image came out upright.
+
+**Acceptance criteria.** (1) No byte is written outside the caller's size, at
+any pitch, and a size nothing fits into is refused before the first write.
+(2) The chosen factor, the pixels, the refusals, the parameters the flags set
+and what stays on the handle are stock TurboJPEG's. (3) The bound holds at the
+write itself, not only through the choice of the factor.
+
+**Status (2026-12-29): closed.** `factor_that_fits` (`legacy.rs`) reads the
+header and searches `ScalingFactor::SUPPORTED`, whose order is upstream's
+table; the factor, the flags and the removed cropping region then go on the
+handle in upstream's order. `decompress8_within` (`decompress.rs`), the body
+of `tj3Decompress8`, takes the caller's size and compares the decoded image
+with it before the first write.
+
+`tests/capi_p4_351_legacy_decompress_size.rs` decodes twelve streams (five
+samplings, progressive, lossless, gray, CMYK, 12-bit, 1x1) into every scaled
+size, one row and one column less, one more, and the sizes that are not one
+(0, negative, `INT_MAX`). Before the fix 1,488 of 3,344 decodes wrote past
+their buffer. 18,240 calls, with five sets of flags, now equal stock 3.2.0:
+result, refusal text, handle parameters, and every byte of the block,
+touched or not.
+
+**The other 2.x functions** were checked for a dropped size by reading:
+`tjCompress2`, `tjTransform`, `tjEncodeYUV3`, `tjDecodeYUV` and `tjSaveImage`
+pass theirs on. `tjCompress2` still ignores `TJFLAG_BOTTOMUP`,
+`TJFLAG_PROGRESSIVE` and the DCT flags, which changes the file and not a
+size; its documentation says so.

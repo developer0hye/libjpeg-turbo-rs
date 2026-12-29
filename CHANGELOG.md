@@ -20,6 +20,20 @@ and `git log` between tags.
   destination buffer", as libjpeg-turbo does since 3.2.1. **Behaviour
   change:** the NOREALLOC form returned 0 before. Repeated NULL slots and
   slots of `TJXOPT_NOOUTPUT` transforms are not affected.
+- **Heap overflow in `tjDecompress2`, which ignored `width` and `height`**
+  (P4-351; every published capi, 0.1.0-0.3.2). The two arguments are the size
+  of the caller's buffer. The function always wrote the whole image, so any
+  JPEG larger than the buffer overran it, with a success code. It now does
+  what TurboJPEG documents: it decodes with the first of the
+  `tj3GetScalingFactors` factors whose result fits both, 0 stands for the
+  image's own size, and when nothing fits it returns -1 with "Could not scale
+  down to desired image dimensions". The size is checked again right before
+  the first write. The flags are honoured as well: `TJFLAG_BOTTOMUP`,
+  `FASTUPSAMPLE`, `FASTDCT`, `NOREALLOC`, `STOPONWARNING`, `PROGRESSIVE` and
+  `LIMITSCANS` were ignored. **Behaviour change:** as in libjpeg-turbo, a size
+  larger than the image enlarges it, up to twice its size; the call leaves its
+  scaling factor and flags on the handle and removes the cropping region; and
+  a lossless JPEG is refused unless the size selects its own dimensions.
 - **A short image file could end the process in the BMP and PNG loaders**
   (P4-355; every published core, 0.1.0-0.10.2, and capi, 0.1.0-0.3.2). The BMP
   loader took its pixel buffer from the header before it compared the size

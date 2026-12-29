@@ -321,7 +321,7 @@
 | C Function | TJ3 Equivalent | Description |
 |---|---|---|
 | `tjDecompress(handle, jpeg, size, dst, w, pitch, h, pixelSize, flags)` | `tj3Decompress8` | TJ 1.0 decompress |
-| `tjDecompress2(handle, jpeg, size, dst, w, pitch, h, pf, flags)` | `tj3Decompress8` | TJ 1.2 decompress |
+| `tjDecompress2(handle, jpeg, size, dst, w, pitch, h, pf, flags)` | `tj3SetScalingFactor` + `tj3Decompress8` | TJ 1.2 decompress. Scales the image to fit `w` x `h` (0: the image's own size) with the first `tj3GetScalingFactors` entry that fits, refuses when none does, and honours `flags`, as stock 3.2.0 does (P4-351) |
 | `tjDecompressHeader(handle, jpeg, size, &w, &h)` | `tj3DecompressHeader` | TJ 1.0 header |
 | `tjDecompressHeader2(handle, jpeg, size, &w, &h, &subsamp)` | `tj3DecompressHeader` | TJ 1.1 header |
 | `tjDecompressHeader3(handle, jpeg, size, &w, &h, &subsamp, &cs)` | `tj3DecompressHeader` | TJ 1.4 header |
