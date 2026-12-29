@@ -249,7 +249,14 @@ runs. Clean build times come from `ref-zen3-1` and are indicative only.
   codec 154.0 MiB: 67 MiB more than zune-jpeg, all of it whole-image
   component planes. A buffer-reuse decode still holds 69.9 MiB of heap
   against zune-jpeg's 2.6 MiB.
-  [P4-218](../../docs/last_mile/phase4.md#p4-218-the-buffer-reuse-decode-still-allocates-whole-image-component-planes--open).
+
+  The cause was whole-image component plane allocation on sequential baseline
+  decodes, and it is fixed: single-pass iMCU-strip decoding drops the local
+  downstream run (Apple M2, Rust 1.98) to 140.0 MiB concurrent fresh and
+  514.1 KiB concurrent reuse working heap (128.4 KiB single-frame 12 MP,
+  228.2 KiB 8K, 9.3 KiB 1080p grayscale; hosted x86_64 reference tables above
+  will refresh on the next dispatch).
+  [P4-218](../../docs/last_mile/phase4.md#p4-218-the-buffer-reuse-decode-still-allocates-whole-image-component-planes--closed-2026-12-03).
 - **Fresh decode of large images vs 0.8.0:**
   - *8K fresh:* 1.028 / 1.028 / 1.032 here, and 1.024–1.050 in the five
     other runs (two earlier consumer builds and Zen 4). That is under the

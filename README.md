@@ -294,8 +294,9 @@ returns the warnings a lenient decode recovered from.
 For color conversion without JPEG compression, `yuv::encode_yuv` and
 `yuv::decode_yuv` use a packed buffer. Their `_planes` variants work with
 separate planes. The Y stride is `yuv_plane_width(0, width, subsampling)`.
-Short planes return `JpegError::BufferTooSmall`. RGB565 output uses native
-byte order, including for a single grayscale plane. CMYK output is unsupported.
+Short planes return `JpegError::BufferTooSmall`. RGB565 output stores the low
+byte first on every host, including for a single grayscale plane. CMYK output is
+unsupported.
 
 ### Compress
 

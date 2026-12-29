@@ -698,7 +698,7 @@ pub(crate) fn downscale<B: core::ops::DerefMut<Target = [u8]>>(
                     for (dst, &value) in row.chunks_exact_mut(2).zip(&samples) {
                         let v = u16::from(scale(value));
                         let packed = ((v >> 3) << 11) | ((v >> 2) << 5) | (v >> 3);
-                        dst.copy_from_slice(&packed.to_ne_bytes());
+                        dst.copy_from_slice(&packed.to_le_bytes());
                     }
                 }
                 (3, PixelFormat::Grayscale) => {

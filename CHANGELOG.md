@@ -52,11 +52,23 @@ and `git log` between tags.
   grayscale plane decoded to RGB565 or CMYK. RGB565 is now converted, and
   CMYK is refused with `JpegError::CorruptData`, as it already was for three
   planes (#796).
+- Decodes to `PixelFormat::Rgb565` store the low byte of a pixel first on
+  every host, as libjpeg-turbo does. They used the host's byte order before,
+  which is different on big-endian hosts (#714).
 - The floating-point IDCT no longer overflows in builds with overflow checks
   when a sample saturates (#800, P4-74a). Its output is unchanged.
 
 ### Changed
 
+- Full-size decodes of 8-bit baseline grayscale and YCbCr images (one Huffman
+  scan, whole-number sampling ratios) work through one row of MCUs at a time
+  instead of whole component planes (#714, P4-218). For a 39-megapixel 4:2:0
+  image `decompress_into` allocates at most 221 kB at a time instead of
+  58.8 MB, and a decode into a new buffer peaks at 117 MB instead of 176 MB.
+  The pixels are the same. On eleven images the decode took 25% less to 1%
+  more time than with whole planes on an Intel i5-10400, and 2% less to 0.4%
+  more on Apple M2. A caller's buffer that is too short is now reported
+  before the entropy-coded data is read.
 - Several paths are faster than in 0.10.2 with unchanged output, apart from
   the fixes above. The times are for a 1920x1080 photo on Apple M2, and each
   pull request also reports a Linux x86-64 run:

@@ -165,7 +165,7 @@ fn write_row(
             Rgb565 => {
                 let packed =
                     ((u16::from(r) >> 3) << 11) | ((u16::from(g) >> 2) << 5) | (u16::from(b) >> 3);
-                pixel.copy_from_slice(&packed.to_ne_bytes());
+                pixel.copy_from_slice(&packed.to_le_bytes());
             }
             _ => {
                 return Err(JpegError::Unsupported(

@@ -179,12 +179,13 @@ pub fn ycbcr_to_generic_4bpp_row(
     }
 }
 
-/// Convert a row of YCbCr pixels to Rgb565 (5-6-5 packed, native endian).
+/// Convert a row of YCbCr pixels to Rgb565 (5-6-5 packed, little-endian,
+/// matching C libjpeg-turbo's `PACK_SHORT_565` in `jdcolor.c:461-465`).
 pub fn ycbcr_to_rgb565_row(y: &[u8], cb: &[u8], cr: &[u8], out: &mut [u8], width: usize) {
     for x in 0..width {
         let (r, g, b) = ycbcr_to_rgb_pixel(y[x], cb[x], cr[x]);
         let packed: u16 = ((r as u16 >> 3) << 11) | ((g as u16 >> 2) << 5) | (b as u16 >> 3);
-        let bytes: [u8; 2] = packed.to_ne_bytes();
+        let bytes: [u8; 2] = packed.to_le_bytes();
         out[x * 2] = bytes[0];
         out[x * 2 + 1] = bytes[1];
     }
@@ -196,7 +197,7 @@ pub fn ycbcr_to_rgb565_row(y: &[u8], cb: &[u8], cr: &[u8], out: &mut [u8], width
 /// The matrix reduces quantization banding when truncating 8-bit RGB to 5-6-5.
 const DITHER_MATRIX: [u32; 4] = [0x0008_020A, 0x0C04_0E06, 0x030B_0109, 0x0F07_0D05];
 
-/// Convert a row of YCbCr pixels to dithered Rgb565 (5-6-5 packed, native endian).
+/// Convert a row of YCbCr pixels to dithered Rgb565 (5-6-5 packed, little-endian).
 ///
 /// Uses the same 4x4 ordered dither pattern as libjpeg-turbo. The `row_index`
 /// selects the dither row (typically `y & 3`).
@@ -219,7 +220,7 @@ pub fn ycbcr_to_rgb565_dithered_row(
         let gd: u8 = g.saturating_add(d >> 1);
         let bd: u8 = b.saturating_add(d);
         let packed: u16 = ((rd as u16 >> 3) << 11) | ((gd as u16 >> 2) << 5) | (bd as u16 >> 3);
-        let bytes: [u8; 2] = packed.to_ne_bytes();
+        let bytes: [u8; 2] = packed.to_le_bytes();
         out[x * 2] = bytes[0];
         out[x * 2 + 1] = bytes[1];
         // Rotate dither: shift right by 8, wrap low byte to high.
@@ -227,7 +228,7 @@ pub fn ycbcr_to_rgb565_dithered_row(
     }
 }
 
-/// Convert a grayscale value to dithered Rgb565 (5-6-5 packed, native endian).
+/// Convert a grayscale value to dithered Rgb565 (5-6-5 packed, little-endian).
 ///
 /// For grayscale images decoded to RGB565 with dithering enabled.
 pub fn gray_to_rgb565_dithered_row(y: &[u8], out: &mut [u8], width: usize, row_index: usize) {
@@ -240,7 +241,7 @@ pub fn gray_to_rgb565_dithered_row(y: &[u8], out: &mut [u8], width: usize, row_i
         let vd_b: u8 = v.saturating_add(d);
         let packed: u16 =
             ((vd_r as u16 >> 3) << 11) | ((vd_g as u16 >> 2) << 5) | (vd_b as u16 >> 3);
-        let bytes: [u8; 2] = packed.to_ne_bytes();
+        let bytes: [u8; 2] = packed.to_le_bytes();
         out[x * 2] = bytes[0];
         out[x * 2 + 1] = bytes[1];
         dither = ((dither & 0xFF) << 24) | ((dither >> 8) & 0x00FF_FFFF);

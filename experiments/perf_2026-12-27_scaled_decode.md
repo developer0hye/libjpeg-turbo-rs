@@ -280,3 +280,51 @@ lookahead at markers, every prefix in the combined lookup and the
 ordinary IDCT fallback for all 16 block sizes. The scalar tests run
 under Miri. Native builds exercise SIMD. The 32-bit overflow and scaled
 IDCT tests also run under wasmtime.
+
+## Follow-up on 2026-12-29: eleven images on an i5-10400
+
+The same call sequence on Linux x86-64 (Intel Core i5-10400, Rust 1.98.0,
+default release profile, pinned to one core, idle machine). "Merged" is
+`b4cc183a`, which holds #794 to #801. Each build ran in eight fresh processes
+per image, by turns and with the order reversed in every second round. A process
+timed at least three decodes after one warm-up. The figures are medians over the
+rounds of each process's best time. All images were written by `cjpeg -quality 90`
+(`tree-28mp-progressive` with `-progressive`), and all builds returned the same
+pixels.
+
+The 24 MP gradient and the 3840×1200 photo, in milliseconds:
+
+| Scale | Gradient v0.9.0 | v0.10.2 | Merged | Photo v0.9.0 | v0.10.2 | Merged |
+|---|---:|---:|---:|---:|---:|---:|
+| 1/8 | 13.01 | 14.86 | 11.98 | 10.93 | 11.00 | 10.86 |
+| 1/4 | 24.61 | 26.42 | 19.90 | 14.30 | 14.44 | 14.39 |
+| 3/8 | 29.62 | 34.14 | 26.29 | 13.86 | 14.44 | 14.39 |
+| 1/2 | 35.43 | 37.13 | 29.97 | 16.78 | 16.95 | 16.80 |
+| 5/8 | 61.16 | 74.28 | 59.61 | 19.81 | 21.98 | 20.49 |
+| 3/4 | 77.52 | 92.12 | 73.29 | 23.11 | 25.64 | 23.62 |
+| 7/8 | 116.40 | 131.97 | 105.47 | 30.61 | 33.62 | 31.24 |
+| 1/1 | 54.88 | 56.74 | 55.22 | 17.52 | 17.40 | 17.61 |
+
+Change of the time from v0.9.0 to the merged code:
+
+| Image | 1/8 | 1/4 | 3/8 | 1/2 | 5/8 | 3/4 | 7/8 | 1/1 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| gradient 24 MP 4:2:0 | -7.9% | -19.2% | -11.2% | -15.4% | -2.5% | -5.5% | -9.4% | +0.6% |
+| gradient 24 MP 4:4:4 | -3.6% | -21.7% | -5.2% | -31.9% | -21.1% | -25.7% | -33.6% | -1.9% |
+| photo 39 MP 4:2:0 | -0.9% | -0.1% | +3.4% | +0.1% | +2.9% | +1.4% | +1.5% | +0.1% |
+| photo 28 MP 4:2:0 | -0.9% | -0.1% | +3.8% | -0.0% | +3.4% | +1.8% | +2.1% | -0.0% |
+| photo 28 MP 4:4:4 | -0.0% | -0.1% | +5.6% | +0.4% | +6.4% | +2.8% | +1.7% | +1.0% |
+| photo 28 MP grayscale | -0.8% | -1.3% | +1.8% | -2.3% | -0.9% | -3.2% | -3.8% | -6.5% |
+| photo 28 MP progressive | -1.1% | -1.2% | -0.9% | -1.0% | -0.7% | -0.6% | -0.5% | -0.9% |
+| photo 12 MP 4:2:0 | +5.1% | +4.1% | +9.0% | +3.0% | +6.3% | +4.0% | +2.5% | +2.4% |
+| photo 3840×1200 4:2:0 | -0.6% | +0.6% | +3.9% | +0.2% | +3.5% | +2.2% | +2.1% | +0.5% |
+| photo 1920×1200 4:2:0 | -0.5% | +0.3% | +3.9% | +0.5% | +3.5% | +2.0% | +2.0% | +0.7% |
+| photo 640×480 4:2:0 | +0.1% | +0.9% | +4.4% | +0.5% | +3.6% | +3.2% | +2.2% | +0.5% |
+
+The regression of #793 is there on this processor too (v0.10.2 against v0.9.0:
++14% at 1/8 and +21% at 5/8 on the 4:2:0 gradient), and it is gone. On baseline
+colour photographs 3/8, 5/8, 3/4 and 7/8 stay slower than in v0.9.0. P4-275
+tracks that. The strip decoder of #714 replaces the 1/1 path only, and its
+numbers stand under
+[P4-218](../docs/last_mile/phase4.md). This run did not cover Windows, the Xeon
+of the report or thin LTO.

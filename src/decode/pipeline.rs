@@ -37,6 +37,8 @@ mod scan;
 #[cfg(feature = "std")]
 #[path = "pipeline_impl/streaming.rs"]
 mod streaming;
+#[path = "pipeline_impl/strip_output.rs"]
+mod strip_output;
 
 pub use api::probe;
 pub(crate) use color::upsample_generic_nearest;

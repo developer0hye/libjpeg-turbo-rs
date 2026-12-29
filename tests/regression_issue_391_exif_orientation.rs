@@ -258,10 +258,10 @@ fn issue_391_apply_orientation_2bpp_and_4bpp() {
     let v = src(w - 1, 0);
     assert_eq!(px(h - 1, w - 1), &[v, v, v, 255], "rgba bottom-right");
 
-    // 2bpp packed Rgb565: gray v packs to ((v>>3)<<11)|((v>>2)<<5)|(v>>3).
+    // 2bpp packed Rgb565 (little-endian): gray v packs to ((v>>3)<<11)|((v>>2)<<5)|(v>>3).
     let px565 = |v: u8| -> [u8; 2] {
         let packed: u16 = (((v as u16) >> 3) << 11) | (((v as u16) >> 2) << 5) | ((v as u16) >> 3);
-        packed.to_ne_bytes()
+        packed.to_le_bytes()
     };
     let rgb565 = decompress_to(&jpeg, PixelFormat::Rgb565)
         .expect("decode rgb565")

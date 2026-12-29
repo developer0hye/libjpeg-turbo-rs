@@ -22,6 +22,19 @@ pub(super) fn pack_merged_rgb565(rgb: &[u8], out: &mut [u8]) {
     }
 }
 
+/// Rows to upsample and convert in one pass, for 4:2:2 and 4:2:0. The
+/// slices start at the first row and the left crop edge, in a whole plane or
+/// in one iMCU strip.
+pub(super) struct MergedRows<'p> {
+    pub(super) luma: &'p [u8],
+    pub(super) luma_stride: usize,
+    pub(super) cb: &'p [u8],
+    pub(super) cr: &'p [u8],
+    pub(super) chroma_stride: usize,
+    /// Luma rows for each chroma row: 1 (H2V1) or 2 (H2V2).
+    pub(super) v_factor: usize,
+}
+
 /// One nearest-neighbor chroma plane, already offset to the left crop edge.
 /// Unscaled rows borrow the input. Horizontal expansion needs at most one
 /// row of scratch, which can be reused across vertically repeated rows.
@@ -80,7 +93,7 @@ impl<'a> NearestRows<'a> {
 /// Expand one chroma row. Give the compiler fixed-width stores for
 /// common sampling ratios instead of a dynamic fill per source sample.
 #[inline]
-fn expand_nearest_row(input: &[u8], output: &mut [u8], factor: usize) {
+pub(super) fn expand_nearest_row(input: &[u8], output: &mut [u8], factor: usize) {
     let output = &mut output[..input.len() * factor];
     match factor {
         0 => {}
@@ -317,6 +330,85 @@ impl IdctLayout {
 }
 
 impl<'a> Decoder<'a> {
+    /// Whether a full-size decode with these factors uses the merged kernels:
+    /// on request, or for `fast_upsample`, whose nearest-neighbor chroma they
+    /// produce as well. They write RGB, and RGB565 without dithering.
+    pub(super) fn uses_merged_rows(
+        &self,
+        format: PixelFormat,
+        h_factor: usize,
+        v_factor: usize,
+    ) -> bool {
+        (self.merged_upsample || self.fast_upsample)
+            && (format == PixelFormat::Rgb || (format == PixelFormat::Rgb565 && !self.dither_565))
+            && h_factor == 2
+            && matches!(v_factor, 1 | 2)
+    }
+
+    /// The RGB rows `merge_rows` packs from. Only RGB565 needs them, and at
+    /// most two at a time.
+    pub(super) fn merged_scratch(
+        format: PixelFormat,
+        width: usize,
+        rows: usize,
+    ) -> Result<Vec<u8>> {
+        if format != PixelFormat::Rgb565 {
+            return Ok(Vec::new());
+        }
+        let bytes =
+            crate::common::layout::checked_span(&[width, 3, rows], "merged RGB565 source rows")?;
+        try_zeroed_bytes(bytes, "merged RGB565 source rows")
+    }
+
+    /// Upsample and convert `rows` rows of `width` pixels into `out`.
+    pub(super) fn merge_rows(
+        &self,
+        src: &MergedRows<'_>,
+        rows: usize,
+        width: usize,
+        format: PixelFormat,
+        scratch: &mut [u8],
+        out: &mut [u8],
+    ) {
+        let packed = format == PixelFormat::Rgb565;
+        let stride = width * format.bytes_per_pixel();
+        let rgb_stride = width * 3;
+        // Respect the scalar override captured at construction,
+        // including on the automatic fast-upsampling route.
+        let merge_one = if self.force_scalar {
+            crate::decode::merged_upsample::merged_h2v1_ycbcr_to_rgb
+        } else {
+            Self::merged_h2v1
+        };
+        let merge_two = if self.force_scalar {
+            crate::decode::merged_upsample::merged_h2v2_ycbcr_to_rgb
+        } else {
+            Self::merged_h2v2
+        };
+        for y in (0..rows).step_by(src.v_factor) {
+            let count = src.v_factor.min(rows - y);
+            let dst = &mut out[y * stride..(y + count) * stride];
+            let rgb = if packed {
+                &mut scratch[..count * rgb_stride]
+            } else {
+                &mut *dst
+            };
+            let luma = &src.luma[y * src.luma_stride..];
+            let chroma = y / src.v_factor * src.chroma_stride;
+            let (cb, cr) = (&src.cb[chroma..], &src.cr[chroma..]);
+            if count == 2 {
+                let (top, bottom) = rgb.split_at_mut(rgb_stride);
+                merge_two(luma, &luma[src.luma_stride..], cb, cr, top, bottom, width);
+            } else {
+                // Also handles the last row of an odd-height H2V2 image.
+                merge_one(luma, cb, cr, rgb, width);
+            }
+            if packed {
+                pack_merged_rgb565(&scratch[..count * rgb_stride], dst);
+            }
+        }
+    }
+
     /// Select the IDCT function based on the configured DCT method.
     #[inline(always)]
     pub(super) fn idct_fn(&self) -> fn(&[i16; 64], &[u16; 64], &mut [u8; 64]) {

@@ -1072,7 +1072,7 @@ impl YuvLayout {
 
         let Some((cb, cr)) = chroma else {
             // With neutral chroma, the same conversion handles every packed
-            // output layout, including native-endian RGB565.
+            // output layout, including little-endian RGB565.
             let mut neutral = try_zeroed_bytes(width, "neutral chroma")?;
             neutral.fill(128);
             for (row, dst) in output.chunks_exact_mut(out_stride).enumerate() {
