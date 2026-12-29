@@ -19730,3 +19730,25 @@ run.
    say so.
 2. A failure of the npm step no longer skips `github-release`: the release and
    the bundles are published and the run still ends red.
+
+## P4-356. The Last Byte Behind a Missing Restart Marker Was Read as Data — **CLOSED 2026-12-30**
+
+**GitHub:** none; found on 2026-12-30 by comparing the decoder that reads whole
+rows with the one that reads single symbols on damaged files.
+
+**What it was.** Where a restart marker is due and the data ends without one,
+`next_marker` (`jdmarker.c:890-937`) discards all bytes that are left, so
+`djpeg` leaves the blocks of the following interval grey. The search in
+`BitReader::reset` looks at pairs of bytes and stopped in front of the last
+one. That byte was then read as entropy-coded data, unless the reader had taken
+it into its bit buffer earlier. Whether it had depended on how far the refills
+had come, not on the file. Only damaged files are concerned.
+
+**Status (2026-12-30): closed.** The search now ends behind the last byte.
+`data_without_its_restart_marker_is_skipped_like_djpeg` in
+`tests/cross_check_p4_254_short_entropy_segment.rs` compares lenient decodes of
+grey, colour and optimized files with 1 to 12 bytes behind the last interval
+with `djpeg` 3.2.0; it fails without the change.
+`reset_without_a_marker_leaves_no_data` covers the reader alone. A progressive
+file of this kind has no end marker either and is refused before its scans are
+read (P4-257).

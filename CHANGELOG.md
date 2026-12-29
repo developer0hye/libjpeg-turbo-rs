@@ -57,6 +57,9 @@ and `git log` between tags.
   which is different on big-endian hosts (#714).
 - The floating-point IDCT no longer overflows in builds with overflow checks
   when a sample saturates (#800, P4-74a). Its output is unchanged.
+- Where a damaged file ends without a restart marker that was due, all bytes
+  behind the last interval are skipped, as `djpeg` skips them. The last one was
+  read as image data before (P4-356).
 
 ### Changed
 

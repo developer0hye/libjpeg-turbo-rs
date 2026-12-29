@@ -494,9 +494,14 @@ impl<'a> BitReader<'a> {
                 _ => return,               // other marker: restart marker absent
             }
         }
-        // Ran off the end of the buffered bytes without classifying a
-        // marker — only meaningful for a partial window (P4-58).
-        if !self.is_final {
+        // Ran off the end of the buffered bytes without classifying a marker.
+        if self.is_final {
+            // `next_marker` has discarded all of them, so none is data of the
+            // interval that follows. The loop can stop in front of the last
+            // one, if the reader has not taken it ahead of time (P4-356).
+            self.cur.pos = self.data.len();
+        } else {
+            // A partial window (P4-58)
             self.starved = true;
         }
     }
@@ -1159,7 +1164,28 @@ mod tests {
         let data = [0x12u8, 0xFF];
         let mut br = BitReader::new(&data);
         br.reset();
-        assert_eq!(br.position(), 1, "reset() halts on a dangling final 0xFF");
+        assert_eq!(br.position(), 2, "reset() passes a dangling final 0xFF");
+    }
+
+    /// Where no marker follows, the reader stands at the end of the data, from
+    /// wherever it began to look (P4-356).
+    #[test]
+    fn reset_without_a_marker_leaves_no_data() {
+        let data = [0x5Au8; 20];
+        for bits in 0..8 {
+            for position in 0..=data.len() {
+                let mut br = BitReader::new(&data);
+                br.set_position(position);
+                if position < data.len() {
+                    br.read_bits(bits); // fills the buffer from further on
+                }
+                br.reset();
+                assert_eq!(br.position(), data.len());
+                assert!(!br.insufficient_data());
+                assert_eq!(br.read_bits(8), 0);
+                assert!(br.insufficient_data());
+            }
+        }
     }
 
     // P4-254: `insufficient_data` is libjpeg's `nbits > bits_left` test
