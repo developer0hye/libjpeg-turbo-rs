@@ -15,6 +15,7 @@ use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::ffi::{c_int, c_long, c_ulong, c_void};
 use std::path::PathBuf;
+use std::sync::OnceLock;
 
 mod helpers;
 
@@ -764,7 +765,9 @@ impl Session {
         }
         c.scale_num = num;
         c.scale_denom = denom;
-        c.dither_mode = JDITHER_NONE;
+        if mode != "dither" {
+            c.dither_mode = JDITHER_NONE;
+        }
         c.buffered_image = c_int::from(buffered);
         c.raw_data_out = c_int::from(mode == "raw");
         c.quantize_colors = c_int::from(mode == "quantize");
@@ -929,47 +932,66 @@ fn nothing_is_written_outside_the_published_rows() {
     assert!(kinds.is_empty(), "of {count} requests: {kinds:#?}");
 }
 
-/// Every request gives the size, the rows and the errors of stock libjpeg, or
-/// is one of the differences listed here.
-#[test]
-fn every_request_does_what_stock_libjpeg_does_or_is_a_known_difference() {
-    let Some(oracle) = helpers::build_classic_oracle("classic_scaled_rows_oracle") else {
+/// What stock libjpeg does with each request of each stream, in the words of
+/// [`decompress`], or `None` if there is no install to build the oracle from.
+fn stock_answers(streams: &[Stream], requests: &[Request]) -> Option<Vec<String>> {
+    // One build for the tests of this file: they run side by side, and the
+    // helper compiles to one path in each process.
+    static ORACLE: OnceLock<Option<PathBuf>> = OnceLock::new();
+    let oracle: &Option<PathBuf> =
+        ORACLE.get_or_init(|| helpers::build_classic_oracle("classic_scaled_rows_oracle"));
+    let Some(oracle) = oracle else {
         eprintln!(
             "SKIP: no stock v8 libjpeg development install found; the C oracle \
              for P4-353 cannot be built. Set LIBJPEG_TURBO_PREFIX to make this \
              a hard failure."
         );
-        return;
+        return None;
     };
-    let workdir: PathBuf =
-        std::env::temp_dir().join(format!("libjpeg_turbo_rs_p4353_{}", std::process::id()));
-    std::fs::create_dir_all(&workdir).expect("create the oracle's directory");
-    let (streams, requests): (Vec<Stream>, Vec<Request>) = (streams(), requests());
-    let mut args: Vec<&str> = vec![workdir.to_str().expect("a UTF-8 path")];
-    for stream in &streams {
-        std::fs::write(workdir.join(format!("{}.jpg", stream.label)), &stream.jpeg)
-            .expect("write a stream");
+    let workdir: tempfile::TempDir = tempfile::tempdir().expect("create the oracle's directory");
+    let mut args: Vec<&str> = vec![workdir.path().to_str().expect("a UTF-8 path")];
+    for stream in streams {
+        let path: PathBuf = workdir.path().join(format!("{}.jpg", stream.label));
+        std::fs::write(path, &stream.jpeg).expect("write a stream");
         args.push(stream.label);
     }
     let lines: String = requests
         .iter()
         .map(|request: &Request| request.text() + "\n")
         .collect();
-    std::fs::write(workdir.join("requests"), lines).expect("write the requests");
-    let stock: String = helpers::run_oracle(&oracle, &args);
-    let _ = std::fs::remove_dir_all(&workdir);
+    std::fs::write(workdir.path().join("requests"), lines).expect("write the requests");
+    let stock: String = helpers::run_oracle(oracle, &args);
     assert_eq!(stock.lines().count(), streams.len() * requests.len());
-
     let mut stock = stock.lines();
+    let mut answers: Vec<String> = Vec::new();
+    for stream in streams {
+        for request in requests {
+            let name: String = format!("{} {}: ", stream.label, request.text());
+            let answer: &str = stock
+                .next()
+                .and_then(|line: &str| line.strip_prefix(name.as_str()))
+                .expect("the oracle's line for this request");
+            answers.push(answer.to_string());
+        }
+    }
+    Some(answers)
+}
+
+/// Every request gives the size, the rows and the errors of stock libjpeg, or
+/// is one of the differences listed here.
+#[test]
+fn every_request_does_what_stock_libjpeg_does_or_is_a_known_difference() {
+    let (streams, requests): (Vec<Stream>, Vec<Request>) = (streams(), requests());
+    let Some(stock) = stock_answers(&streams, &requests) else {
+        return;
+    };
+    let mut stock = stock.iter();
     let mut known: BTreeMap<&str, usize> = BTreeMap::new();
     let mut unknown: Vec<String> = Vec::new();
     for stream in &streams {
         for &request in &requests {
             let name: String = format!("{} {}: ", stream.label, request.text());
-            let stock: &str = stock
-                .next()
-                .and_then(|line: &str| line.strip_prefix(name.as_str()))
-                .expect("the oracle's line for this request");
+            let stock: &str = stock.next().expect("an answer to each request");
             let (ours, _): (String, Vec<String>) = decompress(&stream.jpeg, request);
             if stock == ours {
                 continue;
@@ -1011,6 +1033,53 @@ fn every_request_does_what_stock_libjpeg_does_or_is_a_known_difference() {
     assert_eq!(known, expected, "{known:#?}");
 }
 
+/// `JCS_RGB565` is dithered unless the application switches that off, by
+/// conversions of its own (`jdcol565.c`), and the requests above do switch it
+/// off. With it, the default, the rows have the same size, and nothing is
+/// written behind them. The pixels of gray and RGB-coded files are not yet
+/// those of stock libjpeg (P4-290).
+#[test]
+fn a_dithered_rgb565_row_has_the_published_size() {
+    let streams: Vec<Stream> = streams();
+    let requests: Vec<Request> = [(1, 8), (3, 8), (1, 2), (1, 1), (2, 1)]
+        .into_iter()
+        .map(|(num, denom): (u32, u32)| Request {
+            mode: "dither",
+            color_space: JCS_RGB565,
+            num,
+            denom,
+        })
+        .collect();
+    let stock: Option<Vec<String>> = stock_answers(&streams, &requests);
+    let mut other_pixels: BTreeMap<&str, usize> = BTreeMap::new();
+    for (i, stream) in streams.iter().enumerate() {
+        for (j, &request) in requests.iter().enumerate() {
+            let name: String = format!("{} {}", stream.label, request.text());
+            let (ours, violations): (String, Vec<String>) = decompress(&stream.jpeg, request);
+            assert!(violations.is_empty(), "{name}: {violations:?}");
+            let Some(stock) = &stock else {
+                continue;
+            };
+            let stock: &str = &stock[i * requests.len() + j];
+            if stock != ours && known_difference(stream.label, request, stock, &ours).is_none() {
+                assert!(served(stock).is_some(), "{name}: {ours}; stock: {stock}");
+                assert_eq!(served(stock), served(&ours), "{name}");
+                *other_pixels.entry(stream.label).or_default() += 1;
+            }
+        }
+    }
+    if stock.is_some() {
+        assert_eq!(other_pixels, BTreeMap::from([("gray", 5), ("rgb", 5)]));
+    }
+}
+
+/// The size, the window and the number of rows, for a request that is served:
+/// all but the hash of the samples.
+fn served(result: &str) -> Option<&str> {
+    let (shape, _hash) = result.rsplit_once(' ')?;
+    shape.contains("rows ").then_some(shape)
+}
+
 /// Why a request may do something else than on stock libjpeg: what this crate
 /// serves beyond it, and what it refuses because it cannot deliver it yet.
 /// None of these writes past a row
@@ -1026,12 +1095,6 @@ fn known_difference(
     let Request {
         mode, color_space, ..
     } = request;
-    // The size, the window and the number of rows, for a request that is
-    // served: all but the hash of the samples.
-    fn served(result: &str) -> Option<&str> {
-        let (shape, _hash) = result.rsplit_once(' ')?;
-        shape.contains("rows ").then_some(shape)
-    }
     let other_samples: bool = served(stock).is_some() && served(stock) == served(ours);
     let only_ours: bool = stock.ends_with(NO_CONVERSION) && served(ours).is_some();
 

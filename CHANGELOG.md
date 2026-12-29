@@ -63,10 +63,11 @@ and `git log` between tags.
   every program that reads a grayscale JPEG-compressed TIFF through a libtiff
   using this library as its libjpeg: libtiff asks for `JCS_UNKNOWN`. All
   sixteen libjpeg scales, `JCS_RGB565` and `JCS_UNKNOWN` are now decoded, and
-  equal libjpeg-turbo's rows. A request that the decoder cannot deliver is
-  refused through `error_exit` before a row is written, and each read compares
-  its row with the published one. The raw-data reads no longer copy planes
-  larger than the header's block counts. `jpeg_read_coefficients` raises
+  equal libjpeg-turbo's rows, except for some colours of dithered `JCS_RGB565`
+  (P4-290). A request that the decoder cannot deliver is refused through
+  `error_exit` before a row is written, and each read compares its row with
+  the published one. The raw-data reads no longer copy planes larger than the
+  header's block counts. `jpeg_read_coefficients` raises
   `JERR_SOI_DUPLICATE`, as libjpeg-turbo, for a source installed behind the
   header if its image has fewer blocks than `comp_info` says; it returned the
   smaller arrays (capi 0.3.1, 0.3.2). **Behaviour change**, each as in

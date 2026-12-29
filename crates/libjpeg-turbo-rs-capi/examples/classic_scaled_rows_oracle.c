@@ -18,6 +18,7 @@
  *   slowbuf    as `buffered`, from that source
  *   raw        as `rows`, with raw_data_out set
  *   quantize   as `rows`, with quantize_colors set
+ *   dither     as `rows`, with dither_mode as jpeg_read_header leaves it
  *   declared   as `rows`, with jpeg_color_space set to out_color_space too,
  *              as libtiff does to switch the colour conversion off
  *   crop       as `rows`, from the second iMCU column to the middle of the
@@ -38,8 +39,8 @@
  *              file with several scans waits for the rest of it
  *
  * A row holds `output_width * output_components` samples, or two bytes to a
- * pixel for JCS_RGB565, whose dithering is switched off. A line is printed
- * for each request:
+ * pixel for JCS_RGB565, whose dithering is switched off in every mode but
+ * `dither`. A line is printed for each request:
  *
  *   <label> <request>: size <w>x<h>x<c> [window <x>+<w> of <output_width> ]
  *                      rows <n> <digest>
@@ -157,9 +158,11 @@ static unsigned char *read_file(const char *path, size_t *size)
   return bytes;
 }
 
-static unsigned long long fnv1a(const unsigned char *bytes, size_t size)
+#define FNV1A_START  14695981039346656037ULL
+
+static unsigned long long fnv1a(unsigned long long hash,
+                                const unsigned char *bytes, size_t size)
 {
-  unsigned long long hash = 14695981039346656037ULL;
   size_t i;
 
   for (i = 0; i < size; i++) {
@@ -212,19 +215,23 @@ static void crop(const char *mode, const char *place)
   printf("window %u+%u of %u ", x, width, cinfo.output_width);
 }
 
-/* The application's rows, sized from the published fields. */
+/* The application's rows, sized from the published fields. Each starts at a
+ * multiple of four, because the dither pattern depends on the address: in a
+ * row that starts between two, the first pixel is converted on its own and
+ * the pattern does not advance (PACK_NEED_ALIGNMENT, jdcol565.c). */
 static size_t allocate_rows(void)
 {
   size_t row_bytes = (size_t)cinfo.output_width *
                      (cinfo.out_color_space == JCS_RGB565 ?
                       2 : (size_t)cinfo.output_components);
+  size_t pitch = (row_bytes + 3) / 4 * 4;
   JDIMENSION y;
 
-  image = (unsigned char *)malloc(row_bytes * cinfo.output_height + 1);
+  image = (unsigned char *)malloc(pitch * cinfo.output_height + 1);
   rows = (JSAMPROW *)malloc(sizeof(JSAMPROW) * (cinfo.output_height + 1));
   if (!image || !rows) exit(1);
   for (y = 0; y < cinfo.output_height; y++)
-    rows[y] = image + row_bytes * y;
+    rows[y] = image + pitch * y;
   return row_bytes;
 }
 
@@ -254,7 +261,8 @@ static void decompress(const unsigned char *jpeg, size_t size,
   int buffered = !strcmp(mode, "buffered") || !strcmp(mode, "slowbuf") ||
                  !strcmp(mode, "startpass") || !strcmp(mode, "calcpass");
   int at_once = !strcmp(mode, "all") || !strcmp(mode, "tables");
-  size_t row_bytes, served = 0;
+  size_t row_bytes, row, served = 0;
+  unsigned long long hash = FNV1A_START;
   JDIMENSION lines;
 
   calculates_waiting = !strcmp(mode, "calcwait");
@@ -280,7 +288,7 @@ static void decompress(const unsigned char *jpeg, size_t size,
   if (!strcmp(mode, "declared")) cinfo.jpeg_color_space = cinfo.out_color_space;
   cinfo.scale_num = num;
   cinfo.scale_denom = denom;
-  cinfo.dither_mode = JDITHER_NONE;
+  if (strcmp(mode, "dither")) cinfo.dither_mode = JDITHER_NONE;
   cinfo.buffered_image = buffered;
   cinfo.raw_data_out = !strcmp(mode, "raw");
   cinfo.quantize_colors = !strcmp(mode, "quantize");
@@ -338,8 +346,9 @@ static void decompress(const unsigned char *jpeg, size_t size,
   while (!jpeg_finish_decompress(&cinfo)) again();
   if (!strcmp(mode, "startended")) start();
   if (!strcmp(mode, "calcended")) calc();
-  printf("rows %lu %016llx\n", (unsigned long)served,
-         fnv1a(image, row_bytes * served));
+  for (row = 0; row < served; row++)
+    hash = fnv1a(hash, rows[row], row_bytes);
+  printf("rows %lu %016llx\n", (unsigned long)served, hash);
 }
 
 int main(int argc, char **argv)

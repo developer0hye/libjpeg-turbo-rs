@@ -17879,7 +17879,13 @@ and `expand_gray_row` helpers identically to `output.rs`.
 P4-353, dithered unless the caller sets `dither_mode = JDITHER_NONE`, so C
 callers reach this now. An RGB-coded file is not dithered at all: its rows are
 the same with and without. Undithered rows equal stock 3.2.0 for every
-sampling, scale and coded colour space of P4-353's suite.
+sampling, scale and coded colour space of P4-353's suite. So do the dithered
+rows of its YCbCr files, if the application's rows start at a multiple of
+four. In a row that starts between two, stock converts the first pixel on its
+own and does not advance the pattern (`PACK_NEED_ALIGNMENT`,
+`jdcol565.c:132-146`), so its pixels depend on the address of the row; ours do
+not. `a_dithered_rgb565_row_has_the_published_size` counts the files that
+differ, and changes with this item.
 
 ## P4-291. `ProgressiveDecoder` Panicked on 4-Component Frames Sampled Below the Maximum and Decoded Every Precision as 8-Bit — **CLOSED 2026-12-03**
 
@@ -20073,12 +20079,15 @@ source that suspends every 100 bytes, as raw data, quantized, and with the
 calls out of order. Before the fix 3,473 of the 10,095 wrote past a row and
 1,683 equalled stock 3.2.0. Now none writes past a row and 7,833 equal stock:
 size, window, error, state and every sample. The other 2,262 are the nine
-differences that the test names. None of the 1,683 is among them.
+differences that the test names. None of the 1,683 is among them. These
+requests switch the dithering of `JCS_RGB565` off. Another test leaves it on,
+as `jpeg_read_header` does, at five scales: the rows have the same size, and
+only the pixels of gray and RGB-coded files differ from stock's (P4-290).
 
-All twelve tests of that file failed before the fix. So did
-`libtiff_integration`, which now also reads grayscale and CMYK strips, each
-into a buffer of the strip's size with guard bytes behind it: the first
-grayscale strip went 128 bytes past its 512.
+These tests failed before the fix. So did `libtiff_integration`, which now
+also reads grayscale and CMYK strips, each into a buffer of the strip's size
+with guard bytes behind it: the first grayscale strip went 128 bytes past its
+512.
 
 **Not changed.** The remaining differences are open items of their own:
 quantization (P4-96), the DCT, upsampling and smoothing options and the YCbCr
