@@ -23,13 +23,19 @@
 
 #![cfg(all(feature = "simd", any(target_arch = "aarch64", target_arch = "x86_64")))]
 
+use crate::decode::idct_scaled::{idct_2x2, idct_4x4};
 use crate::simd::scalar;
 use crate::simd::simd_parity_tests::{random_coeffs, random_quant, Mulberry32};
 
-/// Row strides for the strided 8x8 IDCT writes: the contiguous minimum, odd
-/// strides that misalign every row after the first, a power of two, and a
-/// plane-width stride.
-const STRIDES: [usize; 7] = [8, 9, 13, 16, 17, 64, 641];
+/// The signature every strided IDCT kernel shares.
+type StridedIdct = unsafe fn(&[i16; 64], &[u16; 64], *mut u8, usize);
+
+/// Row strides for the strided IDCT writes of `size` rows: the contiguous
+/// minimum, odd strides that misalign every row after the first, a power of
+/// two, and a plane-width stride.
+fn strides(size: usize) -> [usize; 7] {
+    [size, size + 1, 13, 16, 17, 64, 641]
+}
 
 /// Canary bytes. Two of them, because a stray write that happens to store the
 /// canary's own value is invisible against that canary.
@@ -38,17 +44,27 @@ const CANARIES: [u8; 2] = [0xA5, 0x5A];
 /// Bytes of canary in front of and behind the footprint in the padded buffer.
 const MARGIN: usize = 32;
 
-/// The signature every strided 8x8 islow IDCT kernel shares.
-type StridedIdct = unsafe fn(&[i16; 64], &[u16; 64], *mut u8, usize);
+/// Bytes a strided write of `size` rows may touch: the rows start `stride`
+/// apart and the last one ends `size` bytes in, the `7 * stride + 8`,
+/// `3 * stride + 4` or `stride + 2` every kernel documents.
+fn strided_footprint(size: usize, stride: usize) -> usize {
+    (size - 1) * stride + size
+}
 
-/// Bytes a strided 8x8 write may touch: rows 0..7 start `stride` apart and the
-/// last one ends 8 bytes in — the `7 * stride + 8` every kernel documents.
-fn strided_footprint(stride: usize) -> usize {
-    7 * stride + 8
+/// The scalar kernel's `size * size` pixels.
+fn scalar_block(size: usize, coeffs: &[i16; 64], quant: &[u16; 64]) -> Vec<u8> {
+    let mut block: Vec<u8> = vec![0u8; size * size];
+    match size {
+        8 => scalar::scalar_idct_islow(coeffs, quant, block[..].as_mut().try_into().unwrap()),
+        4 => idct_4x4(coeffs, quant, block[..].as_mut().try_into().unwrap()),
+        2 => idct_2x2(coeffs, quant, block[..].as_mut().try_into().unwrap()),
+        _ => unreachable!("no strided kernel writes {size} rows"),
+    }
+    block
 }
 
 /// Run one strided kernel twice — into an allocation of exactly the footprint
-/// and into a canary-padded buffer — and assert the 64 pixels equal the scalar
+/// and into a canary-padded buffer — and assert its pixels equal the scalar
 /// reference while every byte outside them is untouched.
 ///
 /// The exact allocation goes first so that, under ASan, a store past the last
@@ -58,23 +74,23 @@ fn strided_footprint(stride: usize) -> usize {
 fn assert_strided_idct_matches_scalar(
     kernel_name: &str,
     kernel: StridedIdct,
+    size: usize,
     coeffs: &[i16; 64],
     quant: &[u16; 64],
     stride: usize,
     case: &str,
 ) {
-    let mut expected: [u8; 64] = [0u8; 64];
-    scalar::scalar_idct_islow(coeffs, quant, &mut expected);
-    let footprint: usize = strided_footprint(stride);
+    let expected: Vec<u8> = scalar_block(size, coeffs, quant);
+    let footprint: usize = strided_footprint(size, stride);
     // The pixel a footprint offset must hold, or `None` for an inter-row gap.
     let pixel_at = |offset: usize| -> Option<u8> {
-        (offset % stride < 8).then(|| expected[(offset / stride) * 8 + offset % stride])
+        (offset % stride < size).then(|| expected[(offset / stride) * size + offset % stride])
     };
 
     for canary in CANARIES {
         let mut exact: Vec<u8> = vec![canary; footprint];
-        // SAFETY: exactly the documented `7 * stride + 8` writable bytes; the
-        // CPU feature was checked by the caller.
+        // SAFETY: exactly the documented footprint in writable bytes; the CPU
+        // feature was checked by the caller.
         unsafe {
             kernel(coeffs, quant, exact.as_mut_ptr(), stride);
         }
@@ -88,7 +104,7 @@ fn assert_strided_idct_matches_scalar(
 
         let mut padded: Vec<u8> = vec![canary; MARGIN + footprint + MARGIN];
         // SAFETY: the pointer at `MARGIN` has `footprint + MARGIN` writable
-        // bytes behind it, more than the `7 * stride + 8` required.
+        // bytes behind it, more than the footprint required.
         unsafe {
             kernel(coeffs, quant, padded.as_mut_ptr().add(MARGIN), stride);
         }
@@ -109,21 +125,37 @@ fn assert_strided_idct_matches_scalar(
 /// Drive one strided kernel across every stride with random blocks, DC-only
 /// blocks (the AVX2 core's pure-DC fill shortcut stores through the stride on
 /// its own code path) and the all-zero block.
-fn sweep_strided_idct(kernel_name: &str, kernel: StridedIdct, seed: u32) {
+fn sweep_strided_idct(kernel_name: &str, kernel: StridedIdct, size: usize, seed: u32) {
     let mut rng: Mulberry32 = Mulberry32::new(seed);
-    for stride in STRIDES {
+    for stride in strides(size) {
         for iteration in 0..48 {
             let coeffs: [i16; 64] = random_coeffs(&mut rng);
             let quant: [u16; 64] = random_quant(&mut rng);
             let case: String = format!("random#{iteration}");
-            assert_strided_idct_matches_scalar(kernel_name, kernel, &coeffs, &quant, stride, &case);
+            assert_strided_idct_matches_scalar(
+                kernel_name,
+                kernel,
+                size,
+                &coeffs,
+                &quant,
+                stride,
+                &case,
+            );
         }
         for dc in [-128i16, -37, 0, 1, 64, 127] {
             let mut coeffs: [i16; 64] = [0i16; 64];
             coeffs[0] = dc;
             let quant: [u16; 64] = [8u16; 64];
             let case: String = format!("dc-only {dc}");
-            assert_strided_idct_matches_scalar(kernel_name, kernel, &coeffs, &quant, stride, &case);
+            assert_strided_idct_matches_scalar(
+                kernel_name,
+                kernel,
+                size,
+                &coeffs,
+                &quant,
+                stride,
+                &case,
+            );
         }
     }
 }
@@ -155,6 +187,7 @@ fn strided_islow_idct_writes_exactly_its_footprint() {
         sweep_strided_idct(
             "neon_idct_islow_strided",
             crate::simd::aarch64::idct::neon_idct_islow_strided,
+            8,
             0xB0B0_0001,
         );
     }
@@ -168,12 +201,14 @@ fn strided_islow_idct_writes_exactly_its_footprint() {
         sweep_strided_idct(
             "sse2_idct_islow_strided",
             crate::simd::x86_64::idct::sse2_idct_islow_strided,
+            8,
             0xB0B0_0002,
         );
         if is_x86_feature_detected!("avx2") {
             sweep_strided_idct(
                 "avx2_idct_islow_strided",
                 crate::simd::x86_64::avx2_idct::avx2_idct_islow_strided,
+                8,
                 0xB0B0_0003,
             );
         } else {
@@ -182,67 +217,125 @@ fn strided_islow_idct_writes_exactly_its_footprint() {
     }
 }
 
-/// `simd::idct_islow_8x8_strided`, the safe entry point for strided SIMD
-/// stores, writes the same block as the scalar kernel into a
-/// destination of exactly the footprint, and refuses (returning `false`,
-/// writing nothing) a destination one byte short, a stride below 8, or a
-/// stride whose footprint overflows `usize`, so no safe caller can hand a
-/// strided kernel less than `7 * stride + 8` bytes.
+/// P4-71: the same for the reduced sizes, whose kernels write rows of 4 or 2
+/// bytes from wider registers.
 #[test]
-fn strided_islow_dispatch_checks_the_footprint_before_any_kernel() {
-    let mut rng: Mulberry32 = Mulberry32::new(0xB0B0_0004);
-    let coeffs: [i16; 64] = random_coeffs(&mut rng);
-    let quant: [u16; 64] = random_quant(&mut rng);
-    let mut expected: [u8; 64] = [0u8; 64];
-    scalar::scalar_idct_islow(&coeffs, &quant, &mut expected);
-    for stride in STRIDES {
-        let footprint: usize = strided_footprint(stride);
-        for canary in CANARIES {
-            let mut exact: Vec<u8> = vec![canary; footprint];
-            assert!(
-                crate::simd::idct_islow_8x8_strided(&coeffs, &quant, &mut exact, stride),
-                "stride={stride}: this build has a strided kernel"
+fn strided_reduced_idct_writes_exactly_its_footprint() {
+    #[cfg(target_arch = "aarch64")]
+    {
+        use crate::simd::aarch64::idct_scaled::{neon_idct_2x2_strided, neon_idct_4x4_strided};
+        sweep_strided_idct(
+            "neon_idct_4x4_strided",
+            neon_idct_4x4_strided,
+            4,
+            0xB0B0_0005,
+        );
+        sweep_strided_idct(
+            "neon_idct_2x2_strided",
+            neon_idct_2x2_strided,
+            2,
+            0xB0B0_0006,
+        );
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        use crate::simd::x86_64::idct_scaled::{
+            avx2_idct_4x4_strided, sse2_idct_2x2_strided, sse2_idct_4x4_strided,
+        };
+        sweep_strided_idct(
+            "sse2_idct_4x4_strided",
+            sse2_idct_4x4_strided,
+            4,
+            0xB0B0_0007,
+        );
+        sweep_strided_idct(
+            "sse2_idct_2x2_strided",
+            sse2_idct_2x2_strided,
+            2,
+            0xB0B0_0008,
+        );
+        if is_x86_feature_detected!("avx2") {
+            sweep_strided_idct(
+                "avx2_idct_4x4_strided",
+                avx2_idct_4x4_strided,
+                4,
+                0xB0B0_0009,
             );
-            for (offset, &byte) in exact.iter().enumerate() {
-                let want: u8 = if offset % stride < 8 {
-                    expected[(offset / stride) * 8 + offset % stride]
-                } else {
-                    canary
-                };
-                assert_eq!(
-                    byte, want,
-                    "stride={stride} canary={canary:#04x}: byte {offset}"
-                );
-            }
-
-            let mut short: Vec<u8> = vec![canary; footprint - 1];
-            assert!(!crate::simd::idct_islow_8x8_strided(
-                &coeffs, &quant, &mut short, stride
-            ));
-            assert!(
-                short.iter().all(|&b| b == canary),
-                "stride={stride}: short dst written"
-            );
+        } else {
+            eprintln!("NOTE: no AVX2 on this host; avx2_idct_4x4_strided not exercised");
         }
     }
-    // A stride whose `7 * stride + 8` overflows: unchecked, the span would
-    // wrap to 13 and this 64-byte destination would pass.
-    let mut small: Vec<u8> = vec![0xA5; 64];
-    assert!(!crate::simd::idct_islow_8x8_strided(
-        &coeffs,
-        &quant,
-        &mut small,
-        usize::MAX / 7 + 1
-    ));
-    assert!(
-        small.iter().all(|&b| b == 0xA5),
-        "overflowing stride: dst written"
-    );
-    let mut roomy: Vec<u8> = vec![0xA5; 256];
-    assert!(!crate::simd::idct_islow_8x8_strided(
-        &coeffs, &quant, &mut roomy, 7
-    ));
-    assert!(roomy.iter().all(|&b| b == 0xA5), "stride 7: dst written");
+}
+
+/// The signature of the safe entry points for strided SIMD stores.
+type StridedDispatch = fn(&[i16; 64], &[u16; 64], &mut [u8], usize) -> bool;
+
+/// `simd::idct_islow_8x8_strided`, `idct_4x4_strided` and `idct_2x2_strided`,
+/// the safe entry points for strided SIMD stores, write the same block as the
+/// scalar kernel into a destination of exactly the footprint, and refuse
+/// (returning `false`, writing nothing) a destination one byte short, a stride
+/// below the block size, or a stride whose footprint overflows `usize`, so no
+/// safe caller can hand a strided kernel less than its documented footprint.
+#[test]
+fn strided_islow_dispatch_checks_the_footprint_before_any_kernel() {
+    let entry_points: [(usize, StridedDispatch); 3] = [
+        (8, |c, q, d, s| {
+            crate::simd::idct_islow_8x8_strided(c, q, d, s)
+        }),
+        (4, |c, q, d, s| crate::simd::idct_4x4_strided(c, q, d, s)),
+        (2, |c, q, d, s| crate::simd::idct_2x2_strided(c, q, d, s)),
+    ];
+    let mut rng: Mulberry32 = Mulberry32::new(0xB0B0_0004);
+    for (size, idct) in entry_points {
+        let coeffs: [i16; 64] = random_coeffs(&mut rng);
+        let quant: [u16; 64] = random_quant(&mut rng);
+        let expected: Vec<u8> = scalar_block(size, &coeffs, &quant);
+        for stride in strides(size) {
+            let footprint: usize = strided_footprint(size, stride);
+            for canary in CANARIES {
+                let mut exact: Vec<u8> = vec![canary; footprint];
+                assert!(
+                    idct(&coeffs, &quant, &mut exact, stride),
+                    "size={size} stride={stride}: this build has a strided kernel"
+                );
+                for (offset, &byte) in exact.iter().enumerate() {
+                    let want: u8 = if offset % stride < size {
+                        expected[(offset / stride) * size + offset % stride]
+                    } else {
+                        canary
+                    };
+                    assert_eq!(
+                        byte, want,
+                        "size={size} stride={stride} canary={canary:#04x}: byte {offset}"
+                    );
+                }
+
+                let mut short: Vec<u8> = vec![canary; footprint - 1];
+                assert!(!idct(&coeffs, &quant, &mut short, stride));
+                assert!(
+                    short.iter().all(|&b| b == canary),
+                    "size={size} stride={stride}: short dst written"
+                );
+            }
+        }
+        // The smallest stride whose footprint overflows. For size 8 the
+        // unchecked span would wrap to 13 and this 64-byte destination would
+        // pass.
+        let mut small: Vec<u8> = vec![0xA5; 64];
+        let overflowing: usize = (usize::MAX / (size - 1)).saturating_add(1);
+        assert!(!idct(&coeffs, &quant, &mut small, overflowing));
+        assert!(
+            small.iter().all(|&b| b == 0xA5),
+            "size={size}, overflowing stride: dst written"
+        );
+        let mut roomy: Vec<u8> = vec![0xA5; 256];
+        assert!(!idct(&coeffs, &quant, &mut roomy, size - 1));
+        assert!(
+            roomy.iter().all(|&b| b == 0xA5),
+            "size={size}, stride {}: dst written",
+            size - 1
+        );
+    }
 }
 
 /// Luma widths for the merged H2V2 checks: one full 32-pixel SIMD step, a step

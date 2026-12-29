@@ -404,6 +404,106 @@ pub(crate) fn idct_islow_8x8_strided(
     }
 }
 
+/// IDCT one block at half size (4x4) straight into `dst`, rows `stride`
+/// apart, with the build's kernel. Returns `false`, having written nothing,
+/// when there is none, when `stride` is below 4, or when `dst` is shorter than
+/// the block's `3 * stride + 4` bytes; the caller then takes its safe path.
+///
+/// libjpeg has one DCT method for the reduced sizes, so this does not depend
+/// on the decoder's `DctMethod` (`jddctmgr.c`).
+/// Nor does it look at `JSIMD_FORCENONE`, like the 8x8 kernel above.
+#[inline(always)]
+pub(crate) fn idct_4x4_strided(
+    coeffs: &[i16; 64],
+    quant: &[u16; 64],
+    dst: &mut [u8],
+    stride: usize,
+) -> bool {
+    let span: Option<usize> = stride.checked_mul(3).and_then(|bytes| bytes.checked_add(4));
+    if stride < 4 || span.is_none_or(|span| dst.len() < span) {
+        return false;
+    }
+    #[cfg(all(
+        feature = "simd",
+        any(
+            target_arch = "aarch64",
+            target_arch = "x86_64",
+            all(target_arch = "wasm32", target_feature = "simd128")
+        )
+    ))]
+    {
+        let output: *mut u8 = dst.as_mut_ptr();
+        // SAFETY: `dst` holds at least `3 * stride + 4` writable bytes
+        // (checked above), the footprint of every 4x4 kernel. NEON is
+        // mandatory on aarch64 and SSE2 on x86_64; `cpu_has!` detects AVX2;
+        // the wasm32 arm exists only in builds that enable simd128.
+        unsafe {
+            #[cfg(target_arch = "aarch64")]
+            aarch64::idct_scaled::neon_idct_4x4_strided(coeffs, quant, output, stride);
+            #[cfg(target_arch = "x86_64")]
+            if crate::cpu_has!("avx2") {
+                x86_64::idct_scaled::avx2_idct_4x4_strided(coeffs, quant, output, stride);
+            } else {
+                x86_64::idct_scaled::sse2_idct_4x4_strided(coeffs, quant, output, stride);
+            }
+            #[cfg(target_arch = "wasm32")]
+            wasm32::idct_scaled::wasm_idct_4x4_strided(coeffs, quant, output, stride);
+        }
+        return true;
+    }
+    #[allow(unreachable_code)]
+    {
+        let _ = (coeffs, quant, dst);
+        false
+    }
+}
+
+/// IDCT one block at quarter size (2x2) straight into `dst`, rows `stride`
+/// apart, with the build's kernel. Returns `false`, having written nothing,
+/// when there is none, when `stride` is below 2, or when `dst` is shorter than
+/// the block's `stride + 2` bytes; the caller then takes its safe path.
+/// `DctMethod` and `JSIMD_FORCENONE` make no difference here either.
+#[inline(always)]
+pub(crate) fn idct_2x2_strided(
+    coeffs: &[i16; 64],
+    quant: &[u16; 64],
+    dst: &mut [u8],
+    stride: usize,
+) -> bool {
+    if stride < 2 || stride.checked_add(2).is_none_or(|span| dst.len() < span) {
+        return false;
+    }
+    #[cfg(all(
+        feature = "simd",
+        any(
+            target_arch = "aarch64",
+            target_arch = "x86_64",
+            all(target_arch = "wasm32", target_feature = "simd128")
+        )
+    ))]
+    {
+        let output: *mut u8 = dst.as_mut_ptr();
+        // SAFETY: `dst` holds at least `stride + 2` writable bytes (checked
+        // above), the footprint of every 2x2 kernel. NEON is mandatory on
+        // aarch64 and SSE2 on x86_64; the wasm32 arm exists only in builds
+        // that enable simd128.
+        unsafe {
+            #[cfg(target_arch = "aarch64")]
+            aarch64::idct_scaled::neon_idct_2x2_strided(coeffs, quant, output, stride);
+            #[cfg(target_arch = "x86_64")]
+            x86_64::idct_scaled::sse2_idct_2x2_strided(coeffs, quant, output, stride);
+            #[cfg(target_arch = "wasm32")]
+            wasm32::idct_scaled::wasm_idct_2x2_strided(coeffs, quant, output, stride);
+        }
+        return true;
+    }
+    #[allow(unreachable_code)]
+    {
+        let _ = (coeffs, quant, dst);
+        false
+    }
+}
+
 /// Detect available SIMD features and return the best encoder dispatch table.
 pub fn detect_encoder() -> EncoderSimdRoutines {
     if scalar_requested() {
