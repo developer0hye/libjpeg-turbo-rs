@@ -1437,11 +1437,31 @@ config with no kernels has no green tests claiming parity.
 
 **Acceptance criteria.** The `-A` flags are deleted from the second clippy invocation in `.github/workflows/ci.yml` and the job stays green; no `#[allow]` may be added to library (non-`#[cfg(test)]`) code to get there. Blanket module-level allows in test files are acceptable only with a one-line why-comment.
 
-## P4-71. Scaled Decode Never Dispatches to SIMD Reduced-Size IDCT on Any Arch — **OPEN**
+## P4-71. Scaled Decode Never Dispatches to SIMD Reduced-Size IDCT on Any Arch — **CLOSED 2026-12-29**
 
 **Motivation.** Filed 2026-07-28 by the #390 docs-drift audit, which caught `tests/simd_parity.rs` producing `unused_variables` hard-errors under the newly widened x86_64 clippy gate: the `parity_idct_4x4/2x2/1x1` comparison blocks are `cfg(target_arch = "aarch64")`-only because `src/simd/x86_64/` has no reduced-size IDCT kernels (`avx2_idct.rs`/`idct.rs` cover 8x8 only), and wasm32 likewise. C libjpeg-turbo ships SSE2 4x4/2x2 kernels (`jidctred-sse2.asm`). Worse (codex P2 on the fix commit): **even on aarch64 the `neon_idct_4x4/2x2/1x1` kernels have no production caller** — `Decoder::idct_scaled_strided` (now `src/decode/pipeline_impl/color.rs`, re-verified 2026-08-02) dispatches the sizes 4/2/1 unconditionally to the scalar `idct_scaled::*_strided` while its `8 =>` arm delegates to the SIMD `idct_islow_strided`, so the NEON routines are exercised only by the parity test. Today `Decoder::idct_block_with_layout` handles size 1 before the size match. Sizes 4 and 2 use the scalar fixed-size IDCT followed by a row copy, unless the DC-only fill applies. No production path calls the reduced NEON kernels. Blocks that stay at size 8 in a scaled decode (e.g. 4:2:0 chroma at 1/2 scale) still use the SIMD ISLOW path where available unless the decoder can fill the block directly. The same audit found `avx2_rgba/bgr/bgra_to_ycbcr_row` existed but were never parity-tested — that half was fixed on the spot (the x86_64 block in `parity_rgb_to_ycbcr_rows` now mirrors the NEON/WASM four-format coverage).
 
 **Acceptance criteria.** (1) Wire the existing `neon_idct_*` kernels into the size dispatch in `Decoder::idct_block_with_layout` (`src/decode/pipeline_impl/color.rs`), or reject them with a benchmark showing scalar wins. The NEON kernels are contiguous-output, which is now the shape sizes 4 and 2 already take (a stack block, then a row copy; size 1 is one direct store), so the adapter cost the original criterion worried about is gone. (2) Port the reduced-size kernels to x86_64 (SSE2 baseline per `jidctred-sse2.asm`; AVX2 optional) and wasm32, wired behind the same dispatch. (3) Extend the three parity tests' comparison blocks to those arches, deleting the `cfg_attr(not(aarch64), allow(unused_variables))` shims. (4) Record the per-arch perf delta in `experiments/idct.tsv`. Benchmark-gated per the experiment protocol, scoped to the three SIMD backends (aarch64/NEON, x86_64/SSE2+AVX2, wasm32/SIMD128 — intentionally scalar targets stay P4-60's business): a closure that leaves one of *those* backends scalar must cite the losing measurement, not silence.
+
+**Status (2026-12-29): closed.** `simd::idct_4x4_strided` and
+`simd::idct_2x2_strided` store straight into the component plane, and
+`Decoder::idct_block_with_layout` tries them first for the sizes 4 and 2. They
+dispatch to NEON, AVX2 (4x4), SSE2 and simd128. The SSE2 and simd128 kernels
+are new ports of `jidctred-sse2.asm`. The scalar kernels remain for targets
+without a vector backend. The 1x1 NEON kernel is gone: that size reads one
+coefficient and never had a caller.
+
+The kernels were compared with libjpeg-turbo 3.2.0's own `jsimd_idct_4x4` and
+`jsimd_idct_2x2` block by block: four million blocks on NEON and two million
+on SSE2 and AVX2, legal and corrupt, without a difference. The parity tests
+cover every backend, `tests/cross_check_reduced_idct.rs` decodes blocks that
+no encoder writes next to `djpeg`, and
+`strided_reduced_idct_writes_exactly_its_footprint` holds the stores to their
+span. On corrupt blocks whose 16-bit sums overflow, the output now follows
+libjpeg-turbo's vector kernels instead of its C kernels, as `djpeg` does.
+
+The per-arch measurements are in `experiments/idct.tsv` and
+`experiments/x86_64_idct.tsv`. simd128 has no timing.
 
 ## P4-72. Grayscale Colorspace Override Cannot Convert — It Only Copies a Full-Resolution Luma Plane — **CLOSED 2026-08-02**
 

@@ -86,7 +86,11 @@ and `git log` between tags.
   - decoding with the fast and floating-point IDCT: 15.5 to 12.5 ms and 13.5
     to 11.4 ms (#800);
   - nearest-neighbour upsampling: 4:2:0 to RGB 18.4 to 15.9 ms, 4:2:2 to
-    RGB565 31.5 to 20.9 ms (#801).
+    RGB565 31.5 to 20.9 ms (#801);
+  - decoding at 1/2 and 1/4 size, whose 4x4 and 2x2 transforms now run vector
+    kernels on NEON, SSE2, AVX2 and simd128 (P4-71). For a 1920x1200 photo
+    the time at 1/2 fell by 20% and at 1/4 by 19%; on an Intel i5-10400 by
+    18% and 20%.
 
 ## [0.10.2] - 2026-12-11
 
