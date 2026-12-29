@@ -20088,3 +20088,12 @@ lossless grayscale is still served beyond stock (P4-64). Two-component frames
 are refused at the start as before. `jpeg_skip_scanlines` has none of
 upstream's guards and skips in a lossless frame, which stock refuses; it
 writes nothing to the caller.
+
+**The rest of the class.** The other functions that write into a buffer of
+their caller's were called with guard bytes around buffers of the documented
+size. That found two more, both fixed: the second case of
+[P4-354](#p4-354-tj3transform-freed-a-destination-buffer-twice-when-two-transforms-named-it--closed-2026-12-29)
+and the planar strides of
+[P4-184](#p4-184-turbojpeg-320-rejects-a-pitch-narrower-than-a-row-and-a-stride-narrower-than-a-plane-the-1216-bit-and-planar-entry-points-here-do-not--open).
+`tests/capi_caller_buffer_bounds.rs` keeps the check for the YUV functions,
+the compressors and the transforms.
