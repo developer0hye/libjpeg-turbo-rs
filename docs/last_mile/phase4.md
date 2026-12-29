@@ -17907,10 +17907,13 @@ length is longer, skips the remainder (`self.pos = start + length - 2`).
 Upstream `get_sof` (`jdmarker.c`) raises `JERR_BAD_LENGTH` unless
 `length - 8 == num_components * 3`. The P4-291 seed declares an SOF2 length
 of 61 for four components (20 needed). Stock `djpeg` stops on it with
-`Bogus marker length`, while every Rust entry point parses on. By reading
-only, not run: `read_sos` ignores its length field entirely (`_length`),
-where `get_sos` refuses `length != n * 2 + 6`. The other length checks in
-`jdmarker.c` (DAC, DHT, DQT, DRI) were not audited.
+`Bogus marker length`, while every Rust entry point parses on. `read_sos` and
+`read_dri` ignore their length fields entirely (`_length`), where `get_sos`
+refuses `length != n * 2 + 6` and `get_dri` refuses `length != 4`. Run on
+2026-12-30 with a `cjpeg -restart 1` file: `djpeg` 3.2.0 stops when the SOS
+length is one too large and when the DRI length is 3, 5 or 0x0506, and this
+library decodes all four. The other length checks in `jdmarker.c` (DAC, DHT,
+DQT) were not audited.
 
 Acceptance: an SOF or SOS segment whose declared length disagrees with its
 component count is refused with `CorruptData`, as libjpeg refuses it, through
