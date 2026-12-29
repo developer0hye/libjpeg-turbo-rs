@@ -93,7 +93,7 @@ jobs:
         # (2026-05-06) under both `--locked` and unlocked installs.
         # The prebuilt binary sidesteps the dep-resolution problem and
         # is also ~5× faster than building from source.
-        uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2.91.2
+        uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2.91.7
         with:
           tool: cargo-fuzz
 
