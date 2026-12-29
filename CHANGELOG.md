@@ -20,6 +20,24 @@ and `git log` between tags.
   destination buffer", as libjpeg-turbo does since 3.2.1. **Behaviour
   change:** the NOREALLOC form returned 0 before. Repeated NULL slots and
   slots of `TJXOPT_NOOUTPUT` transforms are not affected.
+- **A short image file could end the process in the BMP and PNG loaders**
+  (P4-355; every published core, 0.1.0-0.10.2, and capi, 0.1.0-0.3.2). The BMP
+  loader took its pixel buffer from the header before it compared the size
+  with the file, so 54 bytes that claim 10^9 x 10^9 pixels aborted the process
+  through `load_image`, `load_image_from_bytes`, `tj3LoadImage8` and
+  `tjLoadImage`; 68 bytes did the same through the PNG loader (`png` feature).
+  The size product of the PPM loader wrapped, so a file that says
+  `P6 4294967296 4294967296 255` loaded as an image of that size without a
+  pixel in it. The loaders now check the size against the file first, with
+  checked arithmetic, and a refused allocation is an error. The savers check
+  the same product, and refuse a size their format cannot hold before they
+  create the file. **Behaviour change:** a PPM or PGM without rows or columns
+  is an error, as in libjpeg-turbo; it was an empty image before.
+- Not recorded as a security fix when it was released: until capi 0.1.2, a
+  build with the `png` feature returned a buffer smaller than the image for an
+  animated PNG whose first frame is smaller than the image, and a C caller of
+  `tj3LoadImage8` read past it. The update to `png` 0.18 in 0.2.0 refuses such
+  files; the loader now checks the frame size itself (P4-355).
 
 ### Fixed
 

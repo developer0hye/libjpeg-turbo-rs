@@ -240,6 +240,19 @@ pub unsafe extern "C" fn tj3LoadImage8(
                         return std::ptr::null_mut();
                     }
                 };
+            // The caller learns the size through two `int`s and finds the rows
+            // with them, so an image they cannot describe is refused. Upstream
+            // never gets here: it stops at 65500 (`rdbmp.c:520`,
+            // `rdppm.c:733`, `rdpng.c:495`).
+            let (Ok(out_width), Ok(out_height)) =
+                (c_int::try_from(img.width), c_int::try_from(img.height))
+            else {
+                inst.set_error(
+                    "tj3LoadImage8: image dimensions exceed the range of int",
+                    TJERR_FATAL,
+                );
+                return std::ptr::null_mut();
+            };
             let mut native_tj: c_int = pixel_format_to_tj(img.pixel_format);
             if native_tj < 0 {
                 inst.set_error(
@@ -387,10 +400,10 @@ pub unsafe extern "C" fn tj3LoadImage8(
             }
 
             if !width.is_null() {
-                unsafe { *width = img.width as c_int };
+                unsafe { *width = out_width };
             }
             if !height.is_null() {
-                unsafe { *height = img.height as c_int };
+                unsafe { *height = out_height };
             }
             if !pixel_format.is_null() {
                 unsafe { *pixel_format = native_tj };

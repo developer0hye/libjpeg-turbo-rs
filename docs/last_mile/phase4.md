@@ -19762,3 +19762,59 @@ the slots that stay served and the legacy entry point; two of them failed
 before the fix. A C program ran 112 batches on this library under a
 page-guarded heap: the 32 that repeat a pointer are refused with every slot and
 buffer untouched, and the other 80 are served.
+
+## P4-355. The Image File Loaders Believed the Size in a File's Header — **CLOSED 2026-12-29**
+
+**GitHub:** none. Found by an audit against upstream's 3.2.1 changes (item 4,
+the same class) and handled privately until a release contains the fix
+(`SECURITY.md`).
+
+**What it was.** `load_bmp_from_bytes` called `Vec::with_capacity(width *
+height * 3)` with the header's dimensions and looked at the file's length one
+row at a time afterwards. A 54-byte file that claims 10^9 x 10^9 pixels ended
+the process, from safe Rust and from C ("memory allocation of
+3000000000000000000 bytes failed", SIGABRT), and `i32::MAX` squared panicked,
+which the C ABI turned into NULL with "No error". The PNG loader did the same
+with `vec![0; output_buffer_size]`: 68 bytes that claim 2^31 rows abort a
+build with the `png` feature. In the PPM loader `width * height * 3` wrapped,
+so `P6 4294967296 4294967296 255` was `Ok` with no pixels. On 32-bit targets
+the BMP loader's `pixel_offset + row * stride` wrapped too, and it indexed out
+of bounds (a panic). The savers compared the caller's buffer with a product
+that wrapped in the same way: `save_ppm` wrote a header for 2^32 x 2^32 pixels
+from an empty buffer, and `save_bmp` panicked.
+
+Upstream refuses a width or height above 65500 in its three readers
+(`rdbmp.c:520`, `rdppm.c:733`, `rdpng.c:495`). This port reads larger images,
+so its bound is the file itself.
+
+**Acceptance criteria.** (1) No allocation is sized by a header before the
+file has shown that it can hold the image. (2) Every size product in
+`src/api/image_io.rs` is checked, and every input-sized allocation can fail
+without ending the process. (3) Files that loaded before load with the same
+pixels. (4) The same files are read and refused as by stock TurboJPEG, apart
+from the BMPs that only this loader reads (stored top row first, or without
+the padding of the last row).
+
+**Status (2026-12-29): closed.** BMP and PPM compare the exact size with the
+file. For PNG the bound is what deflate can expand to, 1032 bytes for one (RFC
+1951, 3.2.5 and 3.2.7), so no valid file is refused; a flat 4000 x 4000 image
+(1000 to 1) is in the tests. `tests/image_io_header_limits.rs` measures the
+largest request of the calling thread and refuses chosen allocations; six of
+its nine tests failed before the fix, and it also runs on `wasm32-wasip1`,
+where `usize` has 32 bits. `tests/capi_p4_355_image_loader_limits.rs` in the C
+ABI crate compares sizes, formats and pixels with stock TurboJPEG and checks
+that a refusal has a text and leaves the outputs alone.
+`tests/decode_alloc_gate.rs` now scans `src/api/image_io.rs` as well.
+
+**A neighbour in old releases.** Running the same kind of file on the release
+tags showed that capi 0.1.0-0.1.2 with the `png` feature returned a block
+smaller than the image for an animated PNG with a small first frame, which a C
+caller then reads past. `png` 0.18 refuses such files since 0.2.0. The loader
+now compares the frame with the image itself, and the file is in the tests.
+
+**Not changed.** The C ABI's loader still ignores `TJPARAM_MAXPIXELS`, which
+upstream applies to image files too. A BMP or PPM now takes no more memory
+than its own length, but a valid PNG of 1 MB can hold 1 GB of pixels, and that
+parameter is the way to refuse it. A BMP whose pixel offset points into its
+headers is still read, where upstream says "Invalid BMP file: bad header
+length".

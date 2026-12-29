@@ -113,8 +113,10 @@ On the `decompress` / `Decoder` paths under `src/decode/`, geometry-sized
 allocations report `JpegError::AllocationFailed` instead of aborting the
 process (P4-209). This also holds for 12-bit DCT, raw 12-bit, 16-bit
 and arbitrary-precision lossless decoding, including their scanline
-buffers (P4-216). `tests/decode_alloc_gate.rs` covers the decoder and
-both precision API modules. Encoders can still abort on allocation failure.
+buffers (P4-216), and for the BMP, PPM and PNG loaders, which also check the
+size a header claims against the length of the file (P4-355).
+`tests/decode_alloc_gate.rs` covers the decoder, both precision API modules
+and the loaders. Encoders can still abort on allocation failure.
 
 Changing these defaults would be a new policy decision, made in a minor
 release and called out as **Breaking**.
