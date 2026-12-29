@@ -61,7 +61,7 @@ The table below is the live OPEN set across all filing dates. **P4-13 / P4-14 / 
 table describe earlier milestones. The [sizing inventory](sizing_arithmetic_inventory.tsv)
 tracks the remaining operations after removing chroma scratch tiles. The
 [root unsafe inventory](UNSAFE_INVENTORY.md) includes the SSE2 mask and
-covers 267 sites in 210 rows across 43 files. The C-ABI inventory covers
+covers 270 sites in 213 rows across 44 files. The C-ABI inventory covers
 823 sites in 258 rows.
 
 | ID | Heading | Phase | State | Note |

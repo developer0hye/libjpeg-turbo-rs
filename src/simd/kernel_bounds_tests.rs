@@ -374,6 +374,7 @@ enum RowKind {
     /// Chroma of half the width, repeated; RGB only.
     MergedH2V1,
     MergedH2V2,
+    Gray,
 }
 
 /// The samples of a row: every plane is a heap allocation of exactly the size
@@ -421,6 +422,11 @@ impl RowInput {
         let mut rgb: Vec<u8> = vec![0; 3 * width];
         let mut wide: [Vec<u8>; 2] = [vec![0; 2 * columns], vec![0; 2 * columns]];
         match kind {
+            RowKind::Gray => {
+                for (pixel, &v) in rgb.chunks_exact_mut(3).zip(&self.luma) {
+                    pixel.fill(v);
+                }
+            }
             RowKind::MergedH2V1 | RowKind::MergedH2V2 => {
                 merged_upsample::merged_h2v1_ycbcr_to_rgb(
                     &self.luma,
@@ -495,6 +501,10 @@ impl RowInput {
                 avx2_merged::avx2_merged_h2v2_ycbcr_to_rgb(y, y, cb, cr, &mut first, out, width);
                 assert_eq!(first, out, "the first row of the pair, width {width}");
             }),
+            RowKind::Gray => {
+                let kernel = (routines.gray_row)(format).expect("a kernel");
+                Box::new(move |out| kernel(y, out))
+            }
         }
     }
 }
@@ -504,7 +514,12 @@ impl RowInput {
 fn row_kernels() -> Vec<(RowKind, PixelFormat)> {
     let mut kernels: Vec<(RowKind, PixelFormat)> = Vec::new();
     for format in PACKED_FORMATS {
-        for kind in [RowKind::Full, RowKind::HalfH2V2, RowKind::HalfH2V1] {
+        for kind in [
+            RowKind::Full,
+            RowKind::HalfH2V2,
+            RowKind::HalfH2V1,
+            RowKind::Gray,
+        ] {
             kernels.push((kind, format));
         }
     }
@@ -573,8 +588,10 @@ fn avx2_row_kernels_refuse_slices_that_are_one_item_short() {
             // the kernels that take none, so those cannot see it cut.
             type Cut = fn(&mut RowInput);
             let mut cuts: Vec<(&str, Cut)> = Vec::new();
-            cuts.push(("Cb", |input| _ = input.chroma[0].pop()));
-            cuts.push(("Cr", |input| _ = input.chroma[1].pop()));
+            if kind != RowKind::Gray {
+                cuts.push(("Cb", |input| _ = input.chroma[0].pop()));
+                cuts.push(("Cr", |input| _ = input.chroma[1].pop()));
+            }
             if kind == RowKind::HalfH2V2 {
                 cuts.push(("Cb of the other row", |input| _ = input.far[0].pop()));
                 cuts.push(("Cr of the other row", |input| _ = input.far[1].pop()));

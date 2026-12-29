@@ -15,7 +15,7 @@
 //! as the top neighbor of the next strip's first chroma row.
 
 use super::color::{expand_nearest_row, HalfChromaRows, MergedRows};
-use super::output::{expand_gray_row, pad_alpha_offset, take_out_buf, OutBuf};
+use super::output::{pad_alpha_offset, take_out_buf, OutBuf};
 use super::raw_strips::{RawStreamState, ResolvedStripTables, StripLayout};
 use super::{Decoder, Image};
 use crate::api::raw_strips::RawComponentGeometry;
@@ -419,15 +419,7 @@ impl<'a> Decoder<'a> {
                                 &plane[r * stride + x_off..r * stride + x_off + out_width];
                             let out_row: &mut [u8] =
                                 &mut data[out_y * row_bytes..(out_y + 1) * row_bytes];
-                            expand_gray_row(
-                                out_format,
-                                self.dither_565,
-                                pad_off,
-                                row,
-                                out_row,
-                                out_width,
-                                out_y,
-                            );
+                            self.expand_gray_row(out_format, pad_off, row, out_row, out_y);
                         }
                     }
                 }

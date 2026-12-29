@@ -6,6 +6,7 @@
 pub mod avx2_color;
 pub mod avx2_color_encode;
 pub mod avx2_fdct;
+mod avx2_gray;
 mod avx2_half_chroma;
 pub mod avx2_idct;
 pub mod avx2_merged;
@@ -30,6 +31,7 @@ pub fn routines() -> SimdRoutines {
             ycbcr_to_rgb_row: avx2_color::avx2_ycbcr_to_rgb_row,
             fancy_upsample_h2v1: avx2_upsample::avx2_fancy_upsample_h2v1,
             half_chroma_row: avx2_half_chroma::kernel,
+            gray_row: avx2_gray::kernel,
         };
     }
 
@@ -41,6 +43,7 @@ pub fn routines() -> SimdRoutines {
             ycbcr_to_rgb_row: color::sse2_ycbcr_to_rgb_row,
             fancy_upsample_h2v1: upsample::sse2_fancy_upsample_h2v1,
             half_chroma_row: |_| None,
+            gray_row: |_| None,
         };
     }
 

@@ -129,6 +129,11 @@ pub(crate) const fn half_chroma_scratch_len(columns: usize) -> usize {
     2 * (columns + 18)
 }
 
+/// Repeats each sample of a gray row for every color of a pixel; a fourth byte
+/// becomes 255. `out` holds at least the bytes of `gray.len()` pixels; a kernel
+/// of this type checks that itself and panics if it does not.
+pub(crate) type GrayRow = fn(gray: &[u8], out: &mut [u8]);
+
 /// Function-pointer dispatch table for SIMD-accelerated decode operations.
 ///
 /// # Why some fields are public and others are not
@@ -144,8 +149,8 @@ pub(crate) const fn half_chroma_scratch_len(columns: usize) -> usize {
 ///   length precondition that the type does not express, so calling them is
 ///   only safe once that precondition is checked. External callers go through
 ///   the identically named methods below, which check it first.
-/// * `half_chroma_row` — **`pub(crate)`**. It hands out a kernel that checks its
-///   lengths itself; only the decoder needs it.
+/// * `half_chroma_row` / `gray_row` — **`pub(crate)`**. They hand out a kernel
+///   that checks its lengths itself; only the decoder needs them.
 pub struct SimdRoutines {
     /// Combined dequant + IDCT (ISLOW) + level-shift + clamp → u8 output.
     /// `coeffs` and `quant` are both in natural (row-major) order.
@@ -176,6 +181,10 @@ pub struct SimdRoutines {
     /// format in one pass, where this build and CPU have one. Without it the
     /// decoder upsamples a row of each plane and converts them afterwards.
     pub(crate) half_chroma_row: fn(format: PixelFormat) -> Option<HalfChromaRow>,
+
+    /// The kernel that expands gray rows to a pixel format, where this build
+    /// and CPU have one that beats a plain loop.
+    pub(crate) gray_row: fn(format: PixelFormat) -> Option<GrayRow>,
 }
 
 impl SimdRoutines {

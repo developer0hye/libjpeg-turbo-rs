@@ -50,61 +50,66 @@ impl OutBuf<'_> {
     }
 }
 
-/// Expand one 8-bit grayscale row into any non-grayscale pixel format
-/// (shared between `output.rs` and `strip_output.rs`).
-pub(super) fn expand_gray_row(
-    out_format: PixelFormat,
-    dither_565: bool,
-    pad_off: Option<usize>,
-    row: &[u8],
-    out_row: &mut [u8],
-    out_width: usize,
-    y: usize,
-) {
-    // For dithered RGB565, use the dedicated row-level function.
-    if out_format == PixelFormat::Rgb565 && dither_565 {
-        crate::decode::color::gray_to_rgb565_dithered_row(row, out_row, out_width, y);
-        return;
-    }
-    // The format is matched once per row, and each arm walks whole pixels, so
-    // the copies vectorize (an interleaved store on NEON); matched per pixel
-    // with indexed stores, the expansion was a fifth of a grayscale RGB decode
-    // on a Cortex-A53 (P4-285).
-    match out_format {
-        PixelFormat::Rgb | PixelFormat::Bgr => {
-            for (px, &v) in out_row.chunks_exact_mut(3).zip(row) {
-                px[0] = v;
-                px[1] = v;
-                px[2] = v;
-            }
+impl Decoder<'_> {
+    /// Expand one 8-bit grayscale row, row `y` of the output, into any
+    /// non-grayscale pixel format (shared between `output.rs` and
+    /// `strip_output.rs`).
+    pub(super) fn expand_gray_row(
+        &self,
+        out_format: PixelFormat,
+        pad_off: Option<usize>,
+        row: &[u8],
+        out_row: &mut [u8],
+        y: usize,
+    ) {
+        // For dithered RGB565, use the dedicated row-level function.
+        if out_format == PixelFormat::Rgb565 && self.dither_565 {
+            crate::decode::color::gray_to_rgb565_dithered_row(row, out_row, row.len(), y);
+            return;
         }
-        // Offset-derived like the CMYK/YCCK arms: the pad/alpha byte position
-        // comes from the format, matching the 3-component color path and C
-        // JCS_EXT_* (issue #369 had Argb/Abgr grouped alpha-last).
-        PixelFormat::Rgba
-        | PixelFormat::Bgra
-        | PixelFormat::Rgbx
-        | PixelFormat::Bgrx
-        | PixelFormat::Xrgb
-        | PixelFormat::Xbgr
-        | PixelFormat::Argb
-        | PixelFormat::Abgr => {
-            let pad: usize = pad_off.expect("4bpp format has a pad offset");
-            for (px, &v) in out_row.chunks_exact_mut(4).zip(row) {
-                let mut pixel: [u8; 4] = [v; 4];
-                pixel[pad] = 255;
-                px.copy_from_slice(&pixel);
-            }
+        if let Some(kernel) = (self.routines.gray_row)(out_format) {
+            return kernel(row, out_row);
         }
-        PixelFormat::Rgb565 => {
-            // Grayscale v → pack as R=G=B=v (no dither, little-endian)
-            for (px, &v) in out_row.chunks_exact_mut(2).zip(row) {
-                let packed: u16 =
-                    ((v as u16 >> 3) << 11) | ((v as u16 >> 2) << 5) | (v as u16 >> 3);
-                px.copy_from_slice(&packed.to_le_bytes());
+        // The format is matched once per row, and each arm walks whole pixels, so
+        // the copies vectorize (an interleaved store on NEON); matched per pixel
+        // with indexed stores, the expansion was a fifth of a grayscale RGB decode
+        // on a Cortex-A53 (P4-285).
+        match out_format {
+            PixelFormat::Rgb | PixelFormat::Bgr => {
+                for (px, &v) in out_row.chunks_exact_mut(3).zip(row) {
+                    px[0] = v;
+                    px[1] = v;
+                    px[2] = v;
+                }
             }
+            // Offset-derived like the CMYK/YCCK arms: the pad/alpha byte position
+            // comes from the format, matching the 3-component color path and C
+            // JCS_EXT_* (issue #369 had Argb/Abgr grouped alpha-last).
+            PixelFormat::Rgba
+            | PixelFormat::Bgra
+            | PixelFormat::Rgbx
+            | PixelFormat::Bgrx
+            | PixelFormat::Xrgb
+            | PixelFormat::Xbgr
+            | PixelFormat::Argb
+            | PixelFormat::Abgr => {
+                let pad: usize = pad_off.expect("4bpp format has a pad offset");
+                for (px, &v) in out_row.chunks_exact_mut(4).zip(row) {
+                    let mut pixel: [u8; 4] = [v; 4];
+                    pixel[pad] = 255;
+                    px.copy_from_slice(&pixel);
+                }
+            }
+            PixelFormat::Rgb565 => {
+                // Grayscale v → pack as R=G=B=v (no dither, little-endian)
+                for (px, &v) in out_row.chunks_exact_mut(2).zip(row) {
+                    let packed: u16 =
+                        ((v as u16 >> 3) << 11) | ((v as u16 >> 2) << 5) | (v as u16 >> 3);
+                    px.copy_from_slice(&packed.to_le_bytes());
+                }
+            }
+            PixelFormat::Grayscale | PixelFormat::Cmyk => unreachable!(),
         }
-        PixelFormat::Grayscale | PixelFormat::Cmyk => unreachable!(),
     }
 }
 
@@ -1081,15 +1086,7 @@ impl<'a> Decoder<'a> {
                     let row = &component_planes[0][y * comp_w + comp_x_offsets[0]
                         ..y * comp_w + comp_x_offsets[0] + out_width];
                     let out_row = &mut data[y * out_width * bpp..(y + 1) * out_width * bpp];
-                    expand_gray_row(
-                        out_format,
-                        self.dither_565,
-                        pad_off,
-                        row,
-                        out_row,
-                        out_width,
-                        y,
-                    );
+                    self.expand_gray_row(out_format, pad_off, row, out_row, y);
                 }
                 Ok(Image {
                     xmp_data: try_clone_opt(&xmp_data, "XMP metadata")?,

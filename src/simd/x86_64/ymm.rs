@@ -67,6 +67,16 @@ pub(super) fn load<const N: usize>(from: &[u8; N]) -> __m256i {
     }
 }
 
+/// The 16 bytes from `from[AT]` on, in both halves.
+#[inline]
+#[target_feature(enable = "avx2")]
+pub(super) fn load_twice<const AT: usize, const N: usize>(from: &[u8; N]) -> __m256i {
+    const { assert!(AT + 16 <= N) };
+    // SAFETY: reads 16 bytes that lie inside the array (asserted above); the
+    // load has no alignment need.
+    _mm256_broadcastsi128_si256(unsafe { _mm_loadu_si128(from.as_ptr().add(AT).cast()) })
+}
+
 /// 16 bytes as words.
 #[inline]
 #[target_feature(enable = "avx2")]
@@ -83,6 +93,16 @@ pub(super) fn load_words<const AT: usize, const N: usize>(from: &[i16; N]) -> __
     // SAFETY: reads 16 words that lie inside the array (asserted above); the
     // load has no alignment need.
     unsafe { _mm256_loadu_si256(from.as_ptr().add(AT).cast()) }
+}
+
+/// The 32 bytes of `v` to `to[AT..]`.
+#[inline]
+#[target_feature(enable = "avx2")]
+pub(super) fn store<const AT: usize, const N: usize>(v: __m256i, to: &mut [u8; N]) {
+    const { assert!(AT + 32 <= N) };
+    // SAFETY: writes 32 bytes that lie inside the array (asserted above); the
+    // store has no alignment need.
+    unsafe { _mm256_storeu_si256(to.as_mut_ptr().add(AT).cast(), v) }
 }
 
 /// The 16 words of `v` to `to[AT..]`.

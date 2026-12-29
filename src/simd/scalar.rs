@@ -15,6 +15,7 @@ pub fn routines() -> SimdRoutines {
         ycbcr_to_rgb_row: scalar_ycbcr_to_rgb_row,
         fancy_upsample_h2v1: scalar_fancy_upsample_h2v1,
         half_chroma_row: |_| None,
+        gray_row: |_| None,
     }
 }
 
