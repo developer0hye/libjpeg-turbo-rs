@@ -100,22 +100,50 @@ impl McuDecoder {
         self.dc_pred = [0; 4];
     }
 
+    #[inline(always)]
+    fn predict_dc(&mut self, component_index: usize, dc_diff: i16) -> i16 {
+        let dc_pred = &mut self.dc_pred[component_index];
+        // jdhuff.c keeps an int predictor and casts the result to JCOEF.
+        // Wrapping addition preserves those low 16 bits even on malformed
+        // streams whose predictor exceeds the i16 range.
+        *dc_pred = dc_pred.wrapping_add(dc_diff);
+        *dc_pred
+    }
+
+    /// A hit proves all AC coefficients are zero. Return `false` when the
+    /// general decoder ran, even if that block also happened to have no AC.
+    #[inline(always)]
+    pub(super) fn decode_block_with_lookup(
+        &mut self,
+        reader: &mut BitReader,
+        component_index: usize,
+        dc_table: &HuffmanTable,
+        ac_table: &HuffmanTable,
+        coeffs: &mut [i16; 64],
+        lookup: Option<&huffman::DcOnlyTable>,
+    ) -> Result<bool> {
+        if let Some(diff) = lookup.and_then(|table| table.try_decode(reader)) {
+            *coeffs = [0; 64];
+            coeffs[0] = self.predict_dc(component_index, diff);
+            return Ok(true);
+        }
+        self.decode_block(reader, component_index, dc_table, ac_table, coeffs)?;
+        Ok(false)
+    }
+
     /// Decode one 8x8 block of DCT coefficients (in natural/row-major order).
     ///
     /// The reader's cursor is held in locals for the block (`bitstream::HotBits`;
     /// dropping it writes the cursor back to `reader`, on the error paths as
     /// well), so the symbol-to-symbol chain stays in registers.
     ///
-    /// Kept out of line on purpose. Every 8-bit sequential Huffman decode
-    /// calls this per block, and inlined, the Huffman loop's register
+    /// Kept out of line on purpose. The Huffman loop's register
     /// allocation depended on everything else inlined into the caller's
     /// loop: through `HotBits` a build without LTO decoded grayscale 22%
     /// slower on x86_64, and on the reader, a change to IDCT code those
     /// decodes never execute (#706) cost a Cortex-A53 4-5% on every
-    /// baseline decode. Here the loop gets its registers to itself; the one
-    /// call per 64 coefficients measured as noise on aarch64 (P4-282); on
-    /// native x86_64 the change it came with measured as noise in the
-    /// default profile (P4-280).
+    /// baseline decode. This isolates the general loop (P4-280, P4-282).
+    /// The call itself is visible on short blocks on Windows x64 (#793).
     #[inline(never)]
     pub fn decode_block(
         &mut self,
@@ -129,13 +157,7 @@ impl McuDecoder {
         *coeffs = [0i16; 64];
 
         let dc_diff: i16 = huffman::decode_dc_from(&mut bits, dc_table)?;
-        let dc_pred = &mut self.dc_pred[component_index];
-        // libjpeg-turbo's jdhuff.c treats DC prediction as modular 16-bit
-        // arithmetic (the result is masked by quantization anyway); use
-        // `wrapping_add` so malformed streams that push the accumulator
-        // outside i16 don't abort the decode.
-        *dc_pred = dc_pred.wrapping_add(dc_diff);
-        coeffs[0] = *dc_pred;
+        coeffs[0] = self.predict_dc(component_index, dc_diff);
 
         huffman::decode_ac_from(&mut bits, ac_table, coeffs)?;
 

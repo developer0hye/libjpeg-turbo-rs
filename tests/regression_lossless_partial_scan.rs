@@ -6,24 +6,24 @@
 //! the len is 2 but the index is 2`. The minimized seed is a 3-component
 //! SOF3 (`Nf=3`) followed by a SOS with `Ns=2`.
 //!
-//! `decompress_lossless_arbitrary` builds `dc_tables` from
+//! `decompress_lossless_arbitrary` built `dc_tables` from
 //! `scan.components.len().min(nc)` — so a short SOS yields a short table
-//! list — then decodes with `for c in 0..nc`, indexing past the end.
+//! list — then decoded with `for c in 0..nc`, indexing past the end.
 //! `Ns < Nf` is legal at parse time (C splits the remaining components
 //! across further scans, `jdmarker.c get_sos`), but this entry point
 //! only ever decodes the single fully-interleaved scan in
 //! `metadata.scan`, so it must reject the stream rather than index out of
 //! bounds.
 //!
-//! The 8-bit twin in `decode/pipeline_impl/lossless.rs`
-//! (`decode_lossless_huffman`)
+//! The original 8-bit twin in `decode/pipeline_impl/lossless.rs`
 //! already carried this guard, added from a `fuzz_decompress_lenient`
 //! finding; the arbitrary-precision path never received it.
 //!
 //! `decompress_16bit` had the *same* defect at `precision.rs:1316`.
 //! Fixing only the arbitrary-precision site let the dispatched Fuzz
-//! Smoke run 30504332488 walk straight into the twin, so both now share
-//! one `lossless_dc_tables` helper and both are covered here.
+//! Smoke run 30504332488 walk straight into the twin, so all three paths
+//! now validate tables in `HuffmanRows::new`. Both high-precision
+//! entry points are covered here.
 
 use libjpeg_turbo_rs::precision::{decompress_16bit, decompress_lossless_arbitrary};
 

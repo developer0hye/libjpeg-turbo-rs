@@ -1,5 +1,5 @@
-//! P4-209 (#632) criterion 3: no infallible, input-sized allocation under
-//! `src/decode/` — enforced, not merely asserted in prose.
+//! P4-209 (#632) and P4-216 (#642) guard input-sized allocations in the
+//! decoder, the high-precision API modules and their 12-bit block adapters.
 //!
 //! `vec![…]`, `Vec::with_capacity(…)` and `.to_vec()` abort the process when
 //! the allocator refuses. `src/common/try_alloc.rs` states the rule this gate
@@ -19,7 +19,8 @@
 //! removed one fails until the row is deleted, so the inventory cannot drift.
 //!
 //! **What is scanned, and where this departs from the model gate.** Lines of
-//! `.rs` files under `src/decode/` containing one of [`SCANNED_PATTERNS`],
+//! `.rs` files under `src/decode/` and [`PRECISION_SOURCES`] containing one
+//! of [`SCANNED_PATTERNS`],
 //! keyed by (file, trimmed line) with a count per key. Skipped: `//` comment
 //! lines, `*_tests.rs` files, and — unlike `sizing_arithmetic_gate.rs` —
 //! inline `#[cfg(test)] mod … { … }` blocks. The decoder keeps its unit tests
@@ -75,6 +76,19 @@ fn repo_root() -> PathBuf {
 
 fn scanned_root() -> PathBuf {
     repo_root().join("src").join("decode")
+}
+
+const PRECISION_SOURCES: [&str; 3] = [
+    "src/api/precision.rs",
+    "src/api/raw_data_12.rs",
+    "src/encode/precision12.rs",
+];
+
+fn scanned_sources() -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    walk(&scanned_root(), &mut files);
+    files.extend(PRECISION_SOURCES.map(|path| repo_root().join(path)));
+    files
 }
 
 fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -218,8 +232,7 @@ fn split_library(text: &str) -> LibrarySplit<'_> {
 /// trimmed source line) so the gate survives line-number drift but still
 /// notices a genuinely new allocation — or a second copy of an existing one.
 fn occurrences_in_sources() -> BTreeMap<(String, String), usize> {
-    let mut files: Vec<PathBuf> = Vec::new();
-    walk(&scanned_root(), &mut files);
+    let files = scanned_sources();
 
     let mut found: BTreeMap<(String, String), usize> = BTreeMap::new();
     for path in files {
@@ -388,13 +401,23 @@ fn the_gate_actually_scans_the_library_sources() {
         eprintln!("SKIP: repository sources not readable; see the sibling test.");
         return;
     }
-    let mut files: Vec<PathBuf> = Vec::new();
-    walk(&scanned_root(), &mut files);
+    let files = scanned_sources();
     assert!(
         files.len() >= 25,
         "expected src/decode/ to hold dozens of sources, found {}",
         files.len()
     );
+
+    for path in PRECISION_SOURCES
+        .into_iter()
+        .chain(["src/decode/precision12.rs"])
+    {
+        let source = repo_root().join(path);
+        assert!(
+            files.contains(&source) && std::fs::read_to_string(&source).is_ok(),
+            "{path} missing from scan"
+        );
+    }
 
     let found: BTreeMap<(String, String), usize> = occurrences_in_sources();
     assert!(
@@ -428,8 +451,7 @@ fn every_scanned_file_ends_with_balanced_braces() {
         eprintln!("SKIP: repository sources not readable; see the sibling test.");
         return;
     }
-    let mut files: Vec<PathBuf> = Vec::new();
-    walk(&scanned_root(), &mut files);
+    let files = scanned_sources();
     let unbalanced: Vec<String> = files
         .iter()
         .filter_map(|path| {

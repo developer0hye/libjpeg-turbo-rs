@@ -15,7 +15,7 @@
 - [x] SOF3 — Lossless, Huffman (grayscale + color, predictor 1-7, pt 0-15)
 - [x] SOF9 — Sequential DCT, Arithmetic
 - [x] SOF10 — Progressive DCT, Arithmetic
-- [x] SOF11 — Lossless, Arithmetic
+- [x] SOF11 — Lossless, Arithmetic (direct prediction differences, P4-341)
 
 ### Decode
 - [x] SOF0 — Baseline DCT, Huffman
@@ -23,15 +23,15 @@
 - [x] SOF3 — Lossless, Huffman (1 and 3 component)
 - [x] SOF9 — Sequential DCT, Arithmetic
 - [x] SOF10 — Progressive DCT, Arithmetic
-- [x] SOF11 — Lossless, Arithmetic
+- [x] SOF11 — Lossless, Arithmetic (including whole-row restart intervals, P4-253)
 
 ---
 
 ## 2. Sample Precision
 
 - [x] 8-bit (`JSAMPLE` / `u8`)
-- [x] Native 12-bit (`J12SAMPLE` / `i16`) — `compress_12bit`, `decompress_12bit`, `jpeg12_read_scanlines`, `TjHandle::decompress_12bit`
-- [x] Native 16-bit (`J16SAMPLE` / `u16`, lossless only) — `compress_16bit`, `decompress_16bit`, `jpeg16_read_scanlines` (not wired through `TjHandle`)
+- [x] Native 12-bit single-scan sequential Huffman (`J12SAMPLE` / `i16`) — `compress_12bit`, `decompress_12bit`, `jpeg12_read_scanlines`, `TjHandle::decompress_12bit`
+- [x] Native 16-bit (`J16SAMPLE` / `u16`, lossless only) — `compress_16bit`, `decompress_16bit`, `jpeg16_read_scanlines`, `TjHandle::compress_16bit`, `TjHandle::decompress_16bit`
 - [ ] Classic `jpeg12_write_scanlines` / `jpeg16_write_scanlines` finish pipeline — P4-94
 
 ---
@@ -109,7 +109,7 @@
 ### Lossless Mode
 - [x] `TJPARAM_LOSSLESS` — Enable lossless
 - [x] `TJPARAM_LOSSLESSPSV` — Predictor selection 1-7 (`Encoder::lossless_predictor()`)
-- [x] `TJPARAM_LOSSLESSPT` — Point transform 0-15 (`Encoder::lossless_point_transform()`)
+- [x] `TJPARAM_LOSSLESSPT` — Point transform from zero up to precision minus one (0–7 for the 8-bit `Encoder::lossless_point_transform()`)
 - [x] Lossless multi-component (color) encode (`compress_lossless_extended()`)
 - [ ] Full classic `jpeg_enable_lossless()` validation/public-state contract — native builder works; P4-107
 - [ ] Classic arithmetic+lossless error contract — native SOF11 is supported, but classic compatibility remains P4-89
@@ -470,7 +470,7 @@ named explicitly rather than implied complete:
 
 - **Arithmetic table count widened 4 → 16** per spec F.2.4.3 (DAC parser/writer + `ArithDecoder`/`ArithEncoder`); spec-compliant streams with `tbl_no > 3` now decode/encode correctly.
 - **Abbreviated datastream** (JPEG spec F.1.2.4): `jpeg_write_tables()`, `HeaderResult::TablesOnly`, `Decoder::new_with_tables()` inter-session table reuse, `Encoder::suppress_tables(bool)` body-only output.
-- **12-bit raw planar I/O**: `compress_raw_12()` / `decompress_raw_12()` have stock-C odd-size coverage for baseline Huffman S420/S422/S444/S440/S411/S441. S410/S24 and progressive/arithmetic mode coverage remain P4-115.
+- **12-bit raw planar I/O**: `compress_raw_12()` / `decompress_raw_12()` have stock-C odd-size coverage for single-scan sequential Huffman S420/S422/S444/S440/S411/S441/S410/S24. Native 12-bit DCT encoding and decoding do not support progressive, multi-scan or arithmetic coding (P4-115, P4-223).
 - **12/16-bit PPM file I/O**: `load_ppm_12bit()` / `save_ppm_12bit()` / `load_ppm_16bit()` / `save_ppm_16bit()` matching C scope (PPM only).
 - **TjHandle gaps**: `TJPARAM_NOREALLOC` (`compress_into()` returns `BufferTooSmall{need,got}`), `TJPARAM_SAVEMARKERS` behavioral wiring, `tj3GetICCProfile()` handle symmetry with `Image.icc_profile()`.
 - **Session-reset APIs**: `Encoder::reset_colorspace()` (`jpeg_default_colorspace`), `Encoder::reset_quant_tables(force_baseline)` (`jpeg_default_qtables`).

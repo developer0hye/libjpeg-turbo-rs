@@ -1,58 +1,6 @@
 mod helpers;
 
-use std::path::{Path, PathBuf};
-use std::process::Command;
-
 use libjpeg_turbo_rs::{compress_arithmetic, decompress_to, PixelFormat, Subsampling};
-
-fn parse_ppm(path: &Path) -> (usize, usize, Vec<u8>) {
-    let raw: Vec<u8> = std::fs::read(path).expect("read PPM");
-    assert!(&raw[0..2] == b"P6" || &raw[0..2] == b"P5");
-    let comps: usize = if &raw[0..2] == b"P5" { 1 } else { 3 };
-    let mut idx: usize = 2;
-    loop {
-        while idx < raw.len() && raw[idx].is_ascii_whitespace() {
-            idx += 1;
-        }
-        if idx < raw.len() && raw[idx] == b'#' {
-            while idx < raw.len() && raw[idx] != b'\n' {
-                idx += 1;
-            }
-        } else {
-            break;
-        }
-    }
-    let mut end: usize = idx;
-    while end < raw.len() && raw[end].is_ascii_digit() {
-        end += 1;
-    }
-    let w: usize = std::str::from_utf8(&raw[idx..end])
-        .unwrap()
-        .parse()
-        .unwrap();
-    idx = end;
-    while idx < raw.len() && raw[idx].is_ascii_whitespace() {
-        idx += 1;
-    }
-    end = idx;
-    while end < raw.len() && raw[end].is_ascii_digit() {
-        end += 1;
-    }
-    let h: usize = std::str::from_utf8(&raw[idx..end])
-        .unwrap()
-        .parse()
-        .unwrap();
-    idx = end;
-    while idx < raw.len() && raw[idx].is_ascii_whitespace() {
-        idx += 1;
-    }
-    end = idx;
-    while end < raw.len() && raw[end].is_ascii_digit() {
-        end += 1;
-    }
-    idx = end + 1;
-    (w, h, raw[idx..idx + w * h * comps].to_vec())
-}
 
 fn make_gradient(w: usize, h: usize) -> Vec<u8> {
     let mut pixels: Vec<u8> = vec![0u8; w * h * 3];
@@ -144,7 +92,7 @@ fn arithmetic_roundtrip_rgb_422() {
 /// match Rust decode. Target: diff=0.
 #[test]
 fn arithmetic_c_djpeg_cross_validation_diff_zero() {
-    let djpeg: PathBuf = require_c_tool!("djpeg");
+    let djpeg = require_c_tool!("djpeg");
 
     let (w, h): (usize, usize) = (32, 32);
     let pixels: Vec<u8> = make_gradient(w, h);
@@ -153,36 +101,10 @@ fn arithmetic_c_djpeg_cross_validation_diff_zero() {
         let jpeg: Vec<u8> = compress_arithmetic(&pixels, w, h, PixelFormat::Rgb, 90, ss).unwrap();
         let rust_dec = decompress_to(&jpeg, PixelFormat::Rgb).unwrap();
 
-        let tmp_jpg: String = format!("/tmp/ljt_ari_{:?}.jpg", ss);
-        let tmp_ppm: String = format!("/tmp/ljt_ari_{:?}.ppm", ss);
-        std::fs::write(&tmp_jpg, &jpeg).unwrap();
-        let output = Command::new(&djpeg)
-            .arg("-ppm")
-            .arg("-outfile")
-            .arg(&tmp_ppm)
-            .arg(&tmp_jpg)
-            .output()
-            .expect("failed to run djpeg");
-        assert!(
-            output.status.success(),
-            "djpeg failed for arithmetic {:?}",
-            ss
-        );
-        let (_, _, c_pixels) = parse_ppm(Path::new(&tmp_ppm));
-        std::fs::remove_file(&tmp_jpg).ok();
-        std::fs::remove_file(&tmp_ppm).ok();
-
-        let max_diff: u8 = c_pixels
-            .iter()
-            .zip(rust_dec.data.iter())
-            .map(|(&a, &b)| (a as i16 - b as i16).unsigned_abs() as u8)
-            .max()
-            .unwrap_or(0);
-        assert_eq!(
-            max_diff, 0,
-            "arithmetic {:?}: Rust vs C djpeg decode max_diff={} (must be 0)",
-            ss, max_diff
-        );
+        let (width, height, c_pixels) =
+            helpers::decode_with_c_djpeg(&djpeg, &jpeg, &format!("arithmetic_{ss:?}"));
+        assert_eq!((width, height), (w, h));
+        assert_eq!(rust_dec.data, c_pixels, "arithmetic {ss:?}");
     }
 }
 
@@ -202,4 +124,72 @@ fn arithmetic_produces_valid_markers() {
         has_sof9,
         "JPEG should contain SOF9 marker for arithmetic coding"
     );
+}
+
+/// Exercise the decision loop across carry, stuffing, refinement and restart
+/// boundaries. Compare the two writers directly and both readers on each JPEG.
+#[test]
+fn arithmetic_decisions_match_c_across_restart_boundaries() {
+    use libjpeg_turbo_rs::Encoder;
+    let cjpeg = require_c_tool!("cjpeg");
+    let djpeg = require_c_tool!("djpeg");
+    let (w, h) = (67usize, 53usize);
+    let mut state = 0xAEB6CB53u32;
+    let pixels: Vec<_> = (0..w * h * 3)
+        .map(|_| {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            (state >> 24) as u8
+        })
+        .collect();
+    let ppm = helpers::build_ppm(&pixels, w, h);
+    for (sampling, factors) in [
+        (Subsampling::S420, "2x2,1x1,1x1"),
+        (Subsampling::S444, "1x1,1x1,1x1"),
+    ] {
+        for progressive in [false, true] {
+            for restart in [0, 1, 7] {
+                let label = format!("arith_{sampling:?}_{progressive}_{restart}");
+                let rust = Encoder::new(&pixels, w, h, PixelFormat::Rgb)
+                    .quality(91)
+                    .subsampling(sampling)
+                    .arithmetic(true)
+                    .progressive(progressive)
+                    .restart_blocks(restart)
+                    .encode()
+                    .unwrap();
+                let interval = format!("{restart}B");
+                let mut args = vec![
+                    "-quality",
+                    "91",
+                    "-arithmetic",
+                    "-sample",
+                    factors,
+                    "-restart",
+                    &interval,
+                ];
+                if progressive {
+                    args.push("-progressive");
+                }
+                let stock = helpers::encode_with_c_cjpeg(&cjpeg, &ppm, &args, &label);
+                let (cw, ch, expected) = helpers::decode_with_c_djpeg(&djpeg, &stock, &label);
+                assert_eq!((cw, ch), (w, h));
+                let decoder = libjpeg_turbo_rs::Decoder::new(&stock).unwrap();
+                assert!(decoder.is_arithmetic(), "{label}");
+                assert_eq!(decoder.header().is_progressive, progressive, "{label}");
+                let decoded = decoder
+                    .with_output_format(PixelFormat::Rgb)
+                    .decode_image()
+                    .unwrap();
+                let mismatch = decoded.data.iter().zip(&expected).position(|(a, b)| a != b);
+                assert_eq!(decoded.data.len(), expected.len(), "{label}");
+                assert_eq!(mismatch, None, "{label} pixels");
+                assert_eq!(
+                    rust.iter().zip(&stock).position(|(a, b)| a != b),
+                    None,
+                    "{label} byte"
+                );
+                assert_eq!(rust.len(), stock.len(), "{label} length");
+            }
+        }
+    }
 }

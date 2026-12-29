@@ -103,9 +103,12 @@ decoder.set_output_format(PixelFormat::Rgb);
 let image = decoder.decode_image()?;
 ```
 
-The 12-/16-bit `precision::decompress_*` functions take no limits. Which
-allocations report `JpegError::AllocationFailed` and which still abort is in
-the same STABILITY section; the open gaps are in §8.
+For 12-bit DCT frames, pass `DecodeLimits` to
+`precision::decompress_12bit_with_limits`. For 16-bit SOF3, use
+`precision::decompress_16bit_with_limits`. The arbitrary-precision
+lossless decoder applies default frame limits. Raw 12-bit decoding only
+uses the marker reader's scan cap. Neither accepts a caller budget.
+The same STABILITY section covers allocation failures. See §8 for open gaps.
 
 ## 5. `image` adapter
 
@@ -137,8 +140,8 @@ call versus steady state, and linear-memory growth on the runtimes you ship.
 Check every symbol you use in [`C_API_REFERENCE.md`](C_API_REFERENCE.md).
 Legacy 1.x/2.x aliases are partial; [`ABI_COMPATIBILITY.md`](ABI_COMPATIBILITY.md)
 has the migration matrix and a one-file shim recipe for the missing ones.
-Note P4-199 (#620): the 12-/16-bit decompress paths ignore the handle's
-`MAXPIXELS`, `MAXMEMORY` and `SCANLIMIT`.
+For 12-/16-bit decompression, `TjHandle` also passes the handle's
+decode limits to the precision APIs (P4-199).
 
 **Classic v8 (T3).** Pilot only, and only for consumers compiled against
 `JPEG_LIB_VERSION = 80`. Before a pilot:
@@ -169,11 +172,10 @@ Open on `main` (the [OPEN Items table](LAST_MILE.md#open-items) is the full list
 | Item | Effect |
 | --- | --- |
 | [P4-241](last_mile/phase4.md#p4-241-stock-arm-neon-h2v2-sampling-differs-from-scalar-c-when-component-v-exceeds-1--open) | Stock 3.2.0 ARM NEON averages different source rows for h2v2 components with vertical factor > 1. Rust matches scalar C; default NEON byte identity is not claimed for those factors (#679). |
-| [P4-213](last_mile/phase4.md#p4-213-cmykycck-12-bit-and-lossless-decodes-stage-a-full-size-copy-even-when-given-a-caller-buffer--open) | CMYK/YCCK, 12-bit and lossless decodes stage a full-size copy even into a caller buffer, and `max_memory` does not count it. |
-| [P4-216](last_mile/phase4.md#p4-216-the-12-16-bit-decode-entry-points-in-srcapi-still-allocate-geometry-sized-buffers-infallibly--open) | 12-/16-bit decode entry points abort on allocator refusal. |
+| [P4-213](last_mile/phase4.md#p4-213-cmykycck-12-bit-and-lossless-decodes-stage-a-full-size-copy-even-when-given-a-caller-buffer--open) | 8-bit CMYK/YCCK and lossless decodes stage a full-size copy even into a caller buffer, and `max_memory` does not count it. |
 | [P4-219](last_mile/phase4.md#p4-219-12-bit-decodes-ignore-the-horizontal-crop-and-tjhandles-1216-bit-decompress-ignores-the-cropping-region-entirely--open) | 12-bit decodes ignore the horizontal crop. |
-| [P4-221](last_mile/phase4.md#p4-221-encode-path-allocations-are-all-infallible-and-no-gate-tracks-them--open) | Encode-path allocations abort on allocator refusal. |
-| [P4-217](last_mile/phase4.md#p4-217-no-written-release-semver-msrv-or-security-policy-no-private-reporting-route-and-no-api-check-before-publish--partial-policy-api-gate-and-affected-version-record-landed-private-reporting-route-not-enabled-oss-fuzz-not-submitted) | GitHub private vulnerability reporting is not enabled yet; [`SECURITY.md`](../SECURITY.md) gives the fallback. |
+| [P4-221](last_mile/phase4.md#p4-221-encode-path-allocations-still-need-fallible-storage-and-a-coverage-gate--open) | Some encoder allocations, including writer growth, can still abort on refusal. |
+| [P4-217](last_mile/phase4.md#p4-217-no-written-release-semver-msrv-or-security-policy-no-private-reporting-route-and-no-api-check-before-publish--partial-policy-api-gate-affected-version-record-and-private-reporting-route-landed-oss-fuzz-not-submitted) | OSS-Fuzz enrollment is not submitted. GitHub private vulnerability reporting is enabled; [`SECURITY.md`](../SECURITY.md) describes it. |
 
 Also open on `main`, filed by the pull requests linked:
 

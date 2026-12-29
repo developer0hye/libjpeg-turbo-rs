@@ -68,10 +68,26 @@ fn is_fma_float_twin(_kernel: *const ()) -> bool {
 }
 
 /// Color conversion function: (pixels, y, cb, cr, width).
-pub(super) type ColorConvertRowFn = fn(&[u8], &mut [u8], &mut [u8], &mut [u8], usize);
+pub(crate) type ColorConvertRowFn = fn(&[u8], &mut [u8], &mut [u8], &mut [u8], usize);
+
+// Both the baseline encoder and standalone YUV conversion select once per
+// image. Other layouts use the caller's channel-offset fallback.
+pub(crate) fn select_color_row(
+    format: super::PixelFormat,
+    routines: &crate::simd::EncoderSimdRoutines,
+) -> Option<ColorConvertRowFn> {
+    use super::PixelFormat;
+    match format {
+        PixelFormat::Rgb => Some(routines.rgb_to_ycbcr_row),
+        PixelFormat::Rgba => Some(select_rgba_to_ycbcr_fn()),
+        PixelFormat::Bgr => Some(select_bgr_to_ycbcr_fn()),
+        PixelFormat::Bgra => Some(select_bgra_to_ycbcr_fn()),
+        _ => None,
+    }
+}
 
 /// Select the best available RGBA→YCbCr row conversion function.
-pub(super) fn select_rgba_to_ycbcr_fn() -> ColorConvertRowFn {
+fn select_rgba_to_ycbcr_fn() -> ColorConvertRowFn {
     #[cfg(all(target_arch = "aarch64", feature = "simd"))]
     {
         return crate::simd::aarch64::color_encode::neon_rgba_to_ycbcr_row;
@@ -91,7 +107,7 @@ pub(super) fn select_rgba_to_ycbcr_fn() -> ColorConvertRowFn {
 }
 
 /// Select the best available BGR→YCbCr row conversion function.
-pub(super) fn select_bgr_to_ycbcr_fn() -> ColorConvertRowFn {
+fn select_bgr_to_ycbcr_fn() -> ColorConvertRowFn {
     #[cfg(all(target_arch = "aarch64", feature = "simd"))]
     {
         return crate::simd::aarch64::color_encode::neon_bgr_to_ycbcr_row;
@@ -111,7 +127,7 @@ pub(super) fn select_bgr_to_ycbcr_fn() -> ColorConvertRowFn {
 }
 
 /// Select the best available BGRA→YCbCr row conversion function.
-pub(super) fn select_bgra_to_ycbcr_fn() -> ColorConvertRowFn {
+fn select_bgra_to_ycbcr_fn() -> ColorConvertRowFn {
     #[cfg(all(target_arch = "aarch64", feature = "simd"))]
     {
         return crate::simd::aarch64::color_encode::neon_bgra_to_ycbcr_row;

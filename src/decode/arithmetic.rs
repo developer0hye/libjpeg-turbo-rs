@@ -126,24 +126,8 @@ impl<'a> ArithDecoder<'a> {
         data
     }
 
-    fn get_stat(&self, r: StatRef) -> u8 {
-        match r {
-            StatRef::Dc(tbl, idx) => self.dc_stats[tbl][idx.min(DC_STAT_BINS - 1)],
-            StatRef::Ac(tbl, idx) => self.ac_stats[tbl][idx.min(AC_STAT_BINS - 1)],
-            StatRef::Fixed(idx) => self.fixed_bin[idx],
-        }
-    }
-
-    fn set_stat(&mut self, r: StatRef, val: u8) {
-        match r {
-            StatRef::Dc(tbl, idx) => self.dc_stats[tbl][idx.min(DC_STAT_BINS - 1)] = val,
-            StatRef::Ac(tbl, idx) => self.ac_stats[tbl][idx.min(AC_STAT_BINS - 1)] = val,
-            StatRef::Fixed(idx) => self.fixed_bin[idx] = val,
-        }
-    }
-
-    /// Core binary arithmetic decode — exact port of jdarith.c arith_decode().
-    fn decode(&mut self, r: StatRef) -> Result<u8> {
+    #[inline]
+    fn renormalize(&mut self) {
         // Renormalization & data input per section D.2.6
         while self.a < 0x8000 {
             self.ct -= 1;
@@ -163,9 +147,21 @@ impl<'a> ArithDecoder<'a> {
             }
             self.a <<= 1;
         }
+    }
+
+    /// T.81 D.2.4 and D.2.5 (jdarith.c arith_decode). Inlining this
+    /// decision specializes the context selection at each call site.
+    #[inline(always)]
+    fn decode(&mut self, r: StatRef) -> Result<u8> {
+        self.renormalize();
 
         // Fetch values from ARITAB
-        let sv = self.get_stat(r) as i32;
+        let stat = match r {
+            StatRef::Dc(tbl, idx) => &mut self.dc_stats[tbl][idx.min(DC_STAT_BINS - 1)],
+            StatRef::Ac(tbl, idx) => &mut self.ac_stats[tbl][idx.min(AC_STAT_BINS - 1)],
+            StatRef::Fixed(idx) => &mut self.fixed_bin[idx],
+        };
+        let sv = *stat as i32;
         let mut qe = ARITAB[(sv & 0x7F) as usize] as i64;
         let nl = (qe & 0xFF) as u8;
         qe >>= 8;
@@ -184,19 +180,19 @@ impl<'a> ArithDecoder<'a> {
             // Conditional LPS exchange
             if self.a < qe {
                 self.a = qe;
-                self.set_stat(r, ((sv & 0x80) ^ nm as i32) as u8);
+                *stat = ((sv & 0x80) ^ nm as i32) as u8;
             } else {
                 self.a = qe;
-                self.set_stat(r, ((sv & 0x80) ^ nl as i32) as u8);
+                *stat = ((sv & 0x80) ^ nl as i32) as u8;
                 sv_out ^= 0x80; // Exchange LPS/MPS
             }
         } else if self.a < 0x8000 {
             // Conditional MPS exchange
             if self.a < qe {
-                self.set_stat(r, ((sv & 0x80) ^ nl as i32) as u8);
+                *stat = ((sv & 0x80) ^ nl as i32) as u8;
                 sv_out ^= 0x80;
             } else {
-                self.set_stat(r, ((sv & 0x80) ^ nm as i32) as u8);
+                *stat = ((sv & 0x80) ^ nm as i32) as u8;
             }
         }
 
@@ -219,8 +215,29 @@ impl<'a> ArithDecoder<'a> {
         comp_idx: usize,
         dc_tbl: usize,
     ) -> Result<()> {
+        let diff = self.decode_dc_difference::<false>(comp_idx, dc_tbl)?;
+        if !self.error_limbo {
+            self.last_dc_val[comp_idx] = (self.last_dc_val[comp_idx] + diff) & 0xFFFF;
+            block[0] = self.last_dc_val[comp_idx] as i16;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn decode_lossless_difference(
+        &mut self,
+        comp_idx: usize,
+        dc_tbl: usize,
+    ) -> Result<u16> {
+        Ok(self.decode_dc_difference::<true>(comp_idx, dc_tbl)? as u16)
+    }
+
+    fn decode_dc_difference<const LOSSLESS: bool>(
+        &mut self,
+        comp_idx: usize,
+        dc_tbl: usize,
+    ) -> Result<i32> {
         if self.error_limbo {
-            return Ok(()); // jdarith.c: `if (entropy->ct == -1) return TRUE;`
+            return Ok(0); // jdarith.c: `if (entropy->ct == -1) return TRUE;`
         }
         // S0 = dc_stats[tbl][dc_context[ci]]
         let s0 = self.dc_context[comp_idx];
@@ -228,8 +245,7 @@ impl<'a> ArithDecoder<'a> {
         // Figure F.19: Decode_DC_DIFF — is difference zero?
         if self.decode(StatRef::Dc(dc_tbl, s0))? == 0 {
             self.dc_context[comp_idx] = 0;
-            block[0] = self.last_dc_val[comp_idx] as i16;
-            return Ok(());
+            return Ok(0);
         }
 
         // Figure F.22: Decoding the sign of v
@@ -247,11 +263,16 @@ impl<'a> ArithDecoder<'a> {
             st_pos = 20;
             while self.decode(StatRef::Dc(dc_tbl, st_pos))? != 0 {
                 m <<= 1;
-                if m == 0x8000 {
+                // v0.10.2 could write a DC jump of up to 65535 at a
+                // signed wrap. Accept one extra magnitude bit for SOF11
+                // only. It is consumed with the original QM context and
+                // reduced to 16 bits at reconstruction (P4-341).
+                let limit = if LOSSLESS { 0x1_0000 } else { 0x8000 };
+                if m == limit {
                     // jdarith.c: WARNMS(JWRN_ARITH_BAD_CODE) + ct = -1 (magnitude
                     // overflow) — C tolerates this instead of erroring out.
                     self.error_limbo = true;
-                    return Ok(());
+                    return Ok(0);
                 }
                 st_pos += 1;
             }
@@ -280,12 +301,16 @@ impl<'a> ArithDecoder<'a> {
             bit_mask >>= 1;
         }
 
+        // Two signed coefficients can differ by at most 65535. The
+        // all-ones magnitude below would become 65536 after adding one.
+        if LOSSLESS && v == 0xffff {
+            self.error_limbo = true;
+            return Ok(0);
+        }
         v += 1; // v is 1-based
         let v = if sign != 0 { -v } else { v };
 
-        self.last_dc_val[comp_idx] = (self.last_dc_val[comp_idx] + v) & 0xFFFF;
-        block[0] = self.last_dc_val[comp_idx] as i16;
-        Ok(())
+        Ok(v)
     }
 
     /// Decode AC coefficients for one block (sequential arithmetic).
@@ -586,6 +611,24 @@ impl<'a> ArithDecoder<'a> {
         Ok(())
     }
 
+    /// Reading a marker early is legal in arithmetic coding. Supply
+    /// zero data until the scheduled boundary (jdarith.c, arith_decode).
+    /// An arithmetic scan can also end before the decoder has read ahead
+    /// to the marker. Consume any remaining data using the same stuffing
+    /// and fill handling as the QM coder, then check the marker itself.
+    pub(crate) fn restart_lossless(&mut self, index: u8) -> Result<()> {
+        while !self.unread_marker && self.pos < self.data.len() {
+            self.get_byte();
+        }
+        if !self.unread_marker || self.pos == 0 || self.data[self.pos - 1] != 0xd0 + (index & 7) {
+            return Err(crate::common::error::JpegError::CorruptData(
+                "missing or out-of-order lossless arithmetic restart marker".into(),
+            ));
+        }
+        self.process_restart();
+        Ok(())
+    }
+
     /// Skip past an FF Dn restart marker (already consumed by
     /// `get_byte`) and reset coder state for the next MCU group.
     ///
@@ -626,6 +669,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn lossless_accepts_only_representable_legacy_dc_jumps() {
+        use crate::encode::arithmetic::ArithEncoder;
+        for diff in [-65536, -65535, 65535, 65536] {
+            let mut encoder = ArithEncoder::new(64);
+            encoder.encode_dc_difference(diff, 0, 0);
+            encoder.finish();
+            let mut decoder = ArithDecoder::new(encoder.data(), 0);
+            assert_eq!(
+                decoder.decode_lossless_difference(0, 0).unwrap(),
+                diff as u16
+            );
+            assert_eq!(decoder.error_limbo, diff.unsigned_abs() > 65535);
+        }
+    }
+
+    #[test]
     fn decoder_initializes_correctly() {
         let data = [0u8; 16];
         let decoder = ArithDecoder::new(&data, 0);
@@ -648,6 +707,54 @@ mod tests {
         assert_eq!(decoder.arith_dc_l[10], 10);
         assert_eq!(decoder.arith_dc_u[10], 11);
         assert_eq!(decoder.arith_ac_k[12], 13);
+    }
+
+    #[test]
+    fn renormalization_preserves_marker_and_stream_position() {
+        for data in [
+            &[0x42, 0xF9][..],
+            &[0xff, 0, 0x7f],
+            &[0xff, 0xff, 0xd1, 0x53],
+            &[0x42, 0xff],
+            &[],
+        ] {
+            for ct in 0..=7 {
+                for shift in 0..=16 {
+                    let init = || {
+                        let mut d = ArithDecoder::new(data, 0);
+                        if shift != 16 {
+                            d.a = 0xffff >> shift;
+                            d.ct = ct;
+                            d.c = (d.a << ct) - 1;
+                        }
+                        d
+                    };
+                    let mut expected = init();
+                    let mut actual = init();
+                    // jdarith.c D.2.6, including the initial two-byte fetch.
+                    while expected.a < 0x8000 {
+                        expected.ct -= 1;
+                        if expected.ct < 0 {
+                            expected.c = (expected.c << 8) | i64::from(expected.get_byte());
+                            expected.ct += 8;
+                            if expected.ct < 0 {
+                                expected.ct += 1;
+                                if expected.ct == 0 {
+                                    expected.a = 0x8000;
+                                }
+                            }
+                        }
+                        expected.a <<= 1;
+                    }
+                    actual.renormalize();
+                    assert_eq!(actual.a, expected.a);
+                    assert_eq!(actual.c, expected.c);
+                    assert_eq!(actual.ct, expected.ct);
+                    assert_eq!(actual.pos, expected.pos);
+                    assert_eq!(actual.unread_marker, expected.unread_marker);
+                }
+            }
+        }
     }
 }
 

@@ -114,3 +114,74 @@ fn c_xval_extended_scaling_odd_dimensions() {
         }
     }
 }
+
+/// Issue #793: sparse and detailed blocks share a scan. Keep the per-component
+/// IDCT sizes and DC predictors correct across restarts and partial edge MCUs.
+#[test]
+fn baseline_rgb_thumbnails_with_restarts_match_djpeg() {
+    let cjpeg = require_c_tool!("cjpeg");
+    let djpeg = require_c_tool!("djpeg");
+    // Large enough to use the scan-local DC + EOB table. The right edge
+    // keeps ordinary AC blocks interspersed with the short ones.
+    let (width, height) = (641, 513);
+    let mut rgb = helpers::generate_gradient(width, height);
+    for row in rgb.chunks_exact_mut(width * 3) {
+        for pixel in row[..576 * 3].chunks_exact_mut(3) {
+            pixel.copy_from_slice(&[31, 123, 204]);
+        }
+    }
+    let ppm = helpers::build_ppm(&rgb, width, height);
+    for sampling in ["2x2", "2x1", "1x1"] {
+        let label = format!("baseline_thumbnail_{sampling}");
+        let jpeg = helpers::encode_with_c_cjpeg(
+            &cjpeg,
+            &ppm,
+            &[
+                "-sample",
+                sampling,
+                "-quality",
+                "90",
+                "-optimize",
+                "-restart",
+                "3B",
+            ],
+            &label,
+        );
+        for &(num, denom, name) in ALL_SCALES.iter().filter(|&&(n, d, _)| n <= d) {
+            let case = format!("{label}_{name}");
+            let (rw, rh, rust_rgb) = decode_scaled_rust(&jpeg, num, denom);
+            let (cw, ch, c_rgb) = decode_scaled_c(&djpeg, &jpeg, num, denom, &case);
+            assert_eq!((rw, rh), (cw, ch), "{case}");
+            helpers::assert_pixels_identical(&rust_rgb, &c_rgb, rw, rh, 3, &case);
+        }
+    }
+}
+
+/// Issue #793: a scaled component must fit before a block layout is reused.
+/// A 2x decode of 32768² has a 2^32-byte plane, even for grayscale.
+#[cfg(target_pointer_width = "32")]
+#[test]
+fn oversized_baseline_planes_are_rejected_before_idct() {
+    use libjpeg_turbo_rs::JpegError;
+
+    for source in [
+        &include_bytes!("fixtures/gray_8x8.jpg")[..],
+        &include_bytes!("fixtures/red_16x16_444.jpg")[..],
+    ] {
+        let mut jpeg = source.to_vec();
+        let sof = jpeg
+            .windows(2)
+            .position(|m| m == [0xff, 0xc0])
+            .expect("SOF0");
+        jpeg[sof + 5..sof + 9].copy_from_slice(&[0x80, 0, 0x80, 0]);
+        let mut decoder = StreamingDecoder::new(&jpeg).expect("valid dimensions");
+        decoder.set_scale(ScalingFactor::try_new(2, 1).expect("2x"));
+        assert!(matches!(
+            decoder.decode(),
+            Err(JpegError::LimitExceeded {
+                what: "baseline component plane",
+                ..
+            })
+        ));
+    }
+}

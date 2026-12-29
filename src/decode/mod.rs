@@ -12,6 +12,7 @@ pub mod lossless;
 pub mod marker;
 pub mod merged_upsample;
 pub mod pipeline;
+pub(crate) mod precision12;
 pub mod progressive;
 pub mod resync;
 pub mod toggles;

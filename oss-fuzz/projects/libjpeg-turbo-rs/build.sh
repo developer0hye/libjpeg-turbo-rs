@@ -24,12 +24,15 @@ cargo test --locked --test generate_fuzz_seeds
 
 TARGETS=(
     fuzz_decompress
+    fuzz_decompress_precision
     fuzz_decompress_lenient
     fuzz_roundtrip
     fuzz_read_coefficients
     fuzz_transform
+    fuzz_transform_options
     fuzz_progressive_decoder
     fuzz_encode_roundtrip
+    fuzz_api_sequence
 )
 
 # `-O` is cargo-fuzz's release build (the flag OSS-Fuzz's Rust guide uses);

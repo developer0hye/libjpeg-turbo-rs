@@ -4,7 +4,7 @@
 //!
 //! `fuzz_decompress_precision` drives this decoder for panics only, so it
 //! cannot see a wrong sample, and `fuzz_decode_diff_c` compares the 8-bit
-//! `Decoder` path, not this one (P4-66). The input is a JPEG; only SOF3
+//! `Decoder` path. This target covers the precision API. Only SOF3
 //! frames are compared.
 //!
 //! Asserts, when libjpeg decodes the frame without a warning:
@@ -20,8 +20,6 @@
 //!   Restart intervals, its part 1, are compared: they are fixed.
 //! - P4-250: a frame-header Tq or first-scan Ta above 3, which libjpeg
 //!   ignores in lossless mode and Rust refuses.
-//! - P4-66: below 16 bits, where libjpeg carries a corrupt difference's sum
-//!   modulo 2^16 and Rust masks it to the precision.
 //!
 //! libjpeg is handed a lone component's sampling factors as 1×1 (see
 //! [`oracle_input`]); a libjpeg bug would otherwise fail restart streams that
@@ -225,17 +223,6 @@ fuzz_target!(|data: &[u8]| {
     let differing: Vec<usize> = (0..c_samples.len())
         .filter(|&i| image.data[i] != c_samples[i])
         .collect();
-    // P4-66: libjpeg keeps a wrapped sum's high bits below 16-bit precision;
-    // Rust masks them. Every difference of that kind agrees after masking.
-    if precision < 16 && !c_oracle::include_known_gaps() {
-        let mask: u16 = ((1u32 << precision) - 1) as u16;
-        if differing
-            .iter()
-            .all(|&i| c_samples[i] & mask == image.data[i])
-        {
-            return;
-        }
-    }
     let first: Vec<String> = differing
         .iter()
         .take(6)
@@ -249,10 +236,6 @@ fuzz_target!(|data: &[u8]| {
             )
         })
         .collect();
-    // Below 16 bits a wrapped sum also changes later predictions (P4-66), so
-    // a P4-66 divergence can spread past samples the filter above can match;
-    // replaying the input against a build that wraps modulo 2^16 separates
-    // those from anything new.
     panic!(
         "lossless samples diverge from libjpeg ({cw}x{ch}x{cc} P{precision}): {} of {} differ; first: {}",
         differing.len(),

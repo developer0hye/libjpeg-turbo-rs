@@ -2,7 +2,7 @@
 //!
 //! Gaps addressed:
 //! - 12-bit RGB (non-grayscale) encode/decode with C cross-validation
-//! - 12-bit raw planar S444 cross-validation (the six-layout matrix lives in
+//! - 12-bit raw planar S444 cross-validation (the eight-layout matrix lives in
 //!   `raw_data_12bit.rs`)
 //! - Precision 2-16 lossless encode/decode roundtrip
 //! - B6-1: 12-bit baseline Huffman quality matrix at the supported S444 layout

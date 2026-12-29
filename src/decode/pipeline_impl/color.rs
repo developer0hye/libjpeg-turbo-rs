@@ -8,6 +8,106 @@ use crate::common::types::{ColorSpace, DctMethod, FrameHeader, PixelFormat};
 use crate::decode::{idct_extended, idct_scaled};
 use alloc::{borrow::Cow, format, string::String, vec::Vec};
 
+/// Pack the merged kernels' RGB rows in little-endian RGB565. Keeping
+/// the triplet stride constant lets LLVM use interleaved loads and stores.
+pub(super) fn pack_merged_rgb565(rgb: &[u8], out: &mut [u8]) {
+    debug_assert_eq!(rgb.len() * 2, out.len() * 3);
+    let pixels = (rgb.len() / 3).min(out.len() / 2);
+    for i in 0..pixels {
+        let r = rgb[3 * i];
+        let g = rgb[3 * i + 1];
+        let b = rgb[3 * i + 2];
+        out[2 * i] = ((g << 3) & 0xe0) | (b >> 3);
+        out[2 * i + 1] = (r & 0xf8) | (g >> 5);
+    }
+}
+
+/// One nearest-neighbor chroma plane, already offset to the left crop edge.
+/// Unscaled rows borrow the input. Horizontal expansion needs at most one
+/// row of scratch, which can be reused across vertically repeated rows.
+pub(super) struct NearestRows<'a> {
+    plane: &'a [u8],
+    stride: usize,
+    width: usize,
+    h: usize,
+    v: usize,
+    previous: Option<usize>,
+    scratch: Vec<u8>,
+}
+
+impl<'a> NearestRows<'a> {
+    pub(super) fn new(
+        plane: &'a [u8],
+        stride: usize,
+        width: usize,
+        h: usize,
+        v: usize,
+    ) -> Result<Self> {
+        // Width is ceil(output width / h). The last group can extend
+        // past the crop by up to h - 1 pixels, still inside the MCU row.
+        let scratch = if h == 1 {
+            Vec::new()
+        } else {
+            try_zeroed_bytes(width * h, "nearest chroma row")?
+        };
+        Ok(Self {
+            plane,
+            stride,
+            width,
+            h,
+            v,
+            previous: None,
+            scratch,
+        })
+    }
+
+    #[inline]
+    pub(super) fn row(&mut self, y: usize) -> &[u8] {
+        let src_y = y / self.v;
+        let start = src_y * self.stride;
+        let src = &self.plane[start..start + self.width];
+        if self.h == 1 {
+            return src;
+        }
+        if self.previous != Some(src_y) {
+            expand_nearest_row(src, &mut self.scratch, self.h);
+            self.previous = Some(src_y);
+        }
+        &self.scratch
+    }
+}
+
+/// Expand one chroma row. Give the compiler fixed-width stores for
+/// common sampling ratios instead of a dynamic fill per source sample.
+#[inline]
+fn expand_nearest_row(input: &[u8], output: &mut [u8], factor: usize) {
+    let output = &mut output[..input.len() * factor];
+    match factor {
+        0 => {}
+        1 => output.copy_from_slice(input),
+        2 => {
+            for (&sample, pair) in input.iter().zip(output.chunks_exact_mut(2)) {
+                pair.copy_from_slice(&[sample; 2]);
+            }
+        }
+        3 => {
+            for (&sample, triple) in input.iter().zip(output.chunks_exact_mut(3)) {
+                triple.copy_from_slice(&[sample; 3]);
+            }
+        }
+        4 => {
+            for (&sample, quad) in input.iter().zip(output.chunks_exact_mut(4)) {
+                quad.copy_from_slice(&[sample; 4]);
+            }
+        }
+        _ => {
+            for (&sample, group) in input.iter().zip(output.chunks_exact_mut(factor)) {
+                group.fill(sample);
+            }
+        }
+    }
+}
+
 /// Generic nearest-neighbor upsampling for arbitrary h/v factor combinations.
 ///
 /// Handles non-standard sampling factors like 3x2, 3x1, 1x3, 4x2 that lack
@@ -27,12 +127,7 @@ pub(crate) fn upsample_generic_nearest(
         // Build one upsampled row (horizontal replication)
         let out_y_base: usize = y * v_factor;
         let first_out_row: usize = out_y_base * out_stride;
-        for (x, &val) in in_row.iter().enumerate() {
-            let out_x: usize = x * h_factor;
-            for dx in 0..h_factor {
-                output[first_out_row + out_x + dx] = val;
-            }
-        }
+        expand_nearest_row(in_row, &mut output[first_out_row..], h_factor);
         // Replicate the row vertically
         for dy in 1..v_factor {
             let src_start: usize = first_out_row;
@@ -178,6 +273,49 @@ pub(super) struct UpsampleWindow {
     pub(super) reinit_upsampler: bool,
 }
 
+// Count layout work on this test thread, independent of the machine's speed.
+#[cfg(all(test, feature = "std"))]
+std::thread_local! {
+    static IDCT_SPAN_CALCULATIONS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+}
+
+/// Destination geometry shared by every block in a component plane.
+/// Keep the fields private so the span always describes this size and stride.
+#[derive(Clone, Copy)]
+pub(super) struct IdctLayout {
+    size: usize,
+    stride: usize,
+    span: usize,
+}
+
+#[cold]
+fn invalid_idct_destination() -> JpegError {
+    JpegError::CorruptData(String::from("IDCT block does not fit its component plane"))
+}
+
+impl IdctLayout {
+    #[inline]
+    pub(super) fn new(size: usize, stride: usize) -> Result<Self> {
+        if !(1..=16).contains(&size) || stride < size {
+            return Err(invalid_idct_destination());
+        }
+        #[cfg(all(test, feature = "std"))]
+        IDCT_SPAN_CALCULATIONS.set(IDCT_SPAN_CALCULATIONS.get() + 1);
+        let span = (size - 1)
+            .checked_mul(stride)
+            .and_then(|bytes| bytes.checked_add(size))
+            .ok_or_else(invalid_idct_destination)?;
+        Ok(Self { size, stride, span })
+    }
+
+    /// The block coordinates are in the padded grid whose plane allocation
+    /// passed `checked_span`. The final slice is still checked on every write.
+    #[inline]
+    pub(super) fn offset(&self, block_x: usize, block_y: usize) -> usize {
+        (block_y * self.stride + block_x) * self.size
+    }
+}
+
 impl<'a> Decoder<'a> {
     /// Select the IDCT function based on the configured DCT method.
     #[inline(always)]
@@ -189,20 +327,9 @@ impl<'a> Decoder<'a> {
         }
     }
 
-    /// IDCT one block into `plane`, its top-left sample at `offset`, rows
-    /// `stride` apart, dispatching on `block_size` (the scaled IDCT sizes
-    /// 1..=16) and, for 8x8, on `self.dct_method`: ISLOW stores straight into
-    /// the plane through `simd::idct_islow_8x8_strided` where the build has a
-    /// strided kernel; 1x1 is a single direct store; every other case goes
-    /// through a stack block and a checked row copy.
-    ///
-    /// Every kernel writes `block_size` rows of `block_size` samples, which
-    /// span `(block_size - 1) * stride + block_size` bytes from `offset`.
-    /// That span is checked per block (8x8 ISLOW blocks are checked again
-    /// inside `simd::idct_islow_8x8_strided`, which guards its own raw
-    /// store), so the decode loops need no `unsafe` and a block that does
-    /// not fit is an error rather than a write outside the plane. Its cost
-    /// on x86_64 is tracked in P4-275.
+    /// IDCT one block into `plane`. The top-left sample is at `offset` and
+    /// rows are `stride` apart. Baseline scans reuse the same checked layout
+    /// for every block of a component. Other paths construct it here.
     #[inline(always)]
     pub(super) fn idct_block_into(
         &self,
@@ -213,22 +340,58 @@ impl<'a> Decoder<'a> {
         stride: usize,
         block_size: usize,
     ) -> Result<()> {
-        let n: usize = block_size;
-        let span: Option<usize> = n
-            .checked_sub(1)
-            .and_then(|rows| rows.checked_mul(stride))
-            .and_then(|bytes| bytes.checked_add(n));
-        let dst: Option<&mut [u8]> = match span {
-            Some(span) if (1..=16).contains(&n) && stride >= n => offset
-                .checked_add(span)
-                .and_then(|end| plane.get_mut(offset..end)),
-            _ => None,
-        };
-        let Some(dst) = dst else {
-            return Err(JpegError::CorruptData(String::from(
-                "IDCT block does not fit its component plane",
-            )));
-        };
+        let layout = IdctLayout::new(block_size, stride)?;
+        self.idct_block_with_layout(coeffs, quant, plane, offset, &layout, false)
+    }
+
+    /// Every write fits in the checked span of `(size - 1) * stride + size`
+    /// bytes. The 8x8 ISLOW SIMD kernel also guards its own raw store.
+    /// `dc_only` is true only when the entropy decoder proved all AC terms
+    /// are zero and the integer IDCT can be considered for a uniform fill.
+    #[inline(always)]
+    pub(super) fn idct_block_with_layout(
+        &self,
+        coeffs: &[i16; 64],
+        quant: &[u16; 64],
+        plane: &mut [u8],
+        offset: usize,
+        layout: &IdctLayout,
+        dc_only: bool,
+    ) -> Result<()> {
+        let IdctLayout {
+            size: n,
+            stride,
+            span,
+        } = *layout;
+        let dst = offset
+            .checked_add(span)
+            .and_then(|end| plane.get_mut(offset..end))
+            .ok_or_else(invalid_idct_destination)?;
+        if n == 1 {
+            dst[0] = idct_scaled::idct_1x1(coeffs, quant);
+            return Ok(());
+        }
+        if dc_only && n <= 8 && matches!(self.dct_method, DctMethod::IsLow) {
+            // With no AC, the first pass gives 4 * DC and the second
+            // gives (4 * DC + 16) >> 5, exactly the 1x1 result. Keep
+            // extreme inputs on their original kernels because the SIMD
+            // first pass can wrap in 16-bit lanes (#793).
+            let dc = i32::from(coeffs[0]) * i32::from(quant[0]);
+            if (-1024..=1023).contains(&dc) {
+                let value = idct_scaled::idct_1x1(coeffs, quant);
+                match n {
+                    2 => copy_block_rows::<2>(dst, stride, &[value; 4]),
+                    4 => copy_block_rows::<4>(dst, stride, &[value; 16]),
+                    8 => copy_block_rows::<8>(dst, stride, &[value; 64]),
+                    _ => {
+                        for row in dst.chunks_mut(stride) {
+                            row[..n].fill(value);
+                        }
+                    }
+                }
+                return Ok(());
+            }
+        }
         if n == 8 {
             if matches!(self.dct_method, DctMethod::IsLow)
                 && crate::simd::idct_islow_8x8_strided(coeffs, quant, dst, stride)
@@ -244,9 +407,8 @@ impl<'a> Decoder<'a> {
         }
         // libjpeg's standard reduced scales (1/2, 1/4, 1/8) are the ones
         // scaled decodes most often use; their blocks are a few samples, so
-        // the call and the size dispatch of the out-of-line path are a
-        // visible share of each block's work (P4-275). Kept inline here; the
-        // other scales (3/8, 5/8, 3/4, 7/8, and above 1) still pay the call.
+        // keep their kernels inline. The remaining nonuniform blocks at
+        // other scales still use the out-of-line kernels (P4-275).
         match n {
             4 => {
                 let mut block: [u8; 16] = [0u8; 16];
@@ -260,24 +422,19 @@ impl<'a> Decoder<'a> {
                 copy_block_rows::<2>(dst, stride, &block);
                 Ok(())
             }
-            1 => {
-                dst[0] = idct_scaled::idct_1x1(coeffs, quant);
-                Ok(())
-            }
             _ => self.idct_block_through_stack(coeffs, quant, dst, stride, n),
         }
     }
 
-    /// Every block size other than 8, 4, 2 and 1 (the less common scaled
-    /// decodes; `idct_block_into` handles those four): the kernel's safe
-    /// fixed-size form writes a stack block,
-    /// copied out row by row through `dst` (which already holds the block's
+    /// `idct_block_with_layout` handles sizes 8, 4, 2 and 1 directly.
+    /// For the remaining scaled sizes, the safe fixed-size kernel writes a
+    /// stack block, copied out row by row through `dst` (which holds the block's
     /// span), as the former raw-pointer `idct_{N}x{N}_strided` wrappers did
     /// internally. Each arm's block is exactly `n * n` samples, so a small
     /// IDCT does not zero-fill more stack than it writes.
     ///
     /// Kept out of line so the twelve-arm match is not inlined into each of
-    /// the decode loops that call `idct_block_into`.
+    /// the decode loops using `idct_block_with_layout`.
     #[inline(never)]
     fn idct_block_through_stack(
         &self,
@@ -307,8 +464,8 @@ impl<'a> Decoder<'a> {
             6 => via_block!(6, |out| idct_extended::idct_6x6(coeffs, quant, &mut out)),
             5 => via_block!(5, |out| idct_extended::idct_5x5(coeffs, quant, &mut out)),
             3 => via_block!(3, |out| idct_extended::idct_3x3(coeffs, quant, &mut out)),
-            // `idct_block_into` handles 8, 4, 2 and 1 and refuses sizes
-            // outside 1..=16 before calling, so this arm is unreachable.
+            // `idct_block_with_layout` handles 8, 4, 2 and 1, and
+            // `IdctLayout` refuses sizes outside 1..=16.
             _ => {
                 return Err(JpegError::CorruptData(format!(
                     "IDCT block size {n} has no kernel"
@@ -385,8 +542,7 @@ impl<'a> Decoder<'a> {
     }
 
     #[inline(always)]
-    pub(super) fn ycbcr_to_rgba_row(
-        &self,
+    fn ycbcr_to_rgba_row<const SIMD: bool>(
         y: &[u8],
         cb: &[u8],
         cr: &[u8],
@@ -394,13 +550,13 @@ impl<'a> Decoder<'a> {
         width: usize,
     ) {
         #[cfg(all(target_arch = "aarch64", feature = "simd"))]
-        {
+        if SIMD {
             return crate::simd::aarch64::color::neon_ycbcr_to_rgba_row(y, cb, cr, out, width);
         }
 
         #[cfg(all(target_arch = "x86_64", feature = "simd"))]
         {
-            if crate::cpu_has!("avx2") {
+            if SIMD && crate::cpu_has!("avx2") {
                 return crate::simd::x86_64::avx2_color::avx2_ycbcr_to_rgba_row(
                     y, cb, cr, out, width,
                 );
@@ -408,17 +564,15 @@ impl<'a> Decoder<'a> {
         }
 
         #[cfg(all(target_arch = "wasm32", feature = "simd", target_feature = "simd128"))]
-        {
+        if SIMD {
             return crate::simd::wasm32::color::wasm_ycbcr_to_rgba_row(y, cb, cr, out, width);
         }
 
-        #[allow(unreachable_code)]
         crate::decode::color::ycbcr_to_rgba_row(y, cb, cr, out, width)
     }
 
     #[inline(always)]
-    pub(super) fn ycbcr_to_bgr_row(
-        &self,
+    fn ycbcr_to_bgr_row<const SIMD: bool>(
         y: &[u8],
         cb: &[u8],
         cr: &[u8],
@@ -426,13 +580,13 @@ impl<'a> Decoder<'a> {
         width: usize,
     ) {
         #[cfg(all(target_arch = "aarch64", feature = "simd"))]
-        {
+        if SIMD {
             return crate::simd::aarch64::color::neon_ycbcr_to_bgr_row(y, cb, cr, out, width);
         }
 
         #[cfg(all(target_arch = "x86_64", feature = "simd"))]
         {
-            if crate::cpu_has!("avx2") {
+            if SIMD && crate::cpu_has!("avx2") {
                 return crate::simd::x86_64::avx2_color::avx2_ycbcr_to_bgr_row(
                     y, cb, cr, out, width,
                 );
@@ -440,17 +594,15 @@ impl<'a> Decoder<'a> {
         }
 
         #[cfg(all(target_arch = "wasm32", feature = "simd", target_feature = "simd128"))]
-        {
+        if SIMD {
             return crate::simd::wasm32::color::wasm_ycbcr_to_bgr_row(y, cb, cr, out, width);
         }
 
-        #[allow(unreachable_code)]
         crate::decode::color::ycbcr_to_bgr_row(y, cb, cr, out, width)
     }
 
     #[inline(always)]
-    pub(super) fn ycbcr_to_bgra_row(
-        &self,
+    fn ycbcr_to_bgra_row<const SIMD: bool>(
         y: &[u8],
         cb: &[u8],
         cr: &[u8],
@@ -458,13 +610,13 @@ impl<'a> Decoder<'a> {
         width: usize,
     ) {
         #[cfg(all(target_arch = "aarch64", feature = "simd"))]
-        {
+        if SIMD {
             return crate::simd::aarch64::color::neon_ycbcr_to_bgra_row(y, cb, cr, out, width);
         }
 
         #[cfg(all(target_arch = "x86_64", feature = "simd"))]
         {
-            if crate::cpu_has!("avx2") {
+            if SIMD && crate::cpu_has!("avx2") {
                 return crate::simd::x86_64::avx2_color::avx2_ycbcr_to_bgra_row(
                     y, cb, cr, out, width,
                 );
@@ -472,11 +624,10 @@ impl<'a> Decoder<'a> {
         }
 
         #[cfg(all(target_arch = "wasm32", feature = "simd", target_feature = "simd128"))]
-        {
+        if SIMD {
             return crate::simd::wasm32::color::wasm_ycbcr_to_bgra_row(y, cb, cr, out, width);
         }
 
-        #[allow(unreachable_code)]
         crate::decode::color::ycbcr_to_bgra_row(y, cb, cr, out, width)
     }
 
@@ -494,15 +645,40 @@ impl<'a> Decoder<'a> {
         width: usize,
         row_index: usize,
     ) {
+        if format == PixelFormat::Rgb {
+            self.ycbcr_to_rgb_row(y, cb, cr, out, width);
+        } else {
+            Self::convert_other_packed_row::<true>(
+                format,
+                y,
+                cb,
+                cr,
+                out,
+                width,
+                self.dither_565.then_some(row_index),
+            );
+        }
+    }
+
+    // RGB has a separate fast path, including merged upsampling. All other
+    // packed layouts share this dispatch with the standalone YUV API.
+    #[inline(always)]
+    pub(crate) fn convert_other_packed_row<const SIMD: bool>(
+        format: PixelFormat,
+        y: &[u8],
+        cb: &[u8],
+        cr: &[u8],
+        out: &mut [u8],
+        width: usize,
+        dither_row: Option<usize>,
+    ) {
         match format {
-            PixelFormat::Rgb => self.ycbcr_to_rgb_row(y, cb, cr, out, width),
-            PixelFormat::Rgba => self.ycbcr_to_rgba_row(y, cb, cr, out, width),
-            PixelFormat::Bgr => self.ycbcr_to_bgr_row(y, cb, cr, out, width),
-            PixelFormat::Bgra => self.ycbcr_to_bgra_row(y, cb, cr, out, width),
-            #[allow(unreachable_code)]
+            PixelFormat::Rgba => Self::ycbcr_to_rgba_row::<SIMD>(y, cb, cr, out, width),
+            PixelFormat::Bgr => Self::ycbcr_to_bgr_row::<SIMD>(y, cb, cr, out, width),
+            PixelFormat::Bgra => Self::ycbcr_to_bgra_row::<SIMD>(y, cb, cr, out, width),
             PixelFormat::Rgbx => {
                 #[cfg(all(target_arch = "aarch64", feature = "simd"))]
-                {
+                if SIMD {
                     return crate::simd::aarch64::color::neon_ycbcr_to_rgbx_row(
                         y, cb, cr, out, width,
                     );
@@ -510,7 +686,7 @@ impl<'a> Decoder<'a> {
 
                 #[cfg(all(target_arch = "x86_64", feature = "simd"))]
                 {
-                    if crate::cpu_has!("avx2") {
+                    if SIMD && crate::cpu_has!("avx2") {
                         return crate::simd::x86_64::avx2_color::avx2_ycbcr_to_rgbx_row(
                             y, cb, cr, out, width,
                         );
@@ -518,10 +694,9 @@ impl<'a> Decoder<'a> {
                 }
                 crate::decode::color::ycbcr_to_generic_4bpp_row(y, cb, cr, out, width, 0, 1, 2, 3)
             }
-            #[allow(unreachable_code)]
             PixelFormat::Bgrx => {
                 #[cfg(all(target_arch = "aarch64", feature = "simd"))]
-                {
+                if SIMD {
                     return crate::simd::aarch64::color::neon_ycbcr_to_bgrx_row(
                         y, cb, cr, out, width,
                     );
@@ -529,7 +704,7 @@ impl<'a> Decoder<'a> {
 
                 #[cfg(all(target_arch = "x86_64", feature = "simd"))]
                 {
-                    if crate::cpu_has!("avx2") {
+                    if SIMD && crate::cpu_has!("avx2") {
                         return crate::simd::x86_64::avx2_color::avx2_ycbcr_to_bgrx_row(
                             y, cb, cr, out, width,
                         );
@@ -537,10 +712,9 @@ impl<'a> Decoder<'a> {
                 }
                 crate::decode::color::ycbcr_to_generic_4bpp_row(y, cb, cr, out, width, 2, 1, 0, 3)
             }
-            #[allow(unreachable_code)]
             PixelFormat::Xrgb => {
                 #[cfg(all(target_arch = "aarch64", feature = "simd"))]
-                {
+                if SIMD {
                     return crate::simd::aarch64::color::neon_ycbcr_to_xrgb_row(
                         y, cb, cr, out, width,
                     );
@@ -548,7 +722,7 @@ impl<'a> Decoder<'a> {
 
                 #[cfg(all(target_arch = "x86_64", feature = "simd"))]
                 {
-                    if crate::cpu_has!("avx2") {
+                    if SIMD && crate::cpu_has!("avx2") {
                         return crate::simd::x86_64::avx2_color::avx2_ycbcr_to_xrgb_row(
                             y, cb, cr, out, width,
                         );
@@ -556,10 +730,9 @@ impl<'a> Decoder<'a> {
                 }
                 crate::decode::color::ycbcr_to_generic_4bpp_row(y, cb, cr, out, width, 1, 2, 3, 0)
             }
-            #[allow(unreachable_code)]
             PixelFormat::Xbgr => {
                 #[cfg(all(target_arch = "aarch64", feature = "simd"))]
-                {
+                if SIMD {
                     return crate::simd::aarch64::color::neon_ycbcr_to_xbgr_row(
                         y, cb, cr, out, width,
                     );
@@ -567,7 +740,7 @@ impl<'a> Decoder<'a> {
 
                 #[cfg(all(target_arch = "x86_64", feature = "simd"))]
                 {
-                    if crate::cpu_has!("avx2") {
+                    if SIMD && crate::cpu_has!("avx2") {
                         return crate::simd::x86_64::avx2_color::avx2_ycbcr_to_xbgr_row(
                             y, cb, cr, out, width,
                         );
@@ -575,10 +748,9 @@ impl<'a> Decoder<'a> {
                 }
                 crate::decode::color::ycbcr_to_generic_4bpp_row(y, cb, cr, out, width, 3, 2, 1, 0)
             }
-            #[allow(unreachable_code)]
             PixelFormat::Argb => {
                 #[cfg(all(target_arch = "aarch64", feature = "simd"))]
-                {
+                if SIMD {
                     return crate::simd::aarch64::color::neon_ycbcr_to_argb_row(
                         y, cb, cr, out, width,
                     );
@@ -586,7 +758,7 @@ impl<'a> Decoder<'a> {
 
                 #[cfg(all(target_arch = "x86_64", feature = "simd"))]
                 {
-                    if crate::cpu_has!("avx2") {
+                    if SIMD && crate::cpu_has!("avx2") {
                         return crate::simd::x86_64::avx2_color::avx2_ycbcr_to_argb_row(
                             y, cb, cr, out, width,
                         );
@@ -594,10 +766,9 @@ impl<'a> Decoder<'a> {
                 }
                 crate::decode::color::ycbcr_to_generic_4bpp_row(y, cb, cr, out, width, 1, 2, 3, 0)
             }
-            #[allow(unreachable_code)]
             PixelFormat::Abgr => {
                 #[cfg(all(target_arch = "aarch64", feature = "simd"))]
-                {
+                if SIMD {
                     return crate::simd::aarch64::color::neon_ycbcr_to_abgr_row(
                         y, cb, cr, out, width,
                     );
@@ -605,7 +776,7 @@ impl<'a> Decoder<'a> {
 
                 #[cfg(all(target_arch = "x86_64", feature = "simd"))]
                 {
-                    if crate::cpu_has!("avx2") {
+                    if SIMD && crate::cpu_has!("avx2") {
                         return crate::simd::x86_64::avx2_color::avx2_ycbcr_to_abgr_row(
                             y, cb, cr, out, width,
                         );
@@ -614,7 +785,7 @@ impl<'a> Decoder<'a> {
                 crate::decode::color::ycbcr_to_generic_4bpp_row(y, cb, cr, out, width, 3, 2, 1, 0)
             }
             PixelFormat::Rgb565 => {
-                if self.dither_565 {
+                if let Some(row_index) = dither_row {
                     crate::decode::color::ycbcr_to_rgb565_dithered_row(
                         y, cb, cr, out, width, row_index,
                     )
@@ -622,15 +793,15 @@ impl<'a> Decoder<'a> {
                     crate::decode::color::ycbcr_to_rgb565_row(y, cb, cr, out, width)
                 }
             }
-            PixelFormat::Grayscale | PixelFormat::Cmyk => {
-                unreachable!("grayscale/cmyk handled separately")
+            PixelFormat::Grayscale | PixelFormat::Cmyk | PixelFormat::Rgb => {
+                unreachable!("handled separately")
             }
         }
     }
 
     /// Merged H2V1 upsample + color convert dispatch.
     #[inline(always)]
-    pub(super) fn merged_h2v1(
+    pub(crate) fn merged_h2v1(
         y_row: &[u8],
         cb_row: &[u8],
         cr_row: &[u8],
@@ -670,7 +841,7 @@ impl<'a> Decoder<'a> {
 
     /// Merged H2V2 upsample + color convert dispatch.
     #[inline(always)]
-    pub(super) fn merged_h2v2(
+    pub(crate) fn merged_h2v2(
         y_row0: &[u8],
         y_row1: &[u8],
         cb_row: &[u8],
@@ -730,8 +901,7 @@ impl<'a> Decoder<'a> {
         (self.routines.fancy_upsample_h2v1)(input, in_width, output)
     }
 
-    /// Fancy h2v2 upsample. On aarch64 this uses a dedicated helper that
-    /// fuses the two vertical blends into one pass before the h2v1 stage.
+    /// Fancy H2V2 for a tightly packed input plane.
     pub(super) fn fancy_h2v2(
         &self,
         input: &[u8],
@@ -742,9 +912,9 @@ impl<'a> Decoder<'a> {
     ) {
         #[cfg(all(target_arch = "aarch64", feature = "simd"))]
         {
-            crate::simd::aarch64::upsample::neon_fancy_upsample_h2v2(
+            return crate::simd::aarch64::upsample::neon_fancy_upsample_h2v2(
                 input, in_width, in_height, output, out_width,
-            )
+            );
         }
 
         #[cfg(all(target_arch = "wasm32", feature = "simd", target_feature = "simd128"))]
@@ -981,8 +1151,11 @@ impl<'a> Decoder<'a> {
             active.extend_from_slice(&component_plane[start..start + active_width]);
         }
 
-        let mut full: Vec<u8> =
-            try_zeroed_bytes(full_width * full_height, "upsampled component plane")?;
+        let full_len = crate::common::layout::checked_span(
+            &[full_width, full_height],
+            "upsampled component plane",
+        )?;
+        let mut full: Vec<u8> = try_zeroed_bytes(full_len, "upsampled component plane")?;
         // C disables fancy upsampling for a 1x1 scaled IDCT, and for the
         // horizontal 2:1 kernels when the input is at most two pixels wide
         // (`jinit_upsampler`). That choice sees the uncropped width unless the
@@ -1021,14 +1194,7 @@ impl<'a> Decoder<'a> {
                 );
             }
         } else if horizontal_factor == 2 && vertical_factor == 2 {
-            fancy_h2v2_strided_dispatch(
-                &active,
-                active_width,
-                active_width,
-                active_height,
-                &mut full,
-                full_width,
-            );
+            self.fancy_h2v2(&active, active_width, active_height, &mut full, full_width);
         } else if horizontal_factor == 1 && vertical_factor == 2 {
             self.fancy_h1v2(&active, active_width, active_height, &mut full, full_width);
         } else {
@@ -1236,7 +1402,7 @@ impl<'a> Decoder<'a> {
     /// cropped widths. A component's width is the output width divided,
     /// rounding up, by its upsampling ratio, as in
     /// [`Self::upsample_component_window`].
-    fn crop_reinitialises_upsampler(
+    pub(super) fn crop_reinitialises_upsampler(
         frame: &FrameHeader,
         mcus_x: usize,
         comp_block_sizes: &[usize],
@@ -1422,6 +1588,85 @@ mod idct_block_into_tests {
     use crate::decode::{idct_extended, idct_scaled};
     use alloc::vec;
     use alloc::vec::Vec;
+
+    /// Issue #793: the checked IDCT span is constant for each component.
+    /// Recomputing it for every source block is especially costly at 1/8.
+    #[cfg(feature = "std")]
+    #[test]
+    fn baseline_computes_one_idct_span_per_component() {
+        use super::IDCT_SPAN_CALCULATIONS;
+        use crate::{ScalingFactor, StreamingDecoder};
+
+        let jpeg = include_bytes!("../../../tests/fixtures/red_16x16_444.jpg");
+        for denom in [8, 4, 2, 1] {
+            let mut decoder = StreamingDecoder::new(jpeg).expect("baseline header");
+            decoder.set_output_format(PixelFormat::Rgb);
+            decoder.set_scale(ScalingFactor::try_new(1, denom).expect("standard scale"));
+            IDCT_SPAN_CALCULATIONS.set(0);
+            let image = decoder.decode().expect("baseline RGB");
+            // djpeg 3.2.0 -rgb -scale 1/D red_16x16_444.jpg at all four scales.
+            assert_eq!(image.data, [254, 0, 0].repeat((16 / denom as usize).pow(2)));
+            assert_eq!(IDCT_SPAN_CALCULATIONS.get(), 3, "scale 1/{denom}");
+        }
+    }
+
+    /// Issue #793: a joint DC + EOB hit has no AC coefficients. Its output,
+    /// padding, clipping and rounding must match the ordinary IDCT.
+    #[test]
+    fn known_dc_only_matches_the_ordinary_idct() {
+        let jpeg = decoder_bytes();
+        let mut decoder = Decoder::new(&jpeg).expect("header");
+        for method in [DctMethod::IsLow, DctMethod::IsFast, DctMethod::Float] {
+            decoder.set_dct_method(method);
+            for n in 1..=16 {
+                // Sample each kind of store under Miri, including a
+                // nonstandard size and the above-1 fallback.
+                if cfg!(miri) && !matches!(n, 1 | 2 | 4 | 5 | 8 | 9) {
+                    continue;
+                }
+                let stride = n + 3;
+                let layout = super::IdctLayout::new(n, stride).unwrap();
+                let check = |dc: i16, step: u16| {
+                    let mut coeffs = [0i16; 64];
+                    coeffs[0] = dc;
+                    let quant = [step; 64];
+                    let mut expected = [CANARY; 320];
+                    decoder
+                        .idct_block_into(&coeffs, &quant, &mut expected, 5, stride, n)
+                        .unwrap();
+                    let mut actual = [CANARY; 320];
+                    decoder
+                        .idct_block_with_layout(&coeffs, &quant, &mut actual, 5, &layout, true)
+                        .unwrap();
+                    assert_eq!(actual, expected, "{method:?} {n}x{n} DC={dc} quant={step}");
+                };
+                for dc in [
+                    i16::MIN,
+                    -1025,
+                    -1024,
+                    -1020,
+                    -5,
+                    -4,
+                    -1,
+                    0,
+                    4,
+                    1019,
+                    1023,
+                    1024,
+                    i16::MAX,
+                ] {
+                    for step in [1, 3, 255, 65535] {
+                        check(dc, step);
+                    }
+                }
+                if n <= 8 && method == DctMethod::IsLow && !cfg!(miri) {
+                    for dc in -1024..=1023 {
+                        check(dc, 1);
+                    }
+                }
+            }
+        }
+    }
 
     const CANARY: u8 = 0xA5;
 

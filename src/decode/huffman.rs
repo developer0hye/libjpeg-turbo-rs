@@ -63,6 +63,76 @@ pub(crate) fn decode_dc_from<R: BitSource>(reader: &mut R, table: &HuffmanTable)
     Ok(extend(extra_bits, category))
 }
 
+// A nine-bit prefix covers a two-bit DC magnitude and a four-bit EOB
+// with the standard luminance table. Each component uses a 512-byte table.
+const BLOCK_PREFIX_BITS: u8 = 9;
+const BLOCK_PREFIXES: usize = 1 << BLOCK_PREFIX_BITS;
+
+/// One lookup for a short DC difference immediately followed by EOB (#793).
+/// The ordinary DC and AC lookups stay on the general path. This table is
+/// private to a scan because both Huffman tables can change at the next SOS.
+pub(super) struct DcOnlyTable {
+    entries: [u8; BLOCK_PREFIXES],
+}
+
+impl DcOnlyTable {
+    pub(super) fn for_scan(
+        dc: &HuffmanTable,
+        ac: &HuffmanTable,
+        blocks: usize,
+        bytes: usize,
+    ) -> Option<Self> {
+        // Skip small scans to amortize building 512 entries. A second
+        // lookup on misses costs time on detailed photos, so only try
+        // scans averaging at most two compressed bytes per source block.
+        // This is a cost estimate, never a validity check.
+        if blocks < 1024 || bytes.div_ceil(2) > blocks {
+            return None;
+        }
+
+        let mut entries = [0u8; BLOCK_PREFIXES];
+        for (prefix, entry) in entries.iter_mut().enumerate() {
+            let peek = (prefix as u16) << (16 - BLOCK_PREFIX_BITS);
+            let (packed, category, code_len) = dc.lookup_combined(peek);
+            // DC tables also have accelerated entries. Categories 0..=3
+            // have a signed difference in -7..=7, so four bits suffice.
+            let dc_bits = if category == 0 {
+                code_len
+            } else {
+                (packed & 15) as u8
+            };
+            if dc_bits == 0 || category > 3 || dc_bits >= BLOCK_PREFIX_BITS {
+                continue;
+            }
+            let (symbol, eob_bits) = ac.lookup_fast(peek << dc_bits);
+            let total = dc_bits + eob_bits;
+            if symbol == 0 && eob_bits != 0 && total <= BLOCK_PREFIX_BITS {
+                // High nibble: signed difference. Low nibble: bits to
+                // consume. Zero is a miss, even for a DC difference of zero.
+                let difference = (packed >> 8) as u8;
+                *entry = (difference << 4) | total;
+            }
+        }
+        Some(Self { entries })
+    }
+
+    #[inline(always)]
+    pub(super) fn try_decode(&self, reader: &mut BitReader<'_>) -> Option<i16> {
+        // At least one prefix bit is EOB. The ordinary decoder needs
+        // a 16-bit lookahead after up to eight DC bits. Close to a refill,
+        // let it handle the cursor and marker state exactly as usual.
+        if reader.bits_left() < 16 + BLOCK_PREFIX_BITS - 1 {
+            return None;
+        }
+        let entry = self.entries[usize::from(reader.peek_bits(16) >> (16 - BLOCK_PREFIX_BITS))];
+        if entry == 0 {
+            return None;
+        }
+        reader.skip_bits(entry & 15);
+        Some(i16::from((entry as i8) >> 4))
+    }
+}
+
 #[inline(always)]
 pub fn decode_ac_coefficients(
     reader: &mut BitReader,
@@ -196,6 +266,134 @@ mod tests {
     use crate::common::huffman_table::HuffmanTable;
     use crate::common::tables::{DC_LUMINANCE_BITS, DC_LUMINANCE_VALUES};
     use crate::decode::bitstream::BitReader;
+
+    /// Issue #793: check every 16-bit prefix for the standard tables, with
+    /// enough trailing bits for both lookaheads. A miss consumes nothing.
+    #[test]
+    fn buffered_dc_only_matches_separate_huffman_lookups() {
+        use crate::common::huffman_table::std_huffman_tables;
+        use crate::decode::bitstream::BitReaderState;
+
+        let tables = std_huffman_tables();
+        for pair in 0..2 {
+            let dc = &tables[pair];
+            let ac = &tables[pair + 2];
+            let table = super::DcOnlyTable::for_scan(dc, ac, 562_500, 590_000).unwrap();
+            let mut hits = 0;
+            // Miri interprets each lookup, so sample the whole range there.
+            let step = if cfg!(miri) { 257 } else { 1 };
+            for prefix in (0..=u16::MAX).step_by(step) {
+                let state = BitReaderState {
+                    pos: 0,
+                    bit_buffer: (u64::from(prefix) << 16) | 0xa55a,
+                    bits_left: 32,
+                    stuffed_bits: 0,
+                    insufficient: false,
+                };
+                let mut probe = BitReader::resume_windowed(&[], state, false);
+                let mut ordinary = BitReader::resume_windowed(&[], state, false);
+                if let Some(diff) = table.try_decode(&mut probe) {
+                    hits += 1;
+                    assert_eq!(diff, decode_dc_coefficient(&mut ordinary, dc).unwrap());
+                    let mut block = [0; 64];
+                    super::decode_ac_coefficients(&mut ordinary, ac, &mut block).unwrap();
+                    assert_eq!(block, [0; 64]);
+                }
+                assert_eq!(probe.state().bits_left, ordinary.state().bits_left);
+                assert!(!probe.starved());
+            }
+            if cfg!(miri) {
+                assert!(hits > 0);
+            } else {
+                // Annex K luma lengths (DC code + magnitude + EOB) for
+                // categories 0..=2 are 6, 8 and 9. Chroma 0..=3 uses
+                // 4, 5, 6 and 8. Include all 2^category magnitude values.
+                let lengths: &[u32] = if pair == 0 { &[6, 8, 9] } else { &[4, 5, 6, 8] };
+                let expected: usize = lengths
+                    .iter()
+                    .enumerate()
+                    .map(|(category, &bits)| (1 << category) * (1 << (16 - bits)))
+                    .sum();
+                assert_eq!(hits, expected);
+            }
+        }
+    }
+
+    /// Issue #793: a short prefix still needs both lookaheads. In particular,
+    /// keep the normal refill if the AC peek could starve a windowed reader.
+    #[test]
+    fn buffered_block_respects_lookahead_and_marker_boundaries() {
+        use crate::common::huffman_table::std_huffman_tables;
+        use crate::decode::bitstream::BitReaderState;
+
+        let tables = std_huffman_tables();
+        let reader = |bits_left, bit_buffer, stuffed_bits| {
+            BitReader::resume_windowed(
+                &[],
+                BitReaderState {
+                    pos: 0,
+                    bit_buffer,
+                    bits_left,
+                    stuffed_bits,
+                    insufficient: false,
+                },
+                false,
+            )
+        };
+        let table = |dc: &HuffmanTable, ac: &HuffmanTable| {
+            super::DcOnlyTable::for_scan(dc, ac, 562_500, 590_000).unwrap()
+        };
+        let luma = table(&tables[0], &tables[2]);
+        // Luma DC 0 (00) and EOB (1010), either side of the refill guard.
+        for count in [23, 24] {
+            let mut bits = reader(count, 0b001010 << (count - 6), 0);
+            let diff = luma.try_decode(&mut bits);
+            assert_eq!(diff, (count == 24).then_some(0));
+            assert_eq!(bits.state().bits_left, if count == 24 { 18 } else { 23 });
+            assert!(!bits.starved());
+        }
+
+        // Chroma DC 0 (00) is real, but the EOB (00) consumes stuffed bits.
+        let mut bits = reader(26, 0, 24);
+        assert!(!bits.insufficient_data());
+        assert_eq!(table(&tables[1], &tables[3]).try_decode(&mut bits), Some(0));
+        assert!(bits.insufficient_data());
+
+        // A zero-padded nine-bit prefix must not match a ten-bit block.
+        let mut lengths = [0; 17];
+        lengths[1] = 1;
+        let dc = HuffmanTable::build(&lengths, &[0]).unwrap();
+        let mut long_code = [0; 17];
+        long_code[9] = 1;
+        let ac = HuffmanTable::build(&long_code, &[0]).unwrap();
+        let mut bits = reader(32, 0, 0);
+        assert_eq!(table(&dc, &ac).try_decode(&mut bits), None);
+        assert_eq!(bits.state().bits_left, 32);
+
+        // A malformed DC symbol with a nonzero run can also have a packed
+        // AC coefficient. The ordinary DC decoder must handle it instead.
+        let invalid_dc = HuffmanTable::build(&lengths, &[0x11]).unwrap();
+        let mut bits = reader(32, 0, 0);
+        assert_eq!(table(&invalid_dc, &tables[3]).try_decode(&mut bits), None);
+        assert_eq!(bits.state().bits_left, 32);
+    }
+
+    /// Issue #793: a dense photo must not pay for extra Huffman lookups
+    /// on every block. The two 1080p fixtures use the same MCU grid.
+    #[test]
+    fn only_large_sparse_scans_build_the_short_block_table() {
+        use crate::common::huffman_table::std_huffman_tables;
+        let tables = std_huffman_tables();
+        let enabled = |blocks, bytes| {
+            super::DcOnlyTable::for_scan(&tables[0], &tables[2], blocks, bytes).is_some()
+        };
+        let blocks = 120 * 68 * 6;
+        let photo = include_bytes!("../../tests/fixtures/photo_1920x1080_420.jpg");
+        let graphic = include_bytes!("../../tests/fixtures/graphic_1920x1080_420.jpg");
+        assert!(!enabled(blocks, photo.len()));
+        assert!(enabled(blocks, graphic.len()));
+        assert!(!enabled(12, 12));
+    }
 
     // P4-254: no luminance DC code starts with nine 1-bits, but libjpeg's
     // bit-by-bit decode only rules a code out after 16 bits. When fewer than

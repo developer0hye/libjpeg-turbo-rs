@@ -68,6 +68,14 @@ pub(super) fn pad_alpha_offset(format: PixelFormat) -> Option<usize> {
 
 /// Claim and size the caller buffer, or allocate an owned output buffer.
 fn take_out_buf<'a>(sink: &mut Option<&'a mut [u8]>, size: usize) -> Result<OutBuf<'a>> {
+    take_named_out_buf(sink, size, "decode output buffer")
+}
+
+fn take_named_out_buf<'a>(
+    sink: &mut Option<&'a mut [u8]>,
+    size: usize,
+    purpose: &'static str,
+) -> Result<OutBuf<'a>> {
     match sink.take() {
         Some(buf) => {
             if buf.len() < size {
@@ -82,10 +90,7 @@ fn take_out_buf<'a>(sink: &mut Option<&'a mut [u8]>, size: usize) -> Result<OutB
         // process on refusal. This is the owned destination most
         // `decompress` paths allocate, so it was the abort the simplest
         // decode hit.
-        None => Ok(OutBuf::Owned(try_zeroed_bytes(
-            size,
-            "decode output buffer",
-        )?)),
+        None => Ok(OutBuf::Owned(try_zeroed_bytes(size, purpose)?)),
     }
 }
 
@@ -118,16 +123,29 @@ impl<'a> Decoder<'a> {
         // packed-output term even for decode_raw — one conservative
         // model, one enforcement point.
         if self.limits.max_memory.is_some() {
-            let nc = frame.components.len();
-            let out_bpp = self
-                .output_format
-                .unwrap_or(if nc == 1 {
+            if frame.precision == 12 && !frame.is_lossless {
+                let default = if frame.components.len() == 1 {
                     PixelFormat::Grayscale
                 } else {
                     PixelFormat::Rgb
+                };
+                let bytes = crate::decode::precision12::byte_decode_memory(
+                    frame,
+                    self.output_format.unwrap_or(default),
+                    self.dither_565,
+                )?;
+                return self.limits.check_memory(bytes);
+            }
+            let nc = frame.components.len();
+            let out_bpp = self
+                .output_format
+                .unwrap_or(match nc {
+                    1 => PixelFormat::Grayscale,
+                    4 => PixelFormat::Cmyk,
+                    _ => PixelFormat::Rgb,
                 })
                 .bytes_per_pixel();
-            let upsample_expansion_planes: usize = if nc == 3 {
+            let upsample_expansion_planes: usize = if matches!(nc, 3 | 4) {
                 let max_h = frame
                     .components
                     .iter()
@@ -144,9 +162,9 @@ impl<'a> Decoder<'a> {
                     component.horizontal_sampling != max_h || component.vertical_sampling != max_v
                 };
                 match self.detect_color_space() {
-                    // Direct RGB output and RGB→gray both need all three
-                    // component planes at full resolution.
-                    ColorSpace::Rgb => frame
+                    // RGB, CMYK and YCCK conversion need every component
+                    // at full resolution, including a subsampled K plane.
+                    ColorSpace::Rgb | ColorSpace::Cmyk | ColorSpace::Ycck => frame
                         .components
                         .iter()
                         .filter(|component| is_subsampled(component))
@@ -302,12 +320,7 @@ impl<'a> Decoder<'a> {
             base_h
         };
 
-        out_w
-            .checked_mul(out_h)
-            .and_then(|px| px.checked_mul(bpp))
-            .ok_or_else(|| {
-                JpegError::Unsupported(format!("output size {out_w}x{out_h}x{bpp} exceeds usize"))
-            })
+        crate::common::layout::checked_span(&[out_w, out_h, bpp], "decode output buffer")
     }
 
     /// Decode into a caller-provided buffer, returning the metadata
@@ -317,8 +330,8 @@ impl<'a> Decoder<'a> {
     /// short buffer is a typed [`JpegError::BufferTooSmall`], never a
     /// panic or truncation. The standard baseline/progressive output
     /// paths (grayscale, 4:4:4, and every streamed subsampling mode)
-    /// write pixels directly into `out` with no output-sized heap
-    /// allocation; the remaining paths (CMYK, 12-bit, lossless, output
+    /// and the 12-bit to 8-bit path write directly into `out` with no
+    /// output-sized heap allocation. Other paths (CMYK, lossless, output
     /// colourspace overrides, vertical crop) stage through an internal
     /// buffer and copy, which is still allocation-neutral versus
     /// `decode_image` and byte-identical to it.
@@ -459,13 +472,12 @@ impl<'a> Decoder<'a> {
         Ok(image)
     }
 
-    /// Decode a 12-bit JPEG by delegating to `decompress_12bit`, then scaling
-    /// the 12-bit samples (0-4095) down to 8-bit (0-255). Converts to the
-    /// requested output pixel format if one was set.
-    pub(super) fn decode_12bit_as_8bit(
+    /// Scale a 12-bit JPEG to the requested byte layout one row at a time.
+    fn decode_12bit_as_8bit(
         &self,
         icc_profile: Option<Vec<u8>>,
         exif_data: Option<Vec<u8>>,
+        sink: &mut Option<&mut [u8]>,
     ) -> Result<Image> {
         // Defense in depth: decode_image_inner rejects Cmyk-for-non-CMYK
         // before dispatching here (P4-68), and a 12-bit source never
@@ -473,6 +485,11 @@ impl<'a> Decoder<'a> {
         if self.output_format == Some(PixelFormat::Cmyk) {
             return Err(JpegError::Unsupported(
                 "cannot convert 12-bit JPEG to Cmyk".to_string(),
+            ));
+        }
+        if self.metadata.frame.is_lossless {
+            return Err(JpegError::Unsupported(
+                "decompress_12bit does not support lossless JPEG".into(),
             ));
         }
         // The arms below read one sample (gray) or three (RGB) a pixel. A
@@ -486,201 +503,50 @@ impl<'a> Decoder<'a> {
                  (use precision::decompress_12bit)"
             )));
         }
-        // Lenient decoding recovers from a short entropy segment as djpeg
-        // does, and reports it (P4-254).
-        let mut warnings: Vec<DecodeWarning> = Vec::new();
-        let img12 = crate::api::precision::decompress_12bit_impl(
-            self.raw_data,
-            &crate::common::types::DecodeLimits::default(),
-            self.lenient,
-            &mut warnings,
-        )?;
-        let num_components: usize = img12.num_components;
-
-        // Determine output format: default to Grayscale for 1-component,
-        // RGB for 3-component, same as the 8-bit path.
-        let default_format: PixelFormat = if num_components == 1 {
+        let frame = &self.metadata.frame;
+        let width = usize::from(frame.width);
+        let height = usize::from(frame.height);
+        let default = if frame_components == 1 {
             PixelFormat::Grayscale
         } else {
             PixelFormat::Rgb
         };
-        let out_format: PixelFormat = self.output_format.unwrap_or(default_format);
-
-        // Scale 12-bit i16 samples to 8-bit u8: val * 255 / 4095.
-        // This matches C djpeg's 12-to-8 bit downscaling.
-        let width: usize = img12.width;
-        let height: usize = img12.height;
-
-        if num_components == 1 {
-            // Scale to 8-bit gray first, then honour the requested output
-            // format with the same expansion family as the 8-bit grayscale
-            // path — this arm used to hard-code Grayscale and silently
-            // ignore `output_format` while `output_buffer_size()`
-            // advertised the requested bpp (issue #394 / P4-65; C's
-            // `djpeg -rgb` expands instead of ignoring).
-            // Scale each 12-bit sample inline (v * 255 / 4095, matching C
-            // djpeg's 12->8 downscale) straight into the output buffer:
-            // no intermediate 8-bit plane, so peak memory stays within
-            // what check_header_limits estimated (codex P1 on #394 —
-            // a staging plane pushed RGBA to 7 bytes/pixel against a
-            // 5 bytes/pixel estimate under max_memory).
-            let scale = |v: i16| (v.clamp(0, 4095) as u32 * 255 / 4095) as u8;
-            let pad_off: Option<usize> = pad_alpha_offset(out_format);
-            let bpp: usize = out_format.bytes_per_pixel();
-            let data: Vec<u8> = match out_format {
-                PixelFormat::Grayscale => {
-                    // `collect()` into a `Vec` allocates infallibly too; the
-                    // gate's patterns do not see it, the allocator does.
-                    let mut out: Vec<u8> =
-                        try_reserved_vec(img12.data.len(), "12-bit downscaled output")?;
-                    out.extend(img12.data.iter().map(|&v| scale(v)));
-                    out
-                }
-                PixelFormat::Rgb | PixelFormat::Bgr => {
-                    let mut out: Vec<u8> =
-                        try_reserved_vec(width * height * bpp, "12-bit downscaled output")?;
-                    for &v12 in &img12.data {
-                        let v: u8 = scale(v12);
-                        out.extend_from_slice(&[v, v, v]);
-                    }
-                    out
-                }
-                PixelFormat::Rgba
-                | PixelFormat::Bgra
-                | PixelFormat::Rgbx
-                | PixelFormat::Bgrx
-                | PixelFormat::Xrgb
-                | PixelFormat::Xbgr
-                | PixelFormat::Argb
-                | PixelFormat::Abgr => {
-                    let pad: usize = pad_off.expect("4bpp format has a pad offset");
-                    let mut out: Vec<u8> =
-                        try_reserved_vec(width * height * bpp, "12-bit downscaled output")?;
-                    for &v12 in &img12.data {
-                        let mut px: [u8; 4] = [scale(v12); 4];
-                        px[pad] = 255;
-                        out.extend_from_slice(&px);
-                    }
-                    out
-                }
-                PixelFormat::Rgb565 => {
-                    if self.dither_565 {
-                        // Same row-aware ordered dither as the 8-bit
-                        // grayscale path (codex review on issue #394:
-                        // set_dither_565 must not be silently ignored).
-                        // One row of 8-bit scratch, not a full plane.
-                        let mut out: Vec<u8> =
-                            try_zeroed_bytes(width * height * 2, "12-bit downscaled output")?;
-                        let mut row8: Vec<u8> = vec![0u8; width];
-                        for y in 0..height {
-                            for (dst, &v12) in
-                                row8.iter_mut().zip(&img12.data[y * width..(y + 1) * width])
-                            {
-                                *dst = scale(v12);
-                            }
-                            crate::decode::color::gray_to_rgb565_dithered_row(
-                                &row8,
-                                &mut out[y * width * 2..(y + 1) * width * 2],
-                                width,
-                                y,
-                            );
-                        }
-                        out
-                    } else {
-                        let mut out: Vec<u8> =
-                            try_reserved_vec(width * height * 2, "12-bit downscaled output")?;
-                        for &v12 in &img12.data {
-                            let v: u8 = scale(v12);
-                            let packed: u16 = (((v as u16) >> 3) << 11)
-                                | (((v as u16) >> 2) << 5)
-                                | ((v as u16) >> 3);
-                            out.extend_from_slice(&packed.to_ne_bytes());
-                        }
-                        out
-                    }
-                }
-                PixelFormat::Cmyk => unreachable!("rejected above"),
-            };
-            Ok(Image {
-                xmp_data: try_clone_opt(&self.metadata.xmp_data, "XMP metadata")?,
-                iptc_data: try_clone_opt(&self.metadata.iptc_data, "IPTC metadata")?,
-                width,
-                height,
-                pixel_format: out_format,
-                precision: 8,
-                data,
-                icc_profile,
-                exif_data,
-                comment: try_clone_opt_string(&self.metadata.comment, "COM comment")?,
-                density: self.metadata.density,
-                saved_markers: try_clone_saved_markers(&self.metadata.saved_markers)?,
-                warnings,
-            })
-        } else {
-            // Color image: img12.data is interleaved RGB (3 values per pixel).
-            // Convert to the requested output format.
-            let bpp: usize = out_format.bytes_per_pixel();
-            let mut data: Vec<u8> =
-                try_zeroed_bytes(width * height * bpp, "12-bit downscaled output")?;
-
-            let r_off: Option<usize> = out_format.red_offset();
-            let g_off: Option<usize> = out_format.green_offset();
-            let b_off: Option<usize> = out_format.blue_offset();
-
-            for i in 0..(width * height) {
-                let src_idx: usize = i * 3;
-                let r: u8 = (img12.data[src_idx].clamp(0, 4095) as u32 * 255 / 4095) as u8;
-                let g: u8 = (img12.data[src_idx + 1].clamp(0, 4095) as u32 * 255 / 4095) as u8;
-                let b: u8 = (img12.data[src_idx + 2].clamp(0, 4095) as u32 * 255 / 4095) as u8;
-                let dst_idx: usize = i * bpp;
-
-                match out_format {
-                    PixelFormat::Rgb => {
-                        data[dst_idx] = r;
-                        data[dst_idx + 1] = g;
-                        data[dst_idx + 2] = b;
-                    }
-                    PixelFormat::Grayscale => {
-                        // Approximate luminance from RGB.
-                        data[dst_idx] =
-                            ((r as u32 * 77 + g as u32 * 150 + b as u32 * 29) >> 8) as u8;
-                    }
-                    _ => {
-                        // Use offset-based mapping for all other RGB-derived formats.
-                        if let (Some(ro), Some(go), Some(bo)) = (r_off, g_off, b_off) {
-                            data[dst_idx + ro] = r;
-                            data[dst_idx + go] = g;
-                            data[dst_idx + bo] = b;
-                            // Fill alpha/padding byte to 0xFF for 4-bpp formats.
-                            if bpp == 4 {
-                                let alpha_off: usize = 6 - ro - go - bo;
-                                data[dst_idx + alpha_off] = 0xFF;
-                            }
-                        } else {
-                            return Err(JpegError::Unsupported(format!(
-                                "cannot convert 12-bit color JPEG to {:?}",
-                                out_format
-                            )));
-                        }
-                    }
-                }
-            }
-            Ok(Image {
-                xmp_data: try_clone_opt(&self.metadata.xmp_data, "XMP metadata")?,
-                iptc_data: try_clone_opt(&self.metadata.iptc_data, "IPTC metadata")?,
-                width,
-                height,
-                pixel_format: out_format,
-                precision: 8,
-                data,
-                icc_profile,
-                exif_data,
-                comment: try_clone_opt_string(&self.metadata.comment, "COM comment")?,
-                density: self.metadata.density,
-                saved_markers: try_clone_saved_markers(&self.metadata.saved_markers)?,
-                warnings,
-            })
+        let format = self.output_format.unwrap_or(default);
+        if frame_components == 3 && format == PixelFormat::Rgb565 {
+            return Err(JpegError::Unsupported(format!(
+                "cannot convert 12-bit color JPEG to {format:?}"
+            )));
         }
+        let size = crate::common::layout::checked_span(
+            &[width, height, format.bytes_per_pixel()],
+            "12-bit downscaled output",
+        )?;
+        let mut warnings = Vec::new();
+        let output = crate::decode::precision12::downscale(
+            self.raw_data,
+            &self.metadata,
+            &self.limits,
+            format,
+            self.dither_565,
+            self.lenient,
+            &mut warnings,
+            || take_out_buf(sink, size),
+        )?;
+        Ok(Image {
+            xmp_data: try_clone_opt(&self.metadata.xmp_data, "XMP metadata")?,
+            iptc_data: try_clone_opt(&self.metadata.iptc_data, "IPTC metadata")?,
+            width,
+            height,
+            pixel_format: format,
+            precision: 8,
+            data: output.into_vec(),
+            icc_profile,
+            exif_data,
+            comment: try_clone_opt_string(&self.metadata.comment, "COM comment")?,
+            density: self.metadata.density,
+            saved_markers: try_clone_saved_markers(&self.metadata.saved_markers)?,
+            warnings,
+        })
     }
 
     /// The YCbCr colour path's refusal of a non-integer luma/chroma ratio
@@ -781,15 +647,11 @@ impl<'a> Decoder<'a> {
         // API churn the item anticipated.
         let icc_profile = self.icc_profile()?;
         let exif_data = try_clone_opt(&self.metadata.exif_data, "EXIF metadata")?;
+        if frame.precision == 12 {
+            return self.decode_12bit_as_8bit(icc_profile, exif_data, sink);
+        }
         let xmp_data = try_clone_opt(&self.metadata.xmp_data, "XMP metadata")?;
         let iptc_data = try_clone_opt(&self.metadata.iptc_data, "IPTC metadata")?;
-
-        // Handle 12-bit JPEG transparently: decode via the 12-bit path, then
-        // scale samples from 0-4095 to 0-255 so callers get standard 8-bit output.
-        // This matches C djpeg behavior which handles 12-bit JPEGs automatically.
-        if frame.precision == 12 {
-            return self.decode_12bit_as_8bit(icc_profile, exif_data);
-        }
 
         if frame.precision != 8 {
             return Err(JpegError::Unsupported(format!(
@@ -870,6 +732,21 @@ impl<'a> Decoder<'a> {
             return Err(error);
         }
 
+        if num_components == 4 {
+            // jinit_upsampler accepts only integral expansion on both axes.
+            // The full grid is set by the maxima, which may belong to
+            // different components. Validate before reading the first scan.
+            for (ci, (comp, size)) in frame.components.iter().zip(comp_block_sizes).enumerate() {
+                let w = usize::from(comp.horizontal_sampling) * size;
+                let h = usize::from(comp.vertical_sampling) * size;
+                if !scaled_mcu_w.is_multiple_of(w) || !scaled_mcu_h.is_multiple_of(h) {
+                    return Err(JpegError::Unsupported(format!(
+                        "fractional sampling for component {ci}: {w}x{h} to {scaled_mcu_w}x{scaled_mcu_h}"
+                    )));
+                }
+            }
+        }
+
         // Decode component planes — different paths for baseline vs progressive vs arithmetic
         let (mut component_planes, warnings) =
             if self.metadata.is_arithmetic && frame.is_progressive {
@@ -933,7 +810,7 @@ impl<'a> Decoder<'a> {
             } else {
                 (None, None)
             };
-        // The uncropped scaled width. YCbCr output uses it only for
+        // The uncropped scaled width. YCbCr and four-component output use it for
         // `jinit_upsampler`'s box-or-fancy choice (P4-244); direct-RGB and
         // grayscale output still upsample the whole width, which gives their
         // filters context outside the crop that libjpeg does not (P4-245).
@@ -960,7 +837,10 @@ impl<'a> Decoder<'a> {
                 // Scaled IDCT can absorb subsampling by using a larger block
                 // size for chroma components, so derive the crop offset from
                 // the decoded plane width rather than sampling factors alone.
-                *off = (cx * comp_w / full_width).min(comp_w.saturating_sub(1));
+                // The product of two scaled widths can exceed 32 bits,
+                // even for a short image whose planes all fit in memory.
+                let offset = cx as u64 * comp_w as u64 / full_width as u64;
+                *off = (offset as usize).min(comp_w.saturating_sub(1));
             }
         }
 
@@ -1029,6 +909,10 @@ impl<'a> Decoder<'a> {
         // Upsample and color convert
         if num_components == 1 {
             let out_format = self.output_format.unwrap_or(PixelFormat::Grayscale);
+            let data_size = crate::common::layout::checked_span(
+                &[out_width, out_height, out_format.bytes_per_pixel()],
+                "decode output buffer",
+            )?;
             let comp_w =
                 mcus_x * frame.components[0].horizontal_sampling as usize * comp_block_sizes[0];
 
@@ -1042,7 +926,7 @@ impl<'a> Decoder<'a> {
                     && comp_w == out_width
                     && component_planes[0].len() == comp_w * out_height;
                 let data: Vec<u8> = if sink.is_some() {
-                    let mut buf = take_out_buf(sink, out_width * out_height)?;
+                    let mut buf = take_out_buf(sink, data_size)?;
                     if exact_geometry {
                         buf.copy_from_slice(&component_planes[0]);
                     } else {
@@ -1057,8 +941,7 @@ impl<'a> Decoder<'a> {
                 } else if exact_geometry {
                     core::mem::take(&mut component_planes[0])
                 } else {
-                    let mut data: Vec<u8> =
-                        try_reserved_vec(out_width * out_height, "decode output buffer")?;
+                    let mut data: Vec<u8> = try_reserved_vec(data_size, "decode output buffer")?;
                     for y in 0..out_height {
                         data.extend_from_slice(
                             &component_planes[0][y * comp_w + off..y * comp_w + off + out_width],
@@ -1084,7 +967,6 @@ impl<'a> Decoder<'a> {
             } else {
                 // Expand grayscale to requested color format
                 let bpp = out_format.bytes_per_pixel();
-                let data_size = out_width * out_height * bpp;
                 let pad_off: Option<usize> = pad_alpha_offset(out_format);
                 let mut data = take_out_buf(sink, data_size)?;
                 for y in 0..out_height {
@@ -1161,6 +1043,10 @@ impl<'a> Decoder<'a> {
             }
         } else if num_components == 3 {
             let out_format = self.output_format.unwrap_or(PixelFormat::Rgb);
+            let data_size = crate::common::layout::checked_span(
+                &[out_width, out_height, out_format.bytes_per_pixel()],
+                "decode output buffer",
+            )?;
             let jpeg_color_space: ColorSpace = self.detect_color_space();
 
             // For RGB-colorspace JPEGs (e.g., cjpeg -rgb with Adobe APP14
@@ -1198,7 +1084,6 @@ impl<'a> Decoder<'a> {
                 }
 
                 let bytes_per_pixel: usize = out_format.bytes_per_pixel();
-                let data_size: usize = out_width * out_height * bytes_per_pixel;
                 let mut data = take_out_buf(sink, data_size)?;
                 let output_x_offset: usize = scaled_crop_x.unwrap_or(0);
                 for y in 0..out_height {
@@ -1336,11 +1221,7 @@ impl<'a> Decoder<'a> {
                 // contract holds. Pixel-correct decoding is tracked as P4-21.
                 let mut recovered_warnings: Vec<DecodeWarning> = warnings;
                 recovered_warnings.push(DecodeWarning::UnsupportedRecovered { detail });
-                let data: Vec<u8> = try_filled_vec(
-                    out_width * out_height * bpp,
-                    128u8,
-                    "lenient neutral raster",
-                )?;
+                let data: Vec<u8> = try_filled_vec(data_size, 128u8, "lenient neutral raster")?;
                 return Ok(Image {
                     xmp_data: try_clone_opt(&xmp_data, "XMP metadata")?,
                     iptc_data: try_clone_opt(&iptc_data, "IPTC metadata")?,
@@ -1404,87 +1285,71 @@ impl<'a> Decoder<'a> {
                 // RGB565 writer). Dither + merged is tracked as a
                 // Phase 4 perf follow-up.
                 let merged_rgb565_ok: bool = out_format == PixelFormat::Rgb565 && !self.dither_565;
-                if self.merged_upsample
+                // A fast full-size decode also requests nearest-neighbor
+                // chroma. Its RGB565 writer uses native byte order, while
+                // the explicit merged option historically packs little endian.
+                let fast_box = self.fast_upsample
+                    && block_size == 8
+                    && (!merged_rgb565_ok || cfg!(target_endian = "little"));
+                if (self.merged_upsample || fast_box)
                     && uniform_chroma
                     && (out_format == PixelFormat::Rgb || merged_rgb565_ok)
                     && h_factor == 2
                     && (v_factor == 1 || v_factor == 2)
                 {
-                    // The merged kernels produce RGB at bpp=3. RGB565 output
-                    // routes through an intermediate RGB buffer + 5-6-5
-                    // truncation; this preserves the merged-upsample SIMD
-                    // hot path and matches upstream's `_565` jdmerge.c
-                    // semantics (truncation only, no dither). The
-                    // dedicated `_565` and `_565D` SIMD kernels
-                    // (jdmrgext-*-565*) are deferred to a Phase 4 perf
-                    // task.
-                    let merged_bpp: usize = 3;
-                    let merged_size: usize = out_width * out_height * merged_bpp;
-                    let mut merged_rgb: Vec<u8> =
-                        try_zeroed_bytes(merged_size, "merged upsample RGB buffer")?;
-
-                    if v_factor == 1 {
-                        // H2V1 (4:2:2): one chroma row per Y row
-                        for y in 0..out_height {
-                            Self::merged_h2v1(
-                                &y_plane[y * y_width + comp_x_offsets[0]..],
-                                &component_planes[1][y * cb_w + comp_x_offsets[1]..],
-                                &component_planes[2][y * cb_w + comp_x_offsets[2]..],
-                                &mut merged_rgb[y * out_width * merged_bpp..],
-                                out_width,
-                            );
-                        }
+                    let stride = out_width * bpp;
+                    let label = if merged_rgb565_ok {
+                        "merged RGB565 output"
                     } else {
-                        // H2V2 (4:2:0): one chroma row per 2 Y rows
-                        let row_pairs: usize = out_height / 2;
-                        for pair in 0..row_pairs {
-                            let y0: usize = pair * 2;
-                            let y1: usize = pair * 2 + 1;
-                            let chroma_row: usize = pair;
-                            let out0_start: usize = y0 * out_width * merged_bpp;
-                            let out1_start: usize = y1 * out_width * merged_bpp;
-                            let (top, bottom) = merged_rgb.split_at_mut(out1_start);
-                            Self::merged_h2v2(
-                                &y_plane[y0 * y_width + comp_x_offsets[0]..],
-                                &y_plane[y1 * y_width + comp_x_offsets[0]..],
-                                &component_planes[1][chroma_row * cb_w + comp_x_offsets[1]..],
-                                &component_planes[2][chroma_row * cb_w + comp_x_offsets[2]..],
-                                &mut top[out0_start..],
-                                bottom,
-                                out_width,
-                            );
+                        "merged upsample RGB buffer"
+                    };
+                    let mut data = take_named_out_buf(sink, data_size, label)?;
+                    // The merged kernels emit RGB. Only RGB565 needs a temporary
+                    // buffer, and the conversion consumes at most two rows.
+                    let rgb_stride = out_width * 3;
+                    let mut scratch = if merged_rgb565_ok {
+                        try_zeroed_bytes(
+                            rgb_stride * v_factor.min(out_height),
+                            "merged RGB565 source rows",
+                        )?
+                    } else {
+                        Vec::new()
+                    };
+                    // Respect the scalar override captured at construction,
+                    // including on the automatic fast-upsampling route.
+                    let merge_one = if self.force_scalar {
+                        crate::decode::merged_upsample::merged_h2v1_ycbcr_to_rgb
+                    } else {
+                        Self::merged_h2v1
+                    };
+                    let merge_two = if self.force_scalar {
+                        crate::decode::merged_upsample::merged_h2v2_ycbcr_to_rgb
+                    } else {
+                        Self::merged_h2v2
+                    };
+                    for y in (0..out_height).step_by(v_factor) {
+                        let count = v_factor.min(out_height - y);
+                        let dst = &mut data[y * stride..(y + count) * stride];
+                        let rgb = if merged_rgb565_ok {
+                            &mut scratch[..count * rgb_stride]
+                        } else {
+                            &mut *dst
+                        };
+                        let luma = &y_plane[y * y_width + comp_x_offsets[0]..];
+                        let chroma_y = y / v_factor;
+                        let cb = &component_planes[1][chroma_y * cb_w + comp_x_offsets[1]..];
+                        let cr = &component_planes[2][chroma_y * cr_w + comp_x_offsets[2]..];
+                        if count == 2 {
+                            let (top, bottom) = rgb.split_at_mut(rgb_stride);
+                            merge_two(luma, &luma[y_width..], cb, cr, top, bottom, out_width);
+                        } else {
+                            // Also handles the last row of an odd-height H2V2 image.
+                            merge_one(luma, cb, cr, rgb, out_width);
                         }
-                        if out_height & 1 != 0 {
-                            let last_y: usize = out_height - 1;
-                            let chroma_row: usize = last_y / 2;
-                            Self::merged_h2v1(
-                                &y_plane[last_y * y_width + comp_x_offsets[0]..],
-                                &component_planes[1][chroma_row * cb_w + comp_x_offsets[1]..],
-                                &component_planes[2][chroma_row * cb_w + comp_x_offsets[2]..],
-                                &mut merged_rgb[last_y * out_width * merged_bpp..],
-                                out_width,
-                            );
+                        if merged_rgb565_ok {
+                            super::color::pack_merged_rgb565(&scratch[..count * rgb_stride], dst);
                         }
                     }
-
-                    let data: Vec<u8> = if out_format == PixelFormat::Rgb {
-                        merged_rgb
-                    } else {
-                        // RGB565 little-endian: word = (R5 << 11) | (G6 << 5) | B5,
-                        // with 5-6-5 truncation matching upstream.
-                        let mut packed: Vec<u8> =
-                            try_zeroed_bytes(out_width * out_height * bpp, "merged RGB565 output")?;
-                        for i in 0..(out_width * out_height) {
-                            let r: u16 = merged_rgb[i * 3] as u16;
-                            let g: u16 = merged_rgb[i * 3 + 1] as u16;
-                            let b: u16 = merged_rgb[i * 3 + 2] as u16;
-                            let word: u16 = ((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3);
-                            let bytes = word.to_le_bytes();
-                            packed[i * 2] = bytes[0];
-                            packed[i * 2 + 1] = bytes[1];
-                        }
-                        packed
-                    };
 
                     return Ok(Image {
                         xmp_data: try_clone_opt(&self.metadata.xmp_data, "XMP metadata")?,
@@ -1493,7 +1358,7 @@ impl<'a> Decoder<'a> {
                         height: out_height,
                         pixel_format: out_format,
                         precision: 8,
-                        data,
+                        data: data.into_vec(),
                         icc_profile: try_clone_opt(&icc_profile, "ICC profile")?,
                         exif_data: try_clone_opt(&exif_data, "EXIF metadata")?,
                         comment: try_clone_opt_string(&self.metadata.comment, "COM comment")?,
@@ -1518,7 +1383,6 @@ impl<'a> Decoder<'a> {
                     // Row-streaming H2V2: fuse upsample + color convert to avoid
                     // allocating full-size cb_full/cr_full buffers (~4MB for 1080p).
                     // Process 2 output rows at a time, keeping data in L1/L2 cache.
-                    let data_size = out_width * out_height * bpp;
                     let mut data = take_out_buf(sink, data_size)?;
 
                     // Small per-row upsample buffers (2 rows × full_width per component)
@@ -1632,7 +1496,6 @@ impl<'a> Decoder<'a> {
                     && actual_cb_w > 2
                     && block_size == 8
                 {
-                    let data_size: usize = out_width * out_height * bpp;
                     let mut data = take_out_buf(sink, data_size)?;
 
                     // Per-row upsample scratch (full_width per component).
@@ -1699,7 +1562,6 @@ impl<'a> Decoder<'a> {
                     && v_factor == 2
                     && block_size == 8
                 {
-                    let data_size: usize = out_width * out_height * bpp;
                     let mut data = take_out_buf(sink, data_size)?;
 
                     let mut cb_row: Vec<u8> = vec![0u8; full_width];
@@ -1768,15 +1630,12 @@ impl<'a> Decoder<'a> {
                     });
                 }
 
-                // Generic row-streaming for nearest/box-filtered chroma
-                // (C's int_upsample): covers fast_upsample (djpeg
-                // -nosmooth) in every mode, 4:1:1 (H4V1), 4:4:1 (H1V4),
-                // and non-uniform factor combinations — any case where
-                // BOTH chroma components resolve to replication rather
-                // than a fancy filter (issue #353). Only fancy-filter
-                // modes (streamed above when uniform, full-plane below
-                // when mixed) and scaled IDCT still materialise
-                // full-resolution chroma.
+                // Stream nearest/box-filtered chroma for the remaining
+                // fast modes, 4:1:1, 4:4:1 and mixed factors where both
+                // components use replication (issue #353). Eligible
+                // fast RGB and RGB565 already returned through the
+                // merged branch. Mixed fancy filters and scaled IDCT
+                // can still need full-resolution chroma planes.
                 //
                 // Filter selection mirrors the full-plane path exactly:
                 // a component is nearest-eligible when it is 1:1, or
@@ -1794,82 +1653,31 @@ impl<'a> Decoder<'a> {
                     && nearest_eligible(cb_h_factor, cb_v_factor, actual_cb_w)
                     && nearest_eligible(cr_h_factor, cr_v_factor, actual_cr_w)
                 {
-                    let data_size: usize = out_width * out_height * bpp;
                     let mut data = take_out_buf(sink, data_size)?;
 
-                    let mut cb_row: Vec<u8> = vec![0u8; full_width];
-                    let mut cr_row: Vec<u8> = vec![0u8; full_width];
-
-                    let y_off: usize = comp_x_offsets[0];
-                    // Exact-length slices are safe for every admitted
-                    // (hf, vf): comp_w * hf == full_width exactly (luma
-                    // is max-sampled, so full_width is a multiple of
-                    // hf), hence actual_w * hf <= full_width (no scratch
-                    // overrun) and comp_x_offsets[i] == aligned_crop_x /
-                    // hf exactly, giving off + actual_w <= comp_w for
-                    // every crop.
-                    //
-                    // Expand one chroma source row by horizontal
-                    // replication (dst x -> src x/hf), the exact
-                    // per-row slice of `upsample_nearest`'s mapping.
-                    let expand_row = |plane: &[u8],
-                                      stride: usize,
-                                      off: usize,
-                                      src_y: usize,
-                                      actual_w: usize,
-                                      hf: usize,
-                                      out: &mut [u8]| {
-                        let src = &plane[src_y * stride + off..src_y * stride + off + actual_w];
-                        if hf == 1 {
-                            out[..actual_w].copy_from_slice(src);
-                        } else {
-                            for (sx, &v) in src.iter().enumerate() {
-                                let start = sx * hf;
-                                out[start..start + hf].fill(v);
-                            }
-                        }
-                    };
-
-                    // Track the last expanded source row per component so
-                    // vf > 1 rows reuse the scratch instead of re-expanding.
-                    let mut last_cb_src: usize = usize::MAX;
-                    let mut last_cr_src: usize = usize::MAX;
+                    // The crop is iMCU-aligned, so each component starts
+                    // on a whole sample and its ceiling-divided width
+                    // fits the original component stride.
+                    let mut cb = super::color::NearestRows::new(
+                        &component_planes[1][comp_x_offsets[1]..],
+                        cb_w,
+                        actual_cb_w,
+                        cb_h_factor,
+                        cb_v_factor,
+                    )?;
+                    let mut cr = super::color::NearestRows::new(
+                        &component_planes[2][comp_x_offsets[2]..],
+                        cr_w,
+                        actual_cr_w,
+                        cr_h_factor,
+                        cr_v_factor,
+                    )?;
                     for y in 0..out_height {
-                        let cb_src_y: usize = y / cb_v_factor;
-                        let cr_src_y: usize = y / cr_v_factor;
-                        // actual_h == ceil(out_height / vf), so the map
-                        // stays inside the decoded rows; the full-plane
-                        // path has no clamp either.
-                        debug_assert!(cb_src_y < actual_cb_h && cr_src_y < actual_cr_h);
-                        if cb_src_y != last_cb_src {
-                            expand_row(
-                                &component_planes[1],
-                                cb_w,
-                                comp_x_offsets[1],
-                                cb_src_y,
-                                actual_cb_w,
-                                cb_h_factor,
-                                &mut cb_row,
-                            );
-                            last_cb_src = cb_src_y;
-                        }
-                        if cr_src_y != last_cr_src {
-                            expand_row(
-                                &component_planes[2],
-                                cr_w,
-                                comp_x_offsets[2],
-                                cr_src_y,
-                                actual_cr_w,
-                                cr_h_factor,
-                                &mut cr_row,
-                            );
-                            last_cr_src = cr_src_y;
-                        }
                         self.color_convert_row(
                             out_format,
-                            &y_plane[y * y_width + y_off..],
-                            &cb_row,
-                            &cr_row,
+                            &y_plane[y * y_width + comp_x_offsets[0]..],
+                            cb.row(y),
+                            cr.row(y),
                             &mut data[y * out_width * bpp..],
                             out_width,
                             y,
@@ -2028,7 +1836,6 @@ impl<'a> Decoder<'a> {
                 // We use a trick: leak the Vecs temporarily, do the conversion,
                 // then reconstruct and drop them. But simpler: just use a nested scope.
                 // Actually, let's just do the color conversion here and return.
-                let data_size = out_width * out_height * bpp;
                 let mut data = take_out_buf(sink, data_size)?;
                 for y in 0..out_height {
                     self.color_convert_row(
@@ -2060,7 +1867,6 @@ impl<'a> Decoder<'a> {
             }
 
             // 4:4:4 path (no upsampling)
-            let data_size = out_width * out_height * bpp;
             let mut data = take_out_buf(sink, data_size)?;
             for y in 0..out_height {
                 self.color_convert_row(
@@ -2097,8 +1903,8 @@ impl<'a> Decoder<'a> {
                 out_height,
                 mcus_x,
                 mcus_y,
-                max_h,
-                max_v,
+                scaled_crop_x.unwrap_or(0),
+                uncropped_out_width,
                 full_width,
                 full_height,
                 &comp_block_sizes,
