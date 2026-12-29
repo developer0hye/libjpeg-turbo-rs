@@ -108,3 +108,4 @@ src/encode/pipeline_impl/arithmetic.rs	1	geometry-count	.saturating_mul(mcus_per
 src/encode/pipeline_impl/progressive.rs	1	geometry-count	.saturating_mul(mcus_per_row)
 src/encode/pipeline_impl/sampling.rs	1	clamped-difference	(first_chroma_row + row).min(chroma_rows.saturating_sub(1)) * v_factor;
 src/encode/pipeline_impl/sampling.rs	1	clamped-difference	let middle_end: usize = out_width.saturating_sub(1);
+src/simd/x86_64/avx2_merged.rs	1	clamped-difference	let at: usize = width.saturating_sub(PIXELS);

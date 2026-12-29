@@ -366,13 +366,12 @@
 - [x] SSE2 color conversion (YCbCr→RGB)
 - [x] SSE2 upsample (H2V1, H2V2)
 - [x] AVX2 IDCT (full 256-bit ymm, vpmaddwd, DC-only fast path, strided output)
-- [x] AVX2 color conversion (i16 mulhi + SSSE3 pshufb interleave)
+- [x] AVX2 color conversion for every packed 8-bit format (8- and 16-bit lanes, 32 pixels a step)
 - [x] AVX2 upsample
 - [x] AVX2 vertical blend for H2V2
 - [x] AVX2 merged H2V1 upsample + color convert
 - [x] AVX2 merged H2V2 upsample + color convert
 - [x] Row-streaming H2V2 / H2V1 / H1V2 upsample+color pipeline (fused, no full-plane alloc)
-- [x] AVX2 color conversion for RGBA/BGR/BGRA formats (`avx2_ycbcr_to_rgba_row`, `avx2_ycbcr_to_bgr_row`, `avx2_ycbcr_to_bgra_row`)
 - [x] SSE2 IDCT DC-only fast path + strided output
 - [x] x86_64 encoder SIMD (AVX2 FDCT, RGB→YCbCr, quantization + zigzag)
 - [x] AVX2 encode color conversion for RGBA/BGR/BGRA formats

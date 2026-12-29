@@ -456,7 +456,7 @@ unsafe fn deinterleave_rgba_ssse3(
 /// Input: 3 x __m128i containing [R0 G0 B0 R1 G1 B1 ... R15 G15 B15]
 /// Output: (R[16], G[16], B[16]) as __m128i
 ///
-/// This is the inverse of `store_rgb_interleaved_ssse3` in `avx2_color.rs`.
+/// The decoder's counterpart is `store_pixels` in `avx2_color.rs`.
 ///
 /// # Safety
 /// Requires SSSE3 (implied by AVX2).

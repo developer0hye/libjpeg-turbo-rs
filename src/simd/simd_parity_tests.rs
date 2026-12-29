@@ -70,7 +70,7 @@ impl Mulberry32 {
     }
 
     #[inline]
-    fn next_u32(&mut self) -> u32 {
+    pub(super) fn next_u32(&mut self) -> u32 {
         self.state = self.state.wrapping_add(0x6D2B79F5);
         let mut z: u32 = self.state;
         z = (z ^ (z >> 15)).wrapping_mul(z | 1);

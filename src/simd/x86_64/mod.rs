@@ -13,6 +13,7 @@ pub mod color;
 pub(crate) mod fma_fdct;
 pub mod idct;
 pub mod upsample;
+mod ymm;
 
 use crate::simd::{EncoderSimdRoutines, QuantDivisors, SimdRoutines};
 

@@ -11843,8 +11843,8 @@ twins for legs without a sanitizer:
 
 `.github/workflows/sanitizers.yml`'s `asan` and `ubsan` jobs already ran every
 lib unit test; they now also fail on a runner without AVX2 (where these tests
-compare fallbacks) and re-run `-- kernel_bounds_tests`, requiring the six (seven since 2026-11-11)
-x86_64 tests to pass. `tests/sanitizer_coverage_gate.rs` holds that step's
+compare fallbacks) and re-run `-- kernel_bounds_tests`, requiring the six (seven since 2026-11-11, nine
+since 2026-12-30) x86_64 tests to pass. `tests/sanitizer_coverage_gate.rs` holds that step's
 count to the modules' `#[test]`s and rejects, each driven over a mutation of
 the real workflow: a dropped `pull_request` trigger or an added `paths`
 filter; a job's `RUSTFLAGS` dropped or overridden at step level; a filter,
@@ -11928,6 +11928,8 @@ sub-invariant or a CI leg, not an untested site) and are context.
    only, never produces.
    **Delivered 2026-10-07**, with the wrapper fixed rather than the gap only
    exercised: `avx2_merged_h2v2_short_second_{luma,output}_row_is_refused`.
+   Since 2026-12-30 there is no `avx2_merged_h2v2_inner`: the wrapper cuts all
+   six slices to length and calls `convert_rows`, which is safe code.
 6. **Four C-ABI entry points have no test at all** and are executed by no
    leg: `tj3LoadImage12`, `tj3LoadImage16`, `tj3SaveImage12` and
    `tj3SaveImage16` (`crates/libjpeg-turbo-rs-capi/src/imageio.rs`). Each
