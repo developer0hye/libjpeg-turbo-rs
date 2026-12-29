@@ -126,24 +126,8 @@ impl<'a> ArithDecoder<'a> {
         data
     }
 
-    fn get_stat(&self, r: StatRef) -> u8 {
-        match r {
-            StatRef::Dc(tbl, idx) => self.dc_stats[tbl][idx.min(DC_STAT_BINS - 1)],
-            StatRef::Ac(tbl, idx) => self.ac_stats[tbl][idx.min(AC_STAT_BINS - 1)],
-            StatRef::Fixed(idx) => self.fixed_bin[idx],
-        }
-    }
-
-    fn set_stat(&mut self, r: StatRef, val: u8) {
-        match r {
-            StatRef::Dc(tbl, idx) => self.dc_stats[tbl][idx.min(DC_STAT_BINS - 1)] = val,
-            StatRef::Ac(tbl, idx) => self.ac_stats[tbl][idx.min(AC_STAT_BINS - 1)] = val,
-            StatRef::Fixed(idx) => self.fixed_bin[idx] = val,
-        }
-    }
-
-    /// Core binary arithmetic decode — exact port of jdarith.c arith_decode().
-    fn decode(&mut self, r: StatRef) -> Result<u8> {
+    #[inline]
+    fn renormalize(&mut self) {
         // Renormalization & data input per section D.2.6
         while self.a < 0x8000 {
             self.ct -= 1;
@@ -163,9 +147,21 @@ impl<'a> ArithDecoder<'a> {
             }
             self.a <<= 1;
         }
+    }
+
+    /// T.81 D.2.4 and D.2.5 (jdarith.c arith_decode). Inlining this
+    /// decision specializes the context selection at each call site.
+    #[inline(always)]
+    fn decode(&mut self, r: StatRef) -> Result<u8> {
+        self.renormalize();
 
         // Fetch values from ARITAB
-        let sv = self.get_stat(r) as i32;
+        let stat = match r {
+            StatRef::Dc(tbl, idx) => &mut self.dc_stats[tbl][idx.min(DC_STAT_BINS - 1)],
+            StatRef::Ac(tbl, idx) => &mut self.ac_stats[tbl][idx.min(AC_STAT_BINS - 1)],
+            StatRef::Fixed(idx) => &mut self.fixed_bin[idx],
+        };
+        let sv = *stat as i32;
         let mut qe = ARITAB[(sv & 0x7F) as usize] as i64;
         let nl = (qe & 0xFF) as u8;
         qe >>= 8;
@@ -184,19 +180,19 @@ impl<'a> ArithDecoder<'a> {
             // Conditional LPS exchange
             if self.a < qe {
                 self.a = qe;
-                self.set_stat(r, ((sv & 0x80) ^ nm as i32) as u8);
+                *stat = ((sv & 0x80) ^ nm as i32) as u8;
             } else {
                 self.a = qe;
-                self.set_stat(r, ((sv & 0x80) ^ nl as i32) as u8);
+                *stat = ((sv & 0x80) ^ nl as i32) as u8;
                 sv_out ^= 0x80; // Exchange LPS/MPS
             }
         } else if self.a < 0x8000 {
             // Conditional MPS exchange
             if self.a < qe {
-                self.set_stat(r, ((sv & 0x80) ^ nl as i32) as u8);
+                *stat = ((sv & 0x80) ^ nl as i32) as u8;
                 sv_out ^= 0x80;
             } else {
-                self.set_stat(r, ((sv & 0x80) ^ nm as i32) as u8);
+                *stat = ((sv & 0x80) ^ nm as i32) as u8;
             }
         }
 
@@ -711,6 +707,54 @@ mod tests {
         assert_eq!(decoder.arith_dc_l[10], 10);
         assert_eq!(decoder.arith_dc_u[10], 11);
         assert_eq!(decoder.arith_ac_k[12], 13);
+    }
+
+    #[test]
+    fn renormalization_preserves_marker_and_stream_position() {
+        for data in [
+            &[0x42, 0xF9][..],
+            &[0xff, 0, 0x7f],
+            &[0xff, 0xff, 0xd1, 0x53],
+            &[0x42, 0xff],
+            &[],
+        ] {
+            for ct in 0..=7 {
+                for shift in 0..=16 {
+                    let init = || {
+                        let mut d = ArithDecoder::new(data, 0);
+                        if shift != 16 {
+                            d.a = 0xffff >> shift;
+                            d.ct = ct;
+                            d.c = (d.a << ct) - 1;
+                        }
+                        d
+                    };
+                    let mut expected = init();
+                    let mut actual = init();
+                    // jdarith.c D.2.6, including the initial two-byte fetch.
+                    while expected.a < 0x8000 {
+                        expected.ct -= 1;
+                        if expected.ct < 0 {
+                            expected.c = (expected.c << 8) | i64::from(expected.get_byte());
+                            expected.ct += 8;
+                            if expected.ct < 0 {
+                                expected.ct += 1;
+                                if expected.ct == 0 {
+                                    expected.a = 0x8000;
+                                }
+                            }
+                        }
+                        expected.a <<= 1;
+                    }
+                    actual.renormalize();
+                    assert_eq!(actual.a, expected.a);
+                    assert_eq!(actual.c, expected.c);
+                    assert_eq!(actual.ct, expected.ct);
+                    assert_eq!(actual.pos, expected.pos);
+                    assert_eq!(actual.unread_marker, expected.unread_marker);
+                }
+            }
+        }
     }
 }
 
