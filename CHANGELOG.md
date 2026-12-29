@@ -45,6 +45,29 @@ and `git log` between tags.
   handle asks for right before they write. **Behaviour change:** the safe
   `TjHandle::decompress_12bit` refuses such a factor too; it returned the
   whole image. The new `TjHandle::cropping_region` reads the stored region.
+- **Heap overflow in the classic API when rows are sized from
+  `jpeg_calc_output_dimensions`** (P4-353; every published capi, 0.1.0-0.3.2).
+  `jpeg_start_decompress` decoded 8-bit files at full size whatever `scale_num`
+  / `scale_denom` said, and answered `JCS_RGB565`, `JCS_UNKNOWN` and
+  `quantize_colors` with three-byte RGB pixels. It answered `JCS_GRAYSCALE`
+  from a CMYK, YCCK or lossless colour file, which libjpeg-turbo refuses, with
+  the three or four bytes a pixel of that file. Rows allocated from the
+  published size, as `libjpeg.txt` documents it, were overrun. This includes
+  every program that reads a grayscale JPEG-compressed TIFF through a libtiff
+  using this library as its libjpeg: libtiff asks for `JCS_UNKNOWN`. All
+  sixteen libjpeg scales, `JCS_RGB565` and `JCS_UNKNOWN` are now decoded, and
+  equal libjpeg-turbo's rows. A request that the decoder cannot deliver is
+  refused through `error_exit` before a row is written, and each read compares
+  its row with the published one. The raw-data reads no longer copy planes
+  larger than the header's block counts. **Behaviour change**, each as in
+  libjpeg-turbo: the scaled size is the one libjpeg chooses (9/16 of 64 columns
+  is 40, not 36); an output colour space with no conversion raises
+  `JERR_CONVERSION_NOTIMPL` instead of returning RGB; `jpeg_start_decompress`,
+  `jpeg_calc_output_dimensions`, the reads and `jpeg_crop_scanline` raise
+  `JERR_BAD_STATE` out of order (P4-298, #731); and `jpeg_crop_scanline`
+  refuses a window outside the row instead of clamping it, and narrows
+  `output_width`. `quantize_colors` (P4-96), raw data at another scale (P4-307)
+  and the YCCK output (P4-99), which libjpeg-turbo supports, are refused.
 - Not recorded as a security fix when it was released: until capi 0.1.2,
   `tj3Decompress8` wrote a 12-bit JPEG without the scaling factor and with the
   cropping region's rows at their full width, and `tj3Decompress12` ignored
