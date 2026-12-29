@@ -166,157 +166,87 @@ const IFAST_FIX_1_414: i32 = 362;
 const IFAST_FIX_1_848: i32 = 473;
 const IFAST_FIX_2_613: i32 = 669;
 
-/// Combined dequant + IFAST IDCT.
-///
-/// Matches C libjpeg-turbo's `jidctfst.c` exactly, including 16-bit DCTELEM
-/// truncation at each intermediate step (C uses `short` for all temporaries).
-#[allow(clippy::identity_op, clippy::erasing_op)]
-pub fn idct_ifast_8x8(coeffs: &[i16; 64], quant: &[u16; 64]) -> [i16; 64] {
-    let mut ifast_quant = [0i16; 64];
-    for i in 0..64 {
-        ifast_quant[i] = ((quant[i] as i32 * AANSCALES[i] + (1 << 11)) >> 12) as i16;
-    }
-
-    // Truncate to i16 then widen back, matching C's DCTELEM (short) truncation.
+/// One AA&N pass. Preserve the 16-bit wrapping points of the previous
+/// Rust kernel, including its multiply inputs. The final sums are wide.
+/// Narrow the column results when storing the workspace and the row
+/// results only after shifting.
+#[inline(always)]
+fn ifast_1d([s0, s1, s2, s3, s4, s5, s6, s7]: [i16; 8]) -> [i32; 8] {
     #[inline(always)]
-    fn d(v: i32) -> i32 {
-        v as i16 as i32
+    fn multiply(value: i16, scale: i32) -> i16 {
+        ((i32::from(value) * scale) >> 8) as i16
     }
 
-    #[inline(always)]
-    fn ifast_mul(var: i32, constant: i32) -> i32 {
-        d((var * constant) >> 8)
-    }
+    let tmp10 = s0.wrapping_add(s4);
+    let tmp11 = s0.wrapping_sub(s4);
+    let tmp13 = s2.wrapping_add(s6);
+    let tmp12 = multiply(s2.wrapping_sub(s6), IFAST_FIX_1_414).wrapping_sub(tmp13);
+    let e0 = i32::from(tmp10.wrapping_add(tmp13));
+    let e3 = i32::from(tmp10.wrapping_sub(tmp13));
+    let e1 = i32::from(tmp11.wrapping_add(tmp12));
+    let e2 = i32::from(tmp11.wrapping_sub(tmp12));
 
-    let mut workspace = [0i32; 64];
+    let z13 = s5.wrapping_add(s3);
+    let z10 = s5.wrapping_sub(s3);
+    let z11 = s1.wrapping_add(s7);
+    let z12 = s1.wrapping_sub(s7);
+    let o7 = z11.wrapping_add(z13);
+    let o11 = multiply(z11.wrapping_sub(z13), IFAST_FIX_1_414);
+    let z5 = multiply(z10.wrapping_add(z12), IFAST_FIX_1_848);
+    let o10 = multiply(z12, IFAST_FIX_1_082).wrapping_sub(z5);
+    let o12 = multiply(z10, -IFAST_FIX_2_613).wrapping_add(z5);
+    let o6 = o12.wrapping_sub(o7);
+    let o5 = o11.wrapping_sub(o6);
+    let o4 = o10.wrapping_add(o5);
+    let [o4, o5, o6, o7] = [o4, o5, o6, o7].map(i32::from);
 
-    // Pass 1: process columns — dequantize truncates to i16 like C's DCTELEM
-    for col in 0..8 {
-        let dequant = |row: usize| -> i32 {
-            d((coeffs[row * 8 + col] as i32) * (ifast_quant[row * 8 + col] as i32))
-        };
+    [
+        e0 + o7,
+        e1 + o6,
+        e2 + o5,
+        e3 - o4,
+        e3 + o4,
+        e2 - o5,
+        e1 - o6,
+        e0 - o7,
+    ]
+}
 
-        if coeffs[1 * 8 + col] == 0
-            && coeffs[2 * 8 + col] == 0
-            && coeffs[3 * 8 + col] == 0
-            && coeffs[4 * 8 + col] == 0
-            && coeffs[5 * 8 + col] == 0
-            && coeffs[6 * 8 + col] == 0
-            && coeffs[7 * 8 + col] == 0
-        {
-            let dcval: i32 = dequant(0);
-            for row in 0..8 {
-                workspace[row * 8 + col] = dcval;
-            }
-            continue;
-        }
-
-        let tmp0 = dequant(0);
-        let tmp1 = dequant(2);
-        let tmp2 = dequant(4);
-        let tmp3 = dequant(6);
-
-        let tmp10 = d(tmp0 + tmp2);
-        let tmp11 = d(tmp0 - tmp2);
-        let tmp13 = d(tmp1 + tmp3);
-        let tmp12 = d(ifast_mul(d(tmp1 - tmp3), IFAST_FIX_1_414) - tmp13);
-        let e0 = d(tmp10 + tmp13);
-        let e3 = d(tmp10 - tmp13);
-        let e1 = d(tmp11 + tmp12);
-        let e2 = d(tmp11 - tmp12);
-
-        let tmp4 = dequant(1);
-        let tmp5 = dequant(3);
-        let tmp6 = dequant(5);
-        let tmp7 = dequant(7);
-
-        let z13 = d(tmp6 + tmp5);
-        let z10 = d(tmp6 - tmp5);
-        let z11 = d(tmp4 + tmp7);
-        let z12 = d(tmp4 - tmp7);
-
-        let o7 = d(z11 + z13);
-        let o11 = ifast_mul(d(z11 - z13), IFAST_FIX_1_414);
-        let z5 = ifast_mul(d(z10 + z12), IFAST_FIX_1_848);
-        let o10 = d(ifast_mul(z12, IFAST_FIX_1_082) - z5);
-        let o12 = d(ifast_mul(z10, -IFAST_FIX_2_613) + z5);
-
-        let o6 = d(o12 - o7);
-        let o5 = d(o11 - o6);
-        let o4 = d(o10 + o5);
-
-        // Final writes: C does (int)(tmp0 + tmp7) — no truncation
-        workspace[0 * 8 + col] = e0 + o7;
-        workspace[7 * 8 + col] = e0 - o7;
-        workspace[1 * 8 + col] = e1 + o6;
-        workspace[6 * 8 + col] = e1 - o6;
-        workspace[2 * 8 + col] = e2 + o5;
-        workspace[5 * 8 + col] = e2 - o5;
-        workspace[4 * 8 + col] = e3 + o4;
-        workspace[3 * 8 + col] = e3 - o4;
-    }
-
-    // Pass 2: process rows — C casts workspace ints to DCTELEM (short)
+/// Both AA&N methods dequantize down the columns and then transform
+/// across the rows. Group the column inputs so LLVM can process them
+/// together. The row operation includes each method's final rounding.
+#[inline(always)]
+fn aan_idct<T: Copy>(
+    dequantize: impl Fn(usize, usize) -> T,
+    column_pass: impl Fn([T; 8]) -> [T; 8],
+    row_pass: impl Fn([T; 8]) -> [i16; 8],
+) -> [i16; 64] {
     let mut output = [0i16; 64];
-
-    for row in 0..8 {
-        let w = |c: usize| d(workspace[row * 8 + c]);
-
-        if workspace[row * 8 + 1] == 0
-            && workspace[row * 8 + 2] == 0
-            && workspace[row * 8 + 3] == 0
-            && workspace[row * 8 + 4] == 0
-            && workspace[row * 8 + 5] == 0
-            && workspace[row * 8 + 6] == 0
-            && workspace[row * 8 + 7] == 0
-        {
-            let dcval: i16 = (d(workspace[row * 8]) >> 5) as i16;
-            for c in 0..8 {
-                output[row * 8 + c] = dcval;
-            }
-            continue;
-        }
-
-        let tmp0 = w(0);
-        let tmp1 = w(2);
-        let tmp2 = w(4);
-        let tmp3 = w(6);
-
-        let tmp10 = d(tmp0 + tmp2);
-        let tmp11 = d(tmp0 - tmp2);
-        let tmp13 = d(tmp1 + tmp3);
-        let tmp12 = d(ifast_mul(d(tmp1 - tmp3), IFAST_FIX_1_414) - tmp13);
-        let e0 = d(tmp10 + tmp13);
-        let e3 = d(tmp10 - tmp13);
-        let e1 = d(tmp11 + tmp12);
-        let e2 = d(tmp11 - tmp12);
-
-        let z13 = d(w(5) + w(3));
-        let z10 = d(w(5) - w(3));
-        let z11 = d(w(1) + w(7));
-        let z12 = d(w(1) - w(7));
-
-        let o7 = d(z11 + z13);
-        let o11 = ifast_mul(d(z11 - z13), IFAST_FIX_1_414);
-        let z5 = ifast_mul(d(z10 + z12), IFAST_FIX_1_848);
-        let o10 = d(ifast_mul(z12, IFAST_FIX_1_082) - z5);
-        let o12 = d(ifast_mul(z10, -IFAST_FIX_2_613) + z5);
-
-        let o6 = d(o12 - o7);
-        let o5 = d(o11 - o6);
-        let o4 = d(o10 + o5);
-
-        output[row * 8 + 0] = ((e0 + o7) >> 5) as i16;
-        output[row * 8 + 7] = ((e0 - o7) >> 5) as i16;
-        output[row * 8 + 1] = ((e1 + o6) >> 5) as i16;
-        output[row * 8 + 6] = ((e1 - o6) >> 5) as i16;
-        output[row * 8 + 2] = ((e2 + o5) >> 5) as i16;
-        output[row * 8 + 5] = ((e2 - o5) >> 5) as i16;
-        output[row * 8 + 4] = ((e3 + o4) >> 5) as i16;
-        output[row * 8 + 3] = ((e3 - o4) >> 5) as i16;
+    let columns: [[T; 8]; 8] =
+        core::array::from_fn(|col| column_pass(core::array::from_fn(|row| dequantize(row, col))));
+    for (row, line) in output.chunks_exact_mut(8).enumerate() {
+        let values = core::array::from_fn(|col| columns[col][row]);
+        line.copy_from_slice(&row_pass(values));
     }
-
     output
+}
+
+/// Combined dequantization and fast integer IDCT.
+pub fn idct_ifast_8x8(coeffs: &[i16; 64], quant: &[u16; 64]) -> [i16; 64] {
+    if coeffs[1..].iter().fold(0i16, |mask, &v| mask | v) == 0 {
+        let scale = (i32::from(quant[0]) * AANSCALES[0] + (1 << 11)) >> 12;
+        let dc = coeffs[0].wrapping_mul(scale as i16);
+        return [dc >> 5; 64];
+    }
+    aan_idct(
+        |row, col| {
+            let i = row * 8 + col;
+            let scale = (i32::from(quant[i]) * AANSCALES[i] + (1 << 11)) >> 12;
+            coeffs[i].wrapping_mul(scale as i16)
+        },
+        |v| ifast_1d(v).map(|s| s as i16),
+        |v| ifast_1d(v).map(|s| (s >> 5) as i16),
+    )
 }
 
 // =========================================================================
@@ -335,143 +265,69 @@ const AAN_SCALE_FACTOR: [f64; 8] = [
     0.275899379,
 ];
 
-/// Combined dequant + Float IDCT.
-///
-/// `coeffs`: raw quantized coefficients in natural order.
-/// `quant`: standard quantization table.
-/// Returns spatial-domain values (before level-shift/clamp).
-#[allow(
-    clippy::identity_op,
-    clippy::erasing_op,
-    clippy::excessive_precision,
-    clippy::approx_constant,
-    clippy::needless_range_loop
-)]
+/// One floating-point AA&N pass. Retain the operation order and f32
+/// constants of jidctflt.c, including the final two middle outputs.
+#[inline(always)]
+#[allow(clippy::excessive_precision, clippy::approx_constant)]
+fn float_1d([s0, s1, s2, s3, s4, s5, s6, s7]: [f32; 8]) -> [f32; 8] {
+    let tmp10 = s0 + s4;
+    let tmp11 = s0 - s4;
+    let tmp13 = s2 + s6;
+    let tmp12 = (s2 - s6) * 1.414213562f32 - tmp13;
+    let e0 = tmp10 + tmp13;
+    let e3 = tmp10 - tmp13;
+    let e1 = tmp11 + tmp12;
+    let e2 = tmp11 - tmp12;
+
+    let z13 = s5 + s3;
+    let z10 = s5 - s3;
+    let z11 = s1 + s7;
+    let z12 = s1 - s7;
+    let o7 = z11 + z13;
+    let o11 = (z11 - z13) * 1.414213562f32;
+    let z5 = (z10 + z12) * 1.847759065f32;
+    let o10 = z5 - z12 * 1.082392200f32;
+    let o12 = z5 - z10 * 2.613125930f32;
+    let o6 = o12 - o7;
+    let o5 = o11 - o6;
+    let o4 = o10 - o5;
+
+    [
+        e0 + o7,
+        e1 + o6,
+        e2 + o5,
+        e3 + o4,
+        e3 - o4,
+        e2 - o5,
+        e1 - o6,
+        e0 - o7,
+    ]
+}
+
+/// Combined dequantization and floating-point IDCT. Return samples before
+/// the caller's level shift and clamp.
 pub fn idct_float_8x8(coeffs: &[i16; 64], quant: &[u16; 64]) -> [i16; 64] {
-    // Build float quant table: quant[i] * aanscale[row] * aanscale[col] * 0.125
-    let mut fquant = [0.0f32; 64];
-    for row in 0..8 {
-        for col in 0..8 {
-            let i: usize = row * 8 + col;
-            fquant[i] = (quant[i] as f32)
-                * (AAN_SCALE_FACTOR[row] as f32)
-                * (AAN_SCALE_FACTOR[col] as f32)
+    if coeffs[1..].iter().fold(0i16, |mask, &v| mask | v) == 0 {
+        let dc = f32::from(coeffs[0]) * (f32::from(quant[0]) * 0.125) + 128.5;
+        return [(dc as i32).wrapping_sub(128) as i16; 64];
+    }
+    aan_idct(
+        |row, col| {
+            let i = row * 8 + col;
+            let scale = f32::from(quant[i])
+                * AAN_SCALE_FACTOR[row] as f32
+                * AAN_SCALE_FACTOR[col] as f32
                 * 0.125;
-        }
-    }
-
-    let mut workspace = [0.0f32; 64];
-
-    // Pass 1: process columns
-    for col in 0..8 {
-        let dequant =
-            |row: usize| -> f32 { (coeffs[row * 8 + col] as f32) * fquant[row * 8 + col] };
-
-        if coeffs[1 * 8 + col] == 0
-            && coeffs[2 * 8 + col] == 0
-            && coeffs[3 * 8 + col] == 0
-            && coeffs[4 * 8 + col] == 0
-            && coeffs[5 * 8 + col] == 0
-            && coeffs[6 * 8 + col] == 0
-            && coeffs[7 * 8 + col] == 0
-        {
-            let dcval: f32 = dequant(0);
-            for row in 0..8 {
-                workspace[row * 8 + col] = dcval;
-            }
-            continue;
-        }
-
-        let tmp0 = dequant(0);
-        let tmp1 = dequant(2);
-        let tmp2 = dequant(4);
-        let tmp3 = dequant(6);
-
-        let tmp10 = tmp0 + tmp2;
-        let tmp11 = tmp0 - tmp2;
-        let tmp13 = tmp1 + tmp3;
-        let tmp12 = (tmp1 - tmp3) * 1.414213562f32 - tmp13;
-        let e0 = tmp10 + tmp13;
-        let e3 = tmp10 - tmp13;
-        let e1 = tmp11 + tmp12;
-        let e2 = tmp11 - tmp12;
-
-        let tmp4 = dequant(1);
-        let tmp5 = dequant(3);
-        let tmp6 = dequant(5);
-        let tmp7 = dequant(7);
-
-        let z13 = tmp6 + tmp5;
-        let z10 = tmp6 - tmp5;
-        let z11 = tmp4 + tmp7;
-        let z12 = tmp4 - tmp7;
-
-        let o7 = z11 + z13;
-        let o11 = (z11 - z13) * 1.414213562f32;
-        let z5 = (z10 + z12) * 1.847759065f32;
-        let o10 = z5 - z12 * 1.082392200f32;
-        let o12 = z5 - z10 * 2.613125930f32;
-
-        let o6 = o12 - o7;
-        let o5 = o11 - o6;
-        let o4 = o10 - o5;
-
-        workspace[0 * 8 + col] = e0 + o7;
-        workspace[7 * 8 + col] = e0 - o7;
-        workspace[1 * 8 + col] = e1 + o6;
-        workspace[6 * 8 + col] = e1 - o6;
-        workspace[2 * 8 + col] = e2 + o5;
-        workspace[5 * 8 + col] = e2 - o5;
-        workspace[3 * 8 + col] = e3 + o4;
-        workspace[4 * 8 + col] = e3 - o4;
-    }
-
-    // Pass 2: process rows, apply level-shift bias (128.5) for float->int truncation
-    let mut output = [0i16; 64];
-
-    for row in 0..8 {
-        let w = |c: usize| workspace[row * 8 + c];
-
-        // Add CENTERJSAMPLE + 0.5 to DC for level-shift + truncation rounding
-        let z5 = w(0) + 128.5f32;
-        let tmp10 = z5 + w(4);
-        let tmp11 = z5 - w(4);
-        let tmp13 = w(2) + w(6);
-        let tmp12 = (w(2) - w(6)) * 1.414213562f32 - tmp13;
-        let e0 = tmp10 + tmp13;
-        let e3 = tmp10 - tmp13;
-        let e1 = tmp11 + tmp12;
-        let e2 = tmp11 - tmp12;
-
-        let z13 = w(5) + w(3);
-        let z10 = w(5) - w(3);
-        let z11 = w(1) + w(7);
-        let z12 = w(1) - w(7);
-
-        let o7 = z11 + z13;
-        let o11 = (z11 - z13) * 1.414213562f32;
-        let z5 = (z10 + z12) * 1.847759065f32;
-        let o10 = z5 - z12 * 1.082392200f32;
-        let o12 = z5 - z10 * 2.613125930f32;
-
-        let o6 = o12 - o7;
-        let o5 = o11 - o6;
-        let o4 = o10 - o5;
-
-        // Float->int truncation and range-limit (clamped by caller).
-        // Output includes level-shift (128) already applied via the +128.5 bias.
-        // Subtract 128 to return pre-level-shift values (matching idct_8x8 convention).
-        output[row * 8 + 0] = ((e0 + o7) as i32 - 128) as i16;
-        output[row * 8 + 7] = ((e0 - o7) as i32 - 128) as i16;
-        output[row * 8 + 1] = ((e1 + o6) as i32 - 128) as i16;
-        output[row * 8 + 6] = ((e1 - o6) as i32 - 128) as i16;
-        output[row * 8 + 2] = ((e2 + o5) as i32 - 128) as i16;
-        output[row * 8 + 5] = ((e2 - o5) as i32 - 128) as i16;
-        output[row * 8 + 3] = ((e3 + o4) as i32 - 128) as i16;
-        output[row * 8 + 4] = ((e3 - o4) as i32 - 128) as i16;
-    }
-
-    output
+            f32::from(coeffs[i]) * scale
+        },
+        float_1d,
+        |mut v| {
+            v[0] += 128.5;
+            // Even a conversion saturated at i32::MIN must remove the
+            // level shift in the same wrapping domain as the final cast.
+            float_1d(v).map(|s| (s as i32).wrapping_sub(128) as i16)
+        },
+    )
 }
 
 pub fn idct_8x8(coeffs: &[i16; 64]) -> [i16; 64] {

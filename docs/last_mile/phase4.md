@@ -1471,6 +1471,21 @@ config with no kernels has no green tests claiming parity.
 
 Proof the refactor is behaviour-preserving: a temporary differential harness compared all twelve `idct_extended` kernels against a verbatim copy of the pre-refactor implementation over 4000 pseudo-random blocks with a realistic frequency-decay energy profile (dequantized magnitude bounded by `2048 >> ((u+v)/2)`, the domain where the old code cannot overflow and therefore has defined behaviour to compare against) plus every DC-only case — **byte-identical, 48,000 kernel comparisons**. Pinned going forward by `tests/regression_scaled_decode_idct_overflow.rs` (saturated-DQT streams at all 16 scaling factors, plus a clean-decode control), the five crash seeds now committed under `fuzz/corpus/fuzz_decompress/`, and three unit tests in `idct_scaled.rs`. Note `djpeg` was unavailable on the authoring host, so the C cross-checks in `cross_check_extended_scaling.rs` skipped locally and ran only in CI.
 
+## P4-74a. Floating IDCT Bias Subtraction Could Overflow — **CLOSED 2026-12-28**
+
+The public 8×8 floating-point IDCT accepts a coefficient block and a
+quantization table. For extreme products, a negative sample can saturate
+to `i32::MIN` during conversion. Subtracting 128 then panicked with overflow
+checks enabled. This follow-up to P4-74 concerns the full-size float
+kernel only. The reproducer passes `i16::MIN` coefficients and `u16::MAX`
+quantizers directly to the kernel.
+
+**Status (2026-12-28): closed.** Remove the bias with explicit wrapping
+subtraction before narrowing to 16 bits. `cargo test --test idct` covers the
+lower conversion limit and compares 512 sparse and dense blocks per method
+against the v0.10.2 outputs. `cargo test --test cross_check_dct_decode`
+checks the existing 4:2:0 and 4:4:4 matrices against djpeg.
+
 ## P4-75. Arbitrary-Precision Lossless Decode Indexes Past `dc_tables` When `Ns < Nf` — **CLOSED 2026-07-30**
 
 **Motivation.** Scheduled Fuzz Smoke runs 30461194331 (2026-07-29 14:30) and 30485530878 (19:41) failed `fuzz_decompress_precision` at `src/api/precision.rs:1815` with `index out of bounds: the len is 2 but the index is 2`. The minimized 298-byte seed is a 3-component SOF3 (`Nf=3`) followed by a SOS listing two components (`Ns=2`).
