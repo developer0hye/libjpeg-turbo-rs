@@ -10,10 +10,14 @@ pub mod idct_extended;
 pub mod idct_scaled;
 pub mod lossless;
 pub mod marker;
+pub(crate) mod mcu_runs;
 pub mod merged_upsample;
+pub(crate) mod pair_tables;
 pub mod pipeline;
 pub(crate) mod precision12;
 pub mod progressive;
+#[cfg(test)]
+pub(crate) mod random_scan_tests;
 pub mod resync;
 pub mod toggles;
 pub mod upsample;

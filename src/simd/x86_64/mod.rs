@@ -9,6 +9,7 @@ pub mod avx2_fdct;
 pub mod avx2_idct;
 pub mod avx2_merged;
 pub mod avx2_upsample;
+pub(crate) mod bit_ops;
 pub mod color;
 pub(crate) mod fma_fdct;
 pub mod idct;

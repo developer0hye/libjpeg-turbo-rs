@@ -32,6 +32,8 @@ mod progressive;
 mod raw;
 #[path = "pipeline_impl/raw_strips.rs"]
 mod raw_strips;
+#[path = "pipeline_impl/run_rows.rs"]
+mod run_rows;
 #[path = "pipeline_impl/scan.rs"]
 mod scan;
 #[cfg(feature = "std")]
@@ -44,6 +46,8 @@ pub use api::probe;
 pub(crate) use color::upsample_generic_nearest;
 pub use packed_rows::{for_each_rgb_row, for_each_rgb_row_with_limits};
 pub(crate) use raw_strips::RawStreamState;
+#[cfg(all(fuzzing, feature = "std"))]
+pub(crate) use run_rows::with_runs_from;
 
 /// Decoded image data.
 ///

@@ -135,6 +135,18 @@ pub mod encode;
 pub mod simd;
 pub mod transform;
 
+/// For this library's own fuzz targets: `cargo fuzz` sets `cfg(fuzzing)`.
+#[cfg(all(fuzzing, feature = "std"))]
+#[doc(hidden)]
+pub mod fuzzing {
+    /// Calls `decode`; the Huffman decoder reads one symbol at a time there and
+    /// no runs of MCUs. Elsewhere under `cfg(fuzzing)` runs are used wherever
+    /// they can be, however small the scan is.
+    pub fn without_entropy_runs<T>(decode: impl FnOnce() -> T) -> T {
+        crate::decode::pipeline::with_runs_from(usize::MAX, decode).0
+    }
+}
+
 pub use api::abbreviated::{read_header, HeaderResult, TablesOnlyState};
 #[doc(inline)]
 pub use api::coefficient::{

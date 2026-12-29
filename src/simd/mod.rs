@@ -73,6 +73,26 @@ pub(crate) mod x86_64;
 #[cfg(all(target_arch = "wasm32", feature = "simd", target_feature = "simd128"))]
 pub(crate) mod wasm32;
 
+/// Work in plain Rust that shifts by variable counts all the time.
+///
+/// `run` has to be `#[inline(always)]`, and so has everything in its loop: what
+/// is a function of its own is not compiled for the instructions that
+/// [`run_bit_work`] adds.
+pub(crate) trait BitWork {
+    type Output;
+    fn run(self) -> Self::Output;
+}
+
+/// Does `work`, on x86-64 with BMI1, BMI2 and LZCNT if the processor has them:
+/// their shifts need no fixed register for the count and leave the flags alone.
+#[inline(always)]
+pub(crate) fn run_bit_work<W: BitWork>(work: W) -> W::Output {
+    #[cfg(all(target_arch = "x86_64", feature = "simd"))]
+    return x86_64::bit_ops::run(work);
+    #[cfg(not(all(target_arch = "x86_64", feature = "simd")))]
+    work.run()
+}
+
 /// Bytes per pixel written by every kernel behind `ycbcr_to_rgb_row` and read
 /// by every kernel behind `rgb_to_ycbcr_row`.
 const RGB_BYTES_PER_PIXEL: usize = 3;

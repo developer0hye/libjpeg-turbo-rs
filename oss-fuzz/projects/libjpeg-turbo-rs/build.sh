@@ -33,6 +33,7 @@ TARGETS=(
     fuzz_progressive_decoder
     fuzz_encode_roundtrip
     fuzz_api_sequence
+    fuzz_entropy_runs_diff
 )
 
 # `-O` is cargo-fuzz's release build (the flag OSS-Fuzz's Rust guide uses);

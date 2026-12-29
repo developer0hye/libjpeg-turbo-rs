@@ -21,6 +21,14 @@ use libjpeg_turbo_rs::{
     PixelFormat, Subsampling,
 };
 
+/// The window of the Huffman decoder and the blocks of one MCU, the same for a
+/// picture of any size (`src/decode/mcu_runs.rs`). Measured: 5,528 B.
+const ENTROPY_WINDOW: usize = 6 * 1024;
+
+/// Its tables for two pairs of a DC and an AC table, where a file has tables of
+/// its own: 21,000 B a pair. (Those of Annex K are made once per process.)
+const OWN_ENTROPY_TABLES: usize = 2 * 21 * 1024;
+
 struct CountingAllocator;
 
 thread_local! {
@@ -538,6 +546,29 @@ fn baseline_decompress_into_working_set_is_one_imcu_strip() {
         assert_eq!(gout, c_g22, "gray 2x2 end-to-end: mismatch vs C djpeg");
     }
 
+    // Huffman tables of the file's own cost a constant, not a plane.
+    let own_tables: Vec<u8> = Encoder::new(&rgb_source, WIDTH, HEIGHT, PixelFormat::Rgb)
+        .quality(85)
+        .subsampling(Subsampling::S420)
+        .optimize_huffman(true)
+        .encode()
+        .expect("encode with optimized tables");
+    let mut out: Vec<u8> = vec![0; WIDTH * HEIGHT * 3];
+    let peak: usize = peak_during(|| {
+        decompress_into(&own_tables, PixelFormat::Rgb, &mut out).expect("optimized tables");
+    });
+    // One strip of 4:2:0 (WIDTH * 16 * 3 / 2) and the constants of the cases above
+    let budget: usize = WIDTH * 24 + 6 * WIDTH + 32 * 1024 + OWN_ENTROPY_TABLES;
+    eprintln!("[4:2:0 RGB, tables of its own] into_peak={peak} B (budget={budget} B)");
+    assert!(
+        peak <= budget,
+        "optimized tables: peak {peak} B, budget {budget} B"
+    );
+    if let Some(djpeg_path) = djpeg.as_deref() {
+        let c_out: Vec<u8> = decode_with_djpeg(djpeg_path, &own_tables, &[], false);
+        assert_eq!(out, c_out, "optimized tables: mismatch vs C djpeg");
+    }
+
     // Pin the aligned grayscale zero-strip-scratch fast path on both 1x1 and
     // 2x2 sampling: meter `decode_image_into` on an already-parsed Decoder so
     // any regression that allocates a pixel strip buffer (WIDTH * 8 = 16,384 B
@@ -563,14 +594,14 @@ fn baseline_decompress_into_working_set_is_one_imcu_strip() {
             assert_eq!(info.bytes_written, gsz);
         });
         eprintln!("[{label}] decode_peak={decode_peak} B (one strip would be {strip_bytes} B)");
-        // Measured peak on an already-parsed Decoder is 0 B (everything lives
-        // on the stack and writes straight into `gout`); cap well below a
-        // single strip buffer (WIDTH * 8 = 16,384 B) to detect any regression
-        // to strip-scratch + copy.
+        // On an already-parsed Decoder only the Huffman decoder's window is
+        // allocated (samples are written straight into `gout`); that is well
+        // below a single strip buffer (WIDTH * 8 = 16,384 B), so any regression
+        // to strip-scratch + copy shows.
         assert!(
-            decode_peak < strip_bytes / 2 && decode_peak <= 4096,
+            decode_peak < strip_bytes / 2 && decode_peak <= ENTROPY_WINDOW,
             "[{label}] decode_image_into allocated {decode_peak} B on aligned grayscale \
-             (expected <= 4096 B, zero pixel strip scratch vs {strip_bytes} B strip)"
+             (expected <= {ENTROPY_WINDOW} B, zero pixel strip scratch vs {strip_bytes} B strip)"
         );
         if let Some(djpeg_path) = djpeg.as_deref() {
             let c_gray: Vec<u8> = decode_with_djpeg(djpeg_path, jpeg_bytes, &[], false);

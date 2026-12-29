@@ -1,4 +1,5 @@
 use super::color::IdctLayout;
+use super::run_rows::{RowRun, RunComponent, ScanCursor, ScanRuns};
 use super::Decoder;
 use crate::common::error::{DecodeWarning, JpegError, Result, MAX_DECODE_WARNINGS};
 use crate::common::huffman_table::HuffmanTable;
@@ -9,6 +10,7 @@ use crate::common::types::{FrameHeader, MAX_COMPONENTS};
 use crate::decode::bitstream::{short_segment_error, BitReader};
 use crate::decode::entropy::{self, McuDecoder};
 use crate::decode::huffman::{check_dc_tables, DcOnlyTable};
+use crate::decode::marker::ScanInfo;
 use alloc::{format, string::ToString, vec::Vec};
 
 /// A lenient decode's warnings, holding at most [`MAX_DECODE_WARNINGS`]
@@ -174,7 +176,13 @@ impl<'a> Decoder<'a> {
         // Keep the small layout records contiguous, separate from the
         // 512-byte short-block tables. Neither needs a heap allocation.
         let mut short_blocks: [Option<DcOnlyTable>; MAX_COMPONENTS] = Default::default();
-        if full_scan {
+        let mut runs: Option<Vec<ScanRuns>> = self.scan_runs(
+            mcu_plan.iter().map(|plan| (plan.dc_table, plan.ac_table)),
+            blocks_per_mcu,
+            mcus_x,
+            entropy_data.len(),
+        );
+        if full_scan && runs.is_none() {
             for (slot, plan) in short_blocks.iter_mut().zip(&mcu_plan) {
                 *slot = DcOnlyTable::for_scan(
                     plan.dc_table,
@@ -211,12 +219,56 @@ impl<'a> Decoder<'a> {
             *layout = layout_for(ci)?;
         }
 
+        let mut run_components = [RunComponent {
+            horizontal: 0,
+            vertical: 0,
+            dc_predictor: 0,
+            quant: &quant_tables[0].values,
+            idct: comp_layouts[0].idct,
+        }; MAX_COMPONENTS];
+        let run_components: &mut [RunComponent<'_>] = &mut run_components[..comp_layouts.len()];
+        for (ci, (component, layout)) in run_components.iter_mut().zip(&*comp_layouts).enumerate() {
+            *component = RunComponent {
+                horizontal: layout.h_blocks,
+                vertical: layout.v_blocks,
+                dc_predictor: mcu_plan[ci].comp_idx,
+                quant: &quant_tables[ci].values,
+                idct: layout.idct,
+            };
+        }
+
         let mut bit_reader = BitReader::new(entropy_data);
         let mut mcu_decoder = McuDecoder::new(num_components);
         let mut mcu_count: u32 = 0;
         let mut coeffs = [0i16; 64];
         let mut warnings: WarningLog = WarningLog::new();
         let total_mcus = mcus_x * mcus_y;
+        // The MCUs of a row that are nothing out of the ordinary; how many.
+        macro_rules! first_mcus {
+            ($mcu_y:expr, $planes:expr) => {
+                match runs.as_mut().and_then(|runs| runs.first_mut()) {
+                    None => 0,
+                    Some(runs) => {
+                        let cursor = ScanCursor {
+                            reader: &mut bit_reader,
+                            mcu_decoder: &mut mcu_decoder,
+                            mcu_count: &mut mcu_count,
+                            restart_interval: u32::from(self.metadata.restart_interval),
+                        };
+                        let row = RowRun {
+                            decoder: self,
+                            scan: runs,
+                            cursor,
+                            mcus: mcus_x,
+                            mcu_y: $mcu_y,
+                            components: run_components,
+                            planes: $planes,
+                        };
+                        row.decode()?
+                    }
+                }
+            };
+        }
 
         // Strict decoding of every MCU row, including horizontal crops.
         // Partial row ranges and lenient error recovery use the loop below.
@@ -224,7 +276,8 @@ impl<'a> Decoder<'a> {
             let restart_interval: u32 = self.metadata.restart_interval as u32;
             let mut expected_rst: u8 = 0;
             for mcu_y in 0..mcus_y {
-                for mcu_x in 0..mcus_x {
+                let first_mcu: usize = first_mcus!(mcu_y, &mut component_planes[..]);
+                for mcu_x in first_mcu..mcus_x {
                     if restart_interval > 0
                         && mcu_count > 0
                         && mcu_count.is_multiple_of(restart_interval)
@@ -283,7 +336,15 @@ impl<'a> Decoder<'a> {
         } else {
             // General path: lenient mode with error recovery + crop support
             for mcu_y in 0..mcus_y {
-                for mcu_x in 0..mcus_x {
+                // Rows outside of a crop are decoded but not transformed.
+                let is_wanted: bool = mcu_y >= mcu_y_start && mcu_y < mcu_y_end;
+                let planes: &mut [Vec<u8>] = if is_wanted {
+                    &mut component_planes
+                } else {
+                    &mut []
+                };
+                let first_mcu: usize = first_mcus!(mcu_y, planes);
+                for mcu_x in first_mcu..mcus_x {
                     if self.metadata.restart_interval > 0
                         && mcu_count > 0
                         && mcu_count.is_multiple_of(self.metadata.restart_interval as u32)
@@ -404,7 +465,8 @@ impl<'a> Decoder<'a> {
 
         // Process each scan independently
         let mut warnings: WarningLog = WarningLog::new();
-        for scan_info in &self.metadata.scans {
+        let scans: &[ScanInfo] = &self.metadata.scans;
+        for (scan_index, scan_info) in scans.iter().enumerate() {
             let scan = &scan_info.header;
 
             // Each non-interleaved scan should have exactly 1 component
@@ -470,14 +532,37 @@ impl<'a> Decoder<'a> {
             let qt_values: &[u16; 64] = &quant_tables[comp_idx].values;
 
             let entropy_data: &[u8] = &self.raw_data[scan_info.data_offset..];
-            // The remaining data can include later scans. Overestimating
-            // the length just selects the ordinary block decoder.
-            let short_blocks = DcOnlyTable::for_scan(
-                dc_table,
-                ac_table,
-                encoded_blocks_x * encoded_blocks_y,
-                entropy_data.len(),
+            // `entropy_data` includes the later scans. Tables that pay for a
+            // large scan are not made for each of many small ones.
+            let scan_end: usize = scans
+                .get(scan_index + 1)
+                .map_or(self.raw_data.len(), |next| next.data_offset);
+            let scan_bytes: usize = self
+                .raw_data
+                .get(scan_info.data_offset..scan_end)
+                .map_or(0, <[u8]>::len);
+            let mut runs: Option<Vec<ScanRuns>> = self.scan_runs(
+                core::iter::once((dc_table, ac_table)),
+                1,
+                encoded_blocks_x,
+                scan_bytes,
             );
+            let short_blocks = match runs {
+                Some(_) => None,
+                None => DcOnlyTable::for_scan(
+                    dc_table,
+                    ac_table,
+                    encoded_blocks_x * encoded_blocks_y,
+                    scan_bytes,
+                ),
+            };
+            let run_component = RunComponent {
+                horizontal: 1,
+                vertical: 1,
+                dc_predictor: comp_idx,
+                quant: qt_values,
+                idct,
+            };
             let mut bit_reader: BitReader = BitReader::new(entropy_data);
             // Fresh DC prediction per scan (each non-interleaved scan starts at 0)
             let mut mcu_decoder: McuDecoder = McuDecoder::new(frame.components.len());
@@ -506,7 +591,26 @@ impl<'a> Decoder<'a> {
             let mut scan_error: bool = false;
             let scan_blocks: usize = encoded_blocks_x * encoded_blocks_y;
             for by in 0..encoded_blocks_y {
-                for bx in 0..encoded_blocks_x {
+                let mut first_block: usize = 0;
+                if let Some(runs) = runs.as_mut().and_then(|runs| runs.first_mut()) {
+                    let cursor = ScanCursor {
+                        reader: &mut bit_reader,
+                        mcu_decoder: &mut mcu_decoder,
+                        mcu_count: &mut mcu_count,
+                        restart_interval,
+                    };
+                    let row = RowRun {
+                        decoder: self,
+                        scan: runs,
+                        cursor,
+                        mcus: encoded_blocks_x,
+                        mcu_y: by,
+                        components: &[run_component],
+                        planes: core::slice::from_mut(&mut component_planes[comp_idx]),
+                    };
+                    first_block = row.decode()?;
+                }
+                for bx in first_block..encoded_blocks_x {
                     // Restart interval handling
                     if restart_interval > 0
                         && mcu_count > 0

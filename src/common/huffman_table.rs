@@ -246,6 +246,25 @@ impl HuffmanTable {
         Err(JpegError::CorruptData("invalid Huffman code".into()))
     }
 
+    /// Every code with its length and its symbol, in the order of the codes,
+    /// which is that of their lengths. In a malformed table a code can have more
+    /// bits than its length.
+    pub(crate) fn codes(&self) -> impl Iterator<Item = (u32, u8, u8)> + '_ {
+        let mut length: usize = 0;
+        let (mut code, mut last): (i32, i32) = (0, -1);
+        (0..self.count).map(move |index| {
+            while code > last {
+                length += 1;
+                // `build` leaves -1 and 0 for a length without codes.
+                last = self.maxcode[length];
+                code = index as i32 - self.valoffset[length];
+            }
+            let item: (u32, u8, u8) = (code as u32, length as u8, self.values[index]);
+            code += 1;
+            item
+        })
+    }
+
     /// The symbols, in the order of their codes.
     pub(crate) fn symbols(&self) -> &[u8] {
         &self.values[..self.count]
@@ -266,7 +285,7 @@ impl HuffmanTable {
 /// drop theirs. Initialisation is idempotent and side-effect-free here,
 /// so a rare duplicate build is wasted work, never incorrect. The
 /// winner is intentionally leaked — it lives for the process.
-struct OnceBox<T: 'static> {
+pub(crate) struct OnceBox<T: 'static> {
     ptr: core::sync::atomic::AtomicPtr<T>,
 }
 
@@ -277,13 +296,13 @@ unsafe impl<T: Send + Sync + 'static> Sync for OnceBox<T> {}
 unsafe impl<T: Send + Sync + 'static> Send for OnceBox<T> {}
 
 impl<T: 'static> OnceBox<T> {
-    const fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self {
             ptr: core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
         }
     }
 
-    fn get_or_init(&self, init: impl FnOnce() -> T) -> &'static T {
+    pub(crate) fn get_or_init(&self, init: impl FnOnce() -> T) -> &'static T {
         use core::sync::atomic::Ordering;
         let existing = self.ptr.load(Ordering::Acquire);
         if !existing.is_null() {
@@ -367,6 +386,45 @@ mod tests_for_segment {
             let table = HuffmanTable::for_segment(&other_bits, shorter).expect("valid table");
             assert!(!Arc::ptr_eq(&table, shared), "table {index}, one code less");
             assert_eq!(table.count, shorter.len());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests_fast_entries {
+    use crate::decode::random_scan_tests::{Code, Random};
+
+    /// Each entry of the fast table is what the bits of its index mean.
+    #[test]
+    fn fast_entries_hold_what_their_index_tells() {
+        let mut random = Random(5);
+        for i in 0..if cfg!(miri) { 2 } else { 200 } {
+            let Code { table, codes } = Code::random(&mut random, i % 4 == 0, true);
+            for (index, &entry) in table.fast.iter().enumerate() {
+                let begins = |&&(_, code, length): &&(u8, u32, u32)| {
+                    length <= 10 && index >> (10 - length) == code as usize
+                };
+                let mut expected: u32 = 0;
+                if let Some(&(symbol, _, length)) = codes.iter().find(begins) {
+                    expected = u32::from(symbol) << 8 | length;
+                    let (run, size): (i32, u32) = (i32::from(symbol >> 4), u32::from(symbol & 15));
+                    if size > 0 && length + size <= 10 {
+                        let magnitude: i32 =
+                            (index >> (10 - length - size) & ((1 << size) - 1)) as i32;
+                        // T.81 F.2.2.1, `EXTEND`
+                        let value: i32 = if magnitude < 1 << (size - 1) {
+                            magnitude - (1 << size) + 1
+                        } else {
+                            magnitude
+                        };
+                        if i8::try_from(value).is_ok() {
+                            let bits: i32 = (length + size) as i32;
+                            expected |= ((value << 8 | run << 4 | bits) as u32) << 16;
+                        }
+                    }
+                }
+                assert_eq!(entry, expected, "table {i}, index {index:#012b}");
+            }
         }
     }
 }

@@ -436,6 +436,83 @@ impl<'a> Decoder<'a> {
         self.idct_block_with_layout(coeffs, quant, plane, offset, &layout, false)
     }
 
+    /// What all samples of a block are whose only coefficient is `dc`. `None`
+    /// if they are perhaps not all the same.
+    #[inline(always)]
+    fn sample_of_lone_dc(&self, dc: i16, quant: u16) -> Option<u8> {
+        // With no AC, the first pass gives 4 * DC and the second gives
+        // (4 * DC + 16) >> 5, exactly the 1x1 result. Keep extreme inputs on
+        // their original kernels because the SIMD first pass can wrap in
+        // 16-bit lanes (#793).
+        let dc: i32 = i32::from(dc) * i32::from(quant);
+        if !matches!(self.dct_method, DctMethod::IsLow) || !(-1024..=1023).contains(&dc) {
+            return None;
+        }
+        Some((((dc + 4) >> 3) + 128).min(255) as u8)
+    }
+
+    /// [`Self::idct_block_with_layout`] for a block whose only coefficient is
+    /// `dc`.
+    #[inline(always)]
+    pub(super) fn idct_dc_with_layout(
+        &self,
+        dc: i16,
+        quant: &[u16; 64],
+        plane: &mut [u8],
+        offset: usize,
+        layout: &IdctLayout,
+    ) -> Result<()> {
+        if layout.size == 8 {
+            if let Some(value) = self.sample_of_lone_dc(dc, quant[0]) {
+                return fill_8x8(plane, offset, layout.stride, value);
+            }
+        }
+        self.idct_lone_dc(dc, quant, plane, offset, layout)
+    }
+
+    /// [`Self::idct_dc_with_layout`] for blocks side by side, whose first rows
+    /// of samples together are `samples`.
+    #[inline(never)]
+    pub(super) fn idct_repeated_dc(
+        &self,
+        dc: i16,
+        quant: &[u16; 64],
+        plane: &mut [u8],
+        samples: core::ops::Range<usize>,
+        layout: &IdctLayout,
+    ) -> Result<()> {
+        if let Some(value) = self.sample_of_lone_dc(dc, quant[0]) {
+            for row in 0..layout.size {
+                let begin: usize = row * layout.stride;
+                plane
+                    .get_mut(begin + samples.start..begin + samples.end)
+                    .ok_or_else(invalid_idct_destination)?
+                    .fill(value);
+            }
+            return Ok(());
+        }
+        for offset in samples.step_by(layout.size) {
+            self.idct_lone_dc(dc, quant, plane, offset, layout)?;
+        }
+        Ok(())
+    }
+
+    /// [`Self::idct_dc_with_layout`] for other sizes and transforms and for
+    /// extreme values.
+    #[inline(never)]
+    fn idct_lone_dc(
+        &self,
+        dc: i16,
+        quant: &[u16; 64],
+        plane: &mut [u8],
+        offset: usize,
+        layout: &IdctLayout,
+    ) -> Result<()> {
+        let mut coeffs: [i16; 64] = [0; 64];
+        coeffs[0] = dc;
+        self.idct_block_with_layout(&coeffs, quant, plane, offset, layout, true)
+    }
+
     /// Every write fits in the checked span of `(size - 1) * stride + size`
     /// bytes. The 8x8 ISLOW SIMD kernel also guards its own raw store.
     /// `dc_only` is true only when the entropy decoder proved all AC terms
@@ -463,14 +540,8 @@ impl<'a> Decoder<'a> {
             dst[0] = idct_scaled::idct_1x1(coeffs, quant);
             return Ok(());
         }
-        if dc_only && n <= 8 && matches!(self.dct_method, DctMethod::IsLow) {
-            // With no AC, the first pass gives 4 * DC and the second
-            // gives (4 * DC + 16) >> 5, exactly the 1x1 result. Keep
-            // extreme inputs on their original kernels because the SIMD
-            // first pass can wrap in 16-bit lanes (#793).
-            let dc = i32::from(coeffs[0]) * i32::from(quant[0]);
-            if (-1024..=1023).contains(&dc) {
-                let value = idct_scaled::idct_1x1(coeffs, quant);
+        if dc_only && n <= 8 {
+            if let Some(value) = self.sample_of_lone_dc(coeffs[0], quant[0]) {
                 match n {
                     2 => copy_block_rows::<2>(dst, stride, &[value; 4]),
                     4 => copy_block_rows::<4>(dst, stride, &[value; 16]),
@@ -1672,6 +1743,30 @@ fn copy_block_rows<const N: usize>(dst: &mut [u8], stride: usize, block: &[u8]) 
     }
 }
 
+/// Fills the 8 by 8 samples at `offset`.
+///
+/// One check is enough for all rows. The stride has 32 bits here, so that the
+/// compiler sees that no product wraps; the rows are written out, so that it
+/// compares each with that check.
+#[inline(always)]
+fn fill_8x8(plane: &mut [u8], offset: usize, stride: usize, value: u8) -> Result<()> {
+    let (Some(dst), Ok(stride)) = (plane.get_mut(offset..), u32::try_from(stride)) else {
+        return Err(invalid_idct_destination());
+    };
+    let stride: usize = stride as usize;
+    let len: usize = dst.len();
+    if len < 8 || len - 8 < 7 * stride {
+        return Err(invalid_idct_destination());
+    }
+    macro_rules! fill_rows {
+        ($($row:literal)*) => {
+            $(dst[$row * stride..][..8].copy_from_slice(&[value; 8]);)*
+        };
+    }
+    fill_rows!(0 1 2 3 4 5 6 7);
+    Ok(())
+}
+
 #[cfg(test)]
 mod idct_block_into_tests {
     use super::Decoder;
@@ -1732,30 +1827,89 @@ mod idct_block_into_tests {
                         .unwrap();
                     assert_eq!(actual, expected, "{method:?} {n}x{n} DC={dc} quant={step}");
                 };
-                for dc in [
-                    i16::MIN,
-                    -1025,
-                    -1024,
-                    -1020,
-                    -5,
-                    -4,
-                    -1,
-                    0,
-                    4,
-                    1019,
-                    1023,
-                    1024,
-                    i16::MAX,
-                ] {
-                    for step in [1, 3, 255, 65535] {
-                        check(dc, step);
-                    }
+                for_each_lone_dc(method, check);
+            }
+        }
+    }
+
+    /// Calls `check` with DC values and quantization steps: extreme ones, and
+    /// those between which one sample value differs from the next.
+    fn for_each_lone_dc(method: DctMethod, check: impl Fn(i16, u16)) {
+        let values: [i16; 14] = [
+            i16::MIN,
+            -1032,
+            -1025,
+            -1024,
+            -1020,
+            -5,
+            -4,
+            -1,
+            0,
+            4,
+            1019,
+            1023,
+            1024,
+            i16::MAX,
+        ];
+        for &dc in values.iter().step_by(if cfg!(miri) { 5 } else { 1 }) {
+            for step in [1, 3, 255, 65535] {
+                check(dc, step);
+            }
+        }
+        if method == DctMethod::IsLow && !cfg!(miri) {
+            for dc in -1024..=1023 {
+                check(dc, 1);
+            }
+        }
+    }
+
+    /// Blocks that are given by their DC value alone, one by one and side by
+    /// side, are those of the ordinary IDCT, and nothing else is touched.
+    #[test]
+    fn lone_dc_values_match_the_ordinary_idct() {
+        let jpeg = decoder_bytes();
+        let mut decoder = Decoder::new(&jpeg).expect("header");
+        for method in [DctMethod::IsLow, DctMethod::IsFast, DctMethod::Float] {
+            decoder.set_dct_method(method);
+            for n in 1..=16 {
+                if cfg!(miri) && !matches!(n, 1 | 2 | 5 | 8 | 9) {
+                    continue;
                 }
-                if n <= 8 && method == DctMethod::IsLow && !cfg!(miri) {
-                    for dc in -1024..=1023 {
-                        check(dc, 1);
+                let stride = 3 * n + 2;
+                let layout = super::IdctLayout::new(n, stride).unwrap();
+                let check = |dc: i16, step: u16| {
+                    let mut coeffs = [0i16; 64];
+                    coeffs[0] = dc;
+                    let quant = [step; 64];
+                    let [mut expected, mut single, mut repeated] = [[CANARY; 900]; 3];
+                    for offset in [7, 7 + n, 7 + 2 * n] {
+                        decoder
+                            .idct_block_into(&coeffs, &quant, &mut expected, offset, stride, n)
+                            .unwrap();
+                        decoder
+                            .idct_dc_with_layout(dc, &quant, &mut single, offset, &layout)
+                            .unwrap();
                     }
-                }
+                    decoder
+                        .idct_repeated_dc(dc, &quant, &mut repeated, 7..7 + 3 * n, &layout)
+                        .unwrap();
+                    assert!(
+                        single == expected && repeated == expected,
+                        "{method:?} {n}x{n} DC={dc} quant={step}"
+                    );
+                };
+                for_each_lone_dc(method, check);
+
+                // One sample too few is an error.
+                let mut plane = [CANARY; 900];
+                let short = &mut plane[..(n - 1) * stride + n - 1];
+                let quant = [1u16; 64];
+                assert!(decoder
+                    .idct_dc_with_layout(8, &quant, short, 0, &layout)
+                    .is_err());
+                assert!(decoder
+                    .idct_repeated_dc(8, &quant, short, 0..n, &layout)
+                    .is_err());
             }
         }
     }

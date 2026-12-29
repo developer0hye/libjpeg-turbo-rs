@@ -220,7 +220,7 @@ three things.
   without a C compiler or the stock tools.
 - **Not covered anywhere:** `cross-arch.yml` and `wasm.yml` (root package
   only), `full-c-parity.yml` (root `--test` targets), and Fuzz Smoke — all
-  thirteen fuzz targets drive the Rust API, so **no fuzzer reaches the C ABI**.
+  fourteen fuzz targets drive the Rust API, so **no fuzzer reaches the C ABI**.
   Criterion 3's C-ABI half landed 2026-09-09 as the misuse harness above — a
   process-isolated test, not a fuzzer — so what is still open here is fuzzing
   across the boundary, not driving it.

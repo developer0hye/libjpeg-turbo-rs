@@ -172,6 +172,9 @@ Not counted anywhere:
   when given a caller buffer (P4-213), a vertical crop's copy of the output,
   and `TjHandle`'s `TJPARAM_BOTTOMUP` row flip;
 - any row or block scratch beyond the buffers above;
+- the tables and the window of the Huffman decoder: at most 90 KiB per decode,
+  whatever the size of the picture (the tables for the codes of Annex K, 42,000
+  bytes of it, are made once and kept for the life of the process);
 - the warning strings a lenient decode collects, at most
   `MAX_DECODE_WARNINGS` (64) of them per decode plus one count of the rest
   (P4-215);

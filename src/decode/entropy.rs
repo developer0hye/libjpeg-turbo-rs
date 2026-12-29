@@ -98,6 +98,11 @@ impl McuDecoder {
         self.dc_pred[component_index]
     }
 
+    /// The predictors of all components, for [`super::mcu_runs`].
+    pub(super) fn predictors(&mut self) -> &mut [i16; 4] {
+        &mut self.dc_pred
+    }
+
     pub fn reset(&mut self) {
         self.dc_pred = [0; 4];
     }

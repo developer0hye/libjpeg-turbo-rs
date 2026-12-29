@@ -103,6 +103,13 @@ name = "fuzz_api_sequence"
 path = "fuzz_targets/fuzz_api_sequence.rs"
 doc = false
 
+# The Huffman decoder of whole runs of MCUs against the one of single symbols,
+# both in this library.
+[[bin]]
+name = "fuzz_entropy_runs_diff"
+path = "fuzz_targets/fuzz_entropy_runs_diff.rs"
+doc = false
+
 # Differential targets against C oracle programs (`examples/*_c_oracle.c`)
 # built by `fuzz/build_c_oracles.sh`: YCbCr output (P4-244), raw component
 # planes, and lossless decode (P4-247). They exit with an error, rather than

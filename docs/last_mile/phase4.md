@@ -8588,8 +8588,9 @@ the harness first would only pin current behaviour.
   IDCT store left is the safe `pub(crate) fn simd::idct_islow_8x8_strided`
   (`src/simd/mod.rs`, one site, inventoried there). The gate held
   thirty-two parser files as of 2026-11-11 (the five scan drivers and `color.rs` in
-  `pipeline_impl/` joined; now thirty-five with `packed_rows.rs`,
-  `precision12.rs` and `strip_output.rs`) and seven unsafe-free kernels (`idct_extended.rs`,
+  `pipeline_impl/` joined; now thirty-nine with `packed_rows.rs`,
+  `precision12.rs`, `strip_output.rs` and the four files of the row decoder)
+  and seven unsafe-free kernels (`idct_extended.rs`,
   `idct_scaled.rs`); `INVENTORY_OWNED` is empty. The inventory lost 31 sites
   and gained 1. Cost: within noise on every decode path and scale (aarch64,
   `experiments/pipeline.tsv`, `idct.tsv`, `progressive.tsv`).
