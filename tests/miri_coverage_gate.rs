@@ -43,6 +43,12 @@
 //!   Miri suites), so pointer-width struct offsets (P4-196, P4-333) and 32-bit
 //!   `usize`/`JDIMENSION` wraps (P4-194, P4-139) are interpreted on every pull
 //!   request rather than passing 64-bit Miri unseen;
+//! * the C-ABI library-manager tests (P4-335) are selected, each one runnable,
+//!   and their step carries no libtest filter — they read `cinfo->src` /
+//!   `cinfo->dest` through the pointer the library published, after calls that
+//!   used to write the manager through its owning `Box`; the native legs read
+//!   the same bytes either way, and only an interpreter sees the pointer lose
+//!   its permission;
 //! * every surface's named test sits at the top level of its file with no
 //!   `#[cfg(...)]` of its own, and the file carries no inner `cfg` or `cfg_attr`
 //!   (`#![...]` at any indent, a helper `mod`'s included) but the wasm32
@@ -72,7 +78,8 @@
 //!   `capi_no_handle_error_str`, `capi_handle_error_str`,
 //!   `capi_error_exit_destroys`, `capi_common_prefix_miri`,
 //!   `capi_alloc_sarray_precision`, `capi_alloc_table_pool`,
-//!   `capi_p4_194_array_guards`, or `capi_span_overflow_guards` passes a
+//!   `capi_p4_194_array_guards`, `capi_span_overflow_guards`, or
+//!   `capi_library_manager_pointers` passes a
 //!   libtest filter after `--`,
 //!   which would narrow the suite to a subset while every selection above still
 //!   sees its name (the `--lib` step's `--skip simd::` is required, so filters
@@ -272,6 +279,57 @@ const HANDLE_ERROR_STRINGS: [Surface; 4] = [
 const CAPI_HANDLE_ERROR_STR: &str = "crates/libjpeg-turbo-rs-capi/tests/capi_handle_error_str.rs";
 const CAPI_HANDLE_ERROR_STR_SELECTION: &str = "--test capi_handle_error_str";
 
+/// The `cinfo->src` / `cinfo->dest` pointer the library publishes (P4-335).
+/// Each test reads the manager through it after library calls that write the
+/// manager; natively those reads see the same bytes whichever path the write
+/// took, so only an interpreter sees the pointer lose its permission. One
+/// surface per test: each reaches a different writer (the mem installs and
+/// the encode/decode, a second `jpeg_mem_dest`, a second `jpeg_mem_src`, a
+/// second `jpeg_stdio_src`, a second `jpeg_stdio_dest`, `jpeg_abort_compress`).
+const LIBRARY_MANAGER_POINTERS: [Surface; 6] = [
+    Surface {
+        named:
+            "C-ABI cinfo->src / cinfo->dest read after the install, an encode and a decode (P4-335)",
+        suite: CAPI_LIBRARY_MANAGER_POINTERS,
+        selection: CAPI_LIBRARY_MANAGER_POINTERS_SELECTION,
+        tests: &["published_managers_stay_usable_through_an_encode_and_a_decode"],
+    },
+    Surface {
+        named: "C-ABI cinfo->dest held across a second jpeg_mem_dest (P4-335)",
+        suite: CAPI_LIBRARY_MANAGER_POINTERS,
+        selection: CAPI_LIBRARY_MANAGER_POINTERS_SELECTION,
+        tests: &["dest_pointer_held_across_a_second_jpeg_mem_dest"],
+    },
+    Surface {
+        named: "C-ABI cinfo->src held across a second jpeg_mem_src (P4-335)",
+        suite: CAPI_LIBRARY_MANAGER_POINTERS,
+        selection: CAPI_LIBRARY_MANAGER_POINTERS_SELECTION,
+        tests: &["src_pointer_held_across_a_second_jpeg_mem_src"],
+    },
+    Surface {
+        named: "C-ABI cinfo->src held across a second jpeg_stdio_src (P4-335)",
+        suite: CAPI_LIBRARY_MANAGER_POINTERS,
+        selection: CAPI_LIBRARY_MANAGER_POINTERS_SELECTION,
+        tests: &["src_pointer_held_across_a_second_jpeg_stdio_src"],
+    },
+    Surface {
+        named: "C-ABI cinfo->dest held across a second jpeg_stdio_dest (P4-335)",
+        suite: CAPI_LIBRARY_MANAGER_POINTERS,
+        selection: CAPI_LIBRARY_MANAGER_POINTERS_SELECTION,
+        tests: &["dest_pointer_held_across_a_second_jpeg_stdio_dest"],
+    },
+    Surface {
+        named: "C-ABI cinfo->dest held across jpeg_abort_compress (P4-335)",
+        suite: CAPI_LIBRARY_MANAGER_POINTERS,
+        selection: CAPI_LIBRARY_MANAGER_POINTERS_SELECTION,
+        tests: &["dest_pointer_held_across_jpeg_abort_compress"],
+    },
+];
+
+const CAPI_LIBRARY_MANAGER_POINTERS: &str =
+    "crates/libjpeg-turbo-rs-capi/tests/capi_library_manager_pointers.rs";
+const CAPI_LIBRARY_MANAGER_POINTERS_SELECTION: &str = "--test capi_library_manager_pointers";
+
 /// An `error_exit` that destroys the object before it leaves (P4-302, #735):
 /// upstream's default handler calls `jpeg_destroy`, which frees the shim's
 /// private state while the raising shim frames are still on the stack. A
@@ -450,7 +508,7 @@ const THIRTY_TWO_BIT_SELECTIONS: [&str; 10] = [
 /// remove while the selection check above still saw the suite's name (codex
 /// review, 2026-12-04). The `--lib` run is not here: its `--skip simd::` is a
 /// filter this job requires.
-const UNFILTERED_SELECTIONS: [&str; 10] = [
+const UNFILTERED_SELECTIONS: [&str; 11] = [
     "--test miri_",
     CAPI_LAYOUT_ADOPTION_SELECTION,
     CAPI_NO_HANDLE_ERROR_STR_SELECTION,
@@ -461,6 +519,7 @@ const UNFILTERED_SELECTIONS: [&str; 10] = [
     CAPI_ALLOC_TABLE_POOL_SELECTION,
     CAPI_P4_194_ARRAY_GUARDS_SELECTION,
     CAPI_SPAN_OVERFLOW_GUARDS_SELECTION,
+    CAPI_LIBRARY_MANAGER_POINTERS_SELECTION,
 ];
 
 const MANY_SEEDS: &str = "-Zmiri-many-seeds";
@@ -1344,6 +1403,7 @@ fn the_miri_job_selects_every_surface_criterion_1_names() {
         .chain(HANDLE_ERROR_STRINGS.iter())
         .chain(ERROR_EXIT_DESTROYS.iter())
         .chain(POINTER_WIDTH_AND_WRAP_SURFACES.iter())
+        .chain(LIBRARY_MANAGER_POINTERS.iter())
         .collect();
     let problems: Vec<String> = selection_problems(&workflow, &surfaces);
     assert!(
@@ -1371,6 +1431,7 @@ fn every_named_test_exists_and_at_least_one_runs_per_surface() {
         .chain(HANDLE_ERROR_STRINGS.iter())
         .chain(ERROR_EXIT_DESTROYS.iter())
         .chain(POINTER_WIDTH_AND_WRAP_SURFACES.iter())
+        .chain(LIBRARY_MANAGER_POINTERS.iter())
     {
         let source: String = suite_text(surface.suite);
         problems.extend(suite_problems(&source, surface));
@@ -1452,6 +1513,7 @@ fn healthy_job() -> String {
           --test capi_alloc_table_pool
           --test capi_p4_194_array_guards
           --test capi_span_overflow_guards
+          --test capi_library_manager_pointers
         env:
           MIRIFLAGS: -Zmiri-disable-isolation
       - run: >
@@ -1499,6 +1561,7 @@ fn the_rules_reject_each_way_the_job_can_go_stale() {
         .chain(HANDLE_ERROR_STRINGS.iter())
         .chain(ERROR_EXIT_DESTROYS.iter())
         .chain(POINTER_WIDTH_AND_WRAP_SURFACES.iter())
+        .chain(LIBRARY_MANAGER_POINTERS.iter())
         .collect();
     assert_eq!(
         selection_problems(&healthy_job(), &surfaces),
@@ -1778,6 +1841,7 @@ fn dropping_a_selection_from_the_real_workflow_is_reported() {
         .chain(HANDLE_ERROR_STRINGS.iter())
         .chain(ERROR_EXIT_DESTROYS.iter())
         .chain(POINTER_WIDTH_AND_WRAP_SURFACES.iter())
+        .chain(LIBRARY_MANAGER_POINTERS.iter())
         .collect();
     let real: String = workflow_text();
     assert_eq!(
@@ -2177,6 +2241,7 @@ fn the_cfg_rule_rejects_every_way_a_suite_can_leave_the_interpreter() {
         .chain(HANDLE_ERROR_STRINGS.iter())
         .chain(ERROR_EXIT_DESTROYS.iter())
         .chain(POINTER_WIDTH_AND_WRAP_SURFACES.iter())
+        .chain(LIBRARY_MANAGER_POINTERS.iter())
     {
         if audited.insert(surface.suite) {
             let source: String = suite_text(surface.suite);

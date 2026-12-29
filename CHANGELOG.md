@@ -8,6 +8,15 @@ and `git log` between tags.
 
 ## [Unreleased]
 
+### Fixed
+
+- `cinfo->src` and `cinfo->dest`, as `jpeg_mem_src` / `jpeg_stdio_src` and
+  `jpeg_mem_dest` / `jpeg_stdio_dest` publish them, stay usable for as long
+  as upstream's do (P4-335): the library now writes those managers only
+  through the pointer it published, so a caller may read the manager at any
+  point, and a copy of the pointer taken before a second install still names
+  it afterwards, as with upstream's permanent-pool managers.
+
 ## [0.10.2] - 2026-12-11
 
 Adds the bounded-heap packed RGB row decode API to `libjpeg-turbo-rs` 0.10.2
