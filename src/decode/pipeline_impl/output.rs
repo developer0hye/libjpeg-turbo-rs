@@ -67,8 +67,12 @@ impl Decoder<'_> {
             crate::decode::color::gray_to_rgb565_dithered_row(row, out_row, row.len(), y);
             return;
         }
-        if let Some(kernel) = (self.routines.gray_row)(out_format) {
-            return kernel(row, out_row);
+        // For fewer pixels the loops below take less time than a kernel, which
+        // copies a short row into a buffer and back.
+        if row.len() > 16 {
+            if let Some(kernel) = (self.routines.gray_row)(out_format) {
+                return kernel(row, out_row);
+            }
         }
         // The format is matched once per row, and each arm walks whole pixels, so
         // the copies vectorize (an interleaved store on NEON); matched per pixel

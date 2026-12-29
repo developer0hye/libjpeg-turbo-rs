@@ -1140,8 +1140,9 @@ impl<'a> Decoder<'a> {
     /// path so the rounding behaviour cannot silently diverge.
     #[inline(always)]
     pub(super) fn fancy_h1v2_row(cur: &[u8], adj: &[u8], out: &mut [u8], width: usize, bias: u16) {
-        for i in 0..width {
-            out[i] = ((3 * cur[i] as u16 + adj[i] as u16 + bias) >> 2) as u8;
+        let columns = cur[..width].iter().zip(&adj[..width]);
+        for (out, (&cur, &adj)) in out[..width].iter_mut().zip(columns) {
+            *out = ((3 * u16::from(cur) + u16::from(adj) + bias) >> 2) as u8;
         }
     }
 

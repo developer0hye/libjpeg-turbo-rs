@@ -288,6 +288,11 @@ fn convert_row<
     }
 }
 
+/// Pixels of the shortest row that a kernel converts. It copies a row shorter
+/// than a step into a buffer and back, and for fewer pixels that takes longer
+/// than the scalar function.
+pub(super) const SHORTEST: usize = 10;
+
 /// Generate the AVX2 color conversion function of a pixel format.
 macro_rules! avx2_color_convert_fn {
     (
@@ -300,8 +305,8 @@ macro_rules! avx2_color_convert_fn {
         /// This is a **safe** function, so it must hold for *every* argument
         /// combination, not only the ones dispatch produces (P4-135): the
         /// kernel takes slices of exactly `width` pixels, cut out here with
-        /// bounds checks, and runs only on a CPU with AVX2. Elsewhere the
-        /// scalar path runs.
+        /// bounds checks, and runs only on a CPU with AVX2. Elsewhere, and for
+        /// fewer than [`SHORTEST`] pixels, the scalar path runs.
         ///
         /// Feature detection goes through `cpu_has!`, not
         /// `std::arch::is_x86_feature_detected!` directly: the latter lives in
@@ -318,7 +323,7 @@ macro_rules! avx2_color_convert_fn {
                 .expect("the bytes of a row fit in `usize`");
             let (y, cb, cr) = (&y[..width], &cb[..width], &cr[..width]);
             let out: &mut [u8] = &mut out[..out_bytes];
-            if crate::cpu_has!("avx2") {
+            if width >= SHORTEST && crate::cpu_has!("avx2") {
                 // SAFETY: AVX2 confirmed by runtime detection immediately
                 // above, which is all that the kernel asks for.
                 unsafe {

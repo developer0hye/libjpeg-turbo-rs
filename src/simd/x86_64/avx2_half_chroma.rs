@@ -92,10 +92,10 @@ fn sum_step<const COLUMNS: usize>(
 /// [`sum_step`] for a row; as in [`convert_row`], the last step ends with it.
 #[target_feature(enable = "avx2")]
 fn sum_row<const COLUMNS: usize>(near: &[u8], far: &[u8], middle: i16, to: &mut [i16]) {
-    let middle: __m256i = _mm256_set1_epi16(middle);
+    let middles: __m256i = _mm256_set1_epi16(middle);
     let rows = ymm::chunks(near).zip(ymm::chunks(far));
     for ((near, far), to) in rows.zip(ymm::chunks_mut(to)) {
-        sum_step::<COLUMNS>(near, far, middle, to);
+        sum_step::<COLUMNS>(near, far, middles, to);
     }
     if near.len().is_multiple_of(COLUMNS) {
         return;
@@ -103,11 +103,12 @@ fn sum_row<const COLUMNS: usize>(near: &[u8], far: &[u8], middle: i16, to: &mut 
     if let (Some(near), Some(far), Some(to)) =
         (near.last_chunk(), far.last_chunk(), to.last_chunk_mut())
     {
-        sum_step::<COLUMNS>(near, far, middle, to);
+        sum_step::<COLUMNS>(near, far, middles, to);
     } else {
-        let mut sums: [i16; COLUMNS] = [0; COLUMNS];
-        sum_step(&ymm::padded(near), &ymm::padded(far), middle, &mut sums);
-        to.copy_from_slice(&sums[..to.len()]);
+        // Copying so few columns into a buffer and back takes longer.
+        for ((&near, &far), to) in near.iter().zip(far).zip(to) {
+            *to = 3 * i16::from(near) + i16::from(far) + middle;
+        }
     }
 }
 

@@ -9,6 +9,7 @@
 
 use super::avx2_color::{
     add_luma, chroma_parts, convert_pixel, pair_low_bytes, split_luma, store_pixels, Colors,
+    SHORTEST,
 };
 use super::ymm;
 use core::arch::x86_64::*;
@@ -102,7 +103,8 @@ fn convert_rows(
     }
 }
 
-/// Merged 4:2:2 row to RGB; the scalar path runs without AVX2.
+/// Merged 4:2:2 row to RGB; the scalar path runs without AVX2 and for rows of
+/// fewer than [`SHORTEST`] pixels.
 ///
 /// # Panics
 ///
@@ -119,7 +121,7 @@ pub fn avx2_merged_h2v1_ycbcr_to_rgb(
     let columns: usize = width.div_ceil(2);
     let (y, cb, cr) = (&y_row[..width], &cb_row[..columns], &cr_row[..columns]);
     let out: &mut [u8] = &mut rgb_out[..rgb_bytes(width)];
-    if crate::cpu_has!("avx2") {
+    if width >= SHORTEST && crate::cpu_has!("avx2") {
         // SAFETY: AVX2 confirmed immediately above, which is all that the
         // kernel asks for.
         unsafe { convert_rows((y, out), None, cb, cr) }
@@ -128,7 +130,8 @@ pub fn avx2_merged_h2v1_ycbcr_to_rgb(
     }
 }
 
-/// Merged pair of 4:2:0 rows to RGB; the scalar path runs without AVX2.
+/// Merged pair of 4:2:0 rows to RGB; the scalar path runs without AVX2 and for
+/// rows of fewer than [`SHORTEST`] pixels.
 ///
 /// # Panics
 ///
@@ -151,7 +154,7 @@ pub fn avx2_merged_h2v2_ycbcr_to_rgb(
     let (cb, cr) = (&cb_row[..columns], &cr_row[..columns]);
     let out0: &mut [u8] = &mut rgb_out0[..rgb_bytes(width)];
     let out1: &mut [u8] = &mut rgb_out1[..rgb_bytes(width)];
-    if crate::cpu_has!("avx2") {
+    if width >= SHORTEST && crate::cpu_has!("avx2") {
         // SAFETY: AVX2 confirmed immediately above, which is all that the
         // kernel asks for.
         unsafe { convert_rows((y0, out0), Some((y1, out1)), cb, cr) }
