@@ -6,10 +6,10 @@ use super::{
     build_huff_table, compress_optimized_with_params, convert_to_ycbcr, encode_color_mcu,
     encode_color_mcu_with_dummies, encode_single_block, format, fullsize_smooth_plane,
     gather_block, gather_downsampled_block, h2v2_smooth_downsample_plane, marker_writer,
-    pad_plane_to_mcu_grid, scale_quant_for_fdct, scale_quant_for_ifast, select_bgr_to_ycbcr_fn,
-    select_bgra_to_ycbcr_fn, select_rgba_to_ycbcr_fn, tables, vec, BitWriter, ColorConvertRowFn,
-    CompressParams, DctMethod, HuffTable, HuffmanEncoder, HuffmanTableDef, ImageLayout, JpegError,
-    PixelFormat, QuantDivisors, ResolvedHuffman, Result, Subsampling, ToString, Vec,
+    pad_plane_to_mcu_grid, scale_quant_for_fdct, scale_quant_for_ifast, select_color_row, tables,
+    vec, BitWriter, ColorConvertRowFn, CompressParams, DctMethod, HuffTable, HuffmanEncoder,
+    HuffmanTableDef, ImageLayout, JpegError, PixelFormat, QuantDivisors, ResolvedHuffman, Result,
+    Subsampling, ToString, Vec,
 };
 
 /// Single-pass baseline encode — the one implementation behind `compress`,
@@ -178,13 +178,9 @@ pub fn compress_with_params(params: &CompressParams<'_>) -> Result<Vec<u8>> {
     // of pre-allocating full-size planes. Keeps data in L1/L2 cache between
     // color conversion and encoding.
     // Select format-specific color conversion function + BPP for the fast path.
-    let fused_color_fn: Option<(ColorConvertRowFn, usize)> = match pixel_format {
-        PixelFormat::Rgb => Some((enc_simd.rgb_to_ycbcr_row, 3)),
-        PixelFormat::Rgba => Some((select_rgba_to_ycbcr_fn(), 4)),
-        PixelFormat::Bgr => Some((select_bgr_to_ycbcr_fn(), 3)),
-        PixelFormat::Bgra => Some((select_bgra_to_ycbcr_fn(), 4)),
-        _ => None,
-    };
+    let fused_color_fn: Option<(ColorConvertRowFn, usize)> =
+        select_color_row(pixel_format, &enc_simd)
+            .map(|convert| (convert, pixel_format.bytes_per_pixel()));
     if is_grayscale {
         // After the first constant block in a run, the DC difference is zero
         // and the only AC symbol is EOB. Caller-supplied tables retain the

@@ -95,5 +95,9 @@ harness = false
 name = "encode"
 harness = false
 
+[[bench]]
+name = "yuv"
+harness = false
+
 [profile.release]
 lto = true

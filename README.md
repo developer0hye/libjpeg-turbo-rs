@@ -291,6 +291,12 @@ where `decode_raw` consults it: sequential Huffman scans, not lenient
 interleaved ones); `Decoder::decode_yuv_planes_into_with_warnings` also
 returns the warnings a lenient decode recovered from.
 
+For color conversion without JPEG compression, `yuv::encode_yuv` and
+`yuv::decode_yuv` use a packed buffer. Their `_planes` variants work with
+separate planes. The Y stride is `yuv_plane_width(0, width, subsampling)`.
+Short planes return `JpegError::BufferTooSmall`. RGB565 output uses native
+byte order, including for a single grayscale plane. CMYK output is unsupported.
+
 ### Compress
 
 ```rust
