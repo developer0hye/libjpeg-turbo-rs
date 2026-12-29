@@ -1,6 +1,96 @@
 # Encoding Performance Report
 
-Rust libjpeg-turbo-rs vs C libjpeg-turbo (3.1.0) encoding performance.
+Rust libjpeg-turbo-rs vs C libjpeg-turbo encoding performance on aarch64.
+
+## 2026-12-29: many blocks in one Huffman loop
+
+On 64-bit Arm the encoder takes 25 to 46% less time than before for the
+pictures below, and 13 to 39% less than C. The files are byte for byte the
+same for every valid Huffman table. Three things changed:
+
+- `src/encode/huffman_batch.rs` codes up to 32 blocks in one loop, four codes
+  a round. The coder it replaces runs one loop per block, whose last branch is
+  hard to predict.
+- `src/simd/aarch64/huffman_batch.rs` takes samples to quantized coefficients
+  in zigzag order without storing anything in between, and lists where the
+  coefficients that are not zero stand.
+- `src/simd/aarch64/color_encode.rs` computes Y, Cb and Cr from G, R − G and
+  B − G. That leaves Y two 32-bit products instead of three, and Cb and Cr
+  need only 16-bit lanes.
+
+This path serves RGB, RGBA, BGR and BGRA input with the accurate integer DCT
+and the default or caller-supplied Huffman tables, on little-endian aarch64
+with the `simd` feature. Other pixel formats, grayscale, RGB stored without
+conversion, YUV planes, 12-bit samples, DCT coefficients, optimized Huffman
+tables, progressive and arithmetic coding, input smoothing, the fast and
+floating-point DCT, sampling factors that no `Subsampling` names, quantization
+steps above 2,000 (with `Encoder`, qualities 1 to 3 have some),
+`JSIMD_FORCENONE=1` and the other architectures still code block by block.
+
+- **Platform**: Apple M2, macOS 27.2.1, rustc 1.98.0, stock release profile
+- **C**: libjpeg-turbo 3.2.0 (Homebrew) through the TurboJPEG API
+- **Setting**: quality 75, RGB input, one thread
+- **Before**: `main` at `8d020857`
+- **Method**: medians of six rounds. In every round each program ran in a
+  process of its own and reported its best time, and the order of the three
+  programs was turned round after every round. The new encoder won all six
+  rounds against both others in all 30 cases.
+
+| Picture | Subsampling | Before (µs) | Now (µs) | C (µs) | Change | Now / C |
+|---|---|---|---|---|---|---|
+| photo 64×64 | 4:2:0 | 12.4 | 8.6 | 13.0 | −31% | 0.66× |
+| photo 64×64 | 4:2:2 | 14.4 | 9.9 | 15.0 | −31% | 0.66× |
+| photo 64×64 | 4:4:4 | 18.0 | 12.3 | 19.0 | −32% | 0.65× |
+| photo 320×240 | 4:2:0 | 210.3 | 117.8 | 183.0 | −44% | 0.64× |
+| photo 320×240 | 4:2:2 | 248.4 | 141.6 | 226.0 | −43% | 0.63× |
+| photo 320×240 | 4:4:4 | 339.6 | 186.1 | 302.0 | −45% | 0.62× |
+| photo 640×480 | 4:2:0 | 759.5 | 414.6 | 656.5 | −45% | 0.63× |
+| photo 640×480 | 4:2:2 | 908.5 | 495.1 | 796.5 | −45% | 0.62× |
+| photo 640×480 | 4:4:4 | 1,167 | 650.2 | 1,035 | −44% | 0.63× |
+| photo 1280×720 | 4:2:0 | 2,579 | 1,406 | 2,248 | −45% | 0.63× |
+| photo 1280×720 | 4:2:2 | 3,116 | 1,685 | 2,782 | −46% | 0.61× |
+| photo 1280×720 | 4:4:4 | 4,141 | 2,244 | 3,688 | −46% | 0.61× |
+| photo 1920×1080 | 4:2:0 | 5,790 | 3,164 | 5,066 | −45% | 0.62× |
+| photo 1920×1080 | 4:2:2 | 6,971 | 3,789 | 6,248 | −46% | 0.61× |
+| photo 1920×1080 | 4:4:4 | 9,214 | 5,006 | 8,256 | −46% | 0.61× |
+| photo 2560×1440 | 4:2:0 | 10,422 | 5,659 | 9,035 | −46% | 0.63× |
+| photo 2560×1440 | 4:2:2 | 12,558 | 6,792 | 11,184 | −46% | 0.61× |
+| photo 2560×1440 | 4:4:4 | 16,674 | 9,045 | 14,781 | −46% | 0.61× |
+| photo 3840×2160 | 4:2:0 | 23,431 | 12,816 | 20,286 | −45% | 0.63× |
+| photo 3840×2160 | 4:2:2 | 28,384 | 15,861 | 25,089 | −44% | 0.63× |
+| photo 3840×2160 | 4:4:4 | 37,527 | 20,443 | 33,390 | −46% | 0.61× |
+| graphic 640×480 | 4:2:0 | 463.7 | 309.2 | 411.5 | −33% | 0.75× |
+| graphic 640×480 | 4:2:2 | 583.9 | 388.1 | 535.0 | −34% | 0.73× |
+| graphic 640×480 | 4:4:4 | 767.0 | 535.7 | 757.5 | −30% | 0.71× |
+| graphic 1920×1080 | 4:2:0 | 2,853 | 1,990 | 2,614 | −30% | 0.76× |
+| graphic 1920×1080 | 4:2:2 | 3,606 | 2,501 | 3,344 | −31% | 0.75× |
+| graphic 1920×1080 | 4:4:4 | 4,714 | 3,474 | 4,727 | −26% | 0.73× |
+| checker 640×480 | 4:2:0 | 619.0 | 442.9 | 510.0 | −28% | 0.87× |
+| checker 640×480 | 4:2:2 | 724.3 | 518.8 | 634.0 | −28% | 0.82× |
+| checker 640×480 | 4:4:4 | 894.5 | 674.5 | 878.5 | −25% | 0.77× |
+
+BGR input took the same time as RGB, and RGBA and BGRA at most 2% more (the
+photo at 640×480 and 1920×1080, 4:2:0 and 4:4:4), which is 36 to 39% less than C.
+
+Four larger pictures (2.3 to 28 megapixels) at qualities 50, 75, 90 and 98
+took 30 to 49% less time than before and 23 to 41% less than C in seven
+rounds. Every process of the six rounds began with 4:2:0 at quality 91, mainly
+to warm up the core. In those times the checkerboard took 18% less than before
+and only 5% less than C (623, 512 and 539 µs), the other nine pictures 28 to
+45% and 24 to 38% less.
+
+There are two costs. Every image pays for the batch's buffers: at quality 50 a
+photo of 16×16 pixels took 2.3 µs before and takes 2.5 now, one of 32×32 took
+3.8 and takes 3.3. And the program grows by about 117 KB, most of it tables.
+
+`experiments/encode.tsv` and `experiments/color.tsv` have the single steps,
+also those that did not pay.
+
+## 2026-03-27: block by block
+
+The rest of this file is the report of 2026-03-27. It describes the coder that
+the other paths still use and a colour conversion that has since been
+replaced. Its times are for that date and C 3.1.0.
 
 - **Platform**: Apple Silicon (aarch64), NEON SIMD
 - **Quality**: 75 (default)
@@ -8,9 +98,9 @@ Rust libjpeg-turbo-rs vs C libjpeg-turbo (3.1.0) encoding performance.
 - **Date**: 2026-03-27
 - **Branch**: `perf/encode-lto-rawptr-fuse`
 
-## Benchmark Results
+### Benchmark Results
 
-### Full Matrix: Rust vs C
+#### Full Matrix: Rust vs C
 
 | Resolution | Subsampling | Rust (µs) | C (µs) | Ratio | Status |
 |------------|-------------|-----------|--------|-------|--------|
@@ -23,7 +113,7 @@ Rust libjpeg-turbo-rs vs C libjpeg-turbo (3.1.0) encoding performance.
 | 1920×1080 | 4:2:2 | 6471.9 | 6440.7 | **1.005×** | Parity |
 | 1920×1080 | 4:4:4 | 9632.9 | 9714.1 | **0.992×** | Rust faster |
 
-### Summary by Subsampling
+#### Summary by Subsampling
 
 | Subsampling | Avg Ratio | Notes |
 |-------------|-----------|-------|
@@ -31,13 +121,13 @@ Rust libjpeg-turbo-rs vs C libjpeg-turbo (3.1.0) encoding performance.
 | 4:2:2 | **0.987×** | Rust faster or at parity |
 | 4:2:0 | ~**1.01×** | Parity at low res, 4% gap at 1080p |
 
-## Key Findings
+### Key Findings
 
 1. **Rust matches or beats C in 7 out of 8 benchmark configurations.**
 2. The only case where C is measurably faster is 1920×1080 4:2:0 (~4% gap).
 3. At lower resolutions, Rust is consistently faster than C across all subsampling modes.
 
-## Root Cause of 1080p 4:2:0 Gap
+### Root Cause of 1080p 4:2:0 Gap
 
 The ~200µs gap on 1080p 4:2:0 is **structural function-call overhead**, not algorithmic:
 
@@ -48,11 +138,11 @@ The ~200µs gap on 1080p 4:2:0 is **structural function-call overhead**, not alg
 
 This gap is proportionally smaller at lower resolutions (fewer blocks) and for 4:4:4/4:2:2 (fewer blocks per MCU relative to total work).
 
-## Optimization History
+### Optimization History
 
 Starting point: **1.50× slower than C** (19,147µs vs 4,980µs on 1080p 4:2:0).
 
-### Session 1: NEON Foundation
+#### Session 1: NEON Foundation
 | Optimization | Savings |
 |---|---|
 | NEON downsample chroma blocks (vpadalq H2V2/H2V1) | -23.8% |
@@ -63,7 +153,7 @@ Starting point: **1.50× slower than C** (19,147µs vs 4,980µs on 1080p 4:2:0).
 | Branchless unchecked byte emission | -3.9% |
 | **Subtotal** | **19,147 → 7,610µs** |
 
-### Session 2: NEON Vectorized Huffman
+#### Session 2: NEON Vectorized Huffman
 | Optimization | Savings |
 |---|---|
 | NEON vectorized AC encode (vclzq + veorq + bitmap) | -13.7% |
@@ -71,7 +161,7 @@ Starting point: **1.50× slower than C** (19,147µs vs 4,980µs on 1080p 4:2:0).
 | Remove put_bits redundant masking | -3.6% |
 | **Subtotal** | **7,610 → 5,829µs** |
 
-### Session 3: LTO + Fusion
+#### Session 3: LTO + Fusion
 | Optimization | Savings |
 |---|---|
 | Fat LTO (cross-module devirtualization) | -3.2% |
@@ -82,14 +172,14 @@ Starting point: **1.50× slower than C** (19,147µs vs 4,980µs on 1080p 4:2:0).
 | Fused chroma downsample + FDCT + quantize | -1.4% (at 422) |
 | **Subtotal** | **5,829 → 5,274µs** |
 
-### Failed Experiments (13+)
+#### Failed Experiments (13+)
 See `experiments/encode.tsv` for full details. Notable failures:
 - MCU-level hoisting (3 attempts): ABI register pressure negates savings
 - `#[inline(always)]` encode_block: I-cache blowup (+7.7%)
 - Packed Huffman tables: larger table footprint outweighs saved load
 - Unrolled zigzag: register pressure regression
 
-## Profile Breakdown (1080p 4:2:0)
+### Profile Breakdown (1080p 4:2:0)
 
 | Component | % of Total | Notes |
 |-----------|-----------|-------|
@@ -100,7 +190,7 @@ See `experiments/encode.tsv` for full details. Notable failures:
 
 Both FDCT and color convert are at **algorithmic parity** with C (identical NEON operations, same fixed-point precision, same loop structure).
 
-## Possible Future Improvements
+### Possible Future Improvements
 
 1. **PGO (Profile-Guided Optimization)**: Compiler may optimize branch prediction and reduce prologue/epilogue with profile data. Not yet attempted.
 2. **BOLT**: Binary-level hot function layout optimization for I-cache efficiency.

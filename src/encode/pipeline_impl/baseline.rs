@@ -1,3 +1,5 @@
+#[cfg(all(target_arch = "aarch64", target_endian = "little", feature = "simd"))]
+use super::batched::{BatchedScan, McuRow};
 #[cfg(all(target_arch = "x86_64", feature = "simd"))]
 use super::may_use_islow_simd_kernel;
 #[cfg(all(target_arch = "x86_64", feature = "simd"))]
@@ -11,6 +13,9 @@ use super::{
     HuffmanTableDef, ImageLayout, JpegError, PixelFormat, QuantDivisors, ResolvedHuffman, Result,
     Subsampling, ToString, Vec,
 };
+
+#[cfg(all(target_arch = "aarch64", target_endian = "little", feature = "simd"))]
+use crate::encode::huffman_batch::BatchTables;
 
 /// Single-pass baseline encode — the one implementation behind `compress`,
 /// `compress_with_restart`, `compress_custom_quant` and
@@ -152,6 +157,37 @@ pub fn compress_with_params(params: &CompressParams<'_>) -> Result<Vec<u8>> {
     let mut prev_dc_cb: i16 = 0;
     let mut prev_dc_cr: i16 = 0;
 
+    // Select format-specific color conversion function + BPP for the fast path.
+    let fused_color_fn: Option<(ColorConvertRowFn, usize)> =
+        select_color_row(pixel_format, &enc_simd)
+            .map(|convert| (convert, pixel_format.bytes_per_pixel()));
+
+    // Codes the MCUs of the fused path many blocks at a time.
+    #[cfg(all(target_arch = "aarch64", target_endian = "little", feature = "simd"))]
+    let mut batched: Option<BatchedScan> = if BatchedScan::serves(
+        fused_color_fn.is_some(),
+        dct_method,
+        crate::simd::scalar_requested(),
+    ) {
+        let tables: BatchTables = if custom_dc_huffman.is_none() && custom_ac_huffman.is_none() {
+            BatchTables::Standard
+        } else {
+            BatchTables::custom(
+                [&dc_luma_table, &dc_chroma_table],
+                [&ac_luma_table, &ac_chroma_table],
+            )
+        };
+        BatchedScan::new(
+            tables,
+            &luma_divisors,
+            &chroma_divisors,
+            fdct_quantize_fn,
+            subsampling,
+        )
+    } else {
+        None
+    };
+
     // Restart state shared by all single-pass paths. `mcu_count` runs
     // across MCU rows, so a restart can fall anywhere inside a row.
     let restart_mcu_interval: u32 = restart_interval as u32;
@@ -166,6 +202,11 @@ pub fn compress_with_params(params: &CompressParams<'_>) -> Result<Vec<u8>> {
                 && mcu_count > 0
                 && mcu_count.is_multiple_of(restart_mcu_interval)
             {
+                #[cfg(all(target_arch = "aarch64", target_endian = "little", feature = "simd"))]
+                if let Some(batched) = &mut batched {
+                    batched.flush(&mut bit_writer);
+                    batched.restart();
+                }
                 bit_writer.flush_restart();
                 bit_writer.write_restart_marker(restart_marker_index);
                 restart_marker_index = restart_marker_index.wrapping_add(1);
@@ -177,10 +218,6 @@ pub fn compress_with_params(params: &CompressParams<'_>) -> Result<Vec<u8>> {
     // Single-pass fused approach: convert MCU rows on-the-fly instead
     // of pre-allocating full-size planes. Keeps data in L1/L2 cache between
     // color conversion and encoding.
-    // Select format-specific color conversion function + BPP for the fast path.
-    let fused_color_fn: Option<(ColorConvertRowFn, usize)> =
-        select_color_row(pixel_format, &enc_simd)
-            .map(|convert| (convert, pixel_format.bytes_per_pixel()));
     if is_grayscale {
         // After the first constant block in a run, the DC difference is zero
         // and the only AC symbol is EOB. Caller-supplied tables retain the
@@ -534,6 +571,21 @@ pub fn compress_with_params(params: &CompressParams<'_>) -> Result<Vec<u8>> {
                     y_mcu_width
                 };
 
+                #[cfg(all(target_arch = "aarch64", target_endian = "little", feature = "simd"))]
+                if let Some(batched) = &mut batched {
+                    let row: McuRow = McuRow {
+                        y: &y_buf,
+                        cb: &cb_buf,
+                        cr: &cr_buf,
+                        width: padded_w,
+                        height: padded_h,
+                        real_block_rows: eff_row_height,
+                    };
+                    batched.push_mcu(&mut bit_writer, &row, x0, eff_col_width);
+                    mcu_count += 1;
+                    continue;
+                }
+
                 let need_dummies: bool =
                     eff_col_width < y_mcu_width || eff_row_height < y_mcu_height;
 
@@ -600,8 +652,9 @@ pub fn compress_with_params(params: &CompressParams<'_>) -> Result<Vec<u8>> {
 
         // Pad all planes to MCU-aligned dimensions so all blocks (including edge
         // blocks) go through the NEON fused FDCT+quantize path instead of the
-        // scalar fallback.  This matches C libjpeg-turbo's expand_right_edge
-        // behavior and ensures byte-identical output.
+        // scalar fallback.  Within the blocks that hold samples this matches C
+        // libjpeg-turbo's expand_right_edge.  Blocks wholly outside the picture
+        // do not match: C codes them without AC coefficients (P4-347).
         let padded_w: usize = mcus_x * mcu_w;
         let padded_h: usize = mcus_y * mcu_h;
 
@@ -729,6 +782,10 @@ pub fn compress_with_params(params: &CompressParams<'_>) -> Result<Vec<u8>> {
         }
     }
 
+    #[cfg(all(target_arch = "aarch64", target_endian = "little", feature = "simd"))]
+    if let Some(batched) = &mut batched {
+        batched.flush(&mut bit_writer);
+    }
     bit_writer.flush();
 
     // Assemble output: markers + entropy data + EOI

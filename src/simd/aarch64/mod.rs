@@ -22,6 +22,8 @@ pub mod color_encode;
 #[allow(dead_code)]
 pub mod downsample;
 pub mod fdct;
+#[cfg(target_endian = "little")]
+pub(crate) mod huffman_batch;
 pub mod idct;
 #[allow(dead_code)]
 pub mod idct_scaled;
