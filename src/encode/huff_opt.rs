@@ -18,25 +18,57 @@ pub fn gather_dc_symbol(diff: i16, freq: &mut [u32; 257]) {
     freq[category as usize] += 1;
 }
 
-/// Gather AC symbol frequencies from a zigzag-ordered coefficient block.
-pub fn gather_ac_symbols(coeffs: &[i16; 64], freq: &mut [u32; 257]) {
-    let mut zero_run: u8 = 0;
-    for &ac in &coeffs[1..64] {
-        if ac == 0 {
-            zero_run += 1;
-        } else {
-            while zero_run >= 16 {
-                freq[0xF0] += 1; // ZRL symbol
-                zero_run -= 16;
-            }
-            let size = 16 - ac.unsigned_abs().leading_zeros() as u8;
-            let symbol = ((zero_run as u16) << 4) | (size as u16);
-            freq[symbol as usize] += 1;
-            zero_run = 0;
+// One bit per nonzero AC coefficient in zigzag order. Bit zero is
+// reserved for DC, which has a separate frequency table.
+#[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
+#[inline]
+fn ac_bitmap_sse2(block: &[i16; 64]) -> u64 {
+    use core::arch::x86_64::*;
+    let mut zeros = 0u64;
+    // SAFETY: SSE2 is enabled at compile time. Both unaligned loads
+    // read eight disjoint i16 values inside a complete 16-value chunk.
+    unsafe {
+        let zero = _mm_setzero_si128();
+        for (index, chunk) in block.chunks_exact(16).enumerate() {
+            let low = _mm_loadu_si128(chunk.as_ptr().cast());
+            let high = _mm_loadu_si128(chunk.as_ptr().add(8).cast());
+            let packed = _mm_packs_epi16(_mm_cmpeq_epi16(low, zero), _mm_cmpeq_epi16(high, zero));
+            zeros |= (_mm_movemask_epi8(packed) as u64) << (16 * index);
         }
     }
-    if zero_run > 0 {
-        freq[0x00] += 1; // EOB
+    !zeros & !1
+}
+
+#[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
+use ac_bitmap_sse2 as ac_bitmap;
+
+#[cfg(not(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2")))]
+#[inline]
+fn ac_bitmap(block: &[i16; 64]) -> u64 {
+    let mut mask = 0u64;
+    for (position, &value) in block.iter().enumerate() {
+        mask |= u64::from(value != 0) << position;
+    }
+    mask & !1
+}
+
+/// Gather AC symbol frequencies from a zigzag-ordered coefficient block.
+pub fn gather_ac_symbols(coeffs: &[i16; 64], freq: &mut [u32; 257]) {
+    let mut mask = ac_bitmap(coeffs);
+    let mut next = 1;
+    while mask != 0 {
+        let index = mask.trailing_zeros() as usize;
+        mask &= mask - 1;
+        let zeros = index - next;
+        if zeros >= 16 {
+            freq[0xf0] += (zeros >> 4) as u32;
+        }
+        let size = 16 - coeffs[index].unsigned_abs().leading_zeros() as usize;
+        freq[((zeros & 15) << 4) | size] += 1;
+        next = index + 1;
+    }
+    if next < 64 {
+        freq[0] += 1;
     }
 }
 
@@ -238,6 +270,56 @@ mod tests {
         let mut freq = [0u32; 257];
         gather_dc_symbol(-5, &mut freq);
         assert_eq!(freq[3], 1); // category 3
+    }
+
+    #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
+    #[test]
+    fn x86_ac_mask_preserves_every_coefficient_lane() {
+        for i in 0..64 {
+            for value in [i16::MIN, -256, -1, 0, 1, 256, i16::MAX] {
+                let mut block = [0; 64];
+                block[i] = value;
+                let bit = u64::from(i != 0 && value != 0) << i;
+                assert_eq!(ac_bitmap_sse2(&block), bit);
+                assert_eq!(ac_bitmap(&block), bit);
+            }
+        }
+    }
+
+    #[test]
+    fn every_ac_pair_matches_the_scalar_symbol_counts() {
+        // Cover every position, including 15/16/31/32/47/48 zeros and
+        // the last slot (no EOB). DC must never contribute to this mask.
+        for first in 1..=63 {
+            for last in first..=63 {
+                let mut block = [0i16; 64];
+                block[0] = 997;
+                block[first] = 7;
+                block[last] = -512;
+                assert_eq!(ac_bitmap(&block), (1u64 << first) | (1u64 << last));
+                let mut expected = [0u32; 257];
+                let mut run = 0usize;
+                for &value in &block[1..] {
+                    if value == 0 {
+                        run += 1;
+                    } else {
+                        expected[0xf0] += (run / 16) as u32;
+                        let size = value.unsigned_abs().ilog2() as usize + 1;
+                        expected[((run % 16) << 4) | size] += 1;
+                        run = 0;
+                    }
+                }
+                expected[0] += u32::from(run != 0);
+                let mut actual = [0u32; 257];
+                gather_ac_symbols(&block, &mut actual);
+                assert_eq!(actual, expected, "AC positions {first}, {last}");
+            }
+        }
+        let mut dense = [0u32; 257];
+        gather_ac_symbols(&[-1i16; 64], &mut dense);
+        let mut expected = [0u32; 257];
+        expected[1] = 63;
+        assert_eq!(dense, expected);
     }
 
     #[test]

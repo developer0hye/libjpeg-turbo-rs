@@ -493,6 +493,36 @@ pub(super) unsafe fn extract_block_wasm(
     }
 }
 
+// Reduce eight full groups at a time. The seven ratios below all have
+// power-of-two factors. A group sums at most 8 * 255, so u16 accumulation
+// leaves room for the rounding bias.
+#[inline]
+fn downsample_full_groups<const H: usize, const V: usize>(
+    src: &[u8],
+    stride: usize,
+    block: &mut [i16; 64],
+) {
+    for (y, dst) in block.chunks_exact_mut(8).enumerate() {
+        let mut sums = [0u16; 8];
+        for dy in 0..V {
+            let start = (y * V + dy) * stride;
+            let row = &src[start..start + 8 * H];
+            for (sum, pixels) in sums.iter_mut().zip(row.chunks_exact(H)) {
+                *sum += pixels.iter().map(|&v| u16::from(v)).sum::<u16>();
+            }
+        }
+        for (x, (pixel, sum)) in dst.iter_mut().zip(sums).enumerate() {
+            // jcsample.c alternates the bias only for H2V1 and H2V2.
+            let bias = if H == 2 && V <= 2 {
+                V - 1 + (x & 1)
+            } else {
+                H * V / 2
+            };
+            *pixel = ((sum + bias as u16) / (H * V) as u16) as i16 - 128;
+        }
+    }
+}
+
 /// Downsample a chroma plane region using a box filter.
 ///
 /// For 4:2:2: averages 2x1 pixel groups horizontally.
@@ -509,7 +539,7 @@ pub(super) fn downsample_chroma_block(
     v_factor: usize,
     block: &mut [i16; 64],
 ) {
-    // SIMD fast path for interior blocks (no bounds checking needed)
+    // Full groups use a SIMD kernel when available, then fixed-size box filters.
     {
         let src_w: usize = 8 * h_factor;
         let src_h: usize = 8 * v_factor;
@@ -554,6 +584,20 @@ pub(super) fn downsample_chroma_block(
                         return;
                     }
                 }
+            }
+            // Keep the dynamic edge logic below for partial groups and
+            // custom ratios. Full groups need neither clamps nor division
+            // by a runtime value.
+            let src = &plane[block_y * plane_width + block_x..];
+            match (h_factor, v_factor) {
+                (2, 1) => return downsample_full_groups::<2, 1>(src, plane_width, block),
+                (2, 2) => return downsample_full_groups::<2, 2>(src, plane_width, block),
+                (1, 2) => return downsample_full_groups::<1, 2>(src, plane_width, block),
+                (4, 1) => return downsample_full_groups::<4, 1>(src, plane_width, block),
+                (1, 4) => return downsample_full_groups::<1, 4>(src, plane_width, block),
+                (4, 2) => return downsample_full_groups::<4, 2>(src, plane_width, block),
+                (2, 4) => return downsample_full_groups::<2, 4>(src, plane_width, block),
+                _ => {}
             }
         }
     }
@@ -623,7 +667,7 @@ pub(super) fn downsample_chroma_block_h2v2_neon(
 ) {
     use core::arch::aarch64::*;
     unsafe {
-        // Rounding bias of 2 for divide-by-4 (matches scalar: (sum + 2) / 4)
+        // Alternate 1 and 2 before dividing by 4, as in h2v2_downsample.
         let bias: uint16x8_t = vreinterpretq_u16_u32(vdupq_n_u32(0x00020001));
         let level_shift: int16x8_t = vdupq_n_s16(128);
 
@@ -662,7 +706,7 @@ pub(super) fn downsample_chroma_block_h2v1_neon(
 ) {
     use core::arch::aarch64::*;
     unsafe {
-        // Rounding bias of 1 for divide-by-2 (matches scalar: (sum + 1) / 2)
+        // Alternate 0 and 1 before dividing by 2, as in h2v1_downsample.
         let bias: uint16x8_t = vreinterpretq_u16_u32(vdupq_n_u32(0x00010000));
         let level_shift: int16x8_t = vdupq_n_s16(128);
 

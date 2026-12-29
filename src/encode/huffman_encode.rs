@@ -78,7 +78,7 @@ pub fn build_huff_table(bits: &[u8; 17], values: &[u8]) -> HuffTable {
 ///
 /// **Invariant.** Bytes `0..pos` are initialised. `buf.len()` is a
 /// synchronisation point rather than the write cursor: it is brought up to
-/// `pos` before anything that can reallocate, because `Vec::reserve` only
+/// `pos` before transfer or reallocation, because `Vec::reserve` only
 /// promises to preserve the first `len` elements — growing with a stale `len`
 /// would silently discard everything encoded so far.
 pub(crate) struct BitWriter {
@@ -118,9 +118,14 @@ impl BitWriter {
         // normal growth path size it instead (P4-139's rule, applied here
         // because this expression sizes a memory region).
         let alloc_cap: usize = capacity.checked_mul(2).unwrap_or(capacity).max(1024);
+        Self::from_prefix(Vec::with_capacity(alloc_cap))
+    }
+
+    /// Append the scan after an already serialized JPEG header.
+    pub(crate) fn from_prefix(buf: Vec<u8>) -> Self {
         Self {
-            buf: Vec::with_capacity(alloc_cap),
-            pos: 0,
+            pos: buf.len(),
+            buf,
             put_buffer: 0,
             free_bits: 64,
             #[cfg(all(target_arch = "x86_64", feature = "simd"))]
@@ -193,6 +198,22 @@ impl BitWriter {
         self.ac_tier
     }
 
+    /// Finish a scan and transfer the initialized bytes without copying.
+    pub(crate) fn into_vec(mut self) -> Vec<u8> {
+        self.flush();
+        self.publish();
+        self.buf
+    }
+
+    fn publish(&mut self) {
+        // SAFETY: the initial prefix and all emitted bytes in 0..pos are
+        // initialized. Every writer keeps pos <= capacity. After a reset,
+        // pos can be smaller than len, which just truncates a Vec<u8>.
+        unsafe {
+            self.buf.set_len(self.pos);
+        }
+    }
+
     /// Ensure at least `additional` bytes of spare capacity, growing if needed.
     ///
     /// # Panics
@@ -214,13 +235,7 @@ impl BitWriter {
             // promises to preserve the first `len` elements, so reallocating
             // with the stale `len` the hot path leaves behind would discard
             // everything written since the last growth.
-            //
-            // SAFETY: `pos <= capacity` (checked above and maintained by
-            // every emit method), and bytes `0..pos` were written by those
-            // methods, so the new length names only initialised memory.
-            unsafe {
-                self.buf.set_len(self.pos);
-            }
+            self.publish();
 
             // Infallible `Vec` growth, which P4-138 criterion 2 permits
             // alongside `try_reserve`. The fallible form would have to
@@ -1569,6 +1584,28 @@ fn encode_ac_value(value: i16) -> (u16, u8) {
 mod tests {
     use super::*;
     use crate::encode::tables::*;
+
+    #[test]
+    fn owned_entropy_output_keeps_prefix_and_stuffs_only_scan_bytes() {
+        let mut writer = BitWriter::from_prefix(vec![0xff, 0xda, 0x00, 0x08]);
+        let mut expected = vec![0xff, 0xda, 0x00, 0x08];
+        for _ in 0..173 {
+            writer.put_bits(0xff, 8);
+            expected.extend_from_slice(&[0xff, 0]);
+        }
+        // Flush an unaligned tail through the same stuffing path.
+        writer.put_bits(0b111, 3);
+        expected.extend_from_slice(&[0xff, 0]);
+        assert_eq!(writer.into_vec(), expected);
+    }
+
+    #[test]
+    fn owned_entropy_output_publishes_only_bytes_after_a_reset() {
+        let mut writer = BitWriter::from_prefix(vec![0x5a; 120]);
+        writer.reset();
+        writer.put_bits(0x23, 8);
+        assert_eq!(writer.into_vec(), [0x23]);
+    }
 
     /// Both figures `tests/miri_public_api.rs` re-derives, pinned where they
     /// are defined.
