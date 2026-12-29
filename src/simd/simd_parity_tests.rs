@@ -15,8 +15,7 @@
 //! and platform-specific SIMD kernels are gated with `#[cfg(target_arch)]`
 //! so this file builds cleanly on every supported architecture. Where a
 //! port is missing the comparison block compiles away and only the scalar
-//! not-panic path runs — today that is the reduced-size IDCT trio off
-//! aarch64 (tracked as P4-71). The wasm32 blocks additionally require
+//! not-panic path runs. The wasm32 blocks additionally require
 //! `target_feature = "simd128"` at compile time: build without
 //! `-C target-feature=+simd128` and EVERY wasm comparison compiles away,
 //! leaving the whole suite scalar-only. In-repo builds normally get the
@@ -110,9 +109,10 @@ pub(super) fn random_coeffs(rng: &mut Mulberry32) -> [i16; 64] {
     for slot in coeffs.iter_mut() {
         // Random in [-128, 127] — conservative enough that every IDCT
         // variant's internal arithmetic stays bit-exact between the
-        // scalar reference and every SIMD backend. Wider ranges expose
-        // pre-existing rounding diffs in the scaled-IDCT kernels that
-        // are not in scope for the cross-backend parity check.
+        // scalar reference and every SIMD backend. Blocks larger than any
+        // encoder makes overflow the 16-bit lanes of the reduced-size
+        // kernels, where libjpeg-turbo's kernels are the reference
+        // (`tests/cross_check_reduced_idct.rs`).
         let raw: i16 = (rng.next_u32() as i16) & 0x00FF; // 8 bits, 0..255
         *slot = raw - 128;
     }
@@ -251,76 +251,82 @@ fn parity_idct_islow_full() {
 }
 
 // =====================================================================
-// IDCT parity — reduced-size kernels (4x4, 2x2, 1x1)
+// IDCT parity — reduced-size kernels (4x4, 2x2)
 // =====================================================================
-// These are scalar-reference only (`idct_4x4` etc.) on x86_64 and wasm,
-// but aarch64 has NEON variants. Run parity on aarch64, and a scalar
-// self-consistency check elsewhere (it must at least not panic) — hence
-// the allow(unused_variables) off aarch64, where the comparison block
-// that consumes `i`/`scalar_out` compiles away. The missing x86_64/wasm
-// reduced-size kernels are tracked as P4-71 in docs/last_mile/phase4.md.
+// The dispatched kernel is the only one on aarch64 and wasm32; on x86_64 it
+// is AVX2 where the host has it (4x4), so SSE2 is driven directly as well.
+// 1x1 reads one coefficient and has no SIMD kernel, as in libjpeg-turbo.
+
+/// Whether this build has reduced-size kernels at all.
+const HAS_REDUCED_KERNELS: bool = cfg!(all(
+    feature = "simd",
+    any(
+        target_arch = "aarch64",
+        target_arch = "x86_64",
+        all(target_arch = "wasm32", target_feature = "simd128")
+    )
+));
+
+/// Coefficients for the reduced kernels: dense blocks, blocks with a few
+/// coefficients, and blocks with none below row 0, which take the kernels'
+/// own shortcut.
+fn random_reduced_coeffs(rng: &mut Mulberry32, i: usize) -> [i16; 64] {
+    let dense: [i16; 64] = random_coeffs(rng);
+    let kept: usize = match i % 3 {
+        0 => return dense,
+        1 => 8,
+        _ => 64,
+    };
+    let mut coeffs: [i16; 64] = [0i16; 64];
+    for _ in 0..4 {
+        let at: usize = rng.next_u32() as usize % kept;
+        coeffs[at] = dense[at];
+    }
+    coeffs
+}
 
 #[test]
-#[cfg_attr(not(target_arch = "aarch64"), allow(unused_variables))]
 fn parity_idct_4x4() {
     use crate::decode::idct_scaled::idct_4x4;
     let mut rng: Mulberry32 = Mulberry32::new(0xA5A5_0002);
     for i in 0..N {
-        let coeffs: [i16; 64] = random_coeffs(&mut rng);
+        let coeffs: [i16; 64] = random_reduced_coeffs(&mut rng, i);
         let quant: [u16; 64] = random_quant(&mut rng);
         let mut scalar_out: [u8; 16] = [0u8; 16];
         idct_4x4(&coeffs, &quant, &mut scalar_out);
 
-        #[cfg(all(target_arch = "aarch64", feature = "simd"))]
+        let mut simd_out: [u8; 16] = [0u8; 16];
+        let ran: bool = crate::simd::idct_4x4_strided(&coeffs, &quant, &mut simd_out, 4);
+        assert_eq!(ran, HAS_REDUCED_KERNELS);
+        if ran {
+            assert_eq!(simd_out, scalar_out, "SIMD idct_4x4 mismatch at iter {i}");
+        }
+        #[cfg(all(target_arch = "x86_64", feature = "simd"))]
         {
-            use crate::simd::aarch64::idct_scaled::neon_idct_4x4;
-            let mut simd_out: [u8; 16] = [0u8; 16];
-            neon_idct_4x4(&coeffs, &quant, &mut simd_out);
-            assert_eq!(simd_out, scalar_out, "NEON idct_4x4 mismatch at iter {i}");
+            use crate::simd::x86_64::idct_scaled::sse2_idct_4x4_strided;
+            let mut sse2_out: [u8; 16] = [0u8; 16];
+            // SAFETY: rows 4 bytes apart fill the 16-byte block exactly.
+            unsafe { sse2_idct_4x4_strided(&coeffs, &quant, sse2_out.as_mut_ptr(), 4) };
+            assert_eq!(sse2_out, scalar_out, "SSE2 idct_4x4 mismatch at iter {i}");
         }
     }
 }
 
 #[test]
-#[cfg_attr(not(target_arch = "aarch64"), allow(unused_variables))]
 fn parity_idct_2x2() {
     use crate::decode::idct_scaled::idct_2x2;
     let mut rng: Mulberry32 = Mulberry32::new(0xA5A5_0003);
     for i in 0..N {
-        let coeffs: [i16; 64] = random_coeffs(&mut rng);
+        let coeffs: [i16; 64] = random_reduced_coeffs(&mut rng, i);
         let quant: [u16; 64] = random_quant(&mut rng);
         let mut scalar_out: [u8; 4] = [0u8; 4];
         idct_2x2(&coeffs, &quant, &mut scalar_out);
 
-        #[cfg(all(target_arch = "aarch64", feature = "simd"))]
-        {
-            use crate::simd::aarch64::idct_scaled::neon_idct_2x2;
-            let mut simd_out: [u8; 4] = [0u8; 4];
-            neon_idct_2x2(&coeffs, &quant, &mut simd_out);
-            assert_eq!(simd_out, scalar_out, "NEON idct_2x2 mismatch at iter {i}");
-        }
-    }
-}
-
-#[test]
-#[cfg_attr(not(target_arch = "aarch64"), allow(unused_variables))]
-fn parity_idct_1x1() {
-    use crate::decode::idct_scaled::idct_1x1;
-    let mut rng: Mulberry32 = Mulberry32::new(0xA5A5_0004);
-    for i in 0..N {
-        let coeffs: [i16; 64] = random_coeffs(&mut rng);
-        let quant: [u16; 64] = random_quant(&mut rng);
-        let scalar_out: u8 = idct_1x1(&coeffs, &quant);
-
-        #[cfg(all(target_arch = "aarch64", feature = "simd"))]
-        {
-            use crate::simd::aarch64::idct_scaled::neon_idct_1x1;
-            let mut simd_out: [u8; 1] = [0u8; 1];
-            neon_idct_1x1(&coeffs, &quant, &mut simd_out);
-            assert_eq!(
-                simd_out[0], scalar_out,
-                "NEON idct_1x1 mismatch at iter {i}"
-            );
+        let mut simd_out: [u8; 4] = [0u8; 4];
+        let ran: bool = crate::simd::idct_2x2_strided(&coeffs, &quant, &mut simd_out, 2);
+        assert_eq!(ran, HAS_REDUCED_KERNELS);
+        if ran {
+            assert_eq!(simd_out, scalar_out, "SIMD idct_2x2 mismatch at iter {i}");
         }
     }
 }

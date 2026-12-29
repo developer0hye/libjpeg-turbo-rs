@@ -7,14 +7,24 @@
 
 //! Integration tests for aarch64 NEON scaled IDCT and quantization SIMD operations.
 //!
-//! Verifies that NEON-accelerated scaled IDCT (4x4, 2x2, 1x1) and quantization
+//! Verifies that NEON-accelerated scaled IDCT (4x4, 2x2) and quantization
 //! produce identical results to their scalar equivalents.
 
 #[cfg(all(target_arch = "aarch64", feature = "simd"))]
 mod tests {
-    use crate::decode::idct_scaled::{idct_1x1, idct_2x2, idct_4x4};
-    use crate::simd::aarch64::idct_scaled::{neon_idct_1x1, neon_idct_2x2, neon_idct_4x4};
+    use crate::decode::idct_scaled::{idct_2x2, idct_4x4};
+    use crate::simd::aarch64::idct_scaled::{neon_idct_2x2_strided, neon_idct_4x4_strided};
     use crate::simd::aarch64::quantize::neon_quantize;
+
+    fn neon_idct_4x4(coeffs: &[i16; 64], quant: &[u16; 64], output: &mut [u8; 16]) {
+        // SAFETY: rows 4 bytes apart fill the 16-byte block exactly.
+        unsafe { neon_idct_4x4_strided(coeffs, quant, output.as_mut_ptr(), 4) }
+    }
+
+    fn neon_idct_2x2(coeffs: &[i16; 64], quant: &[u16; 64], output: &mut [u8; 4]) {
+        // SAFETY: rows 2 bytes apart fill the 4-byte block exactly.
+        unsafe { neon_idct_2x2_strided(coeffs, quant, output.as_mut_ptr(), 2) }
+    }
 
     // -----------------------------------------------------------------------
     // Scalar quantize reference for testing
@@ -192,73 +202,6 @@ mod tests {
                 "2x2 all-zero should produce 128 at index {i}"
             );
         }
-    }
-
-    // -----------------------------------------------------------------------
-    // 1x1 IDCT NEON tests
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn neon_idct_1x1_dc_only_matches_scalar() {
-        let mut coeffs = [0i16; 64];
-        let mut quant = [1u16; 64];
-        coeffs[0] = 800;
-        quant[0] = 1;
-
-        let scalar_val = idct_1x1(&coeffs, &quant);
-        let mut neon_output = [0u8; 1];
-        neon_idct_1x1(&coeffs, &quant, &mut neon_output);
-
-        assert_eq!(
-            neon_output[0], scalar_val,
-            "1x1 DC-only mismatch: NEON={} scalar={}",
-            neon_output[0], scalar_val
-        );
-    }
-
-    #[test]
-    fn neon_idct_1x1_with_quant() {
-        let mut coeffs = [0i16; 64];
-        let mut quant = [1u16; 64];
-        coeffs[0] = 10;
-        quant[0] = 16;
-
-        let scalar_val = idct_1x1(&coeffs, &quant);
-        let mut neon_output = [0u8; 1];
-        neon_idct_1x1(&coeffs, &quant, &mut neon_output);
-
-        assert_eq!(neon_output[0], scalar_val);
-    }
-
-    #[test]
-    fn neon_idct_1x1_clamps_high() {
-        let mut coeffs = [0i16; 64];
-        let quant = [1u16; 64];
-        coeffs[0] = 2000;
-
-        let mut neon_output = [0u8; 1];
-        neon_idct_1x1(&coeffs, &quant, &mut neon_output);
-        assert_eq!(neon_output[0], 255);
-    }
-
-    #[test]
-    fn neon_idct_1x1_clamps_low() {
-        let mut coeffs = [0i16; 64];
-        let quant = [1u16; 64];
-        coeffs[0] = -2000;
-
-        let mut neon_output = [0u8; 1];
-        neon_idct_1x1(&coeffs, &quant, &mut neon_output);
-        assert_eq!(neon_output[0], 0);
-    }
-
-    #[test]
-    fn neon_idct_1x1_zero_dc() {
-        let coeffs = [0i16; 64];
-        let quant = [1u16; 64];
-        let mut neon_output = [0u8; 1];
-        neon_idct_1x1(&coeffs, &quant, &mut neon_output);
-        assert_eq!(neon_output[0], 128);
     }
 
     // -----------------------------------------------------------------------

@@ -503,12 +503,18 @@ impl<'a> Decoder<'a> {
         // other scales still use the out-of-line kernels (P4-275).
         match n {
             4 => {
+                if crate::simd::idct_4x4_strided(coeffs, quant, dst, stride) {
+                    return Ok(());
+                }
                 let mut block: [u8; 16] = [0u8; 16];
                 idct_scaled::idct_4x4(coeffs, quant, &mut block);
                 copy_block_rows::<4>(dst, stride, &block);
                 Ok(())
             }
             2 => {
+                if crate::simd::idct_2x2_strided(coeffs, quant, dst, stride) {
+                    return Ok(());
+                }
                 let mut block: [u8; 4] = [0u8; 4];
                 idct_scaled::idct_2x2(coeffs, quant, &mut block);
                 copy_block_rows::<2>(dst, stride, &block);
