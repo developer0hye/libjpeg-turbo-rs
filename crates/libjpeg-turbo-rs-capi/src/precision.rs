@@ -15,6 +15,7 @@ use libjpeg_turbo_rs::tj3::TjParam;
 
 use crate::alloc::{deliver_compressed_output, OutputDelivery};
 use crate::convert::pixel_format_from_tj;
+use crate::decompress::has_documented_size;
 use crate::tj3::{with_handle, TJERR_FATAL};
 
 /// Bytes in one 12-bit or 16-bit sample. Both this module's element types
@@ -423,6 +424,9 @@ pub unsafe extern "C" fn tj3Decompress12(
                 );
                 return -1;
             }
+            if !has_documented_size(inst, "tj3Decompress12", (img.width, img.height)) {
+                return -1;
+            }
 
             let grid: SampleGrid = match SampleGrid::new(
                 img.width,
@@ -799,6 +803,9 @@ pub unsafe extern "C" fn tj3Decompress16(
                     ),
                     TJERR_FATAL,
                 );
+                return -1;
+            }
+            if !has_documented_size(inst, "tj3Decompress16", (img.width, img.height)) {
                 return -1;
             }
 

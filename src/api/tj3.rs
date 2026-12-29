@@ -667,10 +667,35 @@ impl TjHandle {
         }
     }
 
+    /// The 12-bit path has only the full-size inverse DCT, so a lossy frame's
+    /// scaling factor other than 1/1 is refused rather than ignored, for the
+    /// same reason as a region: the caller has sized for the scaled image
+    /// (P4-352). Upstream scales at 12 bits; the missing decode is P4-219's.
+    ///
+    /// A lossless frame takes no factor (`turbojpeg.h:2079-2098`), and a frame
+    /// of another precision keeps its own refusal.
+    fn refuse_unhonoured_scale(&self) -> Result<()> {
+        let scaled: bool = self.scaling_factor != ScalingFactor::default();
+        if self.precision == 12 && self.lossless == 0 && scaled {
+            return Err(JpegError::Unsupported(alloc::string::String::from(
+                "scaling is not implemented for 12-bit decompression (P4-219)",
+            )));
+        }
+        Ok(())
+    }
+
     /// The scaling factor set by [`Self::set_scaling_factor`] (1/1 by
-    /// default), which the decompress and YUV-decompress paths apply.
+    /// default), which the decompress and YUV-decompress paths apply. The
+    /// 12-bit decompress refuses any other than 1/1 for a lossy frame, and a
+    /// lossless frame is never scaled.
     pub fn scaling_factor(&self) -> ScalingFactor {
         self.scaling_factor
+    }
+
+    /// The region set by [`Self::set_cropping_region`], as it was given, or
+    /// `None` when the whole image is decompressed.
+    pub fn cropping_region(&self) -> Option<CropRegion> {
+        self.cropping_region
     }
 
     /// Get available scaling factors.
@@ -1535,9 +1560,14 @@ impl TjHandle {
     /// the same thirteen parameters as [`Self::decompress`] and applies the
     /// same handle limits — `TJPARAM_MAXPIXELS`, `TJPARAM_SCANLIMIT` and
     /// `TJPARAM_MAXMEMORY` (P4-199, #620).
+    ///
+    /// Unlike upstream, this neither scales nor crops yet (P4-219): a scaling
+    /// factor other than 1/1 or a cropping region on the handle is refused
+    /// with [`JpegError::Unsupported`], never ignored.
     pub fn decompress_12bit(&mut self, data: &[u8]) -> Result<crate::api::precision::Image12> {
         let limits: crate::common::types::DecodeLimits = self.prepare_precision_decode(data)?;
         Self::refuse_unhonoured_crop(self.cropping_region, "12-bit")?;
+        self.refuse_unhonoured_scale()?;
         crate::api::precision::decompress_12bit_with_limits(data, &limits)
     }
 

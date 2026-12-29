@@ -23,10 +23,11 @@
 use std::ffi::{c_int, c_void};
 
 use libjpeg_turbo_rs::common::layout::ImageLayout;
-use libjpeg_turbo_rs::PixelFormat;
+use libjpeg_turbo_rs::tj3::TjParam;
+use libjpeg_turbo_rs::{CropRegion, PixelFormat, ScalingFactor};
 
 use crate::convert::pixel_format_from_tj;
-use crate::tj3::{with_handle, TJERR_FATAL};
+use crate::tj3::{with_handle, TjInstance, TJERR_FATAL};
 
 /// `tj3Decompress8(handle, jpegBuf, jpegSize, dstBuf, pitch, pixelFormat)
 ///   -> int`.
@@ -64,14 +65,62 @@ pub unsafe extern "C" fn tj3Decompress8(
     })
 }
 
+/// The size `turbojpeg.h:2079-2098` has a caller provide `dstBuf` for: the
+/// cropping region's, or the frame's at the scaling factor. A lossless frame
+/// takes no factor.
+fn documented_size(
+    frame: (usize, usize),
+    lossless: bool,
+    factor: ScalingFactor,
+    region: Option<CropRegion>,
+) -> (usize, usize) {
+    match region {
+        Some(region) => (region.width, region.height),
+        None if lossless => frame,
+        None => (factor.scale_dim(frame.0), factor.scale_dim(frame.1)),
+    }
+}
+
+/// Whether the image that `entry_point` decoded has the size its caller
+/// provided for; if not, the error is recorded on the handle.
+///
+/// A `tj3Decompress*` call does not say how large `dstBuf` is, so the size
+/// that `turbojpeg.h` documents is all there is to hold the write to. Each of
+/// the three checks it right before its first write: a decoder that leaves
+/// the factor or the region out, as the 12-bit one did, is an error then and
+/// not an overrun (P4-352).
+pub(crate) fn has_documented_size(
+    inst: &mut TjInstance,
+    entry_point: &str,
+    decoded: (usize, usize),
+) -> bool {
+    let dimension = |param: TjParam| usize::try_from(inst.inner.get(param)).unwrap_or(0);
+    let documented: (usize, usize) = documented_size(
+        (dimension(TjParam::Width), dimension(TjParam::Height)),
+        inst.inner.get(TjParam::Lossless) != 0,
+        inst.inner.scaling_factor(),
+        inst.inner.cropping_region(),
+    );
+    if decoded == documented {
+        return true;
+    }
+    inst.set_error(
+        format!(
+            "{entry_point}: the decoded image is {}x{}, but the handle asks for {}x{}",
+            decoded.0, decoded.1, documented.0, documented.1
+        ),
+        TJERR_FATAL,
+    );
+    false
+}
+
 /// [`tj3Decompress8`] into a buffer that is known to hold `largest` pixels.
 ///
-/// `tj3Decompress8` is not told how large its buffer is: the contract is the
-/// size `turbojpeg.h` derives from the header, the scaling factor and the
-/// cropping region. `tjDecompress2` is told, in its `width` and `height`, and
-/// passes them on here. The decoded size is compared with them right before
-/// the first write, so a factor that was chosen or applied wrongly is an error
-/// and not an overrun (P4-351).
+/// `tj3Decompress8` is not told how large its buffer is, and passes `None`:
+/// [`has_documented_size`] is its bound. `tjDecompress2` is told, in its
+/// `width` and `height`, and passes them on here. The decoded size is compared
+/// with them right before the first write, so a factor that was chosen or
+/// applied wrongly is an error and not an overrun (P4-351).
 ///
 /// # Safety
 ///
@@ -151,6 +200,9 @@ pub(crate) unsafe fn decompress8_within(
             let w: usize = img.width;
             let h: usize = img.height;
 
+            if !has_documented_size(inst, "tj3Decompress8", (w, h)) {
+                return -1;
+            }
             if let Some((width, height)) = largest {
                 if w > width || h > height {
                     inst.set_error(
@@ -410,6 +462,49 @@ mod tests {
                 "{too_small:?} was refused after a write"
             );
         }
+    }
+
+    /// `turbojpeg.h:2079-2098`, as `TJSCALED` rounds.
+    #[test]
+    fn the_documented_size_is_the_regions_or_the_scaled_frames() {
+        let half: ScalingFactor = ScalingFactor::try_new(1, 2).expect("a table entry");
+        let double: ScalingFactor = ScalingFactor::try_new(2, 1).expect("a table entry");
+        let one: ScalingFactor = ScalingFactor::default();
+        let region: CropRegion = CropRegion {
+            x: 8,
+            y: 1,
+            width: 5,
+            height: 3,
+        };
+        let frame: (usize, usize) = (33, 21);
+        assert_eq!(documented_size(frame, false, one, None), (33, 21));
+        assert_eq!(documented_size(frame, false, half, None), (17, 11));
+        assert_eq!(documented_size(frame, false, double, None), (66, 42));
+        assert_eq!(documented_size(frame, true, half, None), (33, 21));
+        assert_eq!(documented_size(frame, false, half, Some(region)), (5, 3));
+    }
+
+    /// P4-352: the last check before the three `tj3Decompress*` functions
+    /// write, whatever the decoder did with the factor and the region.
+    #[test]
+    fn an_image_of_another_size_than_the_handle_asks_for_is_refused() {
+        let (width, height): (usize, usize) = (24, 17);
+        let rgb: Vec<u8> = vec![90; width * height * 3];
+        let jpeg: Vec<u8> = libjpeg_turbo_rs::Encoder::new(&rgb, width, height, PixelFormat::Rgb)
+            .encode()
+            .expect("encode");
+        let mut inst: TjInstance = TjInstance::new(1);
+        inst.inner.decompress_header(&jpeg).expect("header");
+        assert!(has_documented_size(&mut inst, "test", (24, 17)));
+        assert!(!has_documented_size(&mut inst, "test", (24, 18)));
+        inst.inner.set_scaling_factor(1, 2).expect("a table entry");
+        assert!(has_documented_size(&mut inst, "test", (12, 9)));
+        inst.clear_error();
+        assert!(!has_documented_size(&mut inst, "test", (24, 17)));
+        assert_eq!(
+            inst.current_error(),
+            c"test: the decoded image is 24x17, but the handle asks for 12x9"
+        );
     }
 
     fn gray_src(samples: &[u8]) -> Vec<u8> {

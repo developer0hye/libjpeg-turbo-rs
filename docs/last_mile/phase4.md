@@ -14017,6 +14017,17 @@ JPEG images"), so the 16-bit half is a refusal to add, not a crop to apply.
    `tj3Decompress12` / `tj3Decompress16` in the `cabi_misuse_harness`
    `cropping_region` case or a sibling case.
 3. A lossless `Decoder` decode with a crop matches djpeg's refusal.
+4. (Added 2026-12-29, from
+   [P4-352](#p4-352-tj3decompress12-ignored-the-scaling-factor-and-wrote-the-whole-image--closed-2026-12-29).)
+   12-bit decodes scale. Only the full-size 12-bit inverse DCT exists, so
+   `TjHandle::decompress_12bit` refuses a factor other than 1/1 and
+   `Decoder::set_scale` leaves a 12-bit frame unscaled, where stock scales
+   both. `TjHandle::decompress_12bit` is compared with `tj3Decompress12` at
+   the sixteen factors (`examples/precision_scaling_oracle.c` prints them;
+   `capi_p4_352_high_precision_scaling.rs` counts today's refusals, so it
+   fails when the decode lands), `Decoder` with `djpeg -scale`. The classic
+   12-bit rows are P4-98's. The same comparison shows `tj3Decompress12`
+   refusing a lossless 12-bit frame that stock decodes.
 
 **Why deferred.** P4-197 is about regions that exceed the image; this is a
 missing feature on a different decode path, overlapping
@@ -19864,3 +19875,44 @@ touched or not.
 pass theirs on. `tjCompress2` still ignores `TJFLAG_BOTTOMUP`,
 `TJFLAG_PROGRESSIVE` and the DCT flags, which changes the file and not a
 size; its documentation says so.
+
+## P4-352. `tj3Decompress12` Ignored the Scaling Factor and Wrote the Whole Image — **CLOSED 2026-12-29**
+
+**GitHub:** none. Found by an audit of the decoders against upstream's own
+tests and handled privately until a release contains the fix (`SECURITY.md`).
+
+**What it was.** `turbojpeg.h:2079-2098` has the caller of a decompression
+function provide `dstBuf` for the scaled image, `TJSCALED(width, factor)` by
+`TJSCALED(height, factor)`. `TjHandle::decompress_12bit` never read the
+factor, and `tj3Decompress12` wrote what it returned. A 48x48 colour file at
+1/2 wrote 10,368 bytes past a buffer of 3,456, at 1/8 13,608 bytes past 216,
+and returned 0. At 2/1 it filled a quarter of the buffer. Builds of the
+release tags `v0.6.1`, `v0.8.0`, `v0.9.0` and `v0.10.2` write the same bytes.
+
+`tj3Decompress16` decodes lossless frames only, which take no factor.
+`tj3Decompress8` has applied the factor since it exists, but not to 12-bit
+frames: it wrote them unscaled, and a region's rows at their full width, until
+P4-226 made it refuse them. `tj3Decompress12` ignored the region until P4-197.
+Both belong to this class. Capi 0.2.0 fixed them, and `AFFECTED_VERSIONS.md`
+has a row for them now.
+
+**Acceptance criteria.** (1) No `tj3Decompress*` call writes a byte outside
+the documented size, at any factor, region, pitch and precision, and a
+refused call writes none. (2) Every call either equals stock TurboJPEG, bytes
+left alone included, or is a refusal listed by name and number. (3) The bound
+holds at the write itself, whatever the decoder did with the factor.
+
+**Status (2026-12-29): closed.** The library has only the full-size 12-bit
+inverse DCT, so the factor cannot be honoured as stock honours it.
+`TjHandle::refuse_unhonoured_scale` refuses it for a lossy 12-bit frame, after
+the header is published. The scaled decode is P4-219's criterion 4.
+`has_documented_size` (`decompress.rs` of the C ABI crate) compares the size
+of the decoded image with the handle's region, or with the frame at the
+factor, before the first write of each of the three functions; it reads the
+region through the new `TjHandle::cropping_region`.
+
+`tests/capi_p4_352_high_precision_scaling.rs` sends nine streams (12-bit gray,
+4:4:4, 4:2:0 and 1x1; lossless at 8, 12 and 16 bits; 8-bit 4:2:0) through the
+three functions at the sixteen factors, cropped and not, at two pitches: 1,728
+calls. Before the fix 46 of them wrote past the buffer. Now none does; 1,354
+equal stock 3.2.0 to the byte, and 374 are the refusals listed in the test.

@@ -58,7 +58,7 @@ pub(crate) struct TjInstance {
 }
 
 impl TjInstance {
-    fn new(init_type: c_int) -> Self {
+    pub(crate) fn new(init_type: c_int) -> Self {
         Self {
             inner: TjHandle::new(),
             init_type,

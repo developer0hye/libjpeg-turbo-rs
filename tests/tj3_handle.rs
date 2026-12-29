@@ -493,7 +493,9 @@ fn twelve_and_sixteen_bit_decompress_refuse_a_region_they_cannot_apply() {
         .expect("no region: decodes");
     assert_eq!((whole.width, whole.height), (32, 32));
 
+    assert_eq!(handle.cropping_region(), None);
     handle.set_cropping_region(Some(region));
+    assert_eq!(handle.cropping_region(), Some(region));
     match handle.decompress_12bit(&twelve) {
         Err(JpegError::Unsupported(message)) => assert!(message.contains("P4-219"), "{message}"),
         Ok(image) => panic!("decoded {}x{} for a 16x8 region", image.width, image.height),
@@ -503,6 +505,63 @@ fn twelve_and_sixteen_bit_decompress_refuse_a_region_they_cannot_apply() {
         Err(JpegError::Unsupported(message)) => assert!(message.contains("P4-219"), "{message}"),
         Ok(image) => panic!("decoded {}x{} for a 16x8 region", image.width, image.height),
         Err(other) => panic!("expected Unsupported, got {other:?}"),
+    }
+}
+
+/// The 12-bit path has no scaled inverse DCT (P4-219), so a lossy frame at any
+/// factor but 1/1 is refused instead of coming back whole: the C ABI copied
+/// the whole image into a buffer sized for the scaled one (P4-352). A lossless
+/// frame takes no factor, as upstream (`turbojpeg.h:2079-2098`), and a frame
+/// of another precision keeps its own refusal.
+#[test]
+fn twelve_bit_decompress_refuses_a_factor_it_cannot_apply() {
+    use libjpeg_turbo_rs::precision::{compress_12bit, compress_16bit};
+    use libjpeg_turbo_rs::{JpegError, ScalingFactor};
+
+    let twelve: Vec<u8> = compress_12bit(&vec![1000; 33 * 21], 33, 21, 1, 90, Subsampling::S444)
+        .expect("12-bit encode");
+    let sixteen: Vec<u8> = compress_16bit(&vec![40_000; 33 * 21], 33, 21, 1, 1, 0).expect("16-bit");
+    let eight: Vec<u8> = compress(
+        &vec![90; 33 * 21],
+        33,
+        21,
+        PixelFormat::Grayscale,
+        90,
+        Subsampling::S444,
+    )
+    .expect("8-bit encode");
+    for factor in ScalingFactor::SUPPORTED {
+        let mut handle: TjHandle = TjHandle::new();
+        handle
+            .set_scaling_factor(factor.num(), factor.denom())
+            .expect("a table entry");
+        match handle.decompress_12bit(&twelve) {
+            Ok(image) => {
+                assert_eq!((factor.num(), factor.denom()), (1, 1));
+                assert_eq!((image.width, image.height), (33, 21));
+            }
+            Err(JpegError::Unsupported(message)) => {
+                assert_ne!((factor.num(), factor.denom()), (1, 1));
+                assert_eq!(
+                    message,
+                    "scaling is not implemented for 12-bit decompression (P4-219)"
+                );
+            }
+            Err(other) => panic!("expected Unsupported, got {other:?}"),
+        }
+        // The header is published all the same, for a caller that retries.
+        assert_eq!(handle.get(TjParam::Precision), 12);
+        assert_eq!(handle.get(TjParam::Width), 33);
+        assert_eq!(handle.scaling_factor(), factor);
+
+        let whole = handle.decompress_16bit(&sixteen).expect("lossless");
+        assert_eq!((whole.width, whole.height), (33, 21));
+        match handle.decompress_12bit(&eight) {
+            Err(JpegError::Unsupported(message)) => {
+                assert!(message.contains("requires precision=12"), "{message}");
+            }
+            other => panic!("expected Unsupported, got {other:?}"),
+        }
     }
 }
 

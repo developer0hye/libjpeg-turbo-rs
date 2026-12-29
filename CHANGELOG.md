@@ -34,6 +34,22 @@ and `git log` between tags.
   larger than the image enlarges it, up to twice its size; the call leaves its
   scaling factor and flags on the handle and removes the cropping region; and
   a lossless JPEG is refused unless the size selects its own dimensions.
+- **Heap overflow in `tj3Decompress12` with a scaling factor below 1/1**
+  (P4-352; every published capi, 0.1.0-0.3.2). The 12-bit decoder ignored the
+  factor of `tj3SetScalingFactor` and always wrote the whole image, so a
+  buffer of the documented scaled size was overrun, with a success code. A
+  factor above 1/1 left the buffer partly filled. The library has no scaled
+  12-bit decode yet (P4-219), so a lossy 12-bit JPEG at any factor but 1/1 is
+  now refused before the first write. `tj3Decompress8`, `tj3Decompress12` and
+  `tj3Decompress16` also compare the size they decoded with the size the
+  handle asks for right before they write. **Behaviour change:** the safe
+  `TjHandle::decompress_12bit` refuses such a factor too; it returned the
+  whole image. The new `TjHandle::cropping_region` reads the stored region.
+- Not recorded as a security fix when it was released: until capi 0.1.2,
+  `tj3Decompress8` wrote a 12-bit JPEG without the scaling factor and with the
+  cropping region's rows at their full width, and `tj3Decompress12` ignored
+  the region, so both wrote past a buffer of the documented size. Capi 0.2.0
+  refuses such calls (P4-226, P4-197).
 - **A short image file could end the process in the BMP and PNG loaders**
   (P4-355; every published core, 0.1.0-0.10.2, and capi, 0.1.0-0.3.2). The BMP
   loader took its pixel buffer from the header before it compared the size
