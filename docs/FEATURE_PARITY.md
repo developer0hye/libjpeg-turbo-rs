@@ -365,7 +365,7 @@
 - [x] SSE2 IDCT
 - [x] SSE2 color conversion (YCbCr→RGB)
 - [x] SSE2 upsample (H2V1, H2V2)
-- [x] AVX2 IDCT (full 256-bit ymm, vpmaddwd, DC-only fast path, strided output)
+- [x] AVX2 IDCT (sums of products with `vpmaddwd`, no transposition, forms for blocks with coefficients in the first row or the first four rows and columns, strided output; blocks whose 16-bit sums could wrap go to a port of `jidctint-avx2.asm`)
 - [x] AVX2 color conversion for every packed 8-bit format (8- and 16-bit lanes, 32 pixels a step)
 - [x] AVX2 upsample
 - [x] AVX2 vertical blend for H2V2

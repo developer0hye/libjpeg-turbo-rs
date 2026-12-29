@@ -9,6 +9,7 @@ pub mod avx2_fdct;
 mod avx2_gray;
 mod avx2_half_chroma;
 pub mod avx2_idct;
+mod avx2_idct_sums;
 pub mod avx2_merged;
 pub mod avx2_upsample;
 pub mod color;

@@ -111,8 +111,8 @@ fn assert_strided_idct_matches_scalar(
 }
 
 /// Drive one strided kernel across every stride with random blocks, DC-only
-/// blocks (the AVX2 core's pure-DC fill shortcut stores through the stride on
-/// its own code path) and the all-zero block.
+/// blocks (coefficients in row 0 alone have a code path of their own in the
+/// AVX2 core) and the all-zero block.
 fn sweep_strided_idct(kernel_name: &str, kernel: StridedIdct, seed: u32) {
     let mut rng: Mulberry32 = Mulberry32::new(seed);
     for stride in STRIDES {

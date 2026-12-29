@@ -95,6 +95,16 @@ pub(super) fn load_words<const AT: usize, const N: usize>(from: &[i16; N]) -> __
     unsafe { _mm256_loadu_si256(from.as_ptr().add(AT).cast()) }
 }
 
+/// The 16 quantization steps from `from[AT]` on, as words.
+#[inline]
+#[target_feature(enable = "avx2")]
+pub(super) fn load_steps<const AT: usize, const N: usize>(from: &[u16; N]) -> __m256i {
+    const { assert!(AT + 16 <= N) };
+    // SAFETY: reads 16 words that lie inside the array (asserted above); the
+    // load has no alignment need.
+    unsafe { _mm256_loadu_si256(from.as_ptr().add(AT).cast()) }
+}
+
 /// The 32 bytes of `v` to `to[AT..]`.
 #[inline]
 #[target_feature(enable = "avx2")]
@@ -194,6 +204,8 @@ macro_rules! two_registers {
     )* }
 }
 two_registers! {
+    /// Double words to words with saturation, in each half `a` before `b`.
+    pack_dwords = "vpackssdw {r}, {a}, {b}";
     /// Words to signed bytes with saturation, in each half `a` before `b`.
     pack_words = "vpacksswb {r}, {a}, {b}";
     /// Words to unsigned bytes with saturation, in each half `a` before `b`.
@@ -208,6 +220,36 @@ two_registers! {
     lower_halves = "vperm2i128 {r}, {a}, {b}, 0x20";
     /// The upper halves of `a` and `b`.
     upper_halves = "vperm2i128 {r}, {a}, {b}, 0x31";
+}
+
+macro_rules! one_register {
+    ($($(#[$doc:meta])* $name:ident = $instruction:literal;)*) => { $(
+        $(#[$doc])*
+        #[inline]
+        #[target_feature(enable = "avx2")]
+        pub(super) fn $name(a: __m256i) -> __m256i {
+            let r: __m256i;
+            // SAFETY: one AVX2 instruction that reads one register and writes
+            // one; no memory, no flags.
+            unsafe {
+                asm!(
+                    $instruction,
+                    r = lateout(ymm_reg) r,
+                    a = in(ymm_reg) a,
+                    options(pure, nomem, nostack, preserves_flags),
+                );
+            }
+            r
+        }
+    )* };
+}
+one_register! {
+    /// The quarters 0, 2, 1, 3 of `a`.
+    swap_middle_quarters = "vpermq {r}, {a}, 0xD8";
+    /// The lower half of `a`, twice.
+    lower_half_twice = "vpermq {r}, {a}, 0x44";
+    /// The upper half of `a`, twice.
+    upper_half_twice = "vpermq {r}, {a}, 0xEE";
 }
 
 /// Words of `a`, or of `b` where `MASK` (for each half the same 8 bits) is set.

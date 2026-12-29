@@ -57,6 +57,9 @@ and `git log` between tags.
   which is different on big-endian hosts (#714).
 - The floating-point IDCT no longer overflows in builds with overflow checks
   when a sample saturates (#800, P4-74a). Its output is unchanged.
+- On x86-64 with AVX2, blocks whose coefficients lie in the first row alone
+  and are far out of range, as in damaged files, decode to the same samples as
+  with libjpeg-turbo's AVX2 code (P4-20, still open for SSE2).
 
 ### Changed
 
