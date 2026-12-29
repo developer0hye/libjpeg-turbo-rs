@@ -20097,3 +20097,13 @@ and the planar strides of
 [P4-184](#p4-184-turbojpeg-320-rejects-a-pitch-narrower-than-a-row-and-a-stride-narrower-than-a-plane-the-1216-bit-and-planar-entry-points-here-do-not--open).
 `tests/capi_caller_buffer_bounds.rs` keeps the check for the YUV functions,
 the compressors and the transforms.
+
+Random call sequences then showed a neighbour of the third sequence above.
+After `jpeg_mem_src` with a smaller file behind the header,
+`jpeg_read_coefficients` returned the arrays of that file, while the
+application indexes them by `comp_info`: with a 4:4:4 header and a 4:2:0 file
+it read past each chroma row. Stock meets the second SOI marker and raises
+`JERR_SOI_DUPLICATE`, and so does this library now, whenever an array would
+have fewer blocks than `comp_info` names. The block counts are real since
+P4-303, so capi 0.3.1 and 0.3.2 are affected. An application has to change
+the source in mid-image for it, so it is no security item of its own.

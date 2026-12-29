@@ -1297,6 +1297,8 @@ const JERR_NO_IMAGE: c_int = 53;
 #[allow(dead_code)]
 /// "Insufficient memory (case %d)"
 const JERR_OUT_OF_MEMORY: c_int = 56;
+/// "Invalid JPEG file structure: two SOI markers" (`jdmarker.c` `get_soi`).
+const JERR_SOI_DUPLICATE: c_int = 63;
 #[allow(dead_code)]
 /// "Application transferred too few scanlines"
 const JERR_TOO_LITTLE_DATA: c_int = 69;
@@ -6232,10 +6234,21 @@ pub unsafe extern "C" fn jpeg_read_coefficients(cinfo: *mut c_void) -> *mut c_vo
                     return std::ptr::null_mut();
                 }
             };
-        // A copy of the whole datastream: gone before `realize_virt_arrays`
-        // below can raise, because an `error_exit` that `longjmp`s runs no
-        // destructor on this frame.
+        // A copy of the whole datastream: gone before the refusal and
+        // `realize_virt_arrays` below can raise, because an `error_exit` that
+        // `longjmp`s runs no destructor on this frame.
         drop(bytes);
+        if !coefficients_cover_header(&priv_state.comp_info_storage, &coeffs) {
+            drop(coeffs);
+            record_classic_error(
+                &mut priv_state.last_error,
+                "jpeg_read_coefficients: not the file whose header was read",
+                JERR_SOI_DUPLICATE,
+                None,
+            )
+            .raise(cinfo);
+            return std::ptr::null_mut();
+        }
 
         // Stash the parsed coefficients in a CoefHandle so callers that
         // round-trip through this shim (read_coefficients →
@@ -7382,6 +7395,27 @@ fn raw_copy_extents(
             )
         })
         .collect()
+}
+
+/// True when the coefficient arrays hold at least the blocks that the header
+/// gave each component. The arrays carry no size of their own: the application
+/// indexes them by `comp_info`, and may write to them.
+///
+/// They do, unless the source was replaced after the header was read. Upstream
+/// then reads the new bytes as the rest of the old file, meets their SOI marker
+/// and raises `JERR_SOI_DUPLICATE`; here they are read as the file they are,
+/// and the arrays of a smaller one were handed out (P4-353). Without a header
+/// there is no `comp_info` to index by; that call is P4-163.
+fn coefficients_cover_header(
+    header: &[JpegComponentInfoPublic],
+    read: &libjpeg_turbo_rs::JpegCoefficients,
+) -> bool {
+    header.is_empty()
+        || header.len() == read.components.len()
+            && header.iter().zip(&read.components).all(|(named, array)| {
+                named.width_in_blocks as usize <= array.blocks_x
+                    && named.height_in_blocks as usize <= array.blocks_y
+            })
 }
 
 /// `Some` when no raw-data output is running: upstream's state check, which

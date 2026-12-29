@@ -24,9 +24,9 @@ use libjpeg_turbo_rs_capi::jpeglib::{
     jpeg12_read_raw_data, jpeg12_read_scanlines, jpeg_CreateDecompress, jpeg_abort_decompress,
     jpeg_calc_output_dimensions, jpeg_consume_input, jpeg_core_output_dimensions,
     jpeg_crop_scanline, jpeg_destroy_decompress, jpeg_finish_decompress, jpeg_finish_output,
-    jpeg_has_multiple_scans, jpeg_mem_src, jpeg_read_header, jpeg_read_raw_data,
-    jpeg_read_scanlines, jpeg_skip_scanlines, jpeg_start_decompress, jpeg_start_output,
-    jpeg_std_error, JpegDecompressPublic, JpegErrorMgr, JpegSourceMgr,
+    jpeg_has_multiple_scans, jpeg_mem_src, jpeg_read_coefficients, jpeg_read_header,
+    jpeg_read_raw_data, jpeg_read_scanlines, jpeg_skip_scanlines, jpeg_start_decompress,
+    jpeg_start_output, jpeg_std_error, JpegDecompressPublic, JpegErrorMgr, JpegSourceMgr,
 };
 
 const JPEG_HEADER_OK: c_int = 1;
@@ -51,6 +51,7 @@ const JERR_BAD_STATE: c_int = 21;
 const JERR_BUFFER_SIZE: c_int = 24;
 const JERR_CONVERSION_NOTIMPL: c_int = 28;
 const JERR_NOTIMPL: c_int = 48;
+const JERR_SOI_DUPLICATE: c_int = 63;
 
 /// What every byte of a row and of the gap behind it holds before a read.
 const UNTOUCHED: u8 = 0xA5;
@@ -1481,4 +1482,40 @@ fn a_raw_read_keeps_to_the_blocks_of_the_header() {
             }
         }
     }
+}
+
+/// The arrays of `jpeg_read_coefficients` have no size of their own: the
+/// application reads and writes the blocks that `comp_info` names. Stock
+/// refuses every other file here, because it meets a second SOI marker.
+#[test]
+fn the_coefficient_arrays_hold_the_blocks_of_the_header() {
+    const S420: &[(u8, u8)] = &[(2, 2), (1, 1), (1, 1)];
+    const S444: &[(u8, u8)] = &[(1, 1), (1, 1), (1, 1)];
+    let file = |width: usize, height: usize, factors: &[(u8, u8)]| -> Vec<u8> {
+        Encoder::new(&samples(width, height, 3), width, height, PixelFormat::Rgb)
+            .sampling_factors(factors.to_vec())
+            .encode()
+            .expect("a colour file")
+    };
+    let gray: Vec<u8> = Encoder::new(&samples(40, 40, 1), 40, 40, PixelFormat::Grayscale)
+        .encode()
+        .expect("a grayscale file");
+    let first: Vec<u8> = file(40, 40, S444);
+    let smaller: [Vec<u8>; 4] = [
+        file(24, 40, S444),
+        file(40, 24, S444),
+        file(40, 40, S420),
+        gray,
+    ];
+    let served = |other: &[u8]| -> (bool, Option<c_int>) {
+        let mut dec: Decompressor = Decompressor::open(&first);
+        dec.read_from(other);
+        // SAFETY: a decompressor whose header has been read, and a live source.
+        let arrays: *mut c_void = unsafe { jpeg_read_coefficients(dec.ptr()) };
+        (!arrays.is_null(), raised().map(|error| error.0))
+    };
+    for other in &smaller {
+        assert_eq!(served(other), (false, Some(JERR_SOI_DUPLICATE)));
+    }
+    assert_eq!(served(&first), (true, None));
 }

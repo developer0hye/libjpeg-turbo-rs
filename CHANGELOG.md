@@ -66,7 +66,10 @@ and `git log` between tags.
   equal libjpeg-turbo's rows. A request that the decoder cannot deliver is
   refused through `error_exit` before a row is written, and each read compares
   its row with the published one. The raw-data reads no longer copy planes
-  larger than the header's block counts. **Behaviour change**, each as in
+  larger than the header's block counts. `jpeg_read_coefficients` raises
+  `JERR_SOI_DUPLICATE`, as libjpeg-turbo, for a source installed behind the
+  header if its image has fewer blocks than `comp_info` says; it returned the
+  smaller arrays (capi 0.3.1, 0.3.2). **Behaviour change**, each as in
   libjpeg-turbo: the scaled size is the one libjpeg chooses (9/16 of 64 columns
   is 40, not 36); an output colour space with no conversion raises
   `JERR_CONVERSION_NOTIMPL` instead of returning RGB; `jpeg_start_decompress`,

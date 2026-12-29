@@ -274,7 +274,7 @@
 
 | C Function | Description | Rust | Status |
 |---|---|---|---|
-| `jpeg_read_coefficients(cinfo)` | Read DCT coefficient arrays | `read_coefficients()`. Refuses a lossless frame with `JERR_NOTIMPL` like stock (P4-303); a native read failure returns NULL without `error_exit` (P4-311), and multi-scan sequential streams return NULL (P4-159) | 🔶 |
+| `jpeg_read_coefficients(cinfo)` | Read DCT coefficient arrays | `read_coefficients()`. Refuses a lossless frame with `JERR_NOTIMPL` like stock (P4-303); refuses a source swapped behind the header with `JERR_SOI_DUPLICATE` when its arrays would be smaller than `comp_info` says (P4-353); a native read failure returns NULL without `error_exit` (P4-311), and multi-scan sequential streams return NULL (P4-159) | 🔶 |
 | `jpeg_write_coefficients(cinfo, coef_arrays)` | Write coefficient arrays to JPEG | `write_coefficients()` | ✅ |
 | `jpeg_copy_critical_parameters(src, dst)` | Copy quant/Huffman/colorspace between sessions | Native copy exists; classic source public-table publication remains P4-101 | 🔶 |
 

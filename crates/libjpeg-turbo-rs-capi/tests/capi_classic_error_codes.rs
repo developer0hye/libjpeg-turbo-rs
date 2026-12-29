@@ -91,6 +91,14 @@ const EXPECTED: &[(&str, i32, &str)] = &[
     ("JERR_NOTIMPL", 48, "Requested features are incompatible"),
     ("JERR_NO_IMAGE", 53, "JPEG datastream contains no image"),
     ("JERR_OUT_OF_MEMORY", 56, "Insufficient memory (case %d)"),
+    // Added with P4-353: `jpeg_read_coefficients` on a source that was
+    // installed behind another file's header. libjpeg meets the SOI marker of
+    // the new file (`jdmarker.c:210`).
+    (
+        "JERR_SOI_DUPLICATE",
+        63,
+        "Invalid JPEG file structure: two SOI markers",
+    ),
     (
         "JERR_TOO_LITTLE_DATA",
         69,
