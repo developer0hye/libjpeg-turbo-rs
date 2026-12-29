@@ -121,13 +121,13 @@ impl<'a> Decoder<'a> {
             let nc = frame.components.len();
             let out_bpp = self
                 .output_format
-                .unwrap_or(if nc == 1 {
-                    PixelFormat::Grayscale
-                } else {
-                    PixelFormat::Rgb
+                .unwrap_or(match nc {
+                    1 => PixelFormat::Grayscale,
+                    4 => PixelFormat::Cmyk,
+                    _ => PixelFormat::Rgb,
                 })
                 .bytes_per_pixel();
-            let upsample_expansion_planes: usize = if nc == 3 {
+            let upsample_expansion_planes: usize = if matches!(nc, 3 | 4) {
                 let max_h = frame
                     .components
                     .iter()
@@ -144,9 +144,9 @@ impl<'a> Decoder<'a> {
                     component.horizontal_sampling != max_h || component.vertical_sampling != max_v
                 };
                 match self.detect_color_space() {
-                    // Direct RGB output and RGB→gray both need all three
-                    // component planes at full resolution.
-                    ColorSpace::Rgb => frame
+                    // RGB, CMYK and YCCK conversion need every component
+                    // at full resolution, including a subsampled K plane.
+                    ColorSpace::Rgb | ColorSpace::Cmyk | ColorSpace::Ycck => frame
                         .components
                         .iter()
                         .filter(|component| is_subsampled(component))
@@ -870,6 +870,21 @@ impl<'a> Decoder<'a> {
             return Err(error);
         }
 
+        if num_components == 4 {
+            // jinit_upsampler accepts only integral expansion on both axes.
+            // The full grid is set by the maxima, which may belong to
+            // different components. Validate before reading the first scan.
+            for (ci, (comp, size)) in frame.components.iter().zip(comp_block_sizes).enumerate() {
+                let w = usize::from(comp.horizontal_sampling) * size;
+                let h = usize::from(comp.vertical_sampling) * size;
+                if !scaled_mcu_w.is_multiple_of(w) || !scaled_mcu_h.is_multiple_of(h) {
+                    return Err(JpegError::Unsupported(format!(
+                        "fractional sampling for component {ci}: {w}x{h} to {scaled_mcu_w}x{scaled_mcu_h}"
+                    )));
+                }
+            }
+        }
+
         // Decode component planes — different paths for baseline vs progressive vs arithmetic
         let (mut component_planes, warnings) =
             if self.metadata.is_arithmetic && frame.is_progressive {
@@ -933,7 +948,7 @@ impl<'a> Decoder<'a> {
             } else {
                 (None, None)
             };
-        // The uncropped scaled width. YCbCr output uses it only for
+        // The uncropped scaled width. YCbCr and four-component output use it for
         // `jinit_upsampler`'s box-or-fancy choice (P4-244); direct-RGB and
         // grayscale output still upsample the whole width, which gives their
         // filters context outside the crop that libjpeg does not (P4-245).
@@ -960,7 +975,10 @@ impl<'a> Decoder<'a> {
                 // Scaled IDCT can absorb subsampling by using a larger block
                 // size for chroma components, so derive the crop offset from
                 // the decoded plane width rather than sampling factors alone.
-                *off = (cx * comp_w / full_width).min(comp_w.saturating_sub(1));
+                // The product of two scaled widths can exceed 32 bits,
+                // even for a short image whose planes all fit in memory.
+                let offset = cx as u64 * comp_w as u64 / full_width as u64;
+                *off = (offset as usize).min(comp_w.saturating_sub(1));
             }
         }
 
@@ -2097,8 +2115,8 @@ impl<'a> Decoder<'a> {
                 out_height,
                 mcus_x,
                 mcus_y,
-                max_h,
-                max_v,
+                scaled_crop_x.unwrap_or(0),
+                uncropped_out_width,
                 full_width,
                 full_height,
                 &comp_block_sizes,

@@ -101,7 +101,7 @@ src/decode/pipeline_impl/baseline.rs	1	counter	self.huffman_suppressed = self.hu
 src/decode/pipeline_impl/color.rs	2	bounds-check	if output_x_offset.saturating_add(out_width) > full_width || out_height > full_height {
 src/decode/pipeline_impl/color.rs	1	bounds-check	if source_x.saturating_add(active_width) > component_width
 src/decode/pipeline_impl/color.rs	1	bounds-check	if window.x.saturating_add(window.width) > component_width {
-src/decode/pipeline_impl/output.rs	1	clamped-difference	*off = (cx * comp_w / full_width).min(comp_w.saturating_sub(1));
+src/decode/pipeline_impl/output.rs	1	clamped-difference	*off = (offset as usize).min(comp_w.saturating_sub(1));
 src/decode/pipeline_impl/output.rs	1	clamped-difference	cw.min(out_width.saturating_sub(cx))
 src/decode/pipeline_impl/output.rs	1	clamped-difference	let above_idx: usize = cy.saturating_sub(1);
 src/decode/pipeline_impl/output.rs	1	clamped-difference	let clamped_w: usize = expanded_w.min(out_width.saturating_sub(aligned_x));

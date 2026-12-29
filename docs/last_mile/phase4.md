@@ -10166,20 +10166,19 @@ after `jpeg_destroy`, matching `jerror.c`; verified end-to-end with stock
 stock's dylib), with the abort-on-unwind safety rationale for the current
 behaviour either preserved behind it or explicitly retired.
 
-## P4-161. CMYK Progressive With 2×2 Luma Panics in Color Conversion, Then Surfaces as Silent Zero-Size Success — **OPEN**
+## P4-161. CMYK Progressive With 2×2 Luma Panics in Color Conversion, Then Surfaces as Silent Zero-Size Success — **PARTIAL**
 
 **Motivation.** Found by the P4-14 verification round (2026-08-13),
 reproduced with `max_memory_to_use` never set, on `src/decode/color.rs`
 byte-identical across `0a4c052`/`e492da9`/the P4-14 working tree — a
 pre-existing native bug, not budget work. A 97×53 4-component progressive
-JPEG (CMYK, 2×2 luma sampling, built with stock cjpeg) panics at
+JPEG (CMYK, 2×2 sampling on component 0) panicked at
 `src/decode/color.rs:327` — `index out of bounds: the len is 56 but the
 index is 56`. Stock decodes all 53 rows.
 
-Two defects stack: the out-of-bounds itself, and how it presents through
-the classic shim — the panic is caught at the FFI boundary
-(`unwind_guard`), `jpeg_start_decompress` returns FALSE, and
-`output_width`/`output_height`/`output_components` stay 0 **without
+The native error also affected callers through the classic shim.
+The FFI boundary (`unwind_guard`) caught the panic, `jpeg_start_decompress`
+returned FALSE, and `output_width`/`output_height`/`output_components` stayed 0 **without
 `error_exit` ever firing**. A C caller that ignores the boolean sees a
 silent zero-size decode; upstream contract says a fatal error must reach
 `error_exit` exactly once (the P4-100/P4-106 rule).
@@ -10190,8 +10189,23 @@ with rows matching stock `djpeg` byte-for-byte. (2) Any panic that does
 cross `unwind_guard` on the decompress path raises `error_exit` with a
 real `msg_code` rather than returning FALSE with zeroed outputs —
 verified by a test. Repro source:
-`bisect.c`/`cmyk_repro.c` in the P4-14 review scratchpad (regenerate with
-stock cjpeg: 97×53, `-sample 2x2`, 4-component, `-progressive`).
+`bisect.c`/`cmyk_repro.c` in the P4-14 review scratchpad. To reproduce the
+shape, use the progressive `Encoder::sampling_factors` fixture in
+`tests/four_component_upsampling.rs`.
+
+**2026-12-27.** Criterion (1) passes. The API sequences from
+Fuzz Smoke runs [51261053877](https://github.com/developer0hye/libjpeg-turbo-rs/actions/runs/51261053877),
+[51457867468](https://github.com/developer0hye/libjpeg-turbo-rs/actions/runs/51457867468)
+and [51681386246](https://github.com/developer0hye/libjpeg-turbo-rs/actions/runs/51681386246)
+on December 23–24 also exposed incorrect plane dimensions. The
+four-component decoder used component 1’s stride for component 2 and
+assumed components 0 and 3 were full size. It now checks integral
+expansion and uses the width, height and scaled IDCT size of each
+component. All three saved inputs complete their API sequences.
+`tests/four_component_upsampling.rs` rebuilds the 97×53 image shape,
+compares RGB to `djpeg` and four-channel samples to libjpeg’s
+`JCS_CMYK` output. The tests also cover fractional
+sampling, cropped output and memory limits. Criterion (2) remains open.
 
 ## P4-162. `max_h_samp_factor` / `max_v_samp_factor` Stay 0 After `jpeg_read_header` — **PARTIAL: header and start values delivered**
 
@@ -17623,11 +17637,11 @@ Acceptance:
 3. The Adobe-transform reading above is checked against `djpeg` and fixed
    or filed.
 
-## P4-294. Fractional Sampling Ratios Decode With `Ok` Where libjpeg Raises `JERR_FRACT_SAMPLE_NOTIMPL` — **OPEN**
+## P4-294. Fractional Sampling Ratios Decode With `Ok` Where libjpeg Raises `JERR_FRACT_SAMPLE_NOTIMPL` — **PARTIAL**
 
 Found 2026-12-03 by the P4-291 sampling sweep (#716); GitHub #725. libjpeg's
 `jinit_upsampler` (`jdsample.c`) refuses a component whose sampling does not
-divide the maximum (`Fractional sampling not implemented yet`). Measured on
+divide the maximum (`Fractional sampling not implemented yet`). Originally measured on
 minimal 37x21 progressive streams against stock 3.2.0 `djpeg`:
 
 | layout | `djpeg` | ours |
@@ -17649,6 +17663,13 @@ components the output does not need, so `decode_raw` and
 `jpeg_read_raw_data` must not start refusing these frames. Regression tests
 cover both layouts above, cross-checked against `djpeg`, and each entry point
 listed above is recorded as checked or exempt.
+
+**2026-12-27.** `Decoder::decode_image` now rejects fractional expansion
+of any of the four CMYK or YCCK planes before entropy decoding. Its raw
+path bypasses this validation. The 37×21 four-component case above is
+covered by `fractional_cmyk_requires_upsampling_only_for_packed_output`,
+including a comparison against libjpeg's `raw_data_out`. Three-component
+`ProgressiveDecoder` and the other entry points remain outstanding.
 
 ## P4-295. `fuzz_crashes.rs` Replays `fuzz_transform` and `fuzz_decompress_lenient` Seeds Through a Different Call Sequence Than Their Targets — **OPEN**
 

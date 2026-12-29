@@ -264,7 +264,7 @@ pub fn decode_with_raw_c_oracle(
     Ok(planes)
 }
 
-/// libjpeg's YCbCr output for one decode request.
+/// Scaling, upsampling and cropping for the YCbCr and CMYK output oracle.
 pub struct CYcbcrRequest {
     /// `scale_num / scale_denom`.
     pub scale: (u32, u32),
@@ -285,9 +285,27 @@ pub fn decode_with_ycbcr_c_oracle(
     jpeg: &[u8],
     request: &CYcbcrRequest,
 ) -> Result<(usize, usize, Vec<u8>), String> {
-    let dir = tempfile::tempdir().expect("tempdir for the YCbCr oracle input");
-    let input: PathBuf = dir.path().join("ycbcr_oracle_input.jpg");
-    std::fs::write(&input, jpeg).expect("write the YCbCr oracle input");
+    decode_color_output(oracle, jpeg, request, false)
+}
+
+/// Request stock libjpeg's interleaved CMYK output for a CMYK or YCCK JPEG.
+pub fn decode_with_cmyk_c_oracle(
+    oracle: &Path,
+    jpeg: &[u8],
+    request: &CYcbcrRequest,
+) -> Result<(usize, usize, Vec<u8>), String> {
+    decode_color_output(oracle, jpeg, request, true)
+}
+
+fn decode_color_output(
+    oracle: &Path,
+    jpeg: &[u8],
+    request: &CYcbcrRequest,
+    cmyk: bool,
+) -> Result<(usize, usize, Vec<u8>), String> {
+    let dir = tempfile::tempdir().expect("tempdir for the color oracle input");
+    let input: PathBuf = dir.path().join("color_oracle_input.jpg");
+    std::fs::write(&input, jpeg).expect("write the color oracle input");
     let mut command = Command::new(oracle);
     command
         .arg(&input)
@@ -299,6 +317,12 @@ pub fn decode_with_ycbcr_c_oracle(
             command.arg(value.to_string());
         }
     }
+    let (tag, channels) = if cmyk {
+        command.arg("--cmyk");
+        ("CMYK", 4)
+    } else {
+        ("YCbCr", 3)
+    };
     let output = command
         .output()
         .unwrap_or_else(|error| panic!("failed to run {oracle:?}: {error:?}"));
@@ -309,20 +333,20 @@ pub fn decode_with_ycbcr_c_oracle(
         .stdout
         .iter()
         .position(|&byte| byte == b'\n')
-        .expect("YCbCr oracle header line");
+        .expect("color oracle header line");
     let header: String = String::from_utf8_lossy(&output.stdout[..newline]).into_owned();
     let fields: Vec<&str> = header.split_whitespace().collect();
     assert!(
-        fields.len() == 3 && fields[0] == "YCbCr",
-        "malformed YCbCr oracle header {header:?}"
+        fields.len() == 3 && fields[0] == tag,
+        "malformed color oracle header {header:?}"
     );
     let width: usize = fields[1].parse().expect("oracle width");
     let height: usize = fields[2].parse().expect("oracle height");
     let samples: Vec<u8> = output.stdout[newline + 1..].to_vec();
     assert_eq!(
         samples.len(),
-        width * height * 3,
-        "YCbCr oracle wrote a short image for {width}x{height}"
+        width * height * channels,
+        "color oracle wrote a short image for {width}x{height}"
     );
     Ok((width, height, samples))
 }
