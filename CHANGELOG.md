@@ -8,6 +8,19 @@ and `git log` between tags.
 
 ## [Unreleased]
 
+### Security
+
+- **Double free in `tj3Transform` / `tjTransform` when two transforms name one
+  destination buffer** (P4-354; every published capi, 0.1.0-0.3.2, reproduced
+  on builds of four of the seven release tags; the others were read). Each
+  output is delivered by freeing the slot's previous buffer, so the second of
+  two slots that held the same pointer freed it again. Under `TJPARAM_NOREALLOC` /
+  `TJFLAG_NOREALLOC` the second output silently replaced the first instead.
+  Such a batch is now refused before the first transform with "Duplicate
+  destination buffer", as libjpeg-turbo does since 3.2.1. **Behaviour
+  change:** the NOREALLOC form returned 0 before. Repeated NULL slots and
+  slots of `TJXOPT_NOOUTPUT` transforms are not affected.
+
 ### Fixed
 
 - `cinfo->src` and `cinfo->dest`, as `jpeg_mem_src` / `jpeg_stdio_src` and

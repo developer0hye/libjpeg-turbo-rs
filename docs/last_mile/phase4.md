@@ -19730,3 +19730,35 @@ run.
    say so.
 2. A failure of the npm step no longer skips `github-release`: the release and
    the bundles are published and the run still ends red.
+
+## P4-354. `tj3Transform` Freed a Destination Buffer Twice When Two Transforms Named It — **CLOSED 2026-12-29**
+
+**GitHub:** none. Found by an audit against upstream's 3.2.1 changes (item
+14) and handled privately until a release contains the fix (`SECURITY.md`).
+
+**What it was.** `tj3Transform` (and `tjTransform`, which calls it) delivers
+the outputs of a batch one after the other. Without `TJPARAM_NOREALLOC` each
+delivery allocates a new buffer and frees the one in the slot. When
+`dstBufs[0]` and `dstBufs[1]` held the same pointer, the second delivery freed
+it again: with a 100-byte `tj3Alloc` buffer the process died in macOS's
+allocator (SIGTRAP, or SIGABRT under libgmalloc) at `8d020857`, and with
+builds of the release tags `v0.6.1`, `v0.8.0`, `v0.9.0` and `v0.10.2`; the
+other three release trees read the same. With the flag set, the second output
+overwrote the first in place and the call returned 0.
+
+Upstream refuses such a batch since 3.2.1 (2fa570c5), after reading the
+coefficients and before the first transform (`turbojpeg.c` `tj3Transform`).
+
+**Acceptance criteria.** Refuse the batch before the first transform with
+upstream's text, with and without `TJPARAM_NOREALLOC`, for any two slots.
+Write, free, replace and resize nothing. Keep serving repeated NULL slots and
+a pointer shared with a `TJXOPT_NOOUTPUT` slot, as upstream does.
+
+**Status (2026-12-29): closed.** `repeats_a_destination` in the crate's
+`transform.rs` compares every pair, after the header's own refusals
+(`TJPARAM_MAXPIXELS`, `TJXOPT_PERFECT`, the crop region). The four tests of
+`tests/capi_p4_354_duplicate_destination.rs` cover both flags, four layouts,
+the slots that stay served and the legacy entry point; two of them failed
+before the fix. A C program ran 112 batches on this library under a
+page-guarded heap: the 32 that repeat a pointer are refused with every slot and
+buffer untouched, and the other 80 are served.

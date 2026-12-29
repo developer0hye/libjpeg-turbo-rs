@@ -130,6 +130,9 @@ fn op_from_c(op: c_int) -> Option<TransformOp> {
 /// set the transform writes in place into that slot, leaves the pointer
 /// unchanged, and treats `dst_sizes[i]` as the slot's capacity — too small is
 /// an error rather than a resize (P4-145).
+///
+/// Two output slots that hold the same non-null pointer are refused before the
+/// first transform, with nothing written or freed (P4-354).
 #[no_mangle]
 pub unsafe extern "C" fn tj3Transform(
     handle: *mut c_void,
@@ -270,6 +273,28 @@ pub unsafe extern "C" fn tj3Transform(
                 return -1;
             }
 
+            // One buffer in two output slots is refused before the first
+            // transform, where upstream refuses it (`turbojpeg.c`
+            // `tj3Transform`, since 3.2.1; 2fa570c5). Every delivery below
+            // frees its slot's previous buffer, so the second of such a pair
+            // freed it again, or overwrote the first output under
+            // TJPARAM_NOREALLOC (P4-354).
+            // SAFETY: caller guarantees `dst_bufs` has `n` readable slots; the
+            // slice is gone before the loop below writes to them.
+            let slots: &[*mut u8] =
+                unsafe { std::slice::from_raw_parts(dst_bufs.cast_const(), txforms.len()) };
+            match repeats_a_destination(slots, txforms) {
+                Some(false) => {}
+                Some(true) => {
+                    inst.set_error("tj3Transform(): Duplicate destination buffer", TJERR_FATAL);
+                    return -1;
+                }
+                None => {
+                    inst.set_error("tj3Transform(): Memory allocation failure", TJERR_FATAL);
+                    return -1;
+                }
+            }
+
             // Process each transform independently. libjpeg-turbo does this in a
             // loop too; there's no shared decode state across transforms.
             for (i, (t, opts)) in txforms.iter().zip(batch.iter()).enumerate() {
@@ -348,6 +373,31 @@ pub unsafe extern "C" fn tj3Transform(
         // and exclusivity per its contract.
         unsafe { with_handle(handle, body) }.unwrap_or(-1)
     })
+}
+
+/// Whether two of the batch's outputs name the same caller buffer, or `None`
+/// when the list of pointers to compare cannot be allocated.
+///
+/// As upstream does, this leaves out the slots of `TJXOPT_NOOUTPUT`
+/// transforms, which are never delivered to, and NULL slots, which the library
+/// fills with buffers of its own. It has to find every pair, whatever slots lie
+/// between the two: each output is delivered by freeing what its slot held, so
+/// the second delivery to one buffer would free it again (P4-354). The list is
+/// sorted by the pointers themselves, which brings equal ones together, and one
+/// pass over the pairs that follow each other is enough.
+fn repeats_a_destination(slots: &[*mut u8], txforms: &[TjTransform]) -> Option<bool> {
+    let mut outputs: Vec<*mut u8> = Vec::new();
+    // Fallibly: the length is the caller's `n`, as for `batch`.
+    outputs.try_reserve_exact(slots.len()).ok()?;
+    outputs.extend(
+        slots
+            .iter()
+            .zip(txforms)
+            .filter(|(slot, t)| !slot.is_null() && (t.options & TJXOPT_NOOUTPUT) == 0)
+            .map(|(slot, _)| *slot),
+    );
+    outputs.sort_unstable();
+    Some(outputs.windows(2).any(|pair| pair[0] == pair[1]))
 }
 
 /// Fold the handle's output parameters into one transform's options, as
