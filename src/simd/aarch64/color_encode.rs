@@ -1,274 +1,226 @@
-//! NEON-accelerated RGB -> YCbCr color conversion for the encoder.
+//! NEON colour conversion of the encoder: RGB, RGBA, BGR and BGRA to YCbCr.
 //!
-//! Port of libjpeg-turbo's `jccolext-neon.c` (aarch64 variant).
-//! Uses fixed-point arithmetic with 16-bit fractional precision (SCALEBITS=16).
+//! The scalar reference computes, with 16 fractional bits,
 //!
-//! BT.601 equations:
-//!   Y  =  0.29900 * R + 0.58700 * G + 0.11400 * B
-//!   Cb = -0.16874 * R - 0.33126 * G + 0.50000 * B + 128
-//!   Cr =  0.50000 * R - 0.41869 * G - 0.08131 * B + 128
+//! ```text
+//! Y  = ( 19595 R + 38470 G +  7471 B              + 32768) >> 16
+//! Cb = (-11059 R - 21709 G + 32768 B + (128 << 16) + 32767) >> 16
+//! Cr = ( 32768 R - 27439 G -  5329 B + (128 << 16) + 32767) >> 16
+//! ```
 //!
-//! Fixed-point constants (scaled by 2^16):
-//!   F_0_299 = 19595,  F_0_587 = 38470,  F_0_114 = 7471
-//!   F_0_169 = 11059,  F_0_331 = 21709,  F_0_500 = 32768
-//!   F_0_419 = 27439,  F_0_081 = 5329
+//! The factors of Y add up to 65536 and those of Cb and Cr to 0, so green can
+//! be taken out of all three. What is left has one factor less, and the 0.5 is
+//! a shift. With `r = R - G`, `b = B - G` and `high(x, c) = (2 c x) >> 16`:
+//!
+//! ```text
+//! Y  = G + ((19595 r + 7471 b + 32768) >> 16)
+//! Cb = 128 + ((b - high(r, 11059)) >> 1)
+//! Cr = 128 + ((r - high(b,  5329)) >> 1)
+//! ```
+//!
+//! `high` rounds down, but never across a value that would change the result:
+//! `every_colour_equals_the_reference` compares all 2^24 colours. `SQDMULH`
+//! computes `high` and `SHSUB` the halved difference, so Cb and Cr need no
+//! arithmetic wider than 16 bits.
 
 use core::arch::aarch64::*;
 
-/// Fixed-point constants packed for NEON lane-indexed multiply.
-/// Layout: [F_0_299, F_0_587, F_0_114, F_0_169, F_0_331, F_0_500, F_0_419, F_0_081]
-#[repr(align(16))]
-struct ColorEncConsts {
-    data: [u16; 8],
-}
+/// Factors of `r` and `b` in Y, of `r` in Cb and of `b` in Cr.
+static FACTORS: [i16; 8] = [19595, 7471, 11059, 5329, 0, 0, 0, 0];
 
-const COLOR_ENC_CONSTS: ColorEncConsts = ColorEncConsts {
-    data: [
-        19595, // F_0_299
-        38470, // F_0_587
-        7471,  // F_0_114
-        11059, // F_0_169
-        21709, // F_0_331
-        32768, // F_0_500
-        27439, // F_0_419
-        5329,  // F_0_081
-    ],
-};
+/// Pixels that are converted at once.
+const STEP: usize = 16;
 
-/// Macro to compute Y, Cb, Cr from widened R, G, B u16 vectors (8 pixels, low half).
-/// Returns (y_u32x4, y_u32x4, cb_u32x4, cb_u32x4, cr_u32x4, cr_u32x4) for low and high halves.
-macro_rules! compute_ycbcr_u32 {
-    ($r:expr, $g:expr, $b:expr, $consts:expr, $scaled_128_5:expr) => {{
-        // Y = 0.299*R + 0.587*G + 0.114*B
-        let mut y_l: uint32x4_t = vmull_laneq_u16(vget_low_u16($r), $consts, 0);
-        y_l = vmlal_laneq_u16(y_l, vget_low_u16($g), $consts, 1);
-        y_l = vmlal_laneq_u16(y_l, vget_low_u16($b), $consts, 2);
-        let mut y_h: uint32x4_t = vmull_laneq_u16(vget_high_u16($r), $consts, 0);
-        y_h = vmlal_laneq_u16(y_h, vget_high_u16($g), $consts, 1);
-        y_h = vmlal_laneq_u16(y_h, vget_high_u16($b), $consts, 2);
+/// Bytes that [`separate`] may read. `vld3q_u8` needs 48, but the standard
+/// library may implement it as a copy of 64, which AddressSanitizer reported
+/// at the end of an image.
+const WINDOW: usize = 64;
 
-        // Cb = -0.169*R - 0.331*G + 0.500*B + 128
-        let mut cb_l: uint32x4_t = $scaled_128_5;
-        cb_l = vmlsl_laneq_u16(cb_l, vget_low_u16($r), $consts, 3);
-        cb_l = vmlsl_laneq_u16(cb_l, vget_low_u16($g), $consts, 4);
-        cb_l = vmlal_laneq_u16(cb_l, vget_low_u16($b), $consts, 5);
-        let mut cb_h: uint32x4_t = $scaled_128_5;
-        cb_h = vmlsl_laneq_u16(cb_h, vget_high_u16($r), $consts, 3);
-        cb_h = vmlsl_laneq_u16(cb_h, vget_high_u16($g), $consts, 4);
-        cb_h = vmlal_laneq_u16(cb_h, vget_high_u16($b), $consts, 5);
+/// Y, Cb and Cr of 16 pixels.
+#[target_feature(enable = "neon")]
+#[inline]
+fn convert(r: uint8x16_t, g: uint8x16_t, b: uint8x16_t, factors: int16x8_t) -> [uint8x16_t; 3] {
+    let signed = |x: uint16x8_t| vreinterpretq_s16_u16(x);
+    let r_low: int16x8_t = signed(vsubl_u8(vget_low_u8(r), vget_low_u8(g)));
+    let r_high: int16x8_t = signed(vsubl_high_u8(r, g));
+    let b_low: int16x8_t = signed(vsubl_u8(vget_low_u8(b), vget_low_u8(g)));
+    let b_high: int16x8_t = signed(vsubl_high_u8(b, g));
 
-        // Cr = 0.500*R - 0.419*G - 0.081*B + 128
-        let mut cr_l: uint32x4_t = $scaled_128_5;
-        cr_l = vmlal_laneq_u16(cr_l, vget_low_u16($r), $consts, 5);
-        cr_l = vmlsl_laneq_u16(cr_l, vget_low_u16($g), $consts, 6);
-        cr_l = vmlsl_laneq_u16(cr_l, vget_low_u16($b), $consts, 7);
-        let mut cr_h: uint32x4_t = $scaled_128_5;
-        cr_h = vmlal_laneq_u16(cr_h, vget_high_u16($r), $consts, 5);
-        cr_h = vmlsl_laneq_u16(cr_h, vget_high_u16($g), $consts, 6);
-        cr_h = vmlsl_laneq_u16(cr_h, vget_high_u16($b), $consts, 7);
-
-        (y_l, y_h, cb_l, cb_h, cr_l, cr_h)
-    }};
-}
-
-/// Descale Y/Cb/Cr u32 vectors to u8 and store 8 pixels.
-macro_rules! descale_and_store_8 {
-    ($y_l:expr, $y_h:expr, $cb_l:expr, $cb_h:expr, $cr_l:expr, $cr_h:expr,
-     $y_ptr:expr, $cb_ptr:expr, $cr_ptr:expr, $offset:expr) => {{
-        let y_u16: uint16x8_t = vcombine_u16(vrshrn_n_u32($y_l, 16), vrshrn_n_u32($y_h, 16));
-        let cb_u16: uint16x8_t = vcombine_u16(vshrn_n_u32($cb_l, 16), vshrn_n_u32($cb_h, 16));
-        let cr_u16: uint16x8_t = vcombine_u16(vshrn_n_u32($cr_l, 16), vshrn_n_u32($cr_h, 16));
-        vst1_u8($y_ptr.add($offset), vmovn_u16(y_u16));
-        vst1_u8($cb_ptr.add($offset), vmovn_u16(cb_u16));
-        vst1_u8($cr_ptr.add($offset), vmovn_u16(cr_u16));
-    }};
-}
-
-/// Generate a NEON pixel→YCbCr conversion function for a given pixel format.
-macro_rules! neon_pixel_to_ycbcr_fn {
-    (
-        $name:ident, $inner:ident, $scalar_fn:path, $bpp:expr,
-        load16($src_ptr:ident, $off:ident) -> ($r16:ident, $g16:ident, $b16:ident) => $load16_body:expr,
-        load8($src_ptr8:ident, $off8:ident) -> ($r8:ident, $g8:ident, $b8:ident) => $load8_body:expr
-    ) => {
-        pub fn $name(pixels: &[u8], y: &mut [u8], cb: &mut [u8], cr: &mut [u8], width: usize) {
-            if width == 0 {
-                return;
-            }
-            assert!(pixels.len() >= width * $bpp);
-            assert!(y.len() >= width);
-            assert!(cb.len() >= width);
-            assert!(cr.len() >= width);
-            unsafe { $inner(pixels, y, cb, cr, width) }
-        }
-
-        #[target_feature(enable = "neon")]
-        unsafe fn $inner(pixels: &[u8], y: &mut [u8], cb: &mut [u8], cr: &mut [u8], width: usize) {
-            let consts: uint16x8_t = vld1q_u16(COLOR_ENC_CONSTS.data.as_ptr());
-            let scaled_128_5: uint32x4_t = vdupq_n_u32((128 << 16) + 32767);
-
-            let src_ptr: *const u8 = pixels.as_ptr();
-            let y_ptr: *mut u8 = y.as_mut_ptr();
-            let cb_ptr: *mut u8 = cb.as_mut_ptr();
-            let cr_ptr: *mut u8 = cr.as_mut_ptr();
-
-            let mut offset: usize = 0;
-            let mut remaining: usize = width;
-
-            // The compiler lowers `vld3q_u8(ptr)` to a memcpy(64) of the
-            // backing source bytes into a stack temp followed by LD3 from
-            // that temp (`vld3_u8(ptr)` similarly lowers to memcpy(32) +
-            // LD3 of size 24). When the iteration's `ptr` sits at the
-            // tail of the input slice, the wider memcpy reads up to 16
-            // bytes (or 8 for the half-width variant) past the slice end
-            // and AddressSanitizer flags it as a heap-buffer-overflow —
-            // observed on the `fuzz_encode_diff_c` crash artifact
-            // `crash-41d1713b64753937436c8e5a9c4b65cbf4016245` (32x32 RGB
-            // S444, captured by 2026-05-16 local Fuzz Smoke).
-            //
-            // Gate every SIMD lane on having the full 64-byte (or 32-byte)
-            // trailing window available in `pixels`. Whatever the loops
-            // leave behind falls through to the scalar tail, which uses
-            // ordinary byte reads and is bounds-safe.
-            let len_bytes: usize = pixels.len();
-
-            // Main loop: 16 pixels
-            while remaining >= 16 && offset * $bpp + 64 <= len_bytes {
-                let ($r16, $g16, $b16) = {
-                    let $src_ptr = src_ptr;
-                    let $off = offset;
-                    $load16_body
-                };
-                let r_l: uint16x8_t = vmovl_u8(vget_low_u8($r16));
-                let g_l: uint16x8_t = vmovl_u8(vget_low_u8($g16));
-                let b_l: uint16x8_t = vmovl_u8(vget_low_u8($b16));
-                let r_h: uint16x8_t = vmovl_u8(vget_high_u8($r16));
-                let g_h: uint16x8_t = vmovl_u8(vget_high_u8($g16));
-                let b_h: uint16x8_t = vmovl_u8(vget_high_u8($b16));
-
-                let (y_ll, y_lh, cb_ll, cb_lh, cr_ll, cr_lh) =
-                    compute_ycbcr_u32!(r_l, g_l, b_l, consts, scaled_128_5);
-                let (y_hl, y_hh, cb_hl, cb_hh, cr_hl, cr_hh) =
-                    compute_ycbcr_u32!(r_h, g_h, b_h, consts, scaled_128_5);
-
-                let y_u16_l: uint16x8_t =
-                    vcombine_u16(vrshrn_n_u32(y_ll, 16), vrshrn_n_u32(y_lh, 16));
-                let y_u16_h: uint16x8_t =
-                    vcombine_u16(vrshrn_n_u32(y_hl, 16), vrshrn_n_u32(y_hh, 16));
-                let cb_u16_l: uint16x8_t =
-                    vcombine_u16(vshrn_n_u32(cb_ll, 16), vshrn_n_u32(cb_lh, 16));
-                let cb_u16_h: uint16x8_t =
-                    vcombine_u16(vshrn_n_u32(cb_hl, 16), vshrn_n_u32(cb_hh, 16));
-                let cr_u16_l: uint16x8_t =
-                    vcombine_u16(vshrn_n_u32(cr_ll, 16), vshrn_n_u32(cr_lh, 16));
-                let cr_u16_h: uint16x8_t =
-                    vcombine_u16(vshrn_n_u32(cr_hl, 16), vshrn_n_u32(cr_hh, 16));
-
-                vst1q_u8(
-                    y_ptr.add(offset),
-                    vcombine_u8(vmovn_u16(y_u16_l), vmovn_u16(y_u16_h)),
-                );
-                vst1q_u8(
-                    cb_ptr.add(offset),
-                    vcombine_u8(vmovn_u16(cb_u16_l), vmovn_u16(cb_u16_h)),
-                );
-                vst1q_u8(
-                    cr_ptr.add(offset),
-                    vcombine_u8(vmovn_u16(cr_u16_l), vmovn_u16(cr_u16_h)),
-                );
-
-                offset += 16;
-                remaining -= 16;
-            }
-
-            // 8-pixel chunk (same memcpy-vs-LD3 size gap concern as the
-            // 16-pixel loop above — vld3_u8 reads 24 bytes but the
-            // compiler may lower it to memcpy(32) + LD3, so reserve a
-            // trailing 32-byte window in `pixels`).
-            if remaining >= 8 && offset * $bpp + 32 <= len_bytes {
-                let ($r8, $g8, $b8) = {
-                    let $src_ptr8 = src_ptr;
-                    let $off8 = offset;
-                    $load8_body
-                };
-                let r: uint16x8_t = vmovl_u8($r8);
-                let g: uint16x8_t = vmovl_u8($g8);
-                let b: uint16x8_t = vmovl_u8($b8);
-                let (y_l, y_h, cb_l, cb_h, cr_l, cr_h) =
-                    compute_ycbcr_u32!(r, g, b, consts, scaled_128_5);
-                descale_and_store_8!(
-                    y_l, y_h, cb_l, cb_h, cr_l, cr_h, y_ptr, cb_ptr, cr_ptr, offset
-                );
-                offset += 8;
-                remaining -= 8;
-            }
-
-            // Scalar tail
-            if remaining > 0 {
-                $scalar_fn(
-                    &pixels[offset * $bpp..],
-                    &mut y[offset..],
-                    &mut cb[offset..],
-                    &mut cr[offset..],
-                    remaining,
-                );
-            }
-        }
+    let luma = |r: int16x8_t, b: int16x8_t| {
+        let low: int32x4_t = vmull_laneq_s16::<0>(vget_low_s16(r), factors);
+        let low: int32x4_t = vmlal_laneq_s16::<1>(low, vget_low_s16(b), factors);
+        let high: int32x4_t = vmull_high_laneq_s16::<0>(r, factors);
+        let high: int32x4_t = vmlal_high_laneq_s16::<1>(high, b, factors);
+        vrshrn_high_n_s32::<16>(vrshrn_n_s32::<16>(low), high)
     };
+    // The low bytes are enough: every sum fits into eight bits in the end.
+    let bytes = |low: int16x8_t, high: int16x8_t| {
+        vuzp1q_u8(vreinterpretq_u8_s16(low), vreinterpretq_u8_s16(high))
+    };
+    let half: uint8x16_t = vdupq_n_u8(128);
+    [
+        vaddq_u8(g, bytes(luma(r_low, b_low), luma(r_high, b_high))),
+        veorq_u8(
+            half,
+            bytes(
+                vhsubq_s16(b_low, vqdmulhq_laneq_s16::<2>(r_low, factors)),
+                vhsubq_s16(b_high, vqdmulhq_laneq_s16::<2>(r_high, factors)),
+            ),
+        ),
+        veorq_u8(
+            half,
+            bytes(
+                vhsubq_s16(r_low, vqdmulhq_laneq_s16::<3>(b_low, factors)),
+                vhsubq_s16(r_high, vqdmulhq_laneq_s16::<3>(b_high, factors)),
+            ),
+        ),
+    ]
 }
 
-// RGB (3 bpp)
-neon_pixel_to_ycbcr_fn!(
-    neon_rgb_to_ycbcr_row, neon_rgb_to_ycbcr_row_inner,
-    crate::encode::color::rgb_to_ycbcr_row, 3,
-    load16(sp, off) -> (r, g, b) => {
-        let px: uint8x16x3_t = vld3q_u8(sp.add(off * 3));
-        (px.0, px.1, px.2)
-    },
-    load8(sp8, off8) -> (r8, g8, b8) => {
-        let px: uint8x8x3_t = vld3_u8(sp8.add(off8 * 3));
-        (px.0, px.1, px.2)
+/// The red, green and blue bytes of the first 16 pixels of `BYTES` each. `RED`
+/// is the place of red in a pixel, 0 or 2; blue has the other.
+#[target_feature(enable = "neon")]
+#[inline]
+fn separate<const BYTES: usize, const RED: usize>(pixels: &[u8; WINDOW]) -> [uint8x16_t; 3] {
+    let from: *const u8 = pixels.as_ptr();
+    let (first, green, third): (uint8x16_t, uint8x16_t, uint8x16_t) = if BYTES == 3 {
+        // SAFETY: reads at most `WINDOW` bytes through the reference.
+        let pixels: uint8x16x3_t = unsafe { vld3q_u8(from) };
+        (pixels.0, pixels.1, pixels.2)
+    } else {
+        // Not `vld4q_u8`: LLVM sees that alpha is not used and then moves the
+        // other bytes one by one.
+        // SAFETY: reads the `WINDOW` bytes behind the reference.
+        let [p0, p1, p2, p3]: [uint8x16_t; 4] = unsafe {
+            [
+                vld1q_u8(from),
+                vld1q_u8(from.add(16)),
+                vld1q_u8(from.add(32)),
+                vld1q_u8(from.add(48)),
+            ]
+        };
+        let (even_low, even_high): (uint8x16_t, uint8x16_t) =
+            (vuzp1q_u8(p0, p1), vuzp1q_u8(p2, p3));
+        let (odd_low, odd_high): (uint8x16_t, uint8x16_t) = (vuzp2q_u8(p0, p1), vuzp2q_u8(p2, p3));
+        (
+            vuzp1q_u8(even_low, even_high),
+            vuzp1q_u8(odd_low, odd_high),
+            vuzp2q_u8(even_low, even_high),
+        )
+    };
+    if RED == 0 {
+        [first, green, third]
+    } else {
+        [third, green, first]
     }
-);
+}
 
-// RGBA (4 bpp) — ignore alpha channel
-neon_pixel_to_ycbcr_fn!(
-    neon_rgba_to_ycbcr_row, neon_rgba_to_ycbcr_row_inner,
-    crate::encode::color::rgba_to_ycbcr_row, 4,
-    load16(sp, off) -> (r, g, b) => {
-        let px: uint8x16x4_t = vld4q_u8(sp.add(off * 4));
-        (px.0, px.1, px.2)
-    },
-    load8(sp8, off8) -> (r8, g8, b8) => {
-        let px: uint8x8x4_t = vld4_u8(sp8.add(off8 * 4));
-        (px.0, px.1, px.2)
-    }
-);
+#[target_feature(enable = "neon")]
+#[inline]
+fn store(plane: &mut [u8], at: usize, bytes: uint8x16_t) {
+    let to: &mut [u8; STEP] = (&mut plane[at..at + STEP]).try_into().expect("a step");
+    // SAFETY: sixteen bytes are writable through the reference.
+    unsafe { vst1q_u8(to.as_mut_ptr(), bytes) }
+}
 
-// BGR (3 bpp) — swap R and B channels
-neon_pixel_to_ycbcr_fn!(
-    neon_bgr_to_ycbcr_row, neon_bgr_to_ycbcr_row_inner,
-    crate::encode::color::bgr_to_ycbcr_row_scalar, 3,
-    load16(sp, off) -> (r, g, b) => {
-        let px: uint8x16x3_t = vld3q_u8(sp.add(off * 3));
-        (px.2, px.1, px.0) // BGR → R=ch2, G=ch1, B=ch0
-    },
-    load8(sp8, off8) -> (r8, g8, b8) => {
-        let px: uint8x8x3_t = vld3_u8(sp8.add(off8 * 3));
-        (px.2, px.1, px.0)
-    }
-);
+/// Convert the first `width` pixels, `BYTES` and `RED` as for [`separate`].
+///
+/// # Panics
+///
+/// If one of the slices is too short for `width` pixels.
+#[target_feature(enable = "neon")]
+fn convert_row<const BYTES: usize, const RED: usize>(
+    pixels: &[u8],
+    y: &mut [u8],
+    cb: &mut [u8],
+    cr: &mut [u8],
+    width: usize,
+) {
+    let pixels: &[u8] = &pixels[..width * BYTES];
+    let (y, cb, cr): (&mut [u8], &mut [u8], &mut [u8]) =
+        (&mut y[..width], &mut cb[..width], &mut cr[..width]);
+    // Hidden from the compiler: where it knows the factors, it replaces the
+    // multiplications by lane with longer sequences.
+    let factors: &[i16; 8] = core::hint::black_box(&FACTORS);
+    // SAFETY: eight elements are readable through the reference.
+    let factors: int16x8_t = unsafe { vld1q_s16(factors.as_ptr()) };
 
-// BGRA (4 bpp) — swap R and B, ignore alpha
-neon_pixel_to_ycbcr_fn!(
-    neon_bgra_to_ycbcr_row, neon_bgra_to_ycbcr_row_inner,
-    crate::encode::color::bgra_to_ycbcr_row_scalar, 4,
-    load16(sp, off) -> (r, g, b) => {
-        let px: uint8x16x4_t = vld4q_u8(sp.add(off * 4));
-        (px.2, px.1, px.0) // BGRA → R=ch2, G=ch1, B=ch0
-    },
-    load8(sp8, off8) -> (r8, g8, b8) => {
-        let px: uint8x8x4_t = vld4_u8(sp8.add(off8 * 4));
-        (px.2, px.1, px.0)
+    if width < STEP {
+        let mut window: [u8; WINDOW] = [0; WINDOW];
+        window[..pixels.len()].copy_from_slice(pixels);
+        let [r, g, b] = separate::<BYTES, RED>(&window);
+        for (plane, bytes) in [y, cb, cr].into_iter().zip(convert(r, g, b, factors)) {
+            let mut step: [u8; STEP] = [0; STEP];
+            store(&mut step, 0, bytes);
+            plane.copy_from_slice(&step[..width]);
+        }
+        return;
     }
-);
+
+    let mut at: usize = 0;
+    while let Some(window) = pixels.get(BYTES * at..BYTES * at + WINDOW) {
+        let [r, g, b] = separate::<BYTES, RED>(window.try_into().expect("a window"));
+        let [y_step, cb_step, cr_step] = convert(r, g, b, factors);
+        store(y, at, y_step);
+        store(cb, at, cb_step);
+        store(cr, at, cr_step);
+        at += STEP;
+    }
+    // Less than a window is left. The last step ends with the row, so it may
+    // convert some pixels again.
+    while at < width {
+        at = at.min(width - STEP);
+        let mut window: [u8; WINDOW] = [0; WINDOW];
+        window[..STEP * BYTES].copy_from_slice(&pixels[BYTES * at..BYTES * (at + STEP)]);
+        let [r, g, b] = separate::<BYTES, RED>(&window);
+        let [y_step, cb_step, cr_step] = convert(r, g, b, factors);
+        store(y, at, y_step);
+        store(cb, at, cb_step);
+        store(cr, at, cr_step);
+        at += STEP;
+    }
+}
+
+macro_rules! row_functions {
+    ($($(#[$doc:meta])* $name:ident: $bytes:literal, $red:literal;)*) => {$(
+        $(#[$doc])*
+        pub fn $name(pixels: &[u8], y: &mut [u8], cb: &mut [u8], cr: &mut [u8], width: usize) {
+            // SAFETY: NEON is mandatory on AArch64; the function has no other
+            // requirement.
+            unsafe { convert_row::<$bytes, $red>(pixels, y, cb, cr, width) }
+        }
+    )*};
+}
+
+row_functions! {
+    neon_rgb_to_ycbcr_row: 3, 0;
+    /// Ignores alpha.
+    neon_rgba_to_ycbcr_row: 4, 0;
+    neon_bgr_to_ycbcr_row: 3, 2;
+    /// Ignores alpha.
+    neon_bgra_to_ycbcr_row: 4, 2;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_colour_equals_the_reference() {
+        let mut row: [u8; 3 * 256] = [0; 3 * 256];
+        let mut got: [[u8; 256]; 3] = [[0; 256]; 3];
+        let mut want: [[u8; 256]; 3] = [[0; 256]; 3];
+        for red in 0..=255u8 {
+            for green in 0..=255u8 {
+                for (blue, pixel) in row.chunks_exact_mut(3).enumerate() {
+                    pixel.copy_from_slice(&[red, green, blue as u8]);
+                }
+                let [y, cb, cr] = &mut got;
+                neon_rgb_to_ycbcr_row(&row, y, cb, cr, 256);
+                let [y, cb, cr] = &mut want;
+                crate::encode::color::rgb_to_ycbcr_row(&row, y, cb, cr, 256);
+                assert_eq!(got, want, "red {red}, green {green}");
+            }
+        }
+    }
+}
