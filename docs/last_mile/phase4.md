@@ -17243,7 +17243,7 @@ JSON work again.
   (`cdylib.rs:100`), so the tests fail loudly rather than load another
   unit's library.
 
-## P4-277. Lossy Decodes Accept DC Huffman Symbols Above 15 Where libjpeg Raises `JERR_BAD_HUFF_TABLE` — **OPEN**
+## P4-277. Lossy Decodes Accept DC Huffman Symbols Above 15 Where libjpeg Raises `JERR_BAD_HUFF_TABLE` — **CLOSED 2026-12-30**
 
 Found 2026-11-12 by reading the code during the P4-271 review; not yet
 reproduced with a crafted stream. libjpeg-turbo validates a DC table's
@@ -17265,6 +17265,20 @@ the strict and lenient paths and in the C ABI with `JERR_BAD_HUFF_TABLE`'s
 behavior; a regression test builds such a stream and cross-checks djpeg's
 refusal. Decode throughput is unchanged, because the check runs once per
 table and not per symbol.
+
+**Status (2026-12-30): closed.** One file could even give two pictures:
+`read_bits` takes no more than the reader holds, so the value of a symbol
+above 56, and the place behind it, depended on how far the reader had read
+ahead. `fuzz_entropy_runs_diff` found such a file, as a difference between two
+decoders of this library. `huffman::check_dc_tables` now refuses the table when
+a scan starts, strict or lenient, for whole planes, strips, rows, separate
+scans, the first DC scan of progressive files, 12-bit and lossless files,
+`read_coefficients`, `ProgressiveDecoder` and the incremental reader. As in C, a
+table that no scan reads values with is not looked at.
+`tests/cross_check_p4_277_dc_symbol_range.rs` compares each of these paths with
+`djpeg` 3.2.0 for seven symbols. The C ABI leaves `jpeg_start_decompress`
+through `error_exit`, but with the code it has for all corrupt streams,
+`JERR_BAD_DCT_COEF`; exact codes are P4-100's matter.
 
 ## P4-278. Strict Decodes Pass a Restart-Marker Desync Silently, and `ResyncAction::Continue` Realigns Where libjpeg Does Not — **OPEN**
 

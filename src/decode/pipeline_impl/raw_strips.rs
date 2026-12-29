@@ -26,7 +26,7 @@ use crate::common::try_alloc::try_filled_vec;
 use crate::common::types::{ComponentInfo, FrameHeader, ScanComponentSelector};
 use crate::decode::bitstream::{short_segment_error, BitReader};
 use crate::decode::entropy::{self, McuComponentPlan, McuDecoder};
-use crate::decode::huffman::DcOnlyTable;
+use crate::decode::huffman::{check_dc_tables, DcOnlyTable};
 use crate::decode::marker::ScanInfo;
 use alloc::{format, string::String, vec::Vec};
 
@@ -312,6 +312,7 @@ impl<'a> Decoder<'a> {
                     JpegError::CorruptData(String::from("scan selects no component"))
                 })?;
             // Resolved now so a missing table fails before any strip.
+            check_dc_tables(&scan_info.header, &scan_info.dc_huffman_tables, false)?;
             let dc_table: &HuffmanTable =
                 Self::resolve_table(&scan_info.dc_huffman_tables, scan_comp.dc_table_index, "DC")?;
             let ac_table: &HuffmanTable =

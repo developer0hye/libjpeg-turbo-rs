@@ -8,7 +8,7 @@ use crate::common::try_alloc::{try_filled_vec, try_zeroed_bytes};
 use crate::common::types::{FrameHeader, MAX_COMPONENTS};
 use crate::decode::bitstream::{short_segment_error, BitReader};
 use crate::decode::entropy::{self, McuDecoder};
-use crate::decode::huffman::DcOnlyTable;
+use crate::decode::huffman::{check_dc_tables, DcOnlyTable};
 use alloc::{format, string::ToString, vec::Vec};
 
 /// A lenient decode's warnings, holding at most [`MAX_DECODE_WARNINGS`]
@@ -461,6 +461,7 @@ impl<'a> Decoder<'a> {
             let idct = IdctLayout::new(bs, plane_blocks_x * bs)?;
 
             // Resolve Huffman tables for this scan
+            check_dc_tables(&scan_info.header, &scan_info.dc_huffman_tables, false)?;
             let dc_table: &HuffmanTable =
                 Self::resolve_table(&scan_info.dc_huffman_tables, scan_comp.dc_table_index, "DC")?;
             let ac_table: &HuffmanTable =

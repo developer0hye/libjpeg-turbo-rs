@@ -249,6 +249,7 @@ impl<'a> Scan<'a> {
                 })?);
         }
 
+        huffman::check_dc_tables(&metadata.scan, &metadata.dc_huffman_tables, false)?;
         let mut components =
             try_with_capacity(metadata.scan.components.len(), "12-bit scan components")?;
         for sc in &metadata.scan.components {

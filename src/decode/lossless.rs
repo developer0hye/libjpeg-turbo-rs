@@ -2,6 +2,7 @@ use crate::common::error::{DecodeWarning, JpegError, Result};
 use crate::common::huffman_table::HuffmanTable;
 use crate::common::try_alloc::try_with_capacity;
 use crate::decode::bitstream::{check_segment_end, short_segment_error, BitReader};
+use crate::decode::huffman::check_dc_tables;
 use crate::decode::marker::JpegMetadata;
 #[allow(unused_imports)]
 use alloc::format;
@@ -152,6 +153,7 @@ impl<'a> HuffmanRows<'a> {
                 scan.components.len()
             )));
         }
+        check_dc_tables(scan, &metadata.dc_huffman_tables, true)?;
         let mut tables = try_with_capacity(components, "lossless DC tables")?;
         for entry in scan.components.iter().take(components) {
             let index = usize::from(entry.dc_table_index);

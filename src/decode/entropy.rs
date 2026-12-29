@@ -24,13 +24,15 @@ pub struct McuComponentPlan<'a> {
 }
 
 /// Resolve scan components → Huffman tables and block counts once.
-/// Returns an error if any referenced component or table is missing.
+/// Returns an error if any referenced component or table is missing, or if C
+/// refuses the DC table.
 pub fn resolve_mcu_plan<'a>(
     frame: &FrameHeader,
     scan: &ScanHeader,
     dc_tables: &'a [Option<Arc<HuffmanTable>>; 4],
     ac_tables: &'a [Option<Arc<HuffmanTable>>; 4],
 ) -> Result<Vec<McuComponentPlan<'a>>> {
+    huffman::check_dc_tables(scan, dc_tables, false)?;
     let mut plan = Vec::with_capacity(scan.components.len());
 
     for scan_comp in &scan.components {

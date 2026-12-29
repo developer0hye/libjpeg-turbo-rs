@@ -228,6 +228,11 @@ impl HuffmanTable {
         Err(JpegError::CorruptData("invalid Huffman code".into()))
     }
 
+    /// The symbols, in the order of their codes.
+    pub(crate) fn symbols(&self) -> &[u8] {
+        &self.values[..self.count]
+    }
+
     /// Number of symbols in this table.
     pub fn num_symbols(&self) -> usize {
         self.count

@@ -60,6 +60,9 @@ and `git log` between tags.
 - Where a damaged file ends without a restart marker that was due, all bytes
   behind the last interval are skipped, as `djpeg` skips them. The last one was
   read as image data before (P4-356).
+- A scan whose DC Huffman table has a symbol above 15, in lossless files above
+  16, is refused with `CorruptData`, as `djpeg` refuses it. Such files decoded
+  to garbage before (P4-277).
 
 ### Changed
 
