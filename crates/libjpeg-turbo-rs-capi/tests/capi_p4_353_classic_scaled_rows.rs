@@ -19,8 +19,8 @@ use std::sync::OnceLock;
 
 mod helpers;
 
-use libjpeg_turbo_rs_capi::inner::precision::compress_12bit;
-use libjpeg_turbo_rs_capi::inner::{ColorSpace, Encoder, PixelFormat, Subsampling};
+use libjpeg_turbo_rs_capi::inner::precision::{compress_12bit, compress_lossless_arbitrary};
+use libjpeg_turbo_rs_capi::inner::{decompress_raw, ColorSpace, Encoder, PixelFormat, Subsampling};
 use libjpeg_turbo_rs_capi::jpeglib::{
     jpeg12_read_raw_data, jpeg12_read_scanlines, jpeg_CreateDecompress, jpeg_abort_decompress,
     jpeg_calc_output_dimensions, jpeg_consume_input, jpeg_core_output_dimensions,
@@ -46,6 +46,7 @@ const JDITHER_NONE: c_int = 0;
 const DSTATE_READY: c_int = 202;
 const DSTATE_PRELOAD: c_int = 203;
 const DSTATE_SCANNING: c_int = 205;
+const DSTATE_RAW_OK: c_int = 206;
 /// `jerror.h`, at `JPEG_LIB_VERSION` 80.
 const JERR_BAD_PRECISION: c_int = 16;
 const JERR_BAD_STATE: c_int = 21;
@@ -280,17 +281,21 @@ impl Decompressor {
     }
 
     /// One iMCU row of each component's blocks, as `libjpeg.txt` ("Raw
-    /// (downsampled) image data") sizes it.
+    /// (downsampled) image data") sizes it. A block is what the header says it
+    /// is: one sample in a lossless frame.
     fn allocate_planes(&self) -> [Rows; 3] {
         assert_eq!(self.cinfo.num_components, 3);
         let sample: usize = usize::from(self.cinfo.data_precision == 12) + 1;
         std::array::from_fn(|i: usize| {
             // SAFETY: the header's array of three components.
-            let (blocks, lines): (u32, c_int) = unsafe {
+            let (samples, lines): (usize, c_int) = unsafe {
                 let component = self.cinfo.comp_info.add(i);
-                ((*component).width_in_blocks, (*component).v_samp_factor * 8)
+                (
+                    (*component).width_in_blocks as usize * (*component).dct_h_scaled_size as usize,
+                    (*component).v_samp_factor * (*component).dct_v_scaled_size,
+                )
             };
-            Rows::new(blocks as usize * 8 * sample, lines as usize)
+            Rows::new(samples * sample, lines as usize)
         })
     }
 
@@ -1455,6 +1460,179 @@ fn raw_data_is_read_only_after_a_raw_data_start() {
         for plane in &planes {
             assert!(!plane.untouched());
             assert_eq!(plane.past(), 0);
+        }
+    }
+}
+
+/// A lossless file of `bits` bits with the tables of a DCT file behind its SOI
+/// marker, so that a decoder can take its scan for DCT data.
+fn lossless_file_with_dct_tables(bits: usize) -> Vec<u8> {
+    let lossless: Vec<u8> = if bits == 8 {
+        stream("lossless_rgb")
+    } else {
+        let image: Vec<u16> = samples(23, 11, 3).into_iter().map(u16::from).collect();
+        compress_lossless_arbitrary(&image, 23, 11, 3, 12, 1, 0).expect("a 12-bit lossless file")
+    };
+    let tables: Vec<u8> = stream("tables");
+    let jpeg: Vec<u8> = [&lossless[..2], &tables[2..tables.len() - 2], &lossless[2..]].concat();
+    if bits == 8 {
+        // Without this the raw read could stop at an error in the scan, and
+        // the test would prove nothing.
+        let mut dct: Vec<u8> = jpeg.clone();
+        for (marker, frame_type) in [([0xFF, 0xC3], Some(0xC0)), ([0xFF, 0xDA], None)] {
+            let at: usize = dct
+                .windows(2)
+                .position(|pair: &[u8]| pair == marker)
+                .expect("a frame and a scan header");
+            match frame_type {
+                Some(code) => dct[at + 1] = code,
+                None => {
+                    let parameters: usize = at + 5 + 2 * usize::from(dct[at + 4]);
+                    dct[parameters..parameters + 3].copy_from_slice(&[0, 63, 0]);
+                }
+            }
+        }
+        decompress_raw(&dct).expect("the scan is DCT data as well");
+    }
+    jpeg
+}
+
+/// A decompressor whose start has settled `request` with most of the file
+/// still to come, and the application's `change` after that: the start waits
+/// for input, or it has returned in buffered-image mode, where the image is
+/// decoded later. All the input has arrived when this returns.
+fn change_after_the_start(
+    jpeg: &[u8],
+    buffered: bool,
+    request: impl Fn(&mut JpegDecompressPublic),
+    change: impl Fn(&mut JpegDecompressPublic),
+) -> Decompressor {
+    let mut dec: Decompressor = Decompressor::new();
+    dec.suspend_over(jpeg);
+    // SAFETY: a created decompressor over the live source of `suspend_over`.
+    unsafe {
+        while jpeg_read_header(dec.ptr(), 1) != JPEG_HEADER_OK {
+            assert!(feed(dec.cinfo.src.cast()));
+        }
+        dec.cinfo.buffered_image = c_int::from(buffered);
+        request(&mut dec.cinfo);
+        assert_eq!(dec.start(), buffered);
+        change(&mut dec.cinfo);
+        if buffered {
+            while jpeg_consume_input(dec.ptr()) != JPEG_REACHED_EOI {
+                feed(dec.cinfo.src.cast());
+            }
+            assert_eq!(jpeg_start_output(dec.ptr(), 1), 1);
+        } else {
+            while !dec.start() {
+                assert!(feed(dec.cinfo.src.cast()));
+            }
+        }
+    }
+    assert_eq!(raised(), None);
+    dec
+}
+
+/// The first raw read of `dec`: the lines served, the error, and whether the
+/// planes are untouched.
+fn first_raw_read(dec: &mut Decompressor) -> (u32, Option<c_int>, bool) {
+    let mut planes: [Rows; 3] = dec.allocate_planes();
+    let lines: u32 = dec.read_raw(&mut planes);
+    (
+        lines,
+        raised().map(|error| error.0),
+        planes.iter().all(Rows::untouched),
+    )
+}
+
+/// A lossless frame has no DCT blocks, and stock refuses the raw reads of it
+/// before anything else but the precision (`jdapistd.c:695-699`). Its start
+/// switches `raw_data_out` off, but an application can switch it on again
+/// before the image is decoded. The 8-bit read then took the scan for DCT
+/// data, if the file brought the tables, and wrote rows of whole blocks into
+/// planes of single samples.
+#[test]
+fn a_lossless_frame_has_no_raw_data() {
+    for bits in [8, 12] {
+        let jpeg: Vec<u8> = lossless_file_with_dct_tables(bits);
+        for buffered in [false, true] {
+            let mut dec: Decompressor =
+                change_after_the_start(&jpeg, buffered, |_| (), |cinfo| cinfo.raw_data_out = 1);
+            assert_eq!(
+                first_raw_read(&mut dec),
+                (0, Some(JERR_NOTIMPL), true),
+                "{bits} bits, buffered image: {buffered}"
+            );
+        }
+        // Set before the start, it changes nothing: there are rows to read.
+        let mut dec: Decompressor = Decompressor::open(&jpeg);
+        dec.cinfo.raw_data_out = 1;
+        assert!(dec.start());
+        assert_eq!(first_raw_read(&mut dec), (0, Some(JERR_NOTIMPL), true));
+        if bits == 8 {
+            let mut row: Rows = Rows::new(dec.size().0 * 3, 1);
+            assert_eq!((dec.read(&mut row, 1), raised()), (1, None));
+        }
+    }
+}
+
+/// The planes are those of the unscaled image (P4-307), so they do not answer
+/// a start that accepted another scale, whenever `raw_data_out` was set.
+#[test]
+fn a_scaled_start_has_no_raw_data() {
+    let jpeg: Vec<u8> = stream("s420");
+    for buffered in [false, true] {
+        for (scale_denom, answer) in [(1, (16, None, false)), (2, (0, Some(JERR_NOTIMPL), true))] {
+            let mut dec: Decompressor = change_after_the_start(
+                &jpeg,
+                buffered,
+                |cinfo| cinfo.scale_denom = scale_denom,
+                |cinfo| cinfo.raw_data_out = 1,
+            );
+            assert_eq!(
+                first_raw_read(&mut dec),
+                answer,
+                "1/{scale_denom}, buffered image: {buffered}"
+            );
+        }
+    }
+}
+
+/// A start that accepts raw data converts no colours, so it publishes no row:
+/// with `JCS_RGB565` the reads wrote the decoder's three bytes a pixel into
+/// rows of two. Stock's state says that the output is raw data
+/// (`jdapistd.c:170`), and the shim's says so outside buffered-image mode
+/// (P4-13). An application that switches `raw_data_out` off again changes the
+/// state of both, though stock has built no output pipeline. The shim refuses
+/// the rows with the error of the other cases.
+#[test]
+fn a_raw_data_start_has_no_rows() {
+    for jpeg in [stream("s420"), twelve_bit_file(24, 17, Subsampling::S420)] {
+        for buffered in [false, true] {
+            for raw_data_out in [0, 1] {
+                let mut dec: Decompressor = change_after_the_start(
+                    &jpeg,
+                    buffered,
+                    |cinfo| {
+                        cinfo.raw_data_out = 1;
+                        cinfo.out_color_space = JCS_RGB565;
+                    },
+                    |cinfo| cinfo.raw_data_out = raw_data_out,
+                );
+                let twelve_bits: bool = dec.cinfo.data_precision == 12;
+                let pixel: usize = if twelve_bits { 4 } else { 2 };
+                let mut row: Rows = Rows::new(dec.size().0 * pixel, 1);
+                let lines: usize = if twelve_bits {
+                    dec.read_twelve_bit_row(&mut row) as usize
+                } else {
+                    dec.read(&mut row, 1)
+                };
+                assert_eq!(
+                    (lines, raised(), row.untouched()),
+                    (0, Some((JERR_BAD_STATE, DSTATE_RAW_OK)), true),
+                    "buffered image: {buffered}, raw_data_out: {raw_data_out}"
+                );
+            }
         }
     }
 }

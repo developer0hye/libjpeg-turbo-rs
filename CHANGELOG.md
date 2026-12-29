@@ -67,7 +67,9 @@ and `git log` between tags.
   (P4-290). A request that the decoder cannot deliver is refused through
   `error_exit` before a row is written, and each read compares its row with
   the published one. The raw-data reads no longer copy planes larger than the
-  header's block counts. `jpeg_read_coefficients` raises
+  header's block counts, and they refuse a lossless frame and a scaled start
+  even if `raw_data_out` was switched on later. A start for raw data leaves no
+  rows to read, in buffered-image mode either. `jpeg_read_coefficients` raises
   `JERR_SOI_DUPLICATE`, as libjpeg-turbo, for a source installed behind the
   header if its image has fewer blocks than `comp_info` says; it returned the
   smaller arrays (capi 0.3.1, 0.3.2). **Behaviour change**, each as in
@@ -105,6 +107,11 @@ and `git log` between tags.
 
 ### Fixed
 
+- The raw-data and coefficient readers of the Rust API (`decompress_raw`,
+  `Decoder::decode_raw`, `Decoder::into_raw_strips`, `read_coefficients`), and
+  with them the YUV decoders, the transforms and `tj3Transform`, refuse a
+  lossless JPEG, as libjpeg-turbo does. If the file also held DCT tables, they
+  could read its scan as DCT data and return noise (P4-353).
 - `tj3EncodeYUVPlanes8`, `tj3CompressFromYUVPlanes8` and `tj3DecodeYUVPlanes8`
   refuse a stride that is shorter than its plane, as libjpeg-turbo does since
   3.2.0 (P4-184, #590). They took a negative stride for the plane's width, so

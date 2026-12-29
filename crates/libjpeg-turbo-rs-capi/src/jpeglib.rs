@@ -734,6 +734,10 @@ struct DecompressPrivate {
     /// changed the fields since, above all when a suspending source postpones
     /// the decode to the first read.
     row_request: Option<RowRequest>,
+    /// Whether the start accepted raw-data output, and so published no row.
+    /// The state does not say so in buffered-image mode (P4-13), and
+    /// `raw_data_out` is the application's to change (P4-353).
+    raw_accepted: bool,
     /// The window `jpeg_crop_scanline` or `jpeg12_crop_scanline` cut from the
     /// rows, applied when they are copied. libjpeg allows the crop only
     /// *before* the first read, when nothing may have been decoded yet, so it
@@ -908,6 +912,7 @@ impl Default for DecompressPrivate {
             marker_save: MarkerSaveSettings::default(),
             marker_processors: std::collections::HashMap::new(),
             row_request: None,
+            raw_accepted: false,
             crop: None,
             has_multiple_scans: false,
             is_lossless: false,
@@ -948,6 +953,7 @@ impl DecompressPrivate {
     fn drop_rows(&mut self) {
         self.decoded = None;
         self.row_request = None;
+        self.raw_accepted = false;
         self.crop = None;
         self.raw_image_cache = None;
         self.raw_image_cache_12 = None;
@@ -4251,6 +4257,7 @@ fn master_selection(
     // The rows published here are new ones: nothing decoded or cropped before
     // them applies.
     priv_state.drop_rows();
+    priv_state.raw_accepted = c.raw_data_out != 0;
 
     if c.quantize_colors != 0 && (c.raw_data_out != 0 || c.data_precision <= 8) {
         return Err(RowRefusal {
@@ -4936,9 +4943,7 @@ pub unsafe extern "C" fn jpeg_read_scanlines(
             Some(p) => p,
             None => return 0,
         };
-        if let Some(refusal) =
-            scanline_read_refusal(c, priv_state.is_lossless, 8, "jpeg_read_scanlines")
-        {
+        if let Some(refusal) = scanline_read_refusal(c, priv_state, 8, "jpeg_read_scanlines") {
             record_classic_error(
                 &mut priv_state.last_error,
                 refusal.context,
@@ -6865,9 +6870,7 @@ pub unsafe extern "C" fn jpeg12_read_scanlines(
             Some(p) => p,
             None => return 0,
         };
-        if let Some(refusal) =
-            scanline_read_refusal(c, priv_state.is_lossless, 12, "jpeg12_read_scanlines")
-        {
+        if let Some(refusal) = scanline_read_refusal(c, priv_state, 12, "jpeg12_read_scanlines") {
             record_classic_error(
                 &mut priv_state.last_error,
                 refusal.context,
@@ -6938,13 +6941,17 @@ pub unsafe extern "C" fn jpeg12_read_scanlines(
 /// publishes the refused request's row and leaves the state alone, and a
 /// reused handle still publishes the previous image's row after the next
 /// header. The 8-bit reads had neither check until P4-353.
+///
+/// A start that accepted raw data leaves `DSTATE_RAW_OK` upstream. It has
+/// published no row either, so it counts as that state here, whatever
+/// `global_state` says.
 fn scanline_read_refusal(
     c: &JpegDecompressPublic,
-    lossless: bool,
+    priv_state: &DecompressPrivate,
     bits: c_int,
     entry_point: &'static str,
 ) -> Option<RowRefusal> {
-    let narrowest: c_int = match (lossless, bits) {
+    let narrowest: c_int = match (priv_state.is_lossless, bits) {
         (false, _) => bits,
         (true, 8) => 2,
         (true, _) => bits - 3,
@@ -6956,9 +6963,13 @@ fn scanline_read_refusal(
             context: entry_point,
         });
     }
-    (c.global_state != DSTATE_SCANNING).then_some(RowRefusal {
+    let state: c_int = match c.global_state {
+        DSTATE_SCANNING if priv_state.raw_accepted => DSTATE_RAW_OK,
+        state => state,
+    };
+    (state != DSTATE_SCANNING).then_some(RowRefusal {
         code: JERR_BAD_STATE,
-        parm: Some(c.global_state),
+        parm: Some(state),
         context: entry_point,
     })
 }
@@ -7238,9 +7249,7 @@ pub unsafe extern "C" fn jpeg16_read_scanlines(
             Some(p) => p,
             None => return 0,
         };
-        if let Some(refusal) =
-            scanline_read_refusal(c, priv_state.is_lossless, 16, "jpeg16_read_scanlines")
-        {
+        if let Some(refusal) = scanline_read_refusal(c, priv_state, 16, "jpeg16_read_scanlines") {
             record_classic_error(
                 &mut priv_state.last_error,
                 refusal.context,
@@ -7418,19 +7427,49 @@ fn coefficients_cover_header(
             })
 }
 
-/// `Some` when no raw-data output is running: upstream's state check, which
-/// only `DSTATE_RAW_OK` passes (`jdapistd.c` `_jpeg_read_raw_data`), so also
-/// after a refused start, whose request the planes would not match (P4-353).
+/// `Some` when a raw-data read has no planes to give (P4-353). As upstream
+/// (`jdapistd.c` `_jpeg_read_raw_data`), after the precision, which each read
+/// checks itself:
 ///
-/// A buffered-image start whose body is still draining publishes
-/// `DSTATE_SCANNING` whatever `raw_data_out` says (P4-13), so that counts too.
-fn raw_read_refusal(c: &JpegDecompressPublic, entry_point: &'static str) -> Option<RowRefusal> {
+/// - A lossless frame has no DCT blocks. The start switches its raw-data
+///   output off, but an application can switch it on again while the start
+///   waits for input, or during a buffered-image output.
+/// - No raw-data output is running. Only `DSTATE_RAW_OK` passes, so a refused
+///   start, whose request the planes would not match, leaves nothing to read.
+///   A buffered-image start whose body is still draining publishes
+///   `DSTATE_SCANNING` whatever `raw_data_out` says (P4-13), so that counts
+///   too.
+///
+/// And beyond upstream, whose planes are scaled: the start accepted rows at
+/// another scale, and the planes are the unscaled ones (P4-307).
+fn raw_read_refusal(
+    c: &JpegDecompressPublic,
+    priv_state: &DecompressPrivate,
+    entry_point: &'static str,
+) -> Option<RowRefusal> {
+    if priv_state.is_lossless {
+        return Some(RowRefusal {
+            code: JERR_NOTIMPL,
+            parm: None,
+            context: "raw-data read: a lossless frame has no DCT blocks",
+        });
+    }
     let deferred: bool =
         c.global_state == DSTATE_SCANNING && c.buffered_image != 0 && c.raw_data_out != 0;
-    (c.global_state != DSTATE_RAW_OK && !deferred).then_some(RowRefusal {
-        code: JERR_BAD_STATE,
-        parm: Some(c.global_state),
-        context: entry_point,
+    if c.global_state != DSTATE_RAW_OK && !deferred {
+        return Some(RowRefusal {
+            code: JERR_BAD_STATE,
+            parm: Some(c.global_state),
+            context: entry_point,
+        });
+    }
+    let scaled: bool = priv_state
+        .row_request
+        .is_some_and(|request: RowRequest| request.scale.block_size() != DCTSIZE);
+    scaled.then_some(RowRefusal {
+        code: JERR_NOTIMPL,
+        parm: None,
+        context: "raw-data read: raw-data output is not scaled (P4-307)",
     })
 }
 
@@ -7468,13 +7507,11 @@ fn raw_extent_refusal(
 /// Delivers one iMCU row of raw component-plane data per call.
 /// Supports 8-bit baseline and progressive JPEGs only. Returns 0 and
 /// sets `last_error` for 12-bit streams, a missing source or data pointer,
-/// or a decode failure. A lossless start switches raw-data output off, so a
-/// lossless frame is refused by its state, `JERR_BAD_STATE`, where upstream
-/// raises `JERR_NOTIMPL` first (`jdapistd.c:698-699`, P4-102). A read outside
-/// a raw-data output (see [`raw_read_refusal`]) goes to `error_exit` with
-/// `JERR_BAD_STATE`; a `max_lines` too small for one full iMCU row, and planes
-/// larger than the header's (see [`raw_extent_refusal`]), with
-/// `JERR_BUFFER_SIZE`.
+/// or a decode failure. These go to `error_exit`: a lossless frame and a
+/// scaled start with `JERR_NOTIMPL`, a read outside a raw-data output with
+/// `JERR_BAD_STATE` (see [`raw_read_refusal`]), and a `max_lines` too small
+/// for one full iMCU row, or planes larger than the header's (see
+/// [`raw_extent_refusal`]), with `JERR_BUFFER_SIZE`.
 ///
 /// # Safety
 ///
@@ -7509,7 +7546,7 @@ pub unsafe extern "C" fn jpeg_read_raw_data(
             return 0;
         }
 
-        if let Some(refusal) = raw_read_refusal(c, "jpeg_read_raw_data") {
+        if let Some(refusal) = raw_read_refusal(c, priv_state, "jpeg_read_raw_data") {
             record_classic_error(
                 &mut priv_state.last_error,
                 refusal.context,
@@ -7700,10 +7737,11 @@ pub unsafe extern "C" fn jpeg_read_raw_data(
 /// Returns 0 (and populates `priv_state.last_error`) on precondition
 /// failures: wrong precision, missing data pointer, `max_lines`
 /// smaller than one iMCU row, or a Rust-side decode error. A wrong
-/// precision, a read outside a raw-data output, and a too-small `max_lines` or
-/// planes larger than the header's also go to `error_exit`
-/// (`JERR_BAD_PRECISION`, `JERR_BAD_STATE`, `JERR_BUFFER_SIZE`). Returns
-/// `max_v_samp_factor * DCT_v_scaled_size` rows on success.
+/// precision, a lossless frame, a read outside a raw-data output, and a
+/// too-small `max_lines` or planes larger than the header's also go to
+/// `error_exit` (`JERR_BAD_PRECISION`, `JERR_NOTIMPL`, `JERR_BAD_STATE`,
+/// `JERR_BUFFER_SIZE`). Returns `max_v_samp_factor * DCT_v_scaled_size` rows
+/// on success.
 ///
 /// # Safety
 ///
@@ -7744,7 +7782,7 @@ pub unsafe extern "C" fn jpeg12_read_raw_data(
             return 0;
         }
 
-        if let Some(refusal) = raw_read_refusal(c, "jpeg12_read_raw_data") {
+        if let Some(refusal) = raw_read_refusal(c, priv_state, "jpeg12_read_raw_data") {
             record_classic_error(
                 &mut priv_state.last_error,
                 refusal.context,

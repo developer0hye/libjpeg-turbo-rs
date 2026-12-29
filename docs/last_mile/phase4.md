@@ -2584,13 +2584,14 @@ read has no such check and depends on `decompress_raw` failing. The
 acceptance above includes an 8-bit lossless frame reaching `error_exit` with
 `JERR_NOTIMPL`.
 
-**Since P4-353 (2026-12-30)** both reads raise `JERR_BAD_STATE` outside a
-raw-data output, which is also what an 8-bit lossless frame gets, because its
-start switches raw-data output off. A start with `raw_data_out` at another
-scale is refused with `JERR_NOTIMPL` at both precisions; the reads delivered
-unscaled planes for it. Planes that are larger than the header's block
-counts, from a source replaced after the header, are refused with
-`JERR_BUFFER_SIZE`; they were copied past the caller's rows.
+**Since P4-353 (2026-12-30)** both reads refuse a lossless frame with
+`JERR_NOTIMPL`, after the precision and before the state as upstream does,
+which is the last sentence of the note above. Outside a raw-data output they
+raise `JERR_BAD_STATE`. Another scale than 1/1 is refused with `JERR_NOTIMPL`
+at both precisions, by the start or, if `raw_data_out` was set after it, by
+the read; the reads delivered unscaled planes for it. Planes that are larger
+than the header's block counts, from a source replaced after the header, are
+refused with `JERR_BUFFER_SIZE`; they were copied past the caller's rows.
 
 ## P4-103. `jpeg_crop_scanline` Does Not Implement iMCU-Aligned C Semantics — **OPEN**
 
@@ -20066,9 +20067,9 @@ libjpeg's choice among sixteen IDCT sizes (`idct_output_size`, on the root
 crate's port of `jpeg_core_output_dimensions`), and the decoder is given the
 same one. `decode_requested_rows` compares the decoded image with the request,
 and `jpeg_read_scanlines` compares its row with the published fields. The
-raw-data reads need a started raw-data output and stay inside the header's
-block counts. The start, the calculation, both kinds of read and the crop
-raise `JERR_BAD_STATE` out of order as upstream does, which closes
+raw-data reads need a started raw-data output at full size, and stay inside
+the header's block counts. The start, the calculation, both kinds of read and
+the crop raise `JERR_BAD_STATE` out of order as upstream does, which closes
 [P4-298](#p4-298-jpeg_start_decompress-accepts-a-call-in-any-state-where-libjpeg-raises-jerr_bad_state--closed-2026-12-30).
 
 `tests/capi_p4_353_classic_scaled_rows.rs` sends fifteen streams (six
@@ -20116,3 +20117,28 @@ it read past each chroma row. Stock meets the second SOI marker and raises
 have fewer blocks than `comp_info` names. The block counts are real since
 P4-303, so capi 0.3.1 and 0.3.2 are affected. An application has to change
 the source in mid-image for it, so it is no security item of its own.
+
+A longer run of the same sequences found the last two. In both the
+application is at fault, and stock serves neither: its state follows the live
+flag (`jdapistd.c:170`), and a start for raw data builds no output pipeline
+(`jdmaster.c:731`).
+
+- `raw_data_out` switched on after the start of a lossless file. The start
+  switches it off, and stock's raw reads refuse the frame anyway. The 8-bit
+  read here handed the file to `decompress_raw`, which did not look at the
+  frame type. If the file held DCT tables, it read the lossless scan as DCT
+  data and wrote rows of whole blocks into planes of single samples.
+  `decompress_raw`, `read_coefficients` and what is built on them now refuse a
+  lossless frame themselves (`tests/regression_p4_353_lossless_frame_is_not_dct.rs`),
+  as `jdapistd.c` and `jdtrans.c` do, and `tj3Transform` with them.
+- Rows read after a start for raw data with `JCS_RGB565`: three bytes a pixel
+  in rows of two. The state check refused them already, but not in
+  buffered-image mode, nor with `raw_data_out` switched off again while the
+  start waits for input. The start now records that it accepted raw data, and
+  the row reads take that for stock's `DSTATE_RAW_OK`.
+
+Every option was then changed at every later moment (while the start waits for
+input, after it, after the input is complete, after the first read), with both
+kinds of source and with and without buffered-image mode: 552,160 combinations
+of one change for 40 files, 3,078,768 of two in a row for 14 of them. Nothing
+was written past a row or a plane. Before P4-353, 43,699 of the 552,160 were.
