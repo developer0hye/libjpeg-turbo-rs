@@ -219,7 +219,8 @@ mod tests {
 
     #[test]
     fn neon_rgb_to_ycbcr_various_widths() {
-        // Test widths that exercise NEON main loop (>=16), 8-pixel chunk, and scalar tail
+        // Widths below one step of 16 pixels, whole steps, and a last step that
+        // overlaps the one before
         for &width in &[1, 7, 8, 15, 16, 17, 31, 32, 33, 48, 100] {
             let mut rgb = vec![0u8; width * 3];
             for i in 0..width {

@@ -19753,6 +19753,81 @@ run.
 2. A failure of the npm step no longer skips `github-release`: the release and
    the bundles are published and the run still ends red.
 
+## P4-347. RGBX, BGRX, XRGB, XBGR, ARGB and ABGR Input Codes Blocks Outside the Picture Unlike C — **OPEN**
+
+**GitHub:** none. Found in the review of the batched Huffman encoder,
+2026-12-29. 0.10.2 has it too.
+
+**What it is.** These six formats take the last branch of
+`compress_with_params` (`src/encode/pipeline_impl/baseline.rs`), which pads the
+planes to whole MCUs and codes the padded samples in every block. C codes a
+block that lies wholly outside the picture as a dummy, with the DC of the block
+before and no AC coefficient (`jccoefct.c`, `compress_data`). RGB, RGBA, BGR
+and BGRA do as C does.
+
+**Evidence.** A 17×16 picture of noise at 4:2:0 and quality 75: `cjpeg` 3.2.0
+and RGB input write the same 829 bytes, RGBX input 855. Of all remainders of
+width and height by an MCU, RGBX differs from RGB in 192 of 256 at 4:2:0, 64 of
+128 at 4:2:2 and 4:4:0, 192 of 256 at 4:1:1 and none at 4:4:4: exactly where a
+whole block lies outside. The visible pixels are the same, the files are larger
+than they have to be.
+
+**Acceptance criteria.**
+
+1. For every remainder, every subsampling and each of the six formats the file
+   equals the one that RGB input gives, which `c_xval_encoder_binary_geometry`
+   compares with `cjpeg`.
+2. The comment in the branch says what is then true, and
+   `tests/encode_pipeline_golden.rs`, which pins today's files of these
+   formats, is recorded anew.
+
+## P4-348. A Caller's Huffman Table Is Used Without a Check — **OPEN**
+
+**GitHub:** none. Found in the review of the batched Huffman encoder,
+2026-12-29. 0.10.2 has it too.
+
+**What it is.** `Encoder::huffman_dc_table`, `Encoder::huffman_ac_table` and
+`CompressParams::custom_huffman` pass a `HuffmanTableDef` to `build_huff_table`
+(`src/encode/huffman_encode.rs`), which trusts it. C refuses such a table with
+`JERR_BAD_HUFF_TABLE` (`jpeg_make_c_derived_tbl` in `jchuff.c`).
+
+**Evidence** (`main` at `8d020857`):
+
+- fewer symbols than codes: panic, `index out of bounds`;
+- more than 256 codes: panic, `index out of bounds`;
+- three codes of one bit: `Ok` with a file whose codes are ambiguous. `djpeg`
+  refuses it. #804 changes the bytes of such files on 64-bit Arm.
+
+**Acceptance criteria.**
+
+1. `encode` returns an error for what C refuses: more than 256 codes, more
+   codes of a length than fit (a code of ones only included), a symbol twice,
+   and a DC symbol above 15 (16 in lossless mode). Also for fewer symbols than
+   codes, which C's fixed-size array cannot show.
+2. Tests for each of them, for the DC and the AC table, on every path that
+   takes a caller's table. `tests/encode_pipeline_golden.rs` uses a DC table
+   with a code of ones only and needs another one.
+
+## P4-349. Quantization Steps That Are Multiples of 8,192 Do Not Give C's File — **OPEN**
+
+**GitHub:** none. Found in the review of the batched Huffman encoder,
+2026-12-29. 0.10.2 wraps the same way; only `main` was compared.
+
+**What it is.** The accurate integer DCT divides by eight times the step, kept
+in 16 bits as in C, so these steps become a divisor of 0. C takes 0 as 1 and
+then uses its scalar quantizer, which leaves the coefficient undivided
+(`compute_reciprocal` in `jcdctmgr.c`). The NEON and AVX2 kernels here have no
+such exception and give 0. On x86-64 the paths without AVX2 give C's result, so
+the same call writes different files on different machines.
+
+**Evidence.** Blocks with the largest possible coefficients, all steps equal, on
+an Apple M2: at 8,192, 16,384 and 24,576 `cjpeg` 3.2.0 writes 5,412 bytes at
+4:4:4 and this encoder 977. At 8,184 and 8,193 the files are equal. Only tables
+that a caller makes by hand have such steps.
+
+**Acceptance criteria.** All paths write C's file for these steps, or refuse
+them, and a test covers 8,192 and one of its multiples on every backend.
+
 ## P4-357. Float Decoding Differs From `djpeg -dct float` in Some Samples — **OPEN**
 
 **GitHub:** none. Found by an independent check of #803, which does not change

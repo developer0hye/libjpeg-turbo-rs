@@ -17,6 +17,8 @@ pub mod color_encode;
 #[allow(dead_code)]
 pub mod downsample;
 pub mod fdct;
+#[cfg(target_endian = "little")]
+pub(crate) mod huffman_batch;
 pub mod idct;
 pub(crate) mod idct_scaled;
 pub mod merged;
@@ -730,9 +732,9 @@ mod tests {
     /// memcpy reads up to 16 bytes past the slice end (heap-buffer-overflow
     /// under AddressSanitizer). Test exact width boundaries where this
     /// would trip: 16, 24, 32, 48, 64, 80 pixels (each = exact multiple
-    /// of an LD3 chunk size). The input slice is sized to `width * bpp`
-    /// exactly, with no trailing padding — same shape as the encode
-    /// pipeline's per-row slice.
+    /// of an LD3 chunk size, 16 or 8 pixels at the time). The input slice is
+    /// sized to `width * bpp` exactly, with no trailing padding — same shape
+    /// as the encode pipeline's per-row slice.
     #[test]
     fn neon_rgb_to_ycbcr_no_tail_overread_at_boundary_widths() {
         for width in [16usize, 24, 32, 48, 64, 80, 96, 112, 128] {

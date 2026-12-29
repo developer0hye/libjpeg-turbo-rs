@@ -27,6 +27,8 @@ use alloc::{string::ToString, vec::Vec};
 
 mod arithmetic;
 mod baseline;
+#[cfg(all(target_arch = "aarch64", target_endian = "little", feature = "simd"))]
+mod batched;
 mod custom_sampling;
 mod dispatch;
 mod grayscale;

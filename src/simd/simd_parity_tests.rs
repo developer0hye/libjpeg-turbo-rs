@@ -83,7 +83,7 @@ impl Mulberry32 {
     }
 
     #[inline]
-    fn next_u16_range(&mut self, lo: u16, hi_inclusive: u16) -> u16 {
+    pub(super) fn next_u16_range(&mut self, lo: u16, hi_inclusive: u16) -> u16 {
         let span: u32 = (hi_inclusive as u32) - (lo as u32) + 1;
         (lo as u32 + self.next_u32() % span) as u16
     }

@@ -2,6 +2,11 @@ pub mod arithmetic;
 pub mod color;
 pub mod fdct;
 pub mod huff_opt;
+#[cfg(any(
+    test,
+    all(target_arch = "aarch64", target_endian = "little", feature = "simd")
+))]
+pub(crate) mod huffman_batch;
 pub mod huffman_encode;
 pub(crate) mod lossless;
 pub mod marker_writer;
