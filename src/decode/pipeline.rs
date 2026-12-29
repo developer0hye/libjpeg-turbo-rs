@@ -172,6 +172,7 @@ pub struct Decoder<'a> {
     metadata: JpegMetadata,
     raw_data: &'a [u8],
     routines: SimdRoutines,
+    force_scalar: bool,
     output_format: Option<PixelFormat>,
     scale: ScalingFactor,
     lenient: bool,
