@@ -202,6 +202,8 @@ pub mod bufsize;
 pub mod compress;
 pub mod convert;
 pub mod decompress;
+/// Crate-private: the fixed-size error strings `tj3GetErrorStr` returns.
+pub(crate) mod error_str;
 pub mod header;
 pub mod imageio;
 pub mod jpeglib;

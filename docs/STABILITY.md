@@ -103,18 +103,18 @@ decided against shipping separate "untrusted" and "compatible" default
 profiles (PR #516).
 An application that decodes untrusted uploads should set its own budget —
 `Decoder::set_max_pixels`, `set_max_memory` and `set_scan_limit`, or
-`DecodeLimits` — before decoding; for 12- and 16-bit frames use
-`precision::decompress_12bit_with_limits` / `decompress_16bit_with_limits`
-(the plain `decompress_12bit` / `decompress_16bit` apply the defaults, as do
-`decompress_12bit_lenient`, `decompress_raw_12_lenient` and
-`decompress_lossless_arbitrary_lenient`, which take no limits).
+`DecodeLimits` — before decoding. For 12-bit DCT or 16-bit SOF3 use
+`precision::decompress_12bit_with_limits` or `decompress_16bit_with_limits`.
+The plain functions, `decompress_12bit_lenient` and both arbitrary-precision
+lossless functions apply the defaults. Raw 12-bit decoding uses the marker
+reader's scan cap without a frame-size policy.
 
 On the `decompress` / `Decoder` paths under `src/decode/`, geometry-sized
 allocations report `JpegError::AllocationFailed` instead of aborting the
-process (P4-209, held by `tests/decode_alloc_gate.rs`). Not yet: the 12-/16-bit
-entry points in `src/api`, which a 12-bit source also reaches through
-`Decoder` (P4-216), and the encoder's allocations; an allocator refusal
-there still aborts.
+process (P4-209). This also holds for 12-bit DCT, raw 12-bit, 16-bit
+and arbitrary-precision lossless decoding, including their scanline
+buffers (P4-216). `tests/decode_alloc_gate.rs` covers the decoder and
+both precision API modules. Encoders can still abort on allocation failure.
 
 Changing these defaults would be a new policy decision, made in a minor
 release and called out as **Breaking**.
@@ -155,10 +155,12 @@ with what the allocator reports. Each decode path estimates its own buffers:
 | path | counted |
 |---|---|
 | 8-bit `Decoder` / `decompress*` / `TjHandle::decompress` | the output buffer (width × height × output bytes per pixel, owned or caller-supplied); one byte per pixel per component for the component planes (conservative: sequential 8-bit single-scan Huffman grayscale and YCbCr streams allocate one iMCU strip of working memory rather than whole-image planes, P4-218); one more full-size plane per subsampled component of an RGB-colour-space frame or of a YCbCr frame decoded to YCbCr, or for a subsampled luma plane when YCbCr is decoded to grayscale; for a progressive frame, the coefficient buffer (two bytes per pixel per component plus one byte per 8×8 block) |
-| `decompress_12bit_with_limits`, `TjHandle::decompress_12bit` | the per-component planes at their padded iMCU size, the upsampled full-size planes and the interleaved result, two bytes a sample each |
-| `decompress_16bit_with_limits`, `TjHandle::decompress_16bit` | the output, plus for a multi-component frame the full-size planes it is interleaved from, two bytes a sample each |
+| `decompress_12bit_with_limits`, `TjHandle::decompress_12bit` | one padded iMCU row per component, two when vertical filtering needs a neighbor, capped at the number of iMCU rows. Add one full-width row per expanded component and the interleaved result. Each sample occupies two bytes. |
+| 12-bit DCT to 8-bit `Decoder` / `decompress*` | the same padded and expanded rows, one full-width interleaved 12-bit conversion row, the byte output (owned or caller-supplied) and one grayscale byte row for dithered RGB565 |
+| `decompress_16bit_with_limits`, `TjHandle::decompress_16bit` | one interleaved output image, two bytes per sample. Reconstruction uses the output itself for the previous row |
 | `TjHandle::decompress_to_yuv_planes` (`tj3DecompressToYUV8` / `tj3DecompressToYUVPlanes8`) | the 8-bit `Decoder` estimate above, as for an RGB decode (the raw path shares its check, P4-225), and then, at the handle's scaling factor, the MCU-padded raw component planes at the scaled IDCT size, the scratch rows and the output planes, one byte a sample (P4-234) |
 | `Decoder::into_raw_strips` / `Decoder::decode_yuv_planes_into` (and `_with_warnings`) / `yuv::decompress_to_yuv_planes_into` | the 8-bit `Decoder` estimate above, checked before the first strip. What the reader then allocates is less: one iMCU row of every component for a single-scan Huffman stream, or `decode_raw`'s planes for a progressive, arithmetic or multi-scan one (P4-268) |
+| `for_each_rgb_row` / `for_each_rgb_row_with_limits` | the 8-bit `Decoder` estimate above, checked before any row is emitted. What the decoder then allocates is width-proportional strip and row scratch (one iMCU strip for 4:4:4, single-strip 4:2:0, or narrow `chroma_width <= 2` 4:2:0; two iMCU strips plus prior/upsampled chroma rows for multi-strip 4:2:0), not a full decoded image |
 | `tj3Transform` (C ABI only) | what stock's memory manager realizes before the first scan: the source's whole-image coefficient arrays, each component padded to its sampling factors, plus every transform's workspace — none for an in-place flip, the source's size for a vertical flip or 180-degree rotation, transposed for the transpose family, luma only under `TJXOPT_GRAY` — at 128 bytes a block; refused at `estimate >= budget`, which matches stock at the measured boundaries (P4-227) |
 
 Not counted anywhere:
@@ -166,12 +168,10 @@ Not counted anywhere:
 - the compressed input, which the decoder borrows (a C-ABI caller owns it);
 - metadata copies: the ICC profile, EXIF, XMP, IPTC, comments and saved
   markers on the `Image`, and the ICC copy a `TjHandle` keeps;
-- the full-size staging copy CMYK/YCCK, 12-bit and lossless decodes make even
+- the full-size staging copy 8-bit CMYK/YCCK and lossless decodes make even
   when given a caller buffer (P4-213), a vertical crop's copy of the output,
   and `TjHandle`'s `TJPARAM_BOTTOMUP` row flip;
-- the 12-bit staging when a 12-bit frame is decoded through `Decoder` /
-  `decompress`, which checks only the 8-bit estimate above (P4-224);
-- per-row and per-block scratch;
+- any row or block scratch beyond the buffers above;
 - the warning strings a lenient decode collects, at most
   `MAX_DECODE_WARNINGS` (64) of them per decode plus one count of the rest
   (P4-215);

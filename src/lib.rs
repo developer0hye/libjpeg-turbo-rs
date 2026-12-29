@@ -67,8 +67,9 @@
 //! | Encode, defaults fine | [`compress`] |
 //! | Encode, configured | [`Encoder`] builder — quality, subsampling, progressive, markers |
 //! | Lossless transform | [`transform()`] — DCT-domain rotate/flip/crop, no re-encode |
-//! | Row streaming | [`ScanlineDecoder`] / [`ScanlineEncoder`], `stream::*` for readers |
-//! | Bounded-memory stream decode | [`decompress_from_reader_incremental`] — sliding input window for interleaved baseline JPEGs |
+//! | Packed RGB rows without a full pixel buffer | [`for_each_rgb_row`] — 8-bit single-scan Huffman YCbCr 4:2:0 or 4:4:4 |
+//! | Scanline I/O (buffers full pixels) | [`ScanlineDecoder`] / [`ScanlineEncoder`], `stream::*` for `std::io` readers/files (buffers full stream) |
+//! | Bounded compressed input | [`decompress_from_reader_incremental`] — interleaved baseline JPEGs use a sliding input window; output is a full image |
 //! | 12/16-bit & lossless | [`precision`] module |
 //!
 //! **Specialised `compress_*` entry points.** The remaining
@@ -237,7 +238,9 @@ pub use common::sample::Sample;
 pub use common::traits::{DefaultErrorHandler, ErrorHandler, ProgressInfo, ProgressListener};
 pub use common::types::*;
 #[doc(inline)]
-pub use decode::pipeline::{probe, Decoder, Image, ImageInfo, JpegInfo};
+pub use decode::pipeline::{
+    for_each_rgb_row, for_each_rgb_row_with_limits, probe, Decoder, Image, ImageInfo, JpegInfo,
+};
 pub use decode::resync::{DefaultResyncStrategy, RestartResyncStrategy, ResyncAction};
 #[doc(inline)]
 pub use transform::{MarkerCopyMode, TransformOp, TransformOptions};

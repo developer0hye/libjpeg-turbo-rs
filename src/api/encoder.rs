@@ -199,7 +199,7 @@ impl<'a> Encoder<'a> {
         self
     }
 
-    /// Enable lossless JPEG mode (SOF3).
+    /// Enable lossless JPEG mode (SOF3, or SOF11 with arithmetic coding).
     pub fn lossless(mut self, lossless: bool) -> Self {
         self.lossless = lossless;
         self
@@ -211,7 +211,7 @@ impl<'a> Encoder<'a> {
         self
     }
 
-    /// Set the lossless point transform value (0-15).
+    /// Set the point transform for 8-bit lossless input (0–7).
     pub fn lossless_point_transform(mut self, point_transform: u8) -> Self {
         self.lossless_point_transform = point_transform;
         self
@@ -1114,10 +1114,9 @@ impl<'a> Encoder<'a> {
             )?
         } else if rgb_direct && !self.lossless {
             // Ahead of the remaining mode switches, as the early return it
-            // replaces was. Lossless is excluded because the lossless arms
-            // below already encode RGB as JCS_RGB — no colour conversion,
-            // Adobe APP14, 'R','G','B' component IDs — so routing it here
-            // would have replaced a lossless stream with a baseline one.
+            // replaces was. Both lossless modes already encode RGB directly.
+            // SOF3 writes Adobe APP14 and RGB component IDs. SOF11 uses
+            // component IDs 1, 2, 3. Keep both out of baseline encoding.
             encoder::compress_rgb_direct_with_params(&baseline_params, self.icc_profile)?
         } else if self.lossless && self.arithmetic {
             encoder::compress_lossless_arithmetic(

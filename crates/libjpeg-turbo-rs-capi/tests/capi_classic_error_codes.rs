@@ -29,6 +29,8 @@ use std::process::Command;
 /// `crates/libjpeg-turbo-rs-capi/src/jpeglib.rs`; the completeness check below
 /// fails if the shim grows one this table does not cover.
 const EXPECTED: &[(&str, i32, &str)] = &[
+    // Added with P4-267: `jpeg12_crop_scanline` with a NULL out-parameter.
+    ("JERR_BAD_CROP_SPEC", 5, "Invalid crop request"),
     (
         "JERR_BAD_DCT_COEF",
         6,
@@ -40,6 +42,10 @@ const EXPECTED: &[(&str, i32, &str)] = &[
         13,
         "Wrong JPEG library version: library is %d, caller expects %d",
     ),
+    // Added with P4-194: what `alloc_sarray` / `alloc_barray` raise for a
+    // pool id other than `JPOOL_PERMANENT` / `JPOOL_IMAGE`
+    // (`jmemmgr.c:294-295`), defined in `memmgr.rs`.
+    ("JERR_BAD_POOL_ID", 15, "Invalid memory pool code %d"),
     (
         "JERR_BAD_PRECISION",
         16,
@@ -61,6 +67,14 @@ const EXPECTED: &[(&str, i32, &str)] = &[
         "Buffer passed to JPEG library is too small",
     ),
     ("JERR_CANT_SUSPEND", 25, "Suspension not allowed here"),
+    // Added with P4-267: what `jpeg_start_decompress` raises for a 12/16-bit
+    // `out_color_space` the native decode does not deliver, as `jdcolor.c`
+    // does for a conversion it does not implement.
+    (
+        "JERR_CONVERSION_NOTIMPL",
+        28,
+        "Unsupported color conversion request",
+    ),
     ("JERR_FILE_READ", 37, "Input file read error"),
     (
         "JERR_FILE_WRITE",
@@ -425,7 +439,7 @@ fn classic_error_codes_match_upstream() {
 }
 
 /// The **whole** generated message table must match upstream's, entry for
-/// entry — not just the 18 codes `EXPECTED` names.
+/// entry — not just the codes `EXPECTED` names.
 ///
 /// This is what pins `message_table.rs` against a submodule bump. The table is
 /// indexed by `msg_code`, so an entry that shifts does not go missing: every

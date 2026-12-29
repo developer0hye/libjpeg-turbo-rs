@@ -85,18 +85,19 @@ fn strip_reader_working_set_is_one_imcu_row_on_sequential_streams() {
     const HEIGHT: usize = 2048;
     let pixels: Vec<u8> = noise_rgb(WIDTH, HEIGHT);
 
-    // The scratch strip plus fixed overhead (Huffman lookup tables, the MCU
-    // plan, the decoder), measured on aarch64-darwin (2026-11-12) at 19,118 B
-    // for the three-component layouts and 10,042 B for grayscale. Each bound
-    // leaves under 1.4 KiB of margin, so one extra 2048-sample row exceeds it.
+    // The scratch strip plus fixed overhead (Huffman lookup tables, the four
+    // slots of 512 bytes for short blocks, the MCU plan, the decoder),
+    // measured on aarch64-darwin (2026-12-29) at 21,214 B for the
+    // three-component layouts and 12,026 B for grayscale. Each bound leaves
+    // under 1.4 KiB of margin, so one extra 2048-sample row exceeds it.
     for (label, subsampling, format, overhead_bound) in [
-        ("4:2:0", Subsampling::S420, PixelFormat::Rgb, 20 * 1024),
-        ("4:4:4", Subsampling::S444, PixelFormat::Rgb, 20 * 1024),
+        ("4:2:0", Subsampling::S420, PixelFormat::Rgb, 22 * 1024),
+        ("4:4:4", Subsampling::S444, PixelFormat::Rgb, 22 * 1024),
         (
             "grayscale",
             Subsampling::S444,
             PixelFormat::Grayscale,
-            11 * 1024,
+            13 * 1024,
         ),
     ] {
         let source: Vec<u8> = if format == PixelFormat::Grayscale {

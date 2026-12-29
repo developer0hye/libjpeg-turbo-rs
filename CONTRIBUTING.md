@@ -41,7 +41,8 @@ consumer was available. `--no-fail-fast` collects failures across test binaries.
 ## Issues worked on unattended
 
 `scripts/issue_loop.sh` can work through the open issues without supervision,
-one fresh agent per issue; `CLAUDE.md` documents how to run it. Two label
+one fresh agent per issue — oldest first, or in the order of a ranked queue
+file (`--queue-file`); `CLAUDE.md` documents how to run it. Two label
 conventions come out of that, and both are meant for humans to use:
 
 - **`autofix-skip`** — put it on an umbrella or tracker issue that closes only
@@ -52,6 +53,9 @@ conventions come out of that, and both are meant for humans to use:
   issue comments*; removing the label puts the issue back in the queue.
 
 Run reports land in `target/issue-loop-logs/` on the machine that ran the loop.
+A vulnerability an agent finds in a published release is not filed as an issue:
+the agent records it under `target/issue-loop-logs/security/`, and the
+maintainer handles it as a private advisory (`SECURITY.md`).
 
 ## Running sanitizers locally
 

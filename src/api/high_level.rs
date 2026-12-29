@@ -48,10 +48,14 @@ pub fn output_buffer_size(data: &[u8], format: PixelFormat) -> Result<usize> {
 /// sequential, direct-RGB, inverted or non-integral sampling, and mixed
 /// fancy/nearest chroma) still avoid an output-sized allocation while holding
 /// whole-image component planes (and coefficient buffers for progressive
-/// streams). CMYK/YCCK, 12-bit, lossless, and colour-to-[`PixelFormat::Grayscale`]
-/// conversions stage through an owned buffer and copy into `out` (P4-213).
+/// streams). 12-bit input writes its 8-bit output into `out` from a few rows
+/// of working memory. CMYK/YCCK, lossless, and
+/// colour-to-[`PixelFormat::Grayscale`] conversions stage through an owned
+/// buffer and copy into `out` (P4-213).
+///
 /// Errors with [`crate::JpegError::BufferTooSmall`] if `out` is shorter than
-/// [`output_buffer_size`].
+/// [`output_buffer_size`]. After an error the contents of `out` are
+/// unspecified: part of the picture may have been written.
 pub fn decompress_into(
     data: &[u8],
     format: PixelFormat,
@@ -233,7 +237,7 @@ pub fn compress_with_metadata(
 /// Compress as lossless JPEG (SOF3).
 ///
 /// Uses predictor 1 (left) with no point transform. Produces exact
-/// pixel-identical output when decoded. Currently supports grayscale only.
+/// pixel-identical output when decoded as grayscale or interleaved RGB.
 pub fn compress_lossless(
     pixels: &[u8],
     width: usize,
@@ -245,11 +249,11 @@ pub fn compress_lossless(
 
 /// Compress as lossless JPEG (SOF3) with configurable predictor and point transform.
 ///
-/// Supports grayscale (1-component) and RGB (3-component interleaved via YCbCr).
+/// Supports grayscale and interleaved RGB without color conversion.
 ///
 /// # Arguments
 /// * `predictor` - Predictor selection value (1-7)
-/// * `point_transform` - Point transform value (0-15)
+/// * `point_transform` - Point transform (0–7). Decoding restores `(sample >> pt) << pt`.
 pub fn compress_lossless_extended(
     pixels: &[u8],
     width: usize,
@@ -324,8 +328,9 @@ pub fn compress_arithmetic_progressive(
 
 /// Compress as lossless JPEG with arithmetic entropy coding (SOF11).
 ///
-/// Uses predictor-based lossless encoding with arithmetic (QM-coder) entropy
-/// coding instead of Huffman. Produces exact pixel-identical output when decoded.
+/// Encodes grayscale or interleaved RGB using arithmetic coding. A point
+/// transform of 0 preserves every bit. For values 1–7, the decoded sample
+/// is `(sample >> pt) << pt`.
 pub fn compress_lossless_arithmetic(
     pixels: &[u8],
     width: usize,

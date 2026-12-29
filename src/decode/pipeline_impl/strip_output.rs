@@ -14,7 +14,7 @@
 //! as soon as the next strip decodes, reusing `saved_last_cb`/`saved_last_cr`
 //! as the top neighbor of the next strip's first chroma row.
 
-use super::color::fancy_h2v2_row_dispatch;
+use super::color::{expand_nearest_row, fancy_h2v2_row_dispatch, MergedRows};
 use super::output::{expand_gray_row, pad_alpha_offset, take_out_buf, OutBuf};
 use super::raw_strips::{RawStreamState, ResolvedStripTables, StripLayout};
 use super::{Decoder, Image};
@@ -32,8 +32,8 @@ use alloc::vec::Vec;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StripColorMode {
     Pass444,
-    MergedH2V1,
-    MergedH2V2,
+    /// 4:2:2 or 4:2:0 through the merged kernels.
+    Merged,
     FancyH2V2,
     FancyH2V1,
     FancyH1V2,
@@ -43,32 +43,6 @@ enum StripColorMode {
         cr_hf: usize,
         cr_vf: usize,
     },
-}
-
-/// Pack one RGB8 row into little-endian RGB565 (5-6-5 truncation, matching
-/// `output.rs`'s merged RGB565 writer and C libjpeg-turbo's `PACK_SHORT_565`
-/// byte layout in `jdcolor.c:461-465` / `jdmerge.c`).
-fn pack_rgb_row_to_rgb565(rgb: &[u8], dst: &mut [u8], width: usize) {
-    for (px, out_px) in rgb.chunks_exact(3).take(width).zip(dst.chunks_exact_mut(2)) {
-        let r: u16 = u16::from(px[0]);
-        let g: u16 = u16::from(px[1]);
-        let b: u16 = u16::from(px[2]);
-        let word: u16 = ((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3);
-        out_px.copy_from_slice(&word.to_le_bytes());
-    }
-}
-
-/// Horizontal replication of one chroma row (`dst[x] = src[x / hf]`), matching
-/// `output.rs`'s nearest/box row-streaming expansion.
-fn expand_nearest_row(src: &[u8], hf: usize, out: &mut [u8]) {
-    if hf == 1 {
-        out[..src.len()].copy_from_slice(src);
-    } else {
-        for (sx, &v) in src.iter().enumerate() {
-            let start: usize = sx * hf;
-            out[start..start + hf].fill(v);
-        }
-    }
 }
 
 /// Immutable per-decode parameters shared by the vertical fancy strip driver
@@ -364,7 +338,8 @@ impl<'a> Decoder<'a> {
                     return Ok(None);
                 }
                 let last_col: usize = comp_w - 1;
-                *off = (cx * comp_w / full_width).min(last_col);
+                let offset: u64 = cx as u64 * comp_w as u64 / full_width as u64;
+                *off = (offset as usize).min(last_col);
             }
         }
 
@@ -509,24 +484,10 @@ impl<'a> Decoder<'a> {
         let actual_cr_w: usize = out_width.div_ceil(cr_hf);
         let actual_cr_h: usize = out_height.div_ceil(cr_vf);
 
-        let merged_rgb565_ok: bool = out_format == PixelFormat::Rgb565 && !self.dither_565;
-
         let mode: StripColorMode = if cb_hf == 1 && cb_vf == 1 && cr_hf == 1 && cr_vf == 1 {
             StripColorMode::Pass444
-        } else if self.merged_upsample
-            && uniform_chroma
-            && (out_format == PixelFormat::Rgb || merged_rgb565_ok)
-            && cb_hf == 2
-            && cb_vf == 1
-        {
-            StripColorMode::MergedH2V1
-        } else if self.merged_upsample
-            && uniform_chroma
-            && (out_format == PixelFormat::Rgb || merged_rgb565_ok)
-            && cb_hf == 2
-            && cb_vf == 2
-        {
-            StripColorMode::MergedH2V2
+        } else if uniform_chroma && self.uses_merged_rows(out_format, cb_hf, cb_vf) {
+            StripColorMode::Merged
         } else if self.allows_fancy_horizontal(actual_cb_w)
             && uniform_chroma
             && cb_hf == 2
@@ -625,13 +586,12 @@ impl<'a> Decoder<'a> {
                     }
                 }
             }
-            StripColorMode::MergedH2V1 => {
-                let mut rgb_row: Vec<u8> = if out_format == PixelFormat::Rgb565 {
-                    let len: usize = checked_span(&[out_width, 3], "merged RGB565 row scratch")?;
-                    try_zeroed_bytes(len, "merged RGB565 row scratch")?
-                } else {
-                    Vec::new()
-                };
+            StripColorMode::Merged => {
+                debug_assert_eq!(cb_w, cr_w, "uniform_chroma implies equal plane strides");
+                // A strip holds whole pairs of luma rows, so no pair of an
+                // H2V2 image spans two strips.
+                let mut rgb: Vec<u8> =
+                    Self::merged_scratch(out_format, out_width, cb_vf.min(out_height))?;
                 for strip in 0..strip_count {
                     self.raw_stream_strip_with_tables(
                         &mut state,
@@ -641,123 +601,25 @@ impl<'a> Decoder<'a> {
                         &mut scratch,
                     )?;
                     let y_start: usize = strip * y_rows_per_strip;
-                    let active_rows: usize = if y_start < out_height {
-                        y_rows_per_strip.min(out_height - y_start)
-                    } else {
-                        0
+                    if y_start >= out_height {
+                        break;
+                    }
+                    let rows: MergedRows<'_> = MergedRows {
+                        luma: &scratch[0][y_off..],
+                        luma_stride: y_w,
+                        cb: &scratch[1][cb_off..],
+                        cr: &scratch[2][cr_off..],
+                        chroma_stride: cb_w,
+                        v_factor: cb_vf,
                     };
-                    let y_strip: &[u8] = &scratch[0];
-                    let cb_strip: &[u8] = &scratch[1];
-                    let cr_strip: &[u8] = &scratch[2];
-                    for r in 0..active_rows {
-                        let out_y: usize = y_start + r;
-                        if out_format == PixelFormat::Rgb {
-                            Self::merged_h2v1(
-                                &y_strip[r * y_w + y_off..],
-                                &cb_strip[r * cb_w + cb_off..],
-                                &cr_strip[r * cr_w + cr_off..],
-                                &mut data[out_y * row_bytes..],
-                                out_width,
-                            );
-                        } else {
-                            Self::merged_h2v1(
-                                &y_strip[r * y_w + y_off..],
-                                &cb_strip[r * cb_w + cb_off..],
-                                &cr_strip[r * cr_w + cr_off..],
-                                &mut rgb_row,
-                                out_width,
-                            );
-                            pack_rgb_row_to_rgb565(
-                                &rgb_row,
-                                &mut data[out_y * row_bytes..(out_y + 1) * row_bytes],
-                                out_width,
-                            );
-                        }
-                    }
-                }
-            }
-            StripColorMode::MergedH2V2 => {
-                let rgb_row_len: usize = if out_format == PixelFormat::Rgb565 {
-                    checked_span(&[out_width, 3], "merged RGB565 row scratch")?
-                } else {
-                    0
-                };
-                let mut rgb_rows: Vec<u8> = if rgb_row_len > 0 {
-                    let len: usize = checked_span(&[rgb_row_len, 2], "merged RGB565 row scratch")?;
-                    try_zeroed_bytes(len, "merged RGB565 row scratch")?
-                } else {
-                    Vec::new()
-                };
-                let (rgb_row0, rgb_row1): (&mut [u8], &mut [u8]) =
-                    rgb_rows.split_at_mut(rgb_row_len);
-                for strip in 0..strip_count {
-                    self.raw_stream_strip_with_tables(
-                        &mut state,
-                        comps,
-                        &tables,
-                        strip,
-                        &mut scratch,
-                    )?;
-                    let y_start: usize = strip * y_rows_per_strip;
-                    let y_strip: &[u8] = &scratch[0];
-                    let cb_strip: &[u8] = &scratch[1];
-                    let cr_strip: &[u8] = &scratch[2];
-                    for cy_in_strip in 0..cb_rows_per_strip {
-                        let y0: usize = y_start + cy_in_strip * 2;
-                        if y0 >= out_height {
-                            break;
-                        }
-                        let y1: usize = y0 + 1;
-                        let cb_src: &[u8] = &cb_strip[cy_in_strip * cb_w + cb_off..];
-                        let cr_src: &[u8] = &cr_strip[cy_in_strip * cr_w + cr_off..];
-                        let y_src0: &[u8] = &y_strip[(cy_in_strip * 2) * y_w + y_off..];
-                        if y1 < out_height {
-                            let y_src1: &[u8] = &y_strip[(cy_in_strip * 2 + 1) * y_w + y_off..];
-                            if out_format == PixelFormat::Rgb {
-                                let out0_start: usize = y0 * row_bytes;
-                                let out1_start: usize = y1 * row_bytes;
-                                let (top, bottom) = data.split_at_mut(out1_start);
-                                Self::merged_h2v2(
-                                    y_src0,
-                                    y_src1,
-                                    cb_src,
-                                    cr_src,
-                                    &mut top[out0_start..],
-                                    bottom,
-                                    out_width,
-                                );
-                            } else {
-                                Self::merged_h2v2(
-                                    y_src0, y_src1, cb_src, cr_src, rgb_row0, rgb_row1, out_width,
-                                );
-                                pack_rgb_row_to_rgb565(
-                                    rgb_row0,
-                                    &mut data[y0 * row_bytes..(y0 + 1) * row_bytes],
-                                    out_width,
-                                );
-                                pack_rgb_row_to_rgb565(
-                                    rgb_row1,
-                                    &mut data[y1 * row_bytes..(y1 + 1) * row_bytes],
-                                    out_width,
-                                );
-                            }
-                        } else if out_format == PixelFormat::Rgb {
-                            Self::merged_h2v1(
-                                y_src0,
-                                cb_src,
-                                cr_src,
-                                &mut data[y0 * row_bytes..],
-                                out_width,
-                            );
-                        } else {
-                            Self::merged_h2v1(y_src0, cb_src, cr_src, rgb_row0, out_width);
-                            pack_rgb_row_to_rgb565(
-                                rgb_row0,
-                                &mut data[y0 * row_bytes..(y0 + 1) * row_bytes],
-                                out_width,
-                            );
-                        }
-                    }
+                    self.merge_rows(
+                        &rows,
+                        y_rows_per_strip.min(out_height - y_start),
+                        out_width,
+                        out_format,
+                        &mut rgb,
+                        &mut data[y_start * row_bytes..],
+                    );
                 }
             }
             StripColorMode::FancyH2V2 => {
@@ -890,6 +752,8 @@ impl<'a> Decoder<'a> {
                     let cb_strip: &[u8] = &scratch[1];
                     let cr_strip: &[u8] = &scratch[2];
 
+                    // Rows of a component that is not expanded horizontally
+                    // are read where they are.
                     let mut last_cb_local: usize = usize::MAX;
                     let mut last_cr_local: usize = usize::MAX;
                     for r in 0..active_rows {
@@ -898,23 +762,21 @@ impl<'a> Decoder<'a> {
                         let cr_local: usize = r / cr_vf;
                         debug_assert!(strip * cb_rows_per_strip + cb_local < actual_cb_h);
                         debug_assert!(strip * cr_comp.rows_per_strip + cr_local < actual_cr_h);
-                        if cb_local != last_cb_local {
-                            let cb_src: &[u8] =
-                                &cb_strip[cb_local * cb_w + cb_off..][..actual_cb_w];
-                            expand_nearest_row(cb_src, cb_hf, cb_row);
+                        let cb_src: &[u8] = &cb_strip[cb_local * cb_w + cb_off..][..actual_cb_w];
+                        let cr_src: &[u8] = &cr_strip[cr_local * cr_w + cr_off..][..actual_cr_w];
+                        if cb_hf > 1 && cb_local != last_cb_local {
+                            expand_nearest_row(cb_src, cb_row, cb_hf);
                             last_cb_local = cb_local;
                         }
-                        if cr_local != last_cr_local {
-                            let cr_src: &[u8] =
-                                &cr_strip[cr_local * cr_w + cr_off..][..actual_cr_w];
-                            expand_nearest_row(cr_src, cr_hf, cr_row);
+                        if cr_hf > 1 && cr_local != last_cr_local {
+                            expand_nearest_row(cr_src, cr_row, cr_hf);
                             last_cr_local = cr_local;
                         }
                         self.color_convert_row(
                             out_format,
                             &y_strip[r * y_w + y_off..],
-                            cb_row,
-                            cr_row,
+                            if cb_hf > 1 { &*cb_row } else { cb_src },
+                            if cr_hf > 1 { &*cr_row } else { cr_src },
                             &mut data[out_y * row_bytes..],
                             out_width,
                             out_y,

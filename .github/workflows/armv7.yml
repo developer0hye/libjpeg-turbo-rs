@@ -55,13 +55,14 @@ jobs:
       CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_LINKER: arm-linux-gnueabihf-gcc
       RUSTFLAGS: "-C overflow-checks=on"
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           submodules: recursive
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
+          toolchain: stable
           targets: armv7-unknown-linux-gnueabihf
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       # The armhf gcc is the linker for the Rust target, and is also
       # required by `criterion -> alloca`, whose cc-rs build script looks
       # for exactly `arm-linux-gnueabihf-gcc`. We ship no C code
@@ -115,21 +116,63 @@ jobs:
       #
       # What it does NOT execute: capi_layout_adoption's
       # `source_span_bounds` module is cfg(target_pointer_width = "64"), so
-      # 3 of that suite's 10 tests compile out here. That is by design —
+      # 3 of that suite's 11 tests compile out here. That is by design —
       # the TJ3 source-span guards' isize::MAX arm is 64-bit-reachable, and
       # on ILP32 the same call is refused one step earlier by the usize
-      # wrap, which proves a different arm. The other 7 run.
+      # wrap, which proves a different arm. The other 8 run.
+      #
+      # P4-196 (#616): the generic `jpeg_abort` / `jpeg_destroy` and the
+      # memory manager's `alloc_sarray` precision probe pick a mirror by
+      # `is_decompressor`, which sits at byte 16 here and at byte 32 on every
+      # 64-bit leg. The shim read it at a literal 32 — `image_height` on this
+      # target — so only this leg can fail on that offset.
+      # capi_p4_196_common_dispatch tears a configured compressor and a
+      # headerless decompressor down through the dispatching entry points
+      # (not `jpeg_destroy_compress` / `_decompress`), and
+      # capi_alloc_sarray_precision sizes 12- and 16-bit rows through the
+      # probe on both kinds of object. Under the literal, four of the first
+      # suite's eight tests and four of the second's six fail on this target
+      # (measured under Miri for armv7-unknown-linux-gnueabihf; run natively,
+      # a misdispatched destroy may crash the test binary instead, which
+      # fails this step all the same).
+      #
+      # P4-194 (#613): the memory manager's `alloc_sarray` / `alloc_barray`
+      # sized one block as `row_bytes * rows` with plain `*` over
+      # `JDIMENSION` arguments, which wraps here. A 12-bit row of 2^31 + 32
+      # samples wrapped to 64 bytes and was handed back, and a row of 2^25 + 1
+      # blocks wrapped to one block; capi_p4_194_array_guards asks for both.
+      # Its refused pairs are refused before anything is allocated and its
+      # allocated arrays are small, so its ten tests run here with the codes
+      # they expect on 64-bit hosts. Its stock-libjpeg comparison is a
+      # separate suite (capi_p4_194_array_guards_c_parity) that is not
+      # selected here and compiles to nothing on a 32-bit target.
+      #
+      # P4-333: `jpeg_alloc_quant_table` / `jpeg_alloc_huff_table` found
+      # `cinfo->mem` at a literal byte 8, which is `progress` on this target,
+      # so tables did not come from the object's permanent pool.
+      # capi_alloc_table_pool records `mem->alloc_small` and checks both
+      # tables on both kinds of object come from it, with and without a
+      # progress monitor. Under the literal, on this target, all five of its
+      # tests fail: four on their assertions and the monitor case on a Miri
+      # error (measured under Miri for armv7-unknown-linux-gnueabihf; run
+      # natively, that case may crash the test binary instead).
       #
       # Selected by name because a blanket capi test build would drag in
-      # suites that compile C against a real libjpeg install; neither suite
-      # named here links an oracle at all.
-      - name: Run C-ABI crate under qemu-arm (P4-139, 32-bit spans)
+      # suites that compile C against a real libjpeg install; none of the
+      # suites named here links an oracle at all. Three tests spawn a `djpeg`
+      # process if they find one and print SKIP for that comparison if not:
+      # `tj3_decompress8_writes_only_the_pitched_extent` (P4-193) and the two
+      # compressor `jpeg_abort` tests of capi_p4_196_common_dispatch. Their
+      # other assertions, the dispatch ones included, run either way.
+      - name: Run C-ABI crate under qemu-arm (P4-139 spans, P4-196 dispatch, P4-194 arrays, P4-333 tables)
         run: |
           set -euo pipefail
           cargo test --locked --release --target armv7-unknown-linux-gnueabihf --no-run \
             --message-format=json \
             -p libjpeg-turbo-rs-capi --lib \
             --test capi_layout_adoption --test capi_span_overflow_guards \
+            --test capi_p4_196_common_dispatch --test capi_alloc_sarray_precision \
+            --test capi_p4_194_array_guards --test capi_alloc_table_pool \
             | jq -r 'select(.executable != null) | .executable' \
             | while read -r binary; do
                 echo "=== $binary ==="

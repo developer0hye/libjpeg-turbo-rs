@@ -16,6 +16,7 @@
 //! `jpeg_read_raw_data`).
 
 use super::baseline::WarningLog;
+use super::color::IdctLayout;
 use super::Decoder;
 use crate::api::raw_strips::{RawComponentGeometry, RawGeometry};
 use crate::common::error::{DecodeWarning, JpegError, Result};
@@ -25,6 +26,7 @@ use crate::common::try_alloc::try_filled_vec;
 use crate::common::types::{ComponentInfo, FrameHeader, ScanComponentSelector};
 use crate::decode::bitstream::{short_segment_error, BitReader};
 use crate::decode::entropy::{self, McuComponentPlan, McuDecoder};
+use crate::decode::huffman::DcOnlyTable;
 use crate::decode::marker::ScanInfo;
 use alloc::{format, string::String, vec::Vec};
 
@@ -58,6 +60,11 @@ pub(crate) struct RawStreamState<'a> {
     /// One entry per scan component, in scan order (frames hold at most
     /// four, P4-56).
     plan: [ComponentPlan; 4],
+    /// Lookups for blocks without AC terms, as in `decode_baseline_planes`
+    /// (#793). Only large, sparse scans of a strict decode have them.
+    short_blocks: [Option<DcOnlyTable>; 4],
+    /// Destination geometry of each component's blocks inside its strip.
+    idct: [IdctLayout; 4],
     bit_reader: BitReader<'a>,
     mcu_decoder: McuDecoder,
     /// MCUs (interleaved) or blocks (single component) decoded so far, for
@@ -288,6 +295,12 @@ impl<'a> Decoder<'a> {
         let raw_data: &'a [u8] = self.raw_data;
         let scan_components: usize = self.metadata.scan.components.len();
         let mut plan: [ComponentPlan; 4] = [ComponentPlan::default(); 4];
+        let mut short_blocks: [Option<DcOnlyTable>; 4] = Default::default();
+        // Seed the array with the first layout, so that no slot is invalid.
+        let mut idct: [IdctLayout; 4] = [IdctLayout::new(8, first.padded_width)?; 4];
+        for (slot, comp) in idct.iter_mut().zip(components).skip(1) {
+            *slot = IdctLayout::new(8, comp.padded_width)?;
+        }
 
         if frame.components.len() == 1 && scan_components == 1 {
             // `decode_baseline_planes` routes this to the block raster.
@@ -299,8 +312,10 @@ impl<'a> Decoder<'a> {
                     JpegError::CorruptData(String::from("scan selects no component"))
                 })?;
             // Resolved now so a missing table fails before any strip.
-            Self::resolve_table(&scan_info.dc_huffman_tables, scan_comp.dc_table_index, "DC")?;
-            Self::resolve_table(&scan_info.ac_huffman_tables, scan_comp.ac_table_index, "AC")?;
+            let dc_table: &HuffmanTable =
+                Self::resolve_table(&scan_info.dc_huffman_tables, scan_comp.dc_table_index, "DC")?;
+            let ac_table: &HuffmanTable =
+                Self::resolve_table(&scan_info.ac_huffman_tables, scan_comp.ac_table_index, "AC")?;
             plan[0] = ComponentPlan {
                 dc_predictor: 0,
                 dc_table: scan_comp.dc_table_index,
@@ -312,12 +327,20 @@ impl<'a> Decoder<'a> {
             let entropy: &'a [u8] = raw_data.get(scan_info.data_offset..).ok_or_else(|| {
                 JpegError::CorruptData(String::from("scan data offset past the end"))
             })?;
+            short_blocks[0] = DcOnlyTable::for_scan(
+                dc_table,
+                ac_table,
+                encoded_blocks_x * encoded_blocks_y,
+                entropy.len(),
+            );
             return Ok(Some(RawStreamState {
                 layout: StreamLayout::SingleComponent {
                     encoded_blocks_x,
                     encoded_blocks_y,
                 },
                 plan,
+                short_blocks,
+                idct,
                 bit_reader: BitReader::new(entropy),
                 mcu_decoder: McuDecoder::new(1),
                 mcu_count: 0,
@@ -359,9 +382,25 @@ impl<'a> Decoder<'a> {
                 .ok_or_else(|| {
                     JpegError::CorruptData(String::from("scan data offset past the end"))
                 })?;
+            // Lenient recovery stays on the general block decoder, as in
+            // `decode_baseline_planes`.
+            if !self.lenient {
+                let blocks_per_mcu: usize = mcu_plan.iter().map(|entry| entry.num_blocks).sum();
+                let total_blocks: usize = mcus_x * strip_count * blocks_per_mcu;
+                for (slot, entry) in short_blocks.iter_mut().zip(&mcu_plan) {
+                    *slot = DcOnlyTable::for_scan(
+                        entry.dc_table,
+                        entry.ac_table,
+                        total_blocks,
+                        entropy.len(),
+                    );
+                }
+            }
             return Ok(Some(RawStreamState {
                 layout: StreamLayout::Interleaved,
                 plan,
+                short_blocks,
+                idct,
                 bit_reader: BitReader::new(entropy),
                 mcu_decoder: McuDecoder::new(frame.components.len()),
                 mcu_count: 0,
@@ -462,7 +501,7 @@ impl<'a> Decoder<'a> {
     ) -> Result<()> {
         // Every block lands inside its component's strip because
         // `block_x + 8 <= padded_width` and `block_y + 8 <= rows_per_strip`.
-        // `idct_block_into` checks each write anyway; checking `components`
+        // `idct_block_with_layout` checks each write anyway; checking `components`
         // here, against this state's own MCU count, turns a caller that built
         // `components` elsewhere into one error up front rather than a panic in
         // the 128-fill slices below or a misplaced block.
@@ -573,97 +612,135 @@ impl<'a> Decoder<'a> {
         scratch: &mut [Vec<u8>],
         tables: &ResolvedStripTables<'_>,
     ) -> Result<()> {
+        /// What the block loop needs to know about one component.
+        #[derive(Clone, Copy)]
+        struct ComponentBlocks<'t> {
+            horizontal: usize,
+            vertical: usize,
+            dc_predictor: usize,
+            dc_table: &'t HuffmanTable,
+            ac_table: &'t HuffmanTable,
+            quant: &'t [u16; 64],
+            idct: IdctLayout,
+            short_blocks: Option<&'t DcOnlyTable>,
+        }
+
         let restart_interval: u32 = tables.restart_interval;
-        let mut coeffs: [i16; 64] = [0i16; 64];
-        let bs: usize = 8;
-
-        for mcu_x in 0..state.mcus_x {
-            if restart_interval > 0
-                && state.mcu_count > 0
-                && state.mcu_count.is_multiple_of(restart_interval)
-            {
-                // Lenient decodes reset without consulting the strategy, as
-                // `decode_baseline_planes`' general path does (P4-270).
-                if !LENIENT && self.resync_strategy.borrow().is_some() {
-                    let mut strategy = self.resync_strategy.borrow_mut();
-                    Self::apply_resync(
-                        &mut state.bit_reader,
-                        &mut state.expected_rst,
-                        &mut strategy,
-                    )?;
-                } else {
-                    state.bit_reader.reset();
-                }
-                state.mcu_decoder.reset();
+        let mcus_x: usize = state.mcus_x;
+        let total_units: usize = state.total_units;
+        let short_blocks: &[Option<DcOnlyTable>; 4] = &state.short_blocks;
+        let blocks: [ComponentBlocks<'_>; 4] = core::array::from_fn(|index| {
+            let (horizontal, vertical): (usize, usize) = components
+                .get(index)
+                .map_or((0, 0), |c| (c.horizontal_sampling, c.vertical_sampling));
+            ComponentBlocks {
+                horizontal,
+                vertical,
+                dc_predictor: state.plan[index].dc_predictor,
+                dc_table: tables.huffman[index].0,
+                ac_table: tables.huffman[index].1,
+                quant: &tables.quant_tables[index].values,
+                idct: state.idct[index],
+                short_blocks: short_blocks[index].as_ref(),
             }
+        });
+        let blocks: &[ComponentBlocks<'_>] = &blocks[..components.len().min(4)];
+        let warnings: &mut WarningLog = &mut state.warnings;
+        let expected_rst: &mut u8 = &mut state.expected_rst;
 
-            let mut mcu_error: bool = false;
-            // Once a segment has run short, every MCU up to the next restart
-            // marker is left zero, so it decodes as mid-gray (jdhuff.c:787-799;
-            // P4-254). Strict decodes have already refused it.
-            let segment_short: bool = LENIENT && state.bit_reader.insufficient_data();
+        // The reader, the predictors and the counter are locals for the row,
+        // as they are in `decode_baseline_planes`. Behind `state`, each block
+        // has to store and reload them: smooth 4:4:4 images, whose blocks are
+        // mostly table hits, decoded 21% slower than into whole planes (P4-218).
+        let mut bit_reader: BitReader<'a> =
+            core::mem::replace(&mut state.bit_reader, BitReader::new(&[]));
+        let mut mcu_decoder: McuDecoder = state.mcu_decoder.clone();
+        let mut mcu_count: u32 = state.mcu_count;
 
-            for (comp_idx, comp) in components.iter().enumerate() {
-                let qt_values: &[u16; 64] = &tables.quant_tables[comp_idx].values;
-                let plan: ComponentPlan = state.plan[comp_idx];
-                let (dc_table, ac_table): (&HuffmanTable, &HuffmanTable) = tables.huffman[comp_idx];
-                let stride: usize = comp.padded_width;
-                for v in 0..comp.vertical_sampling {
-                    for h in 0..comp.horizontal_sampling {
-                        let decode_result: Result<()> = if segment_short {
-                            coeffs = [0i16; 64];
-                            Ok(())
-                        } else {
-                            state.mcu_decoder.decode_block(
-                                &mut state.bit_reader,
-                                plan.dc_predictor,
-                                dc_table,
-                                ac_table,
-                                &mut coeffs,
-                            )
-                        };
-                        match decode_result {
-                            Ok(()) => {}
-                            Err(e) if LENIENT => {
+        let mut decode_row = || -> Result<()> {
+            let mut coeffs: [i16; 64] = [0i16; 64];
+            for mcu_x in 0..mcus_x {
+                if restart_interval > 0
+                    && mcu_count > 0
+                    && mcu_count.is_multiple_of(restart_interval)
+                {
+                    // Lenient decodes reset without consulting the strategy, as
+                    // `decode_baseline_planes`' general path does (P4-270).
+                    if !LENIENT && self.resync_strategy.borrow().is_some() {
+                        let mut strategy = self.resync_strategy.borrow_mut();
+                        Self::apply_resync(&mut bit_reader, expected_rst, &mut strategy)?;
+                    } else {
+                        bit_reader.reset();
+                    }
+                    mcu_decoder.reset();
+                }
+
+                let mut mcu_error: bool = false;
+                // Once a segment has run short, every MCU up to the next restart
+                // marker is left zero, so it decodes as mid-gray (jdhuff.c:787-799;
+                // P4-254). Strict decodes have already refused it.
+                let segment_short: bool = LENIENT && bit_reader.insufficient_data();
+
+                for (component, plane) in blocks.iter().zip(scratch.iter_mut()) {
+                    for v in 0..component.vertical {
+                        for h in 0..component.horizontal {
+                            let decode_result: Result<bool> = if segment_short {
                                 coeffs = [0i16; 64];
-                                if !mcu_error {
-                                    state.warnings.huffman_error(mcu_x, mcu_y, &e);
-                                    mcu_error = true;
+                                Ok(false)
+                            } else {
+                                mcu_decoder.decode_block_with_lookup(
+                                    &mut bit_reader,
+                                    component.dc_predictor,
+                                    component.dc_table,
+                                    component.ac_table,
+                                    &mut coeffs,
+                                    component.short_blocks,
+                                )
+                            };
+                            let dc_only: bool = match decode_result {
+                                Ok(dc_only) => dc_only,
+                                Err(e) if LENIENT => {
+                                    coeffs = [0i16; 64];
+                                    if !mcu_error {
+                                        warnings.huffman_error(mcu_x, mcu_y, &e);
+                                        mcu_error = true;
+                                    }
+                                    mcu_decoder.reset();
+                                    false
                                 }
-                                state.mcu_decoder.reset();
-                            }
-                            Err(e) => return Err(short_segment_error(&state.bit_reader, e)),
-                        }
+                                Err(e) => return Err(short_segment_error(&bit_reader, e)),
+                            };
 
-                        let block_x: usize = (mcu_x * comp.horizontal_sampling + h) * bs;
-                        let block_y: usize = v * bs;
-                        let dst_offset: usize = block_y * stride + block_x;
-                        self.idct_block_into(
-                            &coeffs,
-                            qt_values,
-                            &mut scratch[comp_idx],
-                            dst_offset,
-                            stride,
-                            bs,
-                        )?;
+                            self.idct_block_with_layout(
+                                &coeffs,
+                                component.quant,
+                                plane,
+                                component.idct.offset(mcu_x * component.horizontal + h, v),
+                                &component.idct,
+                                dc_only,
+                            )?;
+                        }
                     }
                 }
-            }
 
-            // This MCU read past the end of its segment (djpeg's
-            // JWRN_HIT_MARKER): refused in strict mode, reported once in
-            // lenient mode, where the rest of the segment decodes gray.
-            if !segment_short && state.bit_reader.insufficient_data() {
-                if !LENIENT {
-                    return Err(JpegError::UnexpectedEof);
+                // This MCU read past the end of its segment (djpeg's
+                // JWRN_HIT_MARKER): refused in strict mode, reported once in
+                // lenient mode, where the rest of the segment decodes gray.
+                if !segment_short && bit_reader.insufficient_data() {
+                    if !LENIENT {
+                        return Err(JpegError::UnexpectedEof);
+                    }
+                    warnings.truncated(mcu_count as usize, total_units);
                 }
-                state
-                    .warnings
-                    .truncated(state.mcu_count as usize, state.total_units);
+                mcu_count += 1;
             }
-            state.mcu_count += 1;
-        }
-        Ok(())
+            Ok(())
+        };
+        let result: Result<()> = decode_row();
+        state.bit_reader = bit_reader;
+        state.mcu_decoder = mcu_decoder;
+        state.mcu_count = mcu_count;
+        result
     }
 
     /// The block rows of iMCU row `strip` of a single-component scan, as
@@ -684,76 +761,97 @@ impl<'a> Decoder<'a> {
         let restart_interval: u32 = tables.restart_interval;
         let stride: usize = comp.padded_width;
         let bs: usize = 8;
-        let mut coeffs: [i16; 64] = [0i16; 64];
+        let idct: IdctLayout = state.idct[0];
+        let total_units: usize = state.total_units;
+        let short_blocks: Option<&DcOnlyTable> = state.short_blocks[0].as_ref();
+        let warnings: &mut WarningLog = &mut state.warnings;
+        let expected_rst: &mut u8 = &mut state.expected_rst;
+        let scan_error: &mut bool = &mut state.scan_error;
 
-        for v in 0..comp.vertical_sampling {
-            let by: usize = strip * comp.vertical_sampling + v;
-            if by >= encoded_blocks_y {
-                // Past the last encoded block row (MCU padding): the 128
-                // `decode_raw` pre-fills. An earlier strip left its samples
-                // here, so the rows are reset rather than assumed.
-                scratch[v * bs * stride..(v + 1) * bs * stride].fill(128);
-                continue;
-            }
-            for bx in 0..encoded_blocks_x {
-                if restart_interval > 0
-                    && state.mcu_count > 0
-                    && state.mcu_count.is_multiple_of(restart_interval)
-                {
-                    if self.resync_strategy.borrow().is_some() {
-                        let mut strategy = self.resync_strategy.borrow_mut();
-                        Self::apply_resync(
-                            &mut state.bit_reader,
-                            &mut state.expected_rst,
-                            &mut strategy,
-                        )?;
-                    } else {
-                        state.bit_reader.reset();
-                    }
-                    state.mcu_decoder.reset();
+        // Locals for the strip, as in `raw_stream_interleaved_row`.
+        let mut bit_reader: BitReader<'a> =
+            core::mem::replace(&mut state.bit_reader, BitReader::new(&[]));
+        let mut mcu_decoder: McuDecoder = state.mcu_decoder.clone();
+        let mut mcu_count: u32 = state.mcu_count;
+
+        let mut decode_rows = || -> Result<()> {
+            let mut coeffs: [i16; 64] = [0i16; 64];
+            for v in 0..comp.vertical_sampling {
+                let by: usize = strip * comp.vertical_sampling + v;
+                if by >= encoded_blocks_y {
+                    // Past the last encoded block row (MCU padding): the 128
+                    // `decode_raw` pre-fills. An earlier strip left its samples
+                    // here, so the rows are reset rather than assumed.
+                    scratch[v * bs * stride..(v + 1) * bs * stride].fill(128);
+                    continue;
                 }
-
-                let segment_short: bool = state.bit_reader.insufficient_data();
-                let decode_result: Result<()> = if segment_short {
-                    coeffs = [0i16; 64];
-                    Ok(())
-                } else {
-                    state.mcu_decoder.decode_block(
-                        &mut state.bit_reader,
-                        0,
-                        dc_table,
-                        ac_table,
-                        &mut coeffs,
-                    )
-                };
-                match decode_result {
-                    Ok(()) => {}
-                    Err(e) if self.lenient => {
-                        coeffs = [0i16; 64];
-                        if !state.scan_error {
-                            state.warnings.huffman_error(bx, by, &e);
-                            state.scan_error = true;
+                for bx in 0..encoded_blocks_x {
+                    if restart_interval > 0
+                        && mcu_count > 0
+                        && mcu_count.is_multiple_of(restart_interval)
+                    {
+                        if self.resync_strategy.borrow().is_some() {
+                            let mut strategy = self.resync_strategy.borrow_mut();
+                            Self::apply_resync(&mut bit_reader, expected_rst, &mut strategy)?;
+                        } else {
+                            bit_reader.reset();
                         }
-                        state.mcu_decoder.reset();
+                        mcu_decoder.reset();
                     }
-                    Err(e) => return Err(short_segment_error(&state.bit_reader, e)),
-                }
 
-                let dst_offset: usize = v * bs * stride + bx * bs;
-                self.idct_block_into(&coeffs, qt_values, scratch, dst_offset, stride, bs)?;
+                    let segment_short: bool = bit_reader.insufficient_data();
+                    let decode_result: Result<bool> = if segment_short {
+                        coeffs = [0i16; 64];
+                        Ok(false)
+                    } else {
+                        mcu_decoder.decode_block_with_lookup(
+                            &mut bit_reader,
+                            0,
+                            dc_table,
+                            ac_table,
+                            &mut coeffs,
+                            short_blocks,
+                        )
+                    };
+                    let dc_only: bool = match decode_result {
+                        Ok(dc_only) => dc_only,
+                        Err(e) if self.lenient => {
+                            coeffs = [0i16; 64];
+                            if !*scan_error {
+                                warnings.huffman_error(bx, by, &e);
+                                *scan_error = true;
+                            }
+                            mcu_decoder.reset();
+                            false
+                        }
+                        Err(e) => return Err(short_segment_error(&bit_reader, e)),
+                    };
 
-                if !segment_short && state.bit_reader.insufficient_data() {
-                    if !self.lenient {
-                        return Err(JpegError::UnexpectedEof);
+                    self.idct_block_with_layout(
+                        &coeffs,
+                        qt_values,
+                        scratch,
+                        idct.offset(bx, v),
+                        &idct,
+                        dc_only,
+                    )?;
+
+                    if !segment_short && bit_reader.insufficient_data() {
+                        if !self.lenient {
+                            return Err(JpegError::UnexpectedEof);
+                        }
+                        warnings.truncated(mcu_count as usize, total_units);
                     }
-                    state
-                        .warnings
-                        .truncated(state.mcu_count as usize, state.total_units);
+                    mcu_count += 1;
                 }
-                state.mcu_count += 1;
             }
-        }
-        Ok(())
+            Ok(())
+        };
+        let result: Result<()> = decode_rows();
+        state.bit_reader = bit_reader;
+        state.mcu_decoder = mcu_decoder;
+        state.mcu_count = mcu_count;
+        result
     }
 
     /// Every component's quantization table, as `decode_raw` resolves them,

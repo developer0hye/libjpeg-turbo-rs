@@ -18,9 +18,11 @@ jobs:
     name: Check
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo check --locked --lib
       # The user-facing examples are documentation (issue #388); keep
       # them compiling.
@@ -30,9 +32,10 @@ jobs:
     name: Format
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
+          toolchain: stable
           components: rustfmt
       - run: cargo fmt -- --check
 
@@ -49,12 +52,14 @@ jobs:
     runs-on: ubuntu-latest
     continue-on-error: true
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           submodules: recursive
           fetch-depth: 0
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Install cargo-mutants
         run: cargo install cargo-mutants --locked
       # The encode cross-checks are the oracle that catches most encoder
@@ -119,15 +124,16 @@ jobs:
     name: Clippy
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # --all-targets compiles test binaries that include_bytes!
           # fixtures out of references/libjpeg-turbo (e.g. testorig.jpg).
           submodules: recursive
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
+          toolchain: stable
           components: clippy
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       # Library and bin code: zero allowances.
       - run: cargo clippy --locked --workspace -- -D warnings
       # Tests/benches/examples too (issue #390). Three structural lints are
@@ -141,17 +147,26 @@ jobs:
 
   # The unattended issue loop drives development itself, so a syntax error or a
   # broken transcript reader in it stalls work silently rather than failing a
-  # build. Both checks are seconds long.
+  # build. Each check is seconds long.
   scripts:
     name: Scripts
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: bash -n scripts/issue_loop.sh
       # P4-130's currency check runs weekly from upstream-currency.yml, where a
       # syntax error would surface as a red scheduled job nobody is watching.
       - run: bash -n scripts/check_oracle_currency.sh
       - run: python3 -m unittest discover -s scripts/tests -p 'test_issue_loop_watch.py'
+      # The ranked queue decides which issue an unattended agent works next; a
+      # parser that read a heading as an entry would misroute it with no error.
+      - run: python3 -m unittest discover -s scripts/tests -p 'test_issue_loop_queue.py'
+      # The driver and its directory check, with stubs (gh, claude, df, cat,
+      # date, sleep, ps): a GitHub error must not read as an empty queue, no
+      # agent may start on a partial prompt or a full or unmeasurable disk, and
+      # the private-findings guarantees hold. The macOS ACL tests skip here;
+      # the Linux one needs setfacl on the runner.
+      - run: python3 -m unittest discover -s scripts/tests -p 'test_issue_loop_driver.py'
       # P4-133's A/B summariser is what turns a perf run into the numbers
       # README and experiments/encode.tsv quote; a parser that dropped a case
       # would put an unmeasured claim back.
@@ -166,12 +181,13 @@ jobs:
     name: Downstream consumer check
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # run.sh refuses to start without the testimages corpus.
           submodules: recursive
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
+          toolchain: stable
           components: rustfmt, clippy
       - run: bash experiments/downstream/run.sh --check
 
@@ -184,14 +200,14 @@ jobs:
     name: MSRV (1.87 root/capi, 1.88 image bridge)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@master
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: "1.87"
-      - uses: dtolnay/rust-toolchain@master
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: "1.88"
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo +1.87 check --locked -p libjpeg-turbo-rs --all-features
       - run: cargo +1.87 check --locked -p libjpeg-turbo-rs --no-default-features
       - run: cargo +1.87 check --locked -p libjpeg-turbo-rs-capi
@@ -206,8 +222,8 @@ jobs:
     name: cargo-deny
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-      - uses: EmbarkStudios/cargo-deny-action@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
         with:
           command: check advisories bans licenses sources
           arguments: --all-features --workspace --locked
@@ -216,11 +232,12 @@ jobs:
     name: no_std + alloc build (thumbv7em-none-eabihf)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
+          toolchain: stable
           targets: thumbv7em-none-eabihf
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       # Bare-metal target: proves the core codec links without std,
       # not merely that it compiles on a std-capable host (issue #356).
       - name: Build core codec without std
@@ -246,11 +263,13 @@ jobs:
     runs-on: ubuntu-latest
     needs: [check]
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           submodules: recursive
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Intra-workspace path deps must carry a version key
         # Parsed as TOML (not grepped) so table-syntax deps
         # ([dependencies.foo] with path/version on separate lines) are
@@ -315,11 +334,12 @@ jobs:
     runs-on: ubuntu-latest
     needs: [check]
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@nightly
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
-          components: miri
-      - uses: Swatinem/rust-cache@v2
+          toolchain: nightly
+          components: miri, rust-src
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       # Quoted: a plain YAML scalar may not end in `:`; GitHub's parser
       # tolerates it but strict YAML tooling (PyYAML, actionlint) rejects
       # the whole file.
@@ -344,6 +364,72 @@ jobs:
       # need the SIMD encoder or a spawned `djpeg` carry
       # `cfg_attr(miri, ignore)`.
       #
+      # P4-193 (#612): `capi_layout_adoption` pins the TurboJPEG pitched
+      # destinations at exactly `pitch * (h - 1) + row_bytes`, the extent
+      # upstream touches. Sizing the `&mut` slice at `pitch * h` writes
+      # nothing out of bounds, so only Miri sees it — as "constructing invalid
+      # value of type &mut [u8]: encountered a dangling reference". The whole
+      # file interprets on this x86_64 runner (its SSE2 kernels are ones Miri
+      # implements; on aarch64 the NEON IDCT is not); it writes temp files,
+      # hence isolation off.
+      #
+      # P4-301 (#734): `capi_no_handle_error_str` holds the pointer
+      # `tj3GetErrorStr(NULL)` returns across a second no-handle error and
+      # then reads it. The shim used to free that string at the next error, a
+      # read Miri reports as "pointer is dangling"; the per-thread buffer that
+      # replaced it is upstream's `errStr`. One test opens a missing file for a
+      # long load error, so isolation stays off.
+      #
+      # P4-331: `capi_handle_error_str` does the same for a live handle: it
+      # holds `tj3GetErrorStr(handle)` across later failing and successful
+      # calls on that handle and reads it. Upstream's string is a fixed array
+      # in the instance, readable until `tj3Destroy` and left alone by a
+      # successful call (stock `tjbench` reads it after `tj3Get`); the shim's,
+      # a separate fixed block. A native run checks only that the address
+      # stays put; only Miri reads the held pointer, so only it sees a pointer
+      # that was invalidated or text a successful call rewrote. One test opens
+      # a missing file for a long load error.
+      #
+      # P4-302 (#735): `capi_error_exit_destroys` installs an `error_exit` that
+      # calls `jpeg_destroy` and returns, as upstream's default handler does
+      # before `exit`. In five cases the shim used to raise with a reference
+      # argument into the private state that destroy frees, which is undefined
+      # behaviour even when nothing reads the memory afterwards; Miri reports
+      # the deallocation under a protector. In the sixth,
+      # `jpeg_read_coefficients` read its borrowed coefficients after the
+      # memory manager's raise, which Miri reports as a use-after-free. Four
+      # cases read nothing afterwards, so their native legs pass either way;
+      # the suspending-destination and coefficient-budget cases read the
+      # freed state once the handler returned, and on aarch64 macOS the old
+      # code fails them natively too (the suspending case depends on what the
+      # freed memory holds). Its flush case encodes lossless, so no SIMD
+      # kernel runs: all six interpret here (x86_64) and on aarch64.
+      #
+      # P4-196 (#616), P4-333, P4-194 (#613), P4-139: `capi_common_prefix_miri`,
+      # `capi_alloc_sarray_precision`, `capi_alloc_table_pool`,
+      # `capi_p4_194_array_guards`, and `capi_span_overflow_guards` exercise the
+      # common-prefix `is_decompressor` and `mem` offsets, checked `JDIMENSION`
+      # array sizing, and span overflow guards under Miri on both 64-bit (below)
+      # and 32-bit (`--target i686-unknown-linux-gnu`, next step). Three of the
+      # `capi 0.3.2` security advisories (P4-196, P4-333, P4-194) were 32-bit
+      # pointer-width/wrap defects that passed 64-bit Miri cleanly; running
+      # 32-bit Miri in CI catches that entire class directly on every PR.
+      #
+      # P4-335: `capi_library_manager_pointers` reads `cinfo->src` /
+      # `cinfo->dest` through the pointer the library's managers published:
+      # right after `jpeg_mem_src` / `jpeg_mem_dest`, after a lossless encode
+      # and decode, and through a copy held across a second `jpeg_mem_*` or
+      # `jpeg_stdio_*` install or a `jpeg_abort_compress`. Upstream's managers
+      # stay at that address and are written only through it. The shim used
+      # to write its own through the `Box` that owned them, which takes the
+      # published pointer's permission away; a native run reads the same
+      # bytes either way, so only Miri sees it. Under Miri, which cannot call
+      # `fopen`, the stdio tests pass a placeholder `FILE *` that neither
+      # install nor destroy touches.
+      # Lossless throughout, so its six Miri tests interpret here (x86_64)
+      # and on aarch64; the seventh, the `djpeg` cross-check, spawns a process
+      # and is ignored under Miri.
+      #
       # Its own `env`/`timeout-minutes`: a step's settings belong to the step
       # above them in YAML, so appending a bare `run` here would have silently
       # taken both from the library run.
@@ -351,6 +437,37 @@ jobs:
           cargo miri test --locked -p libjpeg-turbo-rs-capi
           --test capi_create_abi_guards
           --test capi_thread_affinity
+          --test capi_layout_adoption
+          --test capi_no_handle_error_str
+          --test capi_handle_error_str
+          --test capi_error_exit_destroys
+          --test capi_common_prefix_miri
+          --test capi_alloc_sarray_precision
+          --test capi_alloc_table_pool
+          --test capi_p4_194_array_guards
+          --test capi_span_overflow_guards
+          --test capi_library_manager_pointers
+        env:
+          MIRIFLAGS: -Zmiri-disable-isolation
+        timeout-minutes: 25
+      # 32-bit (ILP32) Miri for the C-ABI shim: catches pointer-width offset
+      # assumptions (P4-196, P4-333), 32-bit usize/JDIMENSION wraps (P4-194,
+      # P4-139), and aliasing/lifetime UB on 32-bit layouts without needing
+      # QEMU or a cross-linker (Miri builds its own target sysroot from
+      # `rust-src`). Pinned by `tests/miri_coverage_gate.rs`.
+      - run: >
+          cargo miri test --locked --target i686-unknown-linux-gnu
+          -p libjpeg-turbo-rs-capi
+          --test capi_create_abi_guards
+          --test capi_layout_adoption
+          --test capi_no_handle_error_str
+          --test capi_handle_error_str
+          --test capi_error_exit_destroys
+          --test capi_common_prefix_miri
+          --test capi_alloc_sarray_precision
+          --test capi_alloc_table_pool
+          --test capi_p4_194_array_guards
+          --test capi_span_overflow_guards
         env:
           MIRIFLAGS: -Zmiri-disable-isolation
         timeout-minutes: 25
@@ -396,9 +513,10 @@ jobs:
         env:
           MIRIFLAGS: -Zmiri-disable-isolation -Zmiri-many-seeds=0..8
         timeout-minutes: 25
-      # The doctests, which `cargo miri test --lib` does not build. All seven
-      # of this crate's doctests compile under `--no-default-features
-      # --features std`, so this is the whole set rather than a subset.
+      # The doctests, which `cargo miri test --lib` does not build. All ten
+      # of this crate's doctests (eight runnable, two `no_run`) compile under
+      # `--no-default-features --features std`, so this is the whole set rather
+      # than a subset.
       - run: "cargo miri test --locked --no-default-features --features std --doc"
         env:
           MIRIFLAGS: -Zmiri-disable-isolation
@@ -408,9 +526,11 @@ jobs:
     name: Unit Tests
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo test --locked --lib
 
   test-integration:
@@ -418,11 +538,13 @@ jobs:
     runs-on: ubuntu-latest
     needs: [check, test-lib]
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           submodules: recursive
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Install libjpeg-turbo 3.1.4.1 from official release (matches the macOS legs' pinned build; apt ships 2.1.x lacking -lossless/-precision/SOF3)
         run: |
           ARCH=$(dpkg --print-architecture)
@@ -486,7 +608,7 @@ jobs:
       # The C-ABI crate's OWN unit tests, on the stable toolchain.
       #
       # `cargo test --lib` in the Unit Tests job selects the default workspace
-      # member only — the root crate — so these 24 tests do not run there.
+      # member only — the root crate — so these 33 tests do not run there.
       # They are not uncovered: `sanitizers.yml` runs `cargo test --workspace
       # --lib` under ASan and UBSan on every PR. What this adds is a stable,
       # *uninstrumented* run, so a failure here is not confounded with
@@ -679,6 +801,7 @@ jobs:
           --test capi_preload_resume
           --test capi_classic_lifecycle_state
           --test capi_classic_source_mgr
+          --test capi_p4_164_source_window
           --test capi_resync_suspend -- --nocapture
         env:
           # capi_classic_lifecycle_state is the P4-104/P4-106 (#468)
@@ -686,10 +809,38 @@ jobs:
           # libjpeg oracle. capi_classic_source_mgr (P4-109) and
           # capi_resync_suspend (P4-97) are the #469 differential traces —
           # source-manager setup/stdio semantics and suspending-source
-          # resync — compared the same way. Without the prefix all three
+          # resync — compared the same way, and capi_p4_164_source_window
+          # (#742) is the stdio source window a finished, aborted or
+          # tables-only decode leaves. Without the prefix all four
           # soft-skip, which is exactly the vacuous green this step exists
           # to prevent.
           LIBJPEG_TURBO_PREFIX: /tmp/ljt8/prefix
+
+      # P4-170 (#743): the same seven suites, built with the release
+      # profile users ship (opt-level 3, fat LTO). Undefined behaviour is
+      # whatever the optimiser makes of it, so a debug-only run cannot see
+      # it: capi_classic_source_mgr passed every debug run from P4-109's
+      # landing on, while its release build raised JERR_TOO_LITTLE_DATA
+      # where stock decodes all 64 rows. This is the C-ABI parity leg that runs
+      # optimised. --no-fail-fast so one failing suite does not hide the
+      # rest. The build took 42 and 52 s on this runner (#764) and 43 s
+      # clean on macOS aarch64; the bound leaves room for a cold cache.
+      # tests/oracle_version_pins.rs pins this command and its env, and
+      # fails closed on the whole job: no workflow- or job-level env outside
+      # its allowlist, no GITHUB_ENV, expression or YAML escape in any step.
+      - name: Classic C-ABI state transitions, release profile (P4-170)
+        run: >
+          cargo test --locked --release --no-fail-fast -p libjpeg-turbo-rs-capi
+          --test capi_input_complete_contract
+          --test capi_consume_input_states
+          --test capi_preload_resume
+          --test capi_classic_lifecycle_state
+          --test capi_classic_source_mgr
+          --test capi_p4_164_source_window
+          --test capi_resync_suspend -- --nocapture
+        env:
+          LIBJPEG_TURBO_PREFIX: /tmp/ljt8/prefix
+        timeout-minutes: 15
 
       - name: Classic destination ownership + stdio I/O parity (P4-108)
         env:
@@ -750,11 +901,13 @@ jobs:
     runs-on: ubuntu-latest
     needs: [check, test-lib]
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           submodules: recursive
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Install libjpeg-turbo 3.2.0 from official release
         run: |
           ARCH=$(dpkg --print-architecture)
@@ -880,6 +1033,7 @@ jobs:
           --test capi_preload_resume
           --test capi_classic_lifecycle_state
           --test capi_classic_source_mgr
+          --test capi_p4_164_source_window
           --test capi_resync_suspend -- --nocapture
         env:
           LIBJPEG_TURBO_PREFIX: /tmp/ljt320v8/prefix
@@ -923,9 +1077,11 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo test --locked --lib
 
   test-windows-workspace:
@@ -947,11 +1103,13 @@ jobs:
     runs-on: windows-latest
     needs: [check]
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           submodules: recursive
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Build every workspace test target
         run: cargo test --locked --workspace --no-run
         timeout-minutes: 30
@@ -1007,11 +1165,13 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           submodules: recursive
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: ABI offset cross-check (P2-4)
         run: cargo test --locked -p libjpeg-turbo-rs-capi --release --test abi_offsets -- --nocapture
         timeout-minutes: 10
@@ -1078,11 +1238,13 @@ jobs:
         include:
           - os: macos-latest  # aarch64
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           submodules: recursive
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       # Built from a pinned tag, not `brew install jpeg-turbo`. Homebrew has no
       # per-version formula, so that install measured whatever the packager
       # shipped that week — a release named nowhere in this repository, free to
@@ -1158,11 +1320,13 @@ jobs:
         include:
           - os: macos-latest  # aarch64
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           submodules: recursive
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Build libjpeg-turbo 3.2.0 from source
         run: |
           # No NASM: this is an arm64 host, where upstream's SIMD is NEON
@@ -1204,11 +1368,13 @@ jobs:
       # PATH and blame the difference on an upstream release (P4-130).
       LIBJPEG_TURBO_PREFIX: /usr/local
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           submodules: recursive
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Build libjpeg-turbo 3.1.4.1 from source
         run: |
           sudo apt-get install -y cmake nasm
@@ -1267,11 +1433,13 @@ jobs:
       # whatever else the runner carries.
       LIBJPEG_TURBO_PREFIX: /opt/libjpeg-turbo
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           submodules: recursive
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Install libjpeg-turbo 3.2.0 from official release
         run: |
           ARCH=$(dpkg --print-architecture)
@@ -1309,6 +1477,8 @@ jobs:
     name: Documentation
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
       - run: cargo doc --locked --no-deps

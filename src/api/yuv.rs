@@ -16,29 +16,16 @@ use crate::api::raw_data::{compress_raw, decompress_raw};
 use crate::api::raw_strips::{RawGeometry, RawStripReader};
 use crate::common::bufsize::{yuv_plane_height, yuv_plane_size, yuv_plane_width};
 use crate::common::error::{DecodeWarning, JpegError, Result};
-use crate::common::layout::ImageLayout;
+use crate::common::layout::{checked_span, ImageLayout};
+use crate::common::try_alloc::try_zeroed_bytes;
 use crate::common::types::{PixelFormat, Subsampling};
-use crate::decode::color as decode_color;
 use crate::decode::pipeline::Decoder;
 use crate::encode::color as encode_color;
+use crate::encode::pipeline::select_color_row;
 #[allow(unused_imports)]
 use alloc::{format, vec};
 #[allow(unused_imports)]
 use alloc::{string::ToString, vec::Vec};
-
-/// Returns whether the given pixel format is grayscale (single channel, no color).
-fn is_grayscale_format(pixel_format: PixelFormat) -> bool {
-    pixel_format == PixelFormat::Grayscale
-}
-
-/// Number of color planes for the given pixel format.
-fn num_planes(pixel_format: PixelFormat) -> usize {
-    if is_grayscale_format(pixel_format) {
-        1
-    } else {
-        3
-    }
-}
 
 /// Extract R, G, B channel offsets and bytes-per-pixel for the given pixel format.
 /// Returns `None` for formats that do not support direct RGB extraction (Grayscale, Cmyk, Rgb565).
@@ -54,7 +41,7 @@ fn rgb_offsets(pixel_format: PixelFormat) -> Option<(usize, usize, usize, usize)
 /// representable.
 ///
 /// Each plane individually fits `isize::MAX` — `yuv_plane_size` proves that —
-/// but their sum need not, and both call sites use the total as the bound on a
+/// but their sum need not, and callers use the total as the bound on a
 /// caller-supplied buffer, where a wrapped value compares too low
 /// (P4-139 chunk 2).
 fn checked_sum_of_planes(y: usize, cb: usize, cr: usize) -> Result<usize> {
@@ -71,8 +58,8 @@ fn checked_sum_of_planes(y: usize, cb: usize, cr: usize) -> Result<usize> {
 
 /// Validate that a pixel buffer has the expected size.
 ///
-/// This is the entry gate for the pixels-in direction — `encode_yuv_planes`,
-/// and `encode_yuv` through it — so the product has to be
+/// Both `encode_yuv_planes` and `encode_yuv` call this before allocating
+/// their output. The product has to be
 /// the checked one: `width * height * bpp` unchecked wraps, and a wrapped
 /// expectation compares *below* the caller's length — `(1 << 62) x 4` at three
 /// bytes per pixel wraps to exactly 0, so an **empty** buffer passed the check
@@ -113,13 +100,21 @@ pub fn encode_yuv(
     pixel_format: PixelFormat,
     subsampling: Subsampling,
 ) -> Result<Vec<u8>> {
-    let planes: Vec<Vec<u8>> = encode_yuv_planes(pixels, width, height, pixel_format, subsampling)?;
-
-    let total_size: usize = planes.iter().map(|p| p.len()).sum();
-    let mut packed: Vec<u8> = Vec::with_capacity(total_size);
-    for plane in &planes {
-        packed.extend_from_slice(plane);
-    }
+    let layout = YuvLayout::from_pixels(pixels, width, height, pixel_format, subsampling)?;
+    let has_chroma = pixel_format != PixelFormat::Grayscale;
+    let size = if has_chroma {
+        layout.packed_len()?
+    } else {
+        layout.y_len
+    };
+    let mut packed = try_zeroed_bytes(size, "packed YUV buffer")?;
+    let (y, chroma) = packed.split_at_mut(layout.y_len);
+    layout.encode(
+        pixels,
+        pixel_format,
+        y,
+        has_chroma.then(|| chroma.split_at_mut(layout.c_len)),
+    )?;
     Ok(packed)
 }
 
@@ -134,185 +129,232 @@ pub fn encode_yuv_planes(
     pixel_format: PixelFormat,
     subsampling: Subsampling,
 ) -> Result<Vec<Vec<u8>>> {
-    if width == 0 || height == 0 {
-        return Err(JpegError::CorruptData(
-            "image dimensions must be non-zero".to_string(),
-        ));
+    let layout = YuvLayout::from_pixels(pixels, width, height, pixel_format, subsampling)?;
+    let mut y = try_zeroed_bytes(layout.y_len, "Y plane")?;
+    if pixel_format == PixelFormat::Grayscale {
+        layout.encode(pixels, pixel_format, &mut y, None)?;
+        return Ok(vec![y]);
     }
-    validate_pixel_buffer(pixels, width, height, pixel_format)?;
-
-    let is_gray: bool = is_grayscale_format(pixel_format);
-    let _n_planes: usize = num_planes(pixel_format);
-
-    // Compute plane dimensions
-    let y_w: usize = yuv_plane_width(0, width, subsampling);
-    let y_h: usize = yuv_plane_height(0, height, subsampling);
-
-    let mut y_plane: Vec<u8> = vec![0u8; y_w * y_h];
-
-    if is_gray {
-        // Grayscale: just copy pixel values directly into Y plane
-        let bpp: usize = pixel_format.bytes_per_pixel();
-        for row in 0..height {
-            for col in 0..width {
-                y_plane[row * y_w + col] = pixels[row * width * bpp + col * bpp];
-            }
-        }
-        // Replicate last column if padded
-        for row in 0..height {
-            let last_val: u8 = y_plane[row * y_w + width - 1];
-            for col in width..y_w {
-                y_plane[row * y_w + col] = last_val;
-            }
-        }
-        // Replicate last row if padded
-        if y_h > height {
-            let src_start: usize = (height - 1) * y_w;
-            for row in height..y_h {
-                let dst_start: usize = row * y_w;
-                y_plane.copy_within(src_start..src_start + y_w, dst_start);
-            }
-        }
-        return Ok(vec![y_plane]);
-    }
-
-    // Color: convert RGB → YCbCr
-    let cb_w: usize = yuv_plane_width(1, width, subsampling);
-    let cb_h: usize = yuv_plane_height(1, height, subsampling);
-    let cr_w: usize = yuv_plane_width(2, width, subsampling);
-    let cr_h: usize = yuv_plane_height(2, height, subsampling);
-
-    // Full-resolution YCbCr for intermediate computation
-    let mut full_y: Vec<u8> = vec![0u8; y_w * y_h];
-    let mut full_cb: Vec<u8> = vec![0u8; y_w * y_h];
-    let mut full_cr: Vec<u8> = vec![0u8; y_w * y_h];
-
-    let _bpp: usize = pixel_format.bytes_per_pixel();
-
-    // Convert each row
-    match pixel_format {
-        PixelFormat::Rgb => {
-            for row in 0..height {
-                let row_start: usize = row * width * 3;
-                let row_pixels: &[u8] = &pixels[row_start..row_start + width * 3];
-                let y_start: usize = row * y_w;
-                encode_color::rgb_to_ycbcr_row(
-                    row_pixels,
-                    &mut full_y[y_start..y_start + width],
-                    &mut full_cb[y_start..y_start + width],
-                    &mut full_cr[y_start..y_start + width],
-                    width,
-                );
-            }
-        }
-        PixelFormat::Rgba => {
-            for row in 0..height {
-                let row_start: usize = row * width * 4;
-                let row_pixels: &[u8] = &pixels[row_start..row_start + width * 4];
-                let y_start: usize = row * y_w;
-                encode_color::rgba_to_ycbcr_row(
-                    row_pixels,
-                    &mut full_y[y_start..y_start + width],
-                    &mut full_cb[y_start..y_start + width],
-                    &mut full_cr[y_start..y_start + width],
-                    width,
-                );
-            }
-        }
-        _ => {
-            // Generic path using channel offsets
-            let (r_off, g_off, b_off, bpp) = rgb_offsets(pixel_format).ok_or_else(|| {
-                JpegError::CorruptData(format!(
-                    "pixel format {:?} is not supported for YUV encoding",
-                    pixel_format
-                ))
-            })?;
-            for row in 0..height {
-                let row_start: usize = row * width * bpp;
-                let row_pixels: &[u8] = &pixels[row_start..row_start + width * bpp];
-                let y_start: usize = row * y_w;
-                encode_color::generic_to_ycbcr_row(
-                    row_pixels,
-                    &mut full_y[y_start..y_start + width],
-                    &mut full_cb[y_start..y_start + width],
-                    &mut full_cr[y_start..y_start + width],
-                    width,
-                    bpp,
-                    r_off,
-                    g_off,
-                    b_off,
-                );
-            }
-        }
-    }
-
-    // Replicate last column in Y if padded
-    for row in 0..height {
-        let last_y: u8 = full_y[row * y_w + width - 1];
-        let last_cb: u8 = full_cb[row * y_w + width - 1];
-        let last_cr: u8 = full_cr[row * y_w + width - 1];
-        for col in width..y_w {
-            full_y[row * y_w + col] = last_y;
-            full_cb[row * y_w + col] = last_cb;
-            full_cr[row * y_w + col] = last_cr;
-        }
-    }
-
-    // Replicate last row if padded
-    if y_h > height {
-        for row in height..y_h {
-            full_y.copy_within((height - 1) * y_w..height * y_w, row * y_w);
-            full_cb.copy_within((height - 1) * y_w..height * y_w, row * y_w);
-            full_cr.copy_within((height - 1) * y_w..height * y_w, row * y_w);
-        }
-    }
-
-    // Y plane: just take the first y_w * y_h bytes (already the right size)
-    let y_out: Vec<u8> = full_y;
-
-    // Downsample chroma to get Cb and Cr planes
-    let (h_factor, v_factor) = subsampling_factors(subsampling);
-    let mut cb_out: Vec<u8> = vec![0u8; cb_w * cb_h];
-    let mut cr_out: Vec<u8> = vec![0u8; cr_w * cr_h];
-
-    for cy in 0..cb_h {
-        for cx in 0..cb_w {
-            let mut sum_cb: u32 = 0;
-            let mut sum_cr: u32 = 0;
-            let mut count: u32 = 0;
-            for dy in 0..v_factor {
-                for dx in 0..h_factor {
-                    let sy: usize = cy * v_factor + dy;
-                    let sx: usize = cx * h_factor + dx;
-                    if sy < y_h && sx < y_w {
-                        sum_cb += full_cb[sy * y_w + sx] as u32;
-                        sum_cr += full_cr[sy * y_w + sx] as u32;
-                        count += 1;
-                    }
-                }
-            }
-            #[allow(unknown_lints, clippy::manual_checked_ops)]
-            if count > 0 {
-                cb_out[cy * cb_w + cx] = ((sum_cb + count / 2) / count) as u8;
-                cr_out[cy * cr_w + cx] = ((sum_cr + count / 2) / count) as u8;
-            }
-        }
-    }
-
-    Ok(vec![y_out, cb_out, cr_out])
+    let mut cb = try_zeroed_bytes(layout.c_len, "Cb plane")?;
+    let mut cr = try_zeroed_bytes(layout.c_len, "Cr plane")?;
+    layout.encode(pixels, pixel_format, &mut y, Some((&mut cb, &mut cr)))?;
+    Ok(vec![y, cb, cr])
 }
 
-/// Returns (horizontal_factor, vertical_factor) for chroma downsampling.
-fn subsampling_factors(subsampling: Subsampling) -> (usize, usize) {
-    match subsampling {
-        Subsampling::S444 | Subsampling::Unknown => (1, 1),
-        Subsampling::S422 => (2, 1),
-        Subsampling::S420 => (2, 2),
-        Subsampling::S440 => (1, 2),
-        Subsampling::S411 => (4, 1),
-        Subsampling::S441 => (1, 4),
-        Subsampling::S410 => (4, 2),
-        Subsampling::S24 => (2, 4),
+// The luma dimensions are rounded up to whole chroma groups. Check their
+// product once, before allocating or indexing either representation.
+struct YuvLayout {
+    width: usize,
+    height: usize,
+    y_stride: usize,
+    y_len: usize,
+    c_stride: usize,
+    c_len: usize,
+    horizontal: usize,
+    vertical: usize,
+}
+
+impl YuvLayout {
+    fn new(width: usize, height: usize, subsampling: Subsampling) -> Result<Self> {
+        if width == 0 || height == 0 {
+            return Err(JpegError::CorruptData(
+                "image dimensions must be non-zero".to_string(),
+            ));
+        }
+        let y_stride = yuv_plane_width(0, width, subsampling);
+        let y_height = yuv_plane_height(0, height, subsampling);
+        if y_stride == 0 || y_height == 0 {
+            return Err(JpegError::LimitExceeded {
+                what: "padded Y plane",
+                actual: u64::MAX,
+                limit: isize::MAX as u64,
+            });
+        }
+        let y_len = checked_span(&[y_stride, y_height], "padded Y plane")?;
+        let horizontal = subsampling.mcu_width_blocks();
+        let vertical = subsampling.mcu_height_blocks();
+        Ok(Self {
+            width,
+            height,
+            y_stride,
+            y_len,
+            c_stride: y_stride / horizontal,
+            c_len: y_len / (horizontal * vertical),
+            horizontal,
+            vertical,
+        })
+    }
+
+    fn packed_len(&self) -> Result<usize> {
+        checked_sum_of_planes(self.y_len, self.c_len, self.c_len)
+    }
+
+    fn from_pixels(
+        pixels: &[u8],
+        width: usize,
+        height: usize,
+        format: PixelFormat,
+        subsampling: Subsampling,
+    ) -> Result<Self> {
+        validate_pixel_buffer(pixels, width, height, format)?;
+        Self::new(width, height, subsampling)
+    }
+
+    fn encode(
+        &self,
+        pixels: &[u8],
+        format: PixelFormat,
+        y: &mut [u8],
+        chroma: Option<(&mut [u8], &mut [u8])>,
+    ) -> Result<()> {
+        let width = self.width;
+        let stride = self.y_stride;
+        let Some((cb, cr)) = chroma else {
+            for (src, dst) in pixels
+                .chunks_exact(width)
+                .take(self.height)
+                .zip(y.chunks_exact_mut(stride))
+            {
+                dst[..width].copy_from_slice(src);
+                dst[width..].fill(src[width - 1]);
+            }
+            extend_bottom(y, stride, self.height);
+            return Ok(());
+        };
+
+        let (red, green, blue, bpp) = rgb_offsets(format).ok_or_else(|| {
+            JpegError::CorruptData(format!(
+                "pixel format {format:?} is not supported for YUV encoding"
+            ))
+        })?;
+        // An alpha-first row, viewed one byte later, is an alpha-last
+        // row up to the final pixel. The next pixel's alpha is the ignored
+        // fourth byte. Leave the final pixel to the scalar converter so no
+        // read extends beyond the source row.
+        let (row_format, shift) = match format {
+            PixelFormat::Rgbx => (PixelFormat::Rgba, 0),
+            PixelFormat::Bgrx => (PixelFormat::Bgra, 0),
+            PixelFormat::Argb | PixelFormat::Xrgb => (PixelFormat::Rgba, 1),
+            PixelFormat::Abgr | PixelFormat::Xbgr => (PixelFormat::Bgra, 1),
+            _ => (format, 0),
+        };
+        let kernel = if crate::simd::scalar_requested() {
+            None
+        } else {
+            select_color_row(row_format, &crate::simd::detect_encoder_native())
+        };
+        let convert = |row: usize, y: &mut [u8], cb: &mut [u8], cr: &mut [u8]| {
+            let src = &pixels[row * width * bpp..(row + 1) * width * bpp];
+            let mut done = 0;
+            if let Some(kernel) = kernel {
+                done = width - shift;
+                if done > 0 {
+                    kernel(
+                        &src[shift..shift + done * bpp],
+                        &mut y[..done],
+                        &mut cb[..done],
+                        &mut cr[..done],
+                        done,
+                    );
+                }
+            }
+            if done < width {
+                encode_color::generic_to_ycbcr_row(
+                    &src[done * bpp..],
+                    &mut y[done..],
+                    &mut cb[done..],
+                    &mut cr[done..],
+                    width - done,
+                    bpp,
+                    red,
+                    green,
+                    blue,
+                );
+            }
+        };
+
+        if self.horizontal == 1 && self.vertical == 1 {
+            for (row, ((y, cb), cr)) in y
+                .chunks_exact_mut(width)
+                .zip(cb.chunks_exact_mut(width))
+                .zip(cr.chunks_exact_mut(width))
+                .enumerate()
+            {
+                convert(row, y, cb, cr);
+            }
+            return Ok(());
+        }
+
+        // Only the chroma for one row group needs to survive conversion.
+        // Its span is bounded by y_len, including for a one-row image.
+        let group_len = stride * self.vertical;
+        let mut blue_rows = try_zeroed_bytes(group_len, "Cb rows")?;
+        let mut red_rows = try_zeroed_bytes(group_len, "Cr rows")?;
+        let reduce = match (self.horizontal, self.vertical) {
+            (2, 1) => reduce_chroma::<2, 1>,
+            (2, 2) => reduce_chroma::<2, 2>,
+            (1, 2) => reduce_chroma::<1, 2>,
+            (4, 1) => reduce_chroma::<4, 1>,
+            (1, 4) => reduce_chroma::<1, 4>,
+            (4, 2) => reduce_chroma::<4, 2>,
+            (2, 4) => reduce_chroma::<2, 4>,
+            _ => unreachable!("all subsampling factors covered"),
+        };
+        for (group, ((y_rows, cb), cr)) in y
+            .chunks_exact_mut(group_len)
+            .zip(cb.chunks_exact_mut(self.c_stride))
+            .zip(cr.chunks_exact_mut(self.c_stride))
+            .enumerate()
+        {
+            let first = group * self.vertical;
+            let active = self.vertical.min(self.height - first);
+            for offset in 0..active {
+                let row = offset * stride..(offset + 1) * stride;
+                let y = &mut y_rows[row.clone()];
+                let cb = &mut blue_rows[row.clone()];
+                let cr = &mut red_rows[row];
+                convert(
+                    first + offset,
+                    &mut y[..width],
+                    &mut cb[..width],
+                    &mut cr[..width],
+                );
+                for plane in [y, cb, cr] {
+                    let edge = plane[width - 1];
+                    plane[width..].fill(edge);
+                }
+            }
+            if active < self.vertical {
+                extend_bottom(y_rows, stride, active);
+                extend_bottom(&mut blue_rows, stride, active);
+                extend_bottom(&mut red_rows, stride, active);
+            }
+            reduce(&blue_rows, cb);
+            reduce(&red_rows, cr);
+        }
+        Ok(())
+    }
+}
+
+fn extend_bottom(rows: &mut [u8], stride: usize, active: usize) {
+    for start in (active * stride..rows.len()).step_by(stride) {
+        rows.copy_within((active - 1) * stride..active * stride, start);
+    }
+}
+
+// Standalone YUV uses round-half-up even for H2V1 and H2V2. JPEG compression
+// alternates the bias for those modes, so its reducer is not interchangeable.
+fn reduce_chroma<const H: usize, const V: usize>(rows: &[u8], out: &mut [u8]) {
+    let stride = out.len() * H;
+    let count = (H * V) as u16;
+    for (x, sample) in out.iter_mut().enumerate() {
+        let mut sum: u16 = count / 2;
+        for dy in 0..V {
+            for dx in 0..H {
+                sum += u16::from(rows[dy * stride + x * H + dx]);
+            }
+        }
+        *sample = (sum / count) as u8;
     }
 }
 
@@ -926,7 +968,7 @@ fn detect_subsampling_from_planes(
 /// Convert packed YUV buffer to RGB pixels.
 ///
 /// The packed buffer must have Y, Cb, Cr planes concatenated.
-/// For grayscale, only Y plane is expected.
+/// For grayscale, only the Y plane is expected. CMYK output is unsupported.
 pub fn decode_yuv(
     yuv_buf: &[u8],
     width: usize,
@@ -934,43 +976,22 @@ pub fn decode_yuv(
     subsampling: Subsampling,
     pixel_format: PixelFormat,
 ) -> Result<Vec<u8>> {
-    let y_size: usize = yuv_plane_size(0, width, height, subsampling);
-    let is_gray_output: bool = is_grayscale_format(pixel_format);
-
-    if is_gray_output || yuv_buf.len() == y_size {
-        // Grayscale decode
-        let y_plane: &[u8] = &yuv_buf[..y_size.min(yuv_buf.len())];
-        let planes: Vec<&[u8]> = vec![y_plane];
-        return decode_yuv_planes_impl(&planes, width, height, subsampling, pixel_format, true);
+    let layout = YuvLayout::new(width, height, subsampling)?;
+    if pixel_format == PixelFormat::Grayscale || yuv_buf.len() == layout.y_len {
+        return layout.decode(yuv_buf, None, pixel_format);
     }
-
-    let cb_size: usize = yuv_plane_size(1, width, height, subsampling);
-    let cr_size: usize = yuv_plane_size(2, width, height, subsampling);
-    let expected_total: usize = checked_sum_of_planes(y_size, cb_size, cr_size)?;
-
-    if yuv_buf.len() < expected_total {
-        return Err(JpegError::BufferTooSmall {
-            need: expected_total,
-            got: yuv_buf.len(),
-        });
-    }
-
-    let y_plane: &[u8] = &yuv_buf[..y_size];
-    let cb_plane: &[u8] = &yuv_buf[y_size..y_size + cb_size];
-    let cr_plane: &[u8] = &yuv_buf[y_size + cb_size..y_size + cb_size + cr_size];
-
-    decode_yuv_planes(
-        &[y_plane, cb_plane, cr_plane],
-        width,
-        height,
-        subsampling,
-        pixel_format,
-    )
+    let total = layout.packed_len()?;
+    require_len(yuv_buf, total)?;
+    let (y, chroma) = yuv_buf[..total].split_at(layout.y_len);
+    layout.decode(y, Some(chroma.split_at(layout.c_len)), pixel_format)
 }
 
 /// Convert planar YUV buffers to RGB pixels.
 ///
 /// `planes` should be `[Y, Cb, Cr]` for color, or `[Y]` for grayscale.
+/// The luma stride is the padded plane width. Padding after its last
+/// active sample may be omitted. Short inputs return [`JpegError::BufferTooSmall`].
+/// CMYK output is unsupported.
 pub fn decode_yuv_planes(
     planes: &[&[u8]],
     width: usize,
@@ -978,195 +999,153 @@ pub fn decode_yuv_planes(
     subsampling: Subsampling,
     pixel_format: PixelFormat,
 ) -> Result<Vec<u8>> {
-    let is_gray: bool = planes.len() == 1;
-    if !is_gray && planes.len() != 3 {
-        return Err(JpegError::CorruptData(format!(
-            "expected 1 (grayscale) or 3 (YCbCr) planes, got {}",
-            planes.len()
-        )));
-    }
-    decode_yuv_planes_impl(planes, width, height, subsampling, pixel_format, is_gray)
+    let (y, chroma) = match planes {
+        [y] => (*y, None),
+        [y, cb, cr] => (*y, Some((*cb, *cr))),
+        _ => {
+            return Err(JpegError::CorruptData(format!(
+                "expected 1 (grayscale) or 3 (YCbCr) planes, got {}",
+                planes.len()
+            )))
+        }
+    };
+    YuvLayout::new(width, height, subsampling)?.decode(y, chroma, pixel_format)
 }
 
-/// Internal implementation for YUV → pixel conversion.
-fn decode_yuv_planes_impl(
-    planes: &[&[u8]],
-    width: usize,
-    height: usize,
-    subsampling: Subsampling,
-    pixel_format: PixelFormat,
-    is_grayscale: bool,
-) -> Result<Vec<u8>> {
-    if width == 0 || height == 0 {
-        return Err(JpegError::CorruptData(
-            "image dimensions must be non-zero".to_string(),
-        ));
+fn require_len(plane: &[u8], need: usize) -> Result<()> {
+    if plane.len() < need {
+        return Err(JpegError::BufferTooSmall {
+            need,
+            got: plane.len(),
+        });
     }
+    Ok(())
+}
 
-    let bpp: usize = pixel_format.bytes_per_pixel();
-    let mut output: Vec<u8> = vec![0u8; width * height * bpp];
-
-    let y_w: usize = yuv_plane_width(0, width, subsampling);
-
-    if is_grayscale {
-        // Grayscale: Y values → output
-        let y_plane: &[u8] = planes[0];
-        if is_grayscale_format(pixel_format) {
-            // Grayscale → Grayscale: direct copy of Y values
-            for row in 0..height {
-                let y_start: usize = row * y_w;
-                let out_start: usize = row * width;
-                output[out_start..out_start + width]
-                    .copy_from_slice(&y_plane[y_start..y_start + width]);
+impl YuvLayout {
+    fn decode(
+        &self,
+        y: &[u8],
+        chroma: Option<(&[u8], &[u8])>,
+        format: PixelFormat,
+    ) -> Result<Vec<u8>> {
+        let width = self.width;
+        let layout =
+            ImageLayout::packed(width, self.height, format.bytes_per_pixel(), "YUV output")?;
+        // A borrowed plane need not include the padding beyond the last
+        // accessed pixel. Every chroma sample is used, even at an odd edge.
+        require_len(y, (self.height - 1) * self.y_stride + width)?;
+        if let Some((cb, cr)) = chroma {
+            require_len(cb, self.c_len)?;
+            require_len(cr, self.c_len)?;
+        }
+        if format == PixelFormat::Cmyk {
+            return Err(JpegError::CorruptData(
+                "CMYK output is not supported for YUV decode".to_string(),
+            ));
+        }
+        let mut output = try_zeroed_bytes(layout.total_bytes(), "YUV output")?;
+        let y_row = |row: usize| &y[row * self.y_stride..][..width];
+        if format == PixelFormat::Grayscale {
+            for (row, dst) in output.chunks_exact_mut(width).enumerate() {
+                dst.copy_from_slice(y_row(row));
             }
+            return Ok(output);
+        }
+
+        let scalar = crate::simd::scalar_requested();
+        let rgb_row = if scalar {
+            crate::decode::color::ycbcr_to_rgb_row
         } else {
-            // Grayscale → RGB/RGBA/etc: Y→R=G=B
-            for row in 0..height {
-                let y_start: usize = row * y_w;
-                for col in 0..width {
-                    let y_val: u8 = y_plane[y_start + col];
-                    let base: usize = (row * width + col) * bpp;
-                    write_pixel_from_rgb(&mut output, base, y_val, y_val, y_val, pixel_format);
+            crate::simd::detect_native().ycbcr_to_rgb_row
+        };
+        let out_stride = layout.row_bytes();
+        let convert = |y: &[u8], cb: &[u8], cr: &[u8], dst: &mut [u8]| {
+            if format == PixelFormat::Rgb {
+                rgb_row(y, cb, cr, dst, width);
+            } else if scalar {
+                Decoder::convert_other_packed_row::<false>(format, y, cb, cr, dst, width, None);
+            } else {
+                Decoder::convert_other_packed_row::<true>(format, y, cb, cr, dst, width, None);
+            }
+        };
+
+        let Some((cb, cr)) = chroma else {
+            // With neutral chroma, the same conversion handles every packed
+            // output layout, including little-endian RGB565.
+            let mut neutral = try_zeroed_bytes(width, "neutral chroma")?;
+            neutral.fill(128);
+            for (row, dst) in output.chunks_exact_mut(out_stride).enumerate() {
+                convert(y_row(row), &neutral, &neutral, dst);
+            }
+            return Ok(output);
+        };
+
+        let merged = !scalar && format == PixelFormat::Rgb && self.horizontal == 2;
+        let expand = !merged && self.horizontal > 1;
+        let scratch = if expand { width } else { 0 };
+        let mut blue_row = try_zeroed_bytes(scratch, "Cb row")?;
+        let mut red_row = try_zeroed_bytes(scratch, "Cr row")?;
+        for (group, (cb, cr)) in cb[..self.c_len]
+            .chunks_exact(self.c_stride)
+            .zip(cr.chunks_exact(self.c_stride))
+            .enumerate()
+        {
+            let first = group * self.vertical;
+            let end = (first + self.vertical).min(self.height);
+            let dst = &mut output[first * out_stride..end * out_stride];
+            if merged {
+                for (index, pair) in dst.chunks_mut(2 * out_stride).enumerate() {
+                    let row = first + index * 2;
+                    let (top, bottom) = pair.split_at_mut(out_stride);
+                    if bottom.is_empty() {
+                        Decoder::merged_h2v1(y_row(row), cb, cr, top, width);
+                    } else {
+                        Decoder::merged_h2v2(
+                            y_row(row),
+                            y_row(row + 1),
+                            cb,
+                            cr,
+                            top,
+                            bottom,
+                            width,
+                        );
+                    }
                 }
+                continue;
+            }
+            // Reuse each expanded pair for every luma row in the group.
+            let (cb, cr) = if expand {
+                expand_row(cb, &mut blue_row, self.horizontal);
+                expand_row(cr, &mut red_row, self.horizontal);
+                (&blue_row[..], &red_row[..])
+            } else {
+                (cb, cr)
+            };
+            for (offset, row) in dst.chunks_exact_mut(out_stride).enumerate() {
+                convert(y_row(first + offset), cb, cr, row);
             }
         }
-        return Ok(output);
+        Ok(output)
     }
-
-    // Color: upsample chroma and convert to output format
-    let y_plane: &[u8] = planes[0];
-    let cb_plane: &[u8] = planes[1];
-    let cr_plane: &[u8] = planes[2];
-
-    let cb_w: usize = yuv_plane_width(1, width, subsampling);
-    let (h_factor, v_factor) = subsampling_factors(subsampling);
-
-    // For each output row, get upsampled Cb/Cr and convert
-    let mut row_cb: Vec<u8> = vec![128u8; width];
-    let mut row_cr: Vec<u8> = vec![128u8; width];
-    let mut row_y: Vec<u8> = vec![0u8; width];
-
-    for row in 0..height {
-        // Copy Y for this row
-        let y_start: usize = row * y_w;
-        row_y[..width].copy_from_slice(&y_plane[y_start..y_start + width]);
-
-        // Upsample Cb/Cr for this row via nearest-neighbor
-        let chroma_row: usize = row / v_factor;
-        for col in 0..width {
-            let chroma_col: usize = col / h_factor;
-            let cb_idx: usize = chroma_row * cb_w + chroma_col;
-            let cr_idx: usize = chroma_row * cb_w + chroma_col;
-            row_cb[col] = cb_plane[cb_idx];
-            row_cr[col] = cr_plane[cr_idx];
-        }
-
-        // Convert YCbCr row to output pixel format
-        let out_start: usize = row * width * bpp;
-        let out_row: &mut [u8] = &mut output[out_start..out_start + width * bpp];
-
-        match pixel_format {
-            PixelFormat::Rgb => {
-                decode_color::ycbcr_to_rgb_row(&row_y, &row_cb, &row_cr, out_row, width);
-            }
-            PixelFormat::Rgba => {
-                decode_color::ycbcr_to_rgba_row(&row_y, &row_cb, &row_cr, out_row, width);
-            }
-            PixelFormat::Bgr => {
-                decode_color::ycbcr_to_bgr_row(&row_y, &row_cb, &row_cr, out_row, width);
-            }
-            PixelFormat::Bgra => {
-                decode_color::ycbcr_to_bgra_row(&row_y, &row_cb, &row_cr, out_row, width);
-            }
-            PixelFormat::Grayscale => {
-                decode_color::grayscale_row(&row_y, out_row, width);
-            }
-            PixelFormat::Rgb565 => {
-                decode_color::ycbcr_to_rgb565_row(&row_y, &row_cb, &row_cr, out_row, width);
-            }
-            _ => {
-                // Generic 4bpp format using channel offsets
-                let r_off: usize = pixel_format.red_offset().ok_or_else(|| {
-                    JpegError::CorruptData(format!(
-                        "pixel format {:?} not supported for YUV decode",
-                        pixel_format
-                    ))
-                })?;
-                let g_off: usize = pixel_format.green_offset().unwrap();
-                let b_off: usize = pixel_format.blue_offset().unwrap();
-                // Determine the pad/alpha offset (the remaining byte out of 0,1,2,3)
-                let pad_off: usize = (0..4)
-                    .find(|&i| i != r_off && i != g_off && i != b_off)
-                    .unwrap();
-                decode_color::ycbcr_to_generic_4bpp_row(
-                    &row_y, &row_cb, &row_cr, out_row, width, r_off, g_off, b_off, pad_off,
-                );
-            }
-        }
-    }
-
-    Ok(output)
 }
 
-/// Write an RGB pixel into the output buffer at position `base` using the given pixel format.
-fn write_pixel_from_rgb(
-    output: &mut [u8],
-    base: usize,
-    r: u8,
-    g: u8,
-    b: u8,
-    pixel_format: PixelFormat,
-) {
-    match pixel_format {
-        PixelFormat::Rgb => {
-            output[base] = r;
-            output[base + 1] = g;
-            output[base + 2] = b;
+fn expand_row(src: &[u8], dst: &mut [u8], factor: usize) {
+    // Keep the repeat count constant in the inner loop and handle the
+    // partial group once at the right edge.
+    fn repeat<const N: usize>(src: &[u8], dst: &mut [u8]) {
+        let mut groups = dst.chunks_exact_mut(N);
+        for (&sample, group) in src.iter().zip(&mut groups) {
+            group.copy_from_slice(&[sample; N]);
         }
-        PixelFormat::Rgba | PixelFormat::Rgbx => {
-            output[base] = r;
-            output[base + 1] = g;
-            output[base + 2] = b;
-            output[base + 3] = 255;
+        let tail = groups.into_remainder();
+        if !tail.is_empty() {
+            tail.fill(src[src.len() - 1]);
         }
-        PixelFormat::Bgr => {
-            output[base] = b;
-            output[base + 1] = g;
-            output[base + 2] = r;
-        }
-        PixelFormat::Bgra | PixelFormat::Bgrx => {
-            output[base] = b;
-            output[base + 1] = g;
-            output[base + 2] = r;
-            output[base + 3] = 255;
-        }
-        PixelFormat::Argb => {
-            output[base] = 255;
-            output[base + 1] = r;
-            output[base + 2] = g;
-            output[base + 3] = b;
-        }
-        PixelFormat::Abgr => {
-            output[base] = 255;
-            output[base + 1] = b;
-            output[base + 2] = g;
-            output[base + 3] = r;
-        }
-        PixelFormat::Xrgb => {
-            output[base] = 255;
-            output[base + 1] = r;
-            output[base + 2] = g;
-            output[base + 3] = b;
-        }
-        PixelFormat::Xbgr => {
-            output[base] = 255;
-            output[base + 1] = b;
-            output[base + 2] = g;
-            output[base + 3] = r;
-        }
-        PixelFormat::Grayscale => {
-            output[base] = r; // Y = R = G = B for grayscale
-        }
-        _ => {}
+    }
+    match factor {
+        2 => repeat::<2>(src, dst),
+        4 => repeat::<4>(src, dst),
+        _ => unreachable!("only horizontally subsampled rows are expanded"),
     }
 }

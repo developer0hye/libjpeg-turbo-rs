@@ -45,7 +45,7 @@
 | `ARITHMETIC` | Arithmetic entropy coding | `compress_arithmetic()`, `TransformOptions::arithmetic` | ✅ |
 | `LOSSLESS` | Lossless JPEG mode | `compress_lossless()` | ✅ |
 | `LOSSLESSPSV` | Lossless predictor 1-7 | `Encoder::lossless_predictor()` | ✅ |
-| `LOSSLESSPT` | Lossless point transform 0-15 | `Encoder::lossless_point_transform()` | ✅ |
+| `LOSSLESSPT` | Lossless point transform below the sample precision (0–15 at 16 bits) | `Encoder::lossless_point_transform()` (0–7 at 8 bits) | ✅ |
 | `RESTARTBLOCKS` | Restart interval (MCU blocks) | `Encoder::restart_blocks()`; `tj3Compress12` / `tj3Compress16` drop it ([P4-252](last_mile/phase4.md#p4-252-12--and-16-bit-turbojpeg-compression-drops-the-restart-interval--open)) | 🔶 |
 | `RESTARTROWS` | Restart interval (MCU rows) | `Encoder::restart_rows()`; `tj3Compress12` / `tj3Compress16` drop it ([P4-252](last_mile/phase4.md#p4-252-12--and-16-bit-turbojpeg-compression-drops-the-restart-interval--open)) | 🔶 |
 | `XDENSITY` | Horizontal pixel density | `Encoder::density()` + `TjHandle` compress/decompress wiring | ✅ |
@@ -120,8 +120,8 @@
 | C Function | Description | Rust | Status |
 |---|---|---|---|
 | `tj3Decompress8(handle, jpeg, size, dst, pitch, pf)` | Decompress JPEG to 8-bit pixels | `decompress()`, `decompress_to()`, `decompress_into()` (caller buffer, #354); `TjHandle::decompress()` publishes the 13 parameters `setDecompParameters` writes (P4-199, #620); refuses, after publishing, a frame above 8 bits ("Unsupported JPEG data precision N") and a two-component `JCS_UNKNOWN` frame, as stock does (P4-226, #653) — `Decoder` / `decompress()` still downscale a one- or three-component 12-bit frame and refuse any other with `Unsupported` (P4-264); `TJPF_GRAY` from a colour frame is P4-167 | ✅ |
-| `tj3Decompress12(handle, jpeg, size, dst, pitch, pf)` | Decompress to 12-bit | `TjHandle::decompress_12bit()` / `decompress_12bit()` — **12-bit sources only**: upstream 3.2 also decompresses an 8-bit lossy JPEG to 12-bit output, which we refuse (P4-171); decodes only the first scan of a progressive or multi-scan frame (P4-223); refuses a stored cropping region instead of applying it (P4-219). Publishes the 13 parameters and applies the handle's limits (P4-199, #620) | 🔶 |
-| `tj3Decompress16(handle, jpeg, size, dst, pitch, pf)` | Decompress to 16-bit | `TjHandle::decompress_16bit()` / `decompress_16bit()` / `decompress_16bit_with_limits()` — publishes the 13 parameters and applies the handle's limits (P4-199, #620) |; whether a stored cropping region is refused (ours) or ignored (upstream) is P4-219, and its staging allocations are P4-216 | 🔶 |
+| `tj3Decompress12(handle, jpeg, size, dst, pitch, pf)` | Decompress to 12-bit (single-scan sequential Huffman) | `TjHandle::decompress_12bit()` / `decompress_12bit()` — **12-bit sources only**: upstream 3.2 also decompresses an 8-bit lossy JPEG to 12-bit output, which we refuse (P4-171); refuses progressive, multi-scan and arithmetic frames (P4-223) and a stored cropping region (P4-219). Publishes the 13 parameters and applies the handle's limits (P4-199, #620) | 🔶 |
+| `tj3Decompress16(handle, jpeg, size, dst, pitch, pf)` | Decompress to 16-bit | `TjHandle::decompress_16bit()` / `decompress_16bit()` / `decompress_16bit_with_limits()` — publishes the 13 parameters and applies the handle's limits (P4-199, #620). Refuses a stored cropping region, which upstream ignores (P4-219). Uses fallible output allocation (P4-216). | 🔶 |
 
 ### Decompression to YUV
 
@@ -183,7 +183,7 @@
 | C Function | Description | Rust | Status |
 |---|---|---|---|
 | `jpeg_stdio_dest(cinfo, file)` | Output to FILE* | Full classic contract: `OUTPUT_BUF_SIZE` staging, short-write/`fflush`/`ferror` → `JERR_FILE_WRITE`, foreign-manager reuse → `JERR_BUFFER_SIZE` (P4-108) | ✅ |
-| `jpeg_stdio_src(cinfo, file)` | Input from FILE* | Chunked C-ABI `fread` through the caller's `FILE *`, position/buffer/trailing-bytes and error semantics trace-compared vs stock (P4-109 closed 2026-08-14, `capi_classic_source_mgr`) | ✅ |
+| `jpeg_stdio_src(cinfo, file)` | Input from FILE* | Chunked C-ABI `fread` through the caller's `FILE *`, position/buffer/trailing-bytes and error semantics trace-compared vs stock (P4-109 closed 2026-08-14, `capi_classic_source_mgr`); the window after finish (and an abort after it) and a tables-only header, and a fill served before the first header, trace-compared too (P4-164 gaps 1–2, 2026-12-04, `capi_p4_164_source_window`). Before finish the drain is ahead of stock's reader, so a mid-image abort leaves a different window and `FILE` position (P4-164 gap 4, #752) | ✅ |
 | `jpeg_mem_dest(cinfo, &outbuf, &outsize)` | Output to memory buffer | Full classic contract: `*outsize` is caller capacity, caller buffers are filled in place and never freed, growth doubles into library memory (P4-108) | ✅ |
 | `jpeg_mem_src(cinfo, inbuf, insize)` | Input from memory buffer | Null/empty `JERR_INPUT_EMPTY`, foreign-manager `JERR_BUFFER_SIZE`, reuse — trace-compared vs stock (P4-109 closed 2026-08-14) | ✅ |
 
@@ -232,15 +232,15 @@
 
 | C Function | Description | Rust | Status |
 |---|---|---|---|
-| `jpeg_read_header(cinfo, require_image)` | Parse headers | Native parser works; entry guard and post-parse state match stock (P4-104 closed 2026-08-14); classic metadata/tables remain P4-99/P4-101 | 🔶 |
+| `jpeg_read_header(cinfo, require_image)` | Parse headers | Native parser works; entry guard and post-parse state match stock (P4-104 closed 2026-08-14); frame geometry (`jdinput.c` `initial_setup`: sampling maxima, block counts, downsampled sizes, `total_iMCU_rows`) matches stock since P4-303 (2026-12-04); classic metadata/tables remain P4-99/P4-101, `natural_order` stays NULL (P4-310), and a reused handle keeps the previous image's decompression parameters (P4-299) | 🔶 |
 | `jpeg_start_decompress(cinfo)` | Begin decompression | Basic `ScanlineDecoder` path works; classic option dispatch remains P4-96/P4-99 | 🔶 |
 | `jpeg_read_scanlines(cinfo, scanlines, max_lines)` | Read scanline rows | Basic rows work; classic quantization/options remain P4-96/P4-99 | 🔶 |
-| `jpeg12_read_scanlines(...)` | Read 12-bit scanlines | Native precision decode exists; classic lifecycle/options remain P4-98 | 🔶 |
-| `jpeg16_read_scanlines(...)` | Read 16-bit scanlines | Native precision decode exists; classic lifecycle/options remain P4-98 | 🔶 |
+| `jpeg12_read_scanlines(...)` | Read 12-bit scanlines | Native precision decode exists; `jpeg_start_decompress` refuses a request whose row differs from it (colour space, quantization, scaling), a read of other-precision data is `JERR_BAD_PRECISION` and one before a successful start `JERR_BAD_STATE`, and no copy exceeds the published `output_width × output_components` (P4-267); honouring those options and the rest of the classic lifecycle remain P4-98, and a 9-12-bit lossless frame starts but its reads return 0 without `error_exit` (P4-300) | 🔶 |
+| `jpeg16_read_scanlines(...)` | Read 16-bit scanlines | Native precision decode exists; as upstream does for lossless, `jpeg_start_decompress` refuses quantization, grayscale from a colour frame, and a colour space other than the frame's own (YCbCr from an RGB-coded frame, YCCK from a CMYK-coded one), serves a YCbCr- or YCCK-coded frame's stored samples for that colour space, switches `raw_data_out` off and ignores scaling, and reads have the 12-bit read's precision, start and published-row checks (P4-267). It also refuses the RGB layouts other than `JCS_RGB`/`JCS_EXT_RGB` that upstream reorders into (P4-98); a YCbCr- or YCCK-coded lossless frame's default request returns its stored samples where upstream refuses it (P4-64); a 13-15-bit lossless frame starts but its reads return 0 without `error_exit` (P4-300); the rest of the classic lifecycle remains P4-98 | 🔶 |
 | `jpeg_skip_scanlines(cinfo, num_lines)` | Skip rows during decode | `ScanlineDecoder::skip_scanlines()`, `StreamingDecoder::skip_scanlines()` (C-matching clamp, issue #383) | ✅ |
 | `jpeg12_skip_scanlines(...)` | Skip 12-bit scanlines | Private offset support exists; immediate-after-start behavior remains P4-98 | 🔶 |
-| `jpeg_crop_scanline(cinfo, &xoffset, &width)` | Scanline-level crop | Native exact crop exists; classic iMCU alignment/state semantics remain P4-103 | 🔶 |
-| `jpeg12_crop_scanline(...)` | 12-bit crop | Private crop support exists; immediate-after-start/output proof remains P4-98 | 🔶 |
+| `jpeg_crop_scanline(cinfo, &xoffset, &width)` | Scanline-level crop | Native exact crop exists; refused on a decompressor whose data is not 8-bit with `JERR_BAD_PRECISION`, upstream's first check (P4-267); classic iMCU alignment/state semantics, and the clamp and silent NULL return where upstream raises `JERR_WIDTH_OVERFLOW`/`JERR_BAD_CROP_SPEC`, remain P4-103 | 🔶 |
+| `jpeg12_crop_scanline(...)` | 12-bit crop | Upstream's guards in its order (`JERR_BAD_PRECISION`, `JERR_NOTIMPL` for lossless/raw, `JERR_BAD_STATE` outside start-to-first-read, `JERR_BAD_CROP_SPEC`, `JERR_WIDTH_OVERFLOW`); the window is honoured from the next read and published as `output_width`, and a second crop is checked against the first (P4-267). Interior columns match `djpeg -crop`; iMCU widening and the edge columns remain P4-98 | 🔶 |
 | `jpeg_finish_decompress(cinfo)` | Finalize decompression | Lifecycle (state guard, EOI drain/suspend, exactly-once `term_source`, abort-reset) matches stock (P4-104 closed 2026-08-14, oracle-compared); classic error-reporting semantics remain P4-100 | 🔶 |
 | `jpeg_read_raw_data(cinfo, data, max_lines)` | Read raw downsampled data | Native raw decode exists (`decompress_raw`; one iMCU row per call: `Decoder::into_raw_strips` → `RawStripReader::next_strip`, P4-268); classic options/state/error semantics remain P4-102 | 🔶 |
 | `jpeg12_read_raw_data(...)` | Read 12-bit raw data | Native raw decode exists; classic options/state/error semantics remain P4-102 | 🔶 |
@@ -260,8 +260,8 @@
 
 | C Function | Description | Rust | Status |
 |---|---|---|---|
-| `jpeg_calc_output_dimensions(cinfo)` | Compute scaled output size | Calculation exists; actual classic decode does not honor it (P4-99) | 🔶 |
-| `jpeg_core_output_dimensions(cinfo)` | Core dimension calculation | Helper exists; odd-size public component geometry remains P4-99 | 🔶 |
+| `jpeg_calc_output_dimensions(cinfo)` | Compute scaled output size | Calculation exists; actual classic decode does not honor it (P4-99). Unscaled per-component sizes match stock (P4-303); scaled DCT and downsampled sizes do not (P4-307) | 🔶 |
+| `jpeg_core_output_dimensions(cinfo)` | Core dimension calculation | Helper exists and forwards to `jpeg_calc_output_dimensions`, so its unscaled odd-size component geometry is that function's (P4-303); scaled DCT and downsampled sizes remain P4-307 (P4-99) | 🔶 |
 
 ### Marker Management
 
@@ -274,7 +274,7 @@
 
 | C Function | Description | Rust | Status |
 |---|---|---|---|
-| `jpeg_read_coefficients(cinfo)` | Read DCT coefficient arrays | `read_coefficients()` | ✅ |
+| `jpeg_read_coefficients(cinfo)` | Read DCT coefficient arrays | `read_coefficients()`. Refuses a lossless frame with `JERR_NOTIMPL` like stock (P4-303); a native read failure returns NULL without `error_exit` (P4-311), and multi-scan sequential streams return NULL (P4-159) | 🔶 |
 | `jpeg_write_coefficients(cinfo, coef_arrays)` | Write coefficient arrays to JPEG | `write_coefficients()` | ✅ |
 | `jpeg_copy_critical_parameters(src, dst)` | Copy quant/Huffman/colorspace between sessions | Native copy exists; classic source public-table publication remains P4-101 | 🔶 |
 

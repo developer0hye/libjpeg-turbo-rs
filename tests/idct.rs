@@ -45,3 +45,56 @@ fn idct_known_values() {
     // Horizontal variation expected
     assert_ne!(output[0], output[1]);
 }
+
+/// Match the public pre-clamp outputs of v0.10.2, including i16 wraps in
+/// IFAST and the operation order of the float path. The C pixel tests in
+/// cross_check_dct_decode also check both methods after clipping.
+#[test]
+fn alternate_idcts_preserve_sparse_and_dense_block_outputs() {
+    let mut state = 0x5cc9_23b1u32;
+    let mut next = || {
+        state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+        (state >> 16) as u16
+    };
+    let mut hashes = [0xcbf2_9ce4_8422_2325u64; 2];
+    for case in 0..512 {
+        let mut block = [0i16; 64];
+        let mut quant = [0u16; 64];
+        for i in 0..64 {
+            let present = match case % 8 {
+                0 => i == 0,
+                1 => i < 8,
+                2 => i % 8 == 0,
+                3 => i == case / 8,
+                4 => i / 8 < 4 && i % 8 < 4,
+                5 => next() & 7 == 0,
+                _ => true,
+            };
+            if present {
+                block[i] = (next() as i16) >> (case / 8 % 6);
+            }
+            quant[i] = 1 + next() % 255;
+        }
+        let float = idct::idct_float_8x8(&block, &quant);
+        if case % 3 == 0 {
+            quant.fill_with(&mut next);
+        }
+        let fast = idct::idct_ifast_8x8(&block, &quant);
+        for (hash, samples) in hashes.iter_mut().zip([fast, float]) {
+            for byte in samples.into_iter().flat_map(i16::to_le_bytes) {
+                *hash = (*hash ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3);
+            }
+        }
+    }
+    assert_eq!(hashes, [0xedcc_c26b_eac4_dffb, 0x8bc5_559a_d1f9_9b65]);
+}
+
+/// Subtract the output bias in the same wrapping domain as a release
+/// conversion when the float-to-i32 cast saturates at i32::MIN.
+#[test]
+fn float_idct_preserves_bias_at_the_lower_conversion_limit() {
+    let block = [i16::MIN; 64];
+    let quant = [u16::MAX; 64];
+    let samples = idct::idct_float_8x8(&block, &quant);
+    assert_eq!(samples[0], -128);
+}

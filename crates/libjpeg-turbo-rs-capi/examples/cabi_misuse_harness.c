@@ -630,8 +630,8 @@ static int case_null_handle(const unsigned char *jpeg, size_t jpeg_len) {
            api.compress8(NULL, pixel, 1, 0, 1, TJPF_RGB, &out, &out_len));
     printf("set_scaling_factor=%d\n", api.set_scaling_factor(NULL, unscaled));
     printf("set_cropping_region=%d\n", api.set_cropping_region(NULL, region));
-    /* Documented to fall back to the global error string rather than crash
-     * (`turbojpeg.c:678-687`). */
+    /* Documented to fall back to the calling thread's no-handle error string
+     * rather than crash (`turbojpeg.c:678-687`). */
     printf("get_error_str_null=%s\n",
            api.get_error_str(NULL) ? "string" : "null");
     printf("compress8_out_ptr=%s\n", out ? "written" : "untouched");

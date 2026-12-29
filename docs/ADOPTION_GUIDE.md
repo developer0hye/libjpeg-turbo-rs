@@ -26,8 +26,16 @@ v8, and a v8 result says nothing about v6b/v7.
 ## 2. Choose a release
 
 For the 0.10 release line, use core 0.10 and image adapter 0.3 together.
-The C API crate also uses version 0.3. Commit the resolved `Cargo.lock` for
-an application and build it with `--locked`. The
+The C API crate also uses version 0.3; use 0.3.2 or later, which fixes
+writes past caller rows, use-after-free reads, and 32-bit target
+memory-safety defects in earlier capi releases
+([0.10.1](../CHANGELOG.md#0101---2026-12-04),
+[0.10.2](../CHANGELOG.md#0102---2026-12-11)). To move a locked deployment,
+first raise any requirement that excludes 0.3.2 (an `=0.3.0` or `=0.3.1` pin,
+say), then run `cargo update -p libjpeg-turbo-rs-capi --precise 0.3.2`, which
+fails rather than leave the old version in place, and check that
+`cargo tree --locked -i libjpeg-turbo-rs-capi` shows 0.3.2. Commit the
+resolved `Cargo.lock` for an application and build it with `--locked`. The
 [versioned changelog](../CHANGELOG.md#0100---2026-11-30) lists the API changes.
 
 Check each distribution channel for the version you plan to deploy.
@@ -39,8 +47,10 @@ lists downloadable native bundles. Verify a bundle with the instructions in
 
 For older deployments, the [security review](security/AFFECTED_VERSIONS.md)
 covers published core versions through 0.8.0 and C API versions through
-0.1.2. The [0.9.0 changelog](../CHANGELOG.md#090---2026-11-01) records
-subsequent fixes. For an unreleased change, pin the reviewed commit.
+0.1.2. The [0.9.0](../CHANGELOG.md#090---2026-11-01),
+[0.10.1](../CHANGELOG.md#0101---2026-12-04) and
+[0.10.2](../CHANGELOG.md#0102---2026-12-11) changelogs record subsequent
+fixes. For an unreleased change, pin the reviewed commit.
 
 ## 3. Readiness in one paragraph
 
@@ -49,10 +59,11 @@ one, P4-192 (#610, a custom scan script writing past stack arrays on x86_64),
 closed that day. That is an absence of reports, not a guarantee: P4-139
 (layout arithmetic still partly decentralised) and P4-141 (the soundness
 verification program) are both PARTIAL, and the findings so far came from
-reading code rather than from a gate. The full release-mode workspace run is
-red on
-[P4-170](last_mile/phase4.md#p4-170-classic-source-manager-parity-fails-in---release-and-passes-in-debug-so-ci-never-sees-it--open)
-(classic C ABI). The evidence is the T1 bullet and live-gate table in
+reading code rather than from a gate. The full release-mode workspace run
+passes as of 2026-12-05. Its earlier red,
+[P4-170](last_mile/phase4.md#p4-170-classic-source-manager-parity-fails-in---release-and-passes-in-debug-so-ci-never-sees-it--closed-2026-12-05),
+was a defect in a test helper, not in the classic C ABI. The evidence is the
+T1 bullet and live-gate table in
 [`LAST_MILE.md`](LAST_MILE.md); every `unsafe` item is listed in
 [`UNSAFE_INVENTORY.md`](UNSAFE_INVENTORY.md) and
 [`UNSAFE_INVENTORY_CAPI.md`](UNSAFE_INVENTORY_CAPI.md).
@@ -92,9 +103,12 @@ decoder.set_output_format(PixelFormat::Rgb);
 let image = decoder.decode_image()?;
 ```
 
-The 12-/16-bit `precision::decompress_*` functions take no limits. Which
-allocations report `JpegError::AllocationFailed` and which still abort is in
-the same STABILITY section; the open gaps are in §8.
+For 12-bit DCT frames, pass `DecodeLimits` to
+`precision::decompress_12bit_with_limits`. For 16-bit SOF3, use
+`precision::decompress_16bit_with_limits`. The arbitrary-precision
+lossless decoder applies default frame limits. Raw 12-bit decoding only
+uses the marker reader's scan cap. Neither accepts a caller budget.
+The same STABILITY section covers allocation failures. See §8 for open gaps.
 
 ## 5. `image` adapter
 
@@ -126,8 +140,8 @@ call versus steady state, and linear-memory growth on the runtimes you ship.
 Check every symbol you use in [`C_API_REFERENCE.md`](C_API_REFERENCE.md).
 Legacy 1.x/2.x aliases are partial; [`ABI_COMPATIBILITY.md`](ABI_COMPATIBILITY.md)
 has the migration matrix and a one-file shim recipe for the missing ones.
-Note P4-199 (#620): the 12-/16-bit decompress paths ignore the handle's
-`MAXPIXELS`, `MAXMEMORY` and `SCANLIMIT`.
+For 12-/16-bit decompression, `TjHandle` also passes the handle's
+decode limits to the precision APIs (P4-199).
 
 **Classic v8 (T3).** Pilot only, and only for consumers compiled against
 `JPEG_LIB_VERSION = 80`. Before a pilot:
@@ -158,12 +172,10 @@ Open on `main` (the [OPEN Items table](LAST_MILE.md#open-items) is the full list
 | Item | Effect |
 | --- | --- |
 | [P4-241](last_mile/phase4.md#p4-241-stock-arm-neon-h2v2-sampling-differs-from-scalar-c-when-component-v-exceeds-1--open) | Stock 3.2.0 ARM NEON averages different source rows for h2v2 components with vertical factor > 1. Rust matches scalar C; default NEON byte identity is not claimed for those factors (#679). |
-| [P4-213](last_mile/phase4.md#p4-213-cmykycck-12-bit-and-lossless-decodes-stage-a-full-size-copy-even-when-given-a-caller-buffer--open) | CMYK/YCCK, 12-bit and lossless decodes stage a full-size copy even into a caller buffer, and `max_memory` does not count it. |
-| [P4-216](last_mile/phase4.md#p4-216-the-12-16-bit-decode-entry-points-in-srcapi-still-allocate-geometry-sized-buffers-infallibly--open) | 12-/16-bit decode entry points abort on allocator refusal. |
+| [P4-213](last_mile/phase4.md#p4-213-cmykycck-12-bit-and-lossless-decodes-stage-a-full-size-copy-even-when-given-a-caller-buffer--open) | 8-bit CMYK/YCCK and lossless decodes stage a full-size copy even into a caller buffer, and `max_memory` does not count it. |
 | [P4-219](last_mile/phase4.md#p4-219-12-bit-decodes-ignore-the-horizontal-crop-and-tjhandles-1216-bit-decompress-ignores-the-cropping-region-entirely--open) | 12-bit decodes ignore the horizontal crop. |
-| [P4-221](last_mile/phase4.md#p4-221-encode-path-allocations-are-all-infallible-and-no-gate-tracks-them--open) | Encode-path allocations abort on allocator refusal. |
-| [P4-217](last_mile/phase4.md#p4-217-no-written-release-semver-msrv-or-security-policy-no-private-reporting-route-and-no-api-check-before-publish--partial-policy-api-gate-and-affected-version-record-landed-private-reporting-route-not-enabled-oss-fuzz-not-submitted) | GitHub private vulnerability reporting is not enabled yet; [`SECURITY.md`](../SECURITY.md) gives the fallback. |
-| [P4-170](last_mile/phase4.md#p4-170-classic-source-manager-parity-fails-in---release-and-passes-in-debug-so-ci-never-sees-it--open) | Classic source-manager parity fails in `--release` builds. |
+| [P4-221](last_mile/phase4.md#p4-221-encode-path-allocations-still-need-fallible-storage-and-a-coverage-gate--open) | Some encoder allocations, including writer growth, can still abort on refusal. |
+| [P4-217](last_mile/phase4.md#p4-217-no-written-release-semver-msrv-or-security-policy-no-private-reporting-route-and-no-api-check-before-publish--partial-policy-api-gate-affected-version-record-and-private-reporting-route-landed-oss-fuzz-not-submitted) | OSS-Fuzz enrollment is not submitted. GitHub private vulnerability reporting is enabled; [`SECURITY.md`](../SECURITY.md) describes it. |
 
 Also open on `main`, filed by the pull requests linked:
 
@@ -209,7 +221,7 @@ latency (sequential 8-bit single-scan Huffman grayscale and YCbCr streams with
 integral sampling and uniform chroma upsampling decode in
 `O(width * strip_height)` iMCU strips, while progressive, arithmetic,
 multi-scan, scaled, direct-RGB, inverted/non-integral sampling, and mixed
-fancy/nearest chroma paths still hold full frames, and CMYK/12-bit/lossless/
+fancy/nearest chroma paths still hold full frames, and CMYK/YCCK, lossless and
 colour-to-`Grayscale` paths stage a full copy; see P4-213).
 
 ## 10. Roll out and roll back

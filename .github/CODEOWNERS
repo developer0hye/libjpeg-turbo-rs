@@ -6,6 +6,7 @@ docs/UNSAFE_INVENTORY.md        @developer0hye
 docs/UNSAFE_INVENTORY_CAPI.md   @developer0hye
 tests/unsafe_inventory_gate.rs  @developer0hye
 tests/parser_unsafe_gate.rs     @developer0hye
+tests/capi_ffi_safety_gate.rs   @developer0hye
 tests/helpers/unsafe_scan.rs    @developer0hye
 # P4-141 criterion 1: the same argument for the Miri coverage. What a Miri suite
 # proves is a review question no gate can answer — `tests/miri_coverage_gate.rs`
@@ -17,6 +18,7 @@ tests/miri_public_api.rs        @developer0hye
 tests/miri_alloc_failure.rs     @developer0hye
 tests/miri_once_init.rs         @developer0hye
 tests/miri_coverage_gate.rs     @developer0hye
+crates/libjpeg-turbo-rs-capi/tests/capi_common_prefix_miri.rs @developer0hye
 .github/workflows/ci.yml        @developer0hye
 # P4-209: `tests/decode_alloc_gate.rs` makes classifying a new infallible
 # allocation under `src/decode/` mandatory; whether a classification is honest —

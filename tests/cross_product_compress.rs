@@ -5,10 +5,8 @@
 //! - Lossless: PSV × PT × restart × image-variant (grayscale + RGB)
 //! - Arbitrary-precision lossless: precision 2-16 × PSV × PT × image-variant
 //!
-//! Legacy limitation classifications remain in the diagnostics below, but
-//! every classified failure is now a hard test failure:
-//! - arithmetic + progressive: SOF10 decode not yet fully supported
-//! - Huffman progressive + S440/S441: progressive scan script issue with these subsamplings
+//! Diagnostic labels retain historical failure categories. Every case must
+//! pass, including SOF10 and progressive Huffman with S440 or S441.
 
 mod helpers;
 
@@ -124,22 +122,17 @@ fn generate_color_u16(width: usize, height: usize, precision: u8) -> Vec<u16> {
         .collect()
 }
 
-/// Returns true if this lossy parameter combination is a known failure.
-///
-/// Known failure patterns:
-/// 1. arithmetic + progressive (SOF10): decode not fully supported yet
-/// 2. Huffman progressive + S440 or S441: progressive scan script bug for color images
-/// 3. Huffman progressive + grayscale input + quality 75: progressive grayscale bug
+/// Classify historical lossy regressions for diagnostics only.
 fn is_known_lossy_failure(
     use_arithmetic: bool,
     use_progressive: bool,
     subsamp: Subsampling,
 ) -> bool {
-    // Arithmetic progressive (SOF10) decode fails with "arithmetic AC spectral overflow"
+    // SOF10 previously produced an arithmetic AC spectral overflow.
     if use_arithmetic && use_progressive {
         return true;
     }
-    // Huffman progressive with S440/S441 fails with "invalid Huffman code"
+    // Progressive Huffman with S440/S441 previously produced an invalid code.
     if use_progressive
         && !use_arithmetic
         && (subsamp == Subsampling::S440 || subsamp == Subsampling::S441)
@@ -149,21 +142,17 @@ fn is_known_lossy_failure(
     false
 }
 
-/// Returns true if this grayscale progressive combination is a known failure.
-///
-/// Progressive encoding with direct grayscale input at quality 75 produces
-/// corrupt Huffman data. This is a pre-existing bug in the progressive
-/// scan script generation for single-component images.
+/// Classify historical grayscale regressions for diagnostics only.
 fn is_known_grayscale_progressive_failure(
     use_arithmetic: bool,
     use_progressive: bool,
     quality: u8,
 ) -> bool {
-    // Arithmetic progressive always fails (covered by is_known_lossy_failure too)
+    // Retain the same SOF10 category as is_known_lossy_failure.
     if use_arithmetic && use_progressive {
         return true;
     }
-    // Huffman progressive + grayscale input at quality 75 fails
+    // Historical grayscale scan script failure at quality 75.
     if use_progressive && !use_arithmetic && quality == 75 {
         return true;
     }
@@ -696,8 +685,7 @@ fn tjcomptest_lossy_grayscale_input() {
                                     use_arithmetic, use_progressive, use_optimize,
                                     dct_label, restart_label, quality, subsamp
                                 );
-                                // Grayscale progressive has additional known failures
-                                // beyond color: quality 75 Huffman progressive is broken.
+                                // Grayscale progressive has its own regression categories.
                                 let known: bool = is_known_grayscale_progressive_failure(
                                     use_arithmetic,
                                     use_progressive,

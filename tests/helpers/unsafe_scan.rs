@@ -70,6 +70,13 @@ pub fn unsafe_token_lines(text: &str) -> Vec<usize> {
     scan(text).unsafe_lines
 }
 
+/// A copy of `text` with the contents of every comment and literal blanked to
+/// spaces, preserving newlines and string delimiters so line numbers and
+/// `extern "C" fn` declarations stay recognisable.
+pub fn masked_code(text: &str) -> String {
+    scan(text).code
+}
+
 fn scan(text: &str) -> Scan {
     let chars: Vec<char> = text.chars().collect();
     let len: usize = chars.len();

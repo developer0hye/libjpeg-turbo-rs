@@ -239,9 +239,9 @@ unsafe fn encode_12bit_4_2_0_via_capi(
 }
 
 /// Decode a 12-bit JPEG through the shim's `jpeg12_read_raw_data`
-/// path. Returns `(planes, plane_widths, plane_heights)`. Planes
-/// are MCU-aligned; the leading `image_width` / `image_height`
-/// region holds the logical samples.
+/// path. Returns `(planes, plane_widths, plane_heights)`: each row is the
+/// test's padded buffer width, and the leading `image_width` /
+/// `image_height` region holds the logical samples.
 unsafe fn decode_12bit_via_capi(
     lib: &libloading::Library,
     jpeg_bytes: &[u8],
@@ -300,8 +300,9 @@ unsafe fn decode_12bit_via_capi(
     // Deliberately skip the optional `jpeg_calc_output_dimensions`
     // helper. The standard libjpeg sequence is
     // `jpeg_read_header → jpeg_start_decompress → jpeg12_read_raw_data`;
-    // `jpeg_start_decompress` itself must populate `output_height` /
-    // `max_v_samp_factor` / `min_DCT_v_scaled_size` for the 12-bit
+    // `jpeg_start_decompress` itself must populate `output_height`
+    // (`max_v_samp_factor` / `min_DCT_v_scaled_size` are
+    // `jpeg_read_header`'s since P4-303) for the 12-bit
     // raw-data EOF guard to fire correctly. This test exercises that
     // contract — codex review of f0dc137 caught the missing
     // population that previously made `output_height` stay at zero.
@@ -333,9 +334,10 @@ unsafe fn decode_12bit_via_capi(
     let rows_per_imcu: usize = max_vsf as usize * dct_size;
 
     // Per-row buffer width: max plane width across components plus
-    // padding. The shim copies `plane_width` samples per row into the
-    // caller's buffer (where `plane_width` is the cached MCU-aligned
-    // width), so `output_width + 16` is a safe upper bound.
+    // padding. The shim copies `width_in_blocks * 8` samples per row, the
+    // extent `libjpeg.txt` tells the caller to allocate (P4-195), so
+    // `output_width + 16` is an upper bound; the exact-size check is
+    // `capi_p4_195_raw_data_block_extent.rs`.
     let max_plane_width: usize = (output_width as usize).max(1) + 16;
 
     let mut row_bufs: Vec<Vec<Vec<i16>>> = (0..num_components)

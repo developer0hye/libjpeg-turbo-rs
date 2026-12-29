@@ -134,9 +134,12 @@ fn extended_color_type_to_pixel_format(color_type: ExtendedColorType) -> Option<
 /// runs in [`ImageDecoder::read_image`]. For 8-bit grayscale and
 /// three-component (YCbCr/RGB) streams decoded to RGB/RGBA, baseline or
 /// progressive, it decodes straight into the caller's buffer, so no second
-/// decoded copy of the image exists. Four-component (CMYK/YCCK), 12-bit,
-/// lossless, and colour-to-`L8` streams are still staged by the core decoder
-/// in a full-size buffer and copied — tracked as P4-213. What the decoder holds between calls is the compressed stream: [`JpegDecoder::new`] copies it once (it
+/// decoded copy of the image exists. Single-scan sequential Huffman 12-bit
+/// DCT streams with one or three components also convert directly to the
+/// destination by row. Four-component (CMYK/YCCK), lossless, and
+/// colour-to-`L8` streams are staged by the core decoder in a full-size
+/// buffer and copied — tracked as P4-213. What the decoder holds between
+/// calls is the compressed stream: [`JpegDecoder::new`] copies it once (it
 /// takes a borrowed slice, and `read_image(self, ..)` must own what it decodes
 /// from); [`JpegDecoder::from_vec`] takes an owned buffer and copies nothing.
 ///

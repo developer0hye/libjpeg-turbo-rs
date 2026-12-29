@@ -9,9 +9,10 @@ use crate::common::quant_table::QuantTable;
 use crate::common::try_alloc::try_clone_saved_markers;
 /// Progressive buffered output / scan-by-scan decode.
 ///
-/// Matches libjpeg-turbo's `buffered_image` mode: `jpeg_has_multiple_scans()`,
+/// Models libjpeg-turbo's `buffered_image` mode: `jpeg_has_multiple_scans()`,
 /// `jpeg_start_output()` / `jpeg_finish_output()`, `jpeg_consume_input()`,
-/// `jpeg_input_complete()`.
+/// `jpeg_input_complete()`. 8-bit frames only, and some sampling layouts
+/// libjpeg decodes are refused with `Unsupported` (P4-293, #724).
 ///
 /// Progressive JPEGs are encoded in multiple scans. This decoder allows you to
 /// output the image after each scan, progressively refining the quality.
@@ -71,7 +72,8 @@ pub struct ProgressiveDecoder {
 }
 
 impl ProgressiveDecoder {
-    /// Create from JPEG data. Returns error if not a progressive JPEG.
+    /// Create from JPEG data. Returns error if not a progressive JPEG, and
+    /// `JpegError::Unsupported` if its precision is not 8 (issue #716).
     /// Applies [`crate::common::types::DecodeLimits::default`]; use
     /// [`Self::with_limits`] to tighten (e.g. a `max_memory` ceiling for
     /// the coefficient buffers this decoder holds across scans).
@@ -90,6 +92,23 @@ impl ProgressiveDecoder {
             return Err(JpegError::Unsupported(
                 "ProgressiveDecoder requires a progressive JPEG (SOF2)".into(),
             ));
+        }
+
+        // Issue #716 / P4-291: everything below is an 8-bit pipeline (the
+        // IDCT range-limits to 0..=255 and `output()` reports precision 8),
+        // so any other precision used to decode to wrong pixels or, with a
+        // corrupt frame, reach a panic. Upstream `jdinput.c` `initial_setup`
+        // raises JERR_BAD_PRECISION for a DCT frame that is not 8- or 12-bit,
+        // and C does decode 12-bit progressive, which this decoder does not
+        // (P4-293, #724); both are refused before the coefficient buffers
+        // are allocated.
+        let precision: u8 = metadata.frame.precision;
+        if precision != 8 {
+            return Err(JpegError::Unsupported(if precision == 12 {
+                "JPEG data precision 12: ProgressiveDecoder decodes 8-bit frames only".into()
+            } else {
+                format!("Unsupported JPEG data precision {precision}")
+            }));
         }
 
         let frame = &metadata.frame;
@@ -253,6 +272,12 @@ impl ProgressiveDecoder {
         let out_height: usize = frame.height as usize;
         let full_width: usize = self.mcus_x * self.max_h * block_size;
         let full_height: usize = self.mcus_y * self.max_v * block_size;
+
+        // A layout the 4-component assembly cannot produce is refused before
+        // every plane is allocated and transformed for it (P4-291).
+        if num_components == 4 {
+            self.check_four_component_sampling(frame)?;
+        }
 
         // Resolve quant tables
         let quant_tables: Vec<&QuantTable> = frame
@@ -692,9 +717,10 @@ impl ProgressiveDecoder {
         // planes whose row strides and counts disagree, and the SIMD
         // upsamplers (`fancy_h1v2`, …) read past the chroma plane. ASan
         // caught this as a heap-buffer-overflow READ of size 16 in
-        // fuzz_progressive_decoder (CI run 25215431132). C `libjpeg`
-        // accepts only the standard layouts; reject the rest as
-        // Unsupported up front rather than tripping unsafe SIMD loads.
+        // fuzz_progressive_decoder (CI run 25215431132). libjpeg decodes
+        // these layouts (`jdsample.c` `int_upsample` takes any integral
+        // ratio), but this path cannot, so reject them as Unsupported up
+        // front rather than tripping unsafe SIMD loads (P4-293, #724).
         let y_comp = &frame.components[0];
         let cb_comp = &frame.components[1];
         let cr_comp = &frame.components[2];
@@ -885,12 +911,34 @@ impl ProgressiveDecoder {
         }
     }
 
+    /// Issue #716 / P4-291: `assemble_4_component` copies every plane at
+    /// output resolution, which only a component at the frame's maximum
+    /// sampling has. A smaller plane was indexed past its end (a 1x2 / 1x1 /
+    /// 1x1 / 4x4 fuzz frame, and stock CMYK with 2x2 luma alike). There is no
+    /// upsampling for four components, so the layout is refused; djpeg
+    /// decodes the integral ratios, which P4-293 (#724) tracks.
+    fn check_four_component_sampling(&self, frame: &FrameHeader) -> Result<()> {
+        let below_max: Option<(usize, &ComponentInfo)> =
+            frame.components.iter().enumerate().find(|(_, comp)| {
+                comp.horizontal_sampling as usize != self.max_h
+                    || comp.vertical_sampling as usize != self.max_v
+            });
+        match below_max {
+            Some((index, comp)) => Err(JpegError::Unsupported(format!(
+                "4-component progressive output needs every component at the \
+                 frame's maximum sampling {}x{}; component {} is {}x{}",
+                self.max_h, self.max_v, index, comp.horizontal_sampling, comp.vertical_sampling
+            ))),
+            None => Ok(()),
+        }
+    }
+
     /// Assemble a 4-component (CMYK/YCCK) image.
     #[allow(clippy::too_many_arguments)]
     fn assemble_4_component(
         &self,
         component_planes: &[Vec<u8>],
-        _frame: &FrameHeader,
+        frame: &FrameHeader,
         out_width: usize,
         out_height: usize,
         _full_width: usize,
@@ -898,6 +946,10 @@ impl ProgressiveDecoder {
         icc_profile: Option<Vec<u8>>,
         exif_data: Option<Vec<u8>>,
     ) -> Result<Image> {
+        // `output()` already refused this; repeated so the copy loop below
+        // never depends on its caller for in-bounds indexing.
+        self.check_four_component_sampling(frame)?;
+
         // For 4-component, output as CMYK (no color conversion)
         let bpp: usize = 4;
         let data_size: usize = checked_span(

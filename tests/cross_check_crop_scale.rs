@@ -542,3 +542,45 @@ fn c_xval_crop_scale_matrix() {
 
     tally.finish();
 }
+
+#[test]
+fn scaled_wide_crop_keeps_component_offset_in_range() {
+    // 65536 * 80000 overflows 32 bits before division by the full
+    // width, even though the plane is only 1.28 MB. Different bands
+    // expose a wrapped offset in optimized builds too.
+    let mut pixels = vec![41; 40000 * 8];
+    for row in pixels.chunks_exact_mut(40000) {
+        row[32768..].fill(209);
+    }
+    let jpeg = compress(
+        &pixels,
+        40000,
+        8,
+        PixelFormat::Grayscale,
+        100,
+        Subsampling::S444,
+    )
+    .unwrap();
+    let mut decoder = Decoder::new(&jpeg).unwrap();
+    decoder.set_scale(ScalingFactor::try_new(2, 1).unwrap());
+    decoder.set_crop_region(65536, 0, 32, 16);
+    let image = decoder.decode_image().unwrap();
+    assert_eq!((image.width, image.height), (32, 16));
+    assert!(image.data.iter().all(|&v| v == 209));
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let djpeg = require_c_tool!("djpeg");
+        let input = TempFile::new("scaled_wide_crop.jpg");
+        let output = TempFile::new("scaled_wide_crop.pgm");
+        std::fs::write(input.path(), &jpeg).unwrap();
+        helpers::run_c_djpeg(
+            &djpeg,
+            &["-grayscale", "-scale", "2/1", "-crop", "32x16+65536+0"],
+            input.path(),
+            output.path(),
+        );
+        let (w, h, expected) = helpers::parse_pgm_file(output.path());
+        assert_eq!((w, h), (32, 16));
+        helpers::assert_pixels_identical(&image.data, &expected, w, h, 1, "wide crop");
+    }
+}

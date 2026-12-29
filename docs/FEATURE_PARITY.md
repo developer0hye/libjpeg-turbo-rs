@@ -15,7 +15,7 @@
 - [x] SOF3 — Lossless, Huffman (grayscale + color, predictor 1-7, pt 0-15)
 - [x] SOF9 — Sequential DCT, Arithmetic
 - [x] SOF10 — Progressive DCT, Arithmetic
-- [x] SOF11 — Lossless, Arithmetic
+- [x] SOF11 — Lossless, Arithmetic (direct prediction differences, P4-341)
 
 ### Decode
 - [x] SOF0 — Baseline DCT, Huffman
@@ -23,15 +23,15 @@
 - [x] SOF3 — Lossless, Huffman (1 and 3 component)
 - [x] SOF9 — Sequential DCT, Arithmetic
 - [x] SOF10 — Progressive DCT, Arithmetic
-- [x] SOF11 — Lossless, Arithmetic
+- [x] SOF11 — Lossless, Arithmetic (including whole-row restart intervals, P4-253)
 
 ---
 
 ## 2. Sample Precision
 
 - [x] 8-bit (`JSAMPLE` / `u8`)
-- [x] Native 12-bit (`J12SAMPLE` / `i16`) — `compress_12bit`, `decompress_12bit`, `jpeg12_read_scanlines`, `TjHandle::decompress_12bit`
-- [x] Native 16-bit (`J16SAMPLE` / `u16`, lossless only) — `compress_16bit`, `decompress_16bit`, `jpeg16_read_scanlines` (not wired through `TjHandle`)
+- [x] Native 12-bit single-scan sequential Huffman (`J12SAMPLE` / `i16`) — `compress_12bit`, `decompress_12bit`, `jpeg12_read_scanlines`, `TjHandle::decompress_12bit`
+- [x] Native 16-bit (`J16SAMPLE` / `u16`, lossless only) — `compress_16bit`, `decompress_16bit`, `jpeg16_read_scanlines`, `TjHandle::compress_16bit`, `TjHandle::decompress_16bit`
 - [ ] Classic `jpeg12_write_scanlines` / `jpeg16_write_scanlines` finish pipeline — P4-94
 
 ---
@@ -109,7 +109,7 @@
 ### Lossless Mode
 - [x] `TJPARAM_LOSSLESS` — Enable lossless
 - [x] `TJPARAM_LOSSLESSPSV` — Predictor selection 1-7 (`Encoder::lossless_predictor()`)
-- [x] `TJPARAM_LOSSLESSPT` — Point transform 0-15 (`Encoder::lossless_point_transform()`)
+- [x] `TJPARAM_LOSSLESSPT` — Point transform from zero up to precision minus one (0–7 for the 8-bit `Encoder::lossless_point_transform()`)
 - [x] Lossless multi-component (color) encode (`compress_lossless_extended()`)
 - [ ] Full classic `jpeg_enable_lossless()` validation/public-state contract — native builder works; P4-107
 - [ ] Classic arithmetic+lossless error contract — native SOF11 is supported, but classic compatibility remains P4-89
@@ -237,13 +237,13 @@
 
 ### Multi-Scan / Progressive Output
 - [ ] Classic `jpeg_has_multiple_scans()` state semantics — the reported bit matches upstream since 2026-08-13 (progressive ∨ non-interleaved sequential first scan, `jdinput.c:153-156`, pinned by the P4-14 `hms_*` oracle rows); the P4-114 state handling remains
-- [x] `buffered_image` mode — Enable scan-by-scan output (`ProgressiveDecoder`)
+- [x] `buffered_image` mode — Enable scan-by-scan output (`ProgressiveDecoder`). 8-bit only: 12-bit frames, 4-component frames with a component below the maximum sampling, and 3-component frames with luma below the maximum or Cb and Cr sampled differently are refused with `Unsupported`, where libjpeg decodes 12-bit frames and integral sampling ratios (P4-293, #724)
 - [ ] Full classic `jpeg_start_output()` / `jpeg_finish_output()` input-pull/state contract — state guards match stock (P4-104 closed 2026-08-14); input-pull is P4-26, `DSTATE_BUFIMAGE` pass-walking is P4-13
 - [ ] Full classic `jpeg_consume_input()` contract — suspension core and state dispatch match stock (P4-104 closed 2026-08-14); deeper streaming fidelity is P4-13/P4-26
 - [ ] Full classic `jpeg_input_complete()` state/streaming contract — answers upstream's `eoi_reached` (P4-104 closed 2026-08-14); deeper streaming fidelity is P4-26
 
 ### Scanline-Level Decode API
-- [ ] Full classic `jpeg_read_header()` public state/tables contract — entry guard and post-parse state match stock (P4-104 closed 2026-08-14); metadata/tables are P4-99/P4-101
+- [ ] Full classic `jpeg_read_header()` public state/tables contract — entry guard and post-parse state match stock (P4-104 closed 2026-08-14); metadata/tables are P4-99/P4-101; frame geometry matches stock since P4-303 (2026-12-04) except `natural_order`, which stays NULL (P4-310); resetting the decompression parameters on a reused handle is P4-299
 - [ ] Full classic `jpeg_start_decompress()` option/state contract — native decoder works; P4-96/P4-99 (published state closed with P4-104 2026-08-14, except `DSTATE_BUFIMAGE` → P4-13)
 - [ ] Full classic `jpeg_read_scanlines()` option/error contract — basic rows work; P4-96/P4-99/P4-100
 - [x] `jpeg_skip_scanlines()` — Skip rows during decode (`ScanlineDecoder::skip_scanlines()`)
@@ -253,8 +253,9 @@
 - [ ] Full classic `jpeg12_read/skip/crop_scanline` lifecycle/options — native precision decode exists; P4-98
 - [ ] Full classic `jpeg16_read_scanlines` lifecycle/options — native precision decode exists; P4-98
 - [ ] Classic calculated dimensions matching actual scaled decode — helpers exist; P4-99
-- [ ] Classic public component/core dimensions for odd-size sampling — P4-99
+- [ ] Classic public component/core dimensions for odd-size sampling — unscaled sizes match stock since P4-303; scaled DCT and downsampled sizes are P4-307 (P4-99)
 - [x] `output_scanline` tracking (`ScanlineDecoder::output_scanline()`)
+- [x] Bounded-heap packed RGB row callback (`for_each_rgb_row` / `for_each_rgb_row_with_limits`) — 8-bit single-scan Huffman YCbCr 4:2:0 and 4:4:4 without allocating a full decoded pixel buffer; other formats are refused with `Unsupported` before any row is emitted
 
 ### Color Quantization (8-bit indexed output)
 - [ ] Classic `quantize_colors` output — native `quantize::quantize()` is ready; classic decode remains P4-96
@@ -391,7 +392,7 @@
 - [x] Classic `jpeg_CreateCompress` / `jpeg_CreateDecompress` version/size guards — P4-110 (closed 2026-08-11; `JERR_BAD_LIB_VERSION` / `JERR_BAD_STRUCT_SIZE` compared against a real libjpeg by `capi_create_abi_guards.rs`)
 - [x] Classic `cinfo` ownership transfer between threads — private state travels with the struct (behind the opaque `master` slot), so create on one thread, use and destroy on another, as upstream allows; concurrent use of one `cinfo` stays undefined, as upstream — P4-132 (closed 2026-09-08; `capi_thread_affinity.rs`)
 - [x] Full classic `jpeg_stdio_dest()` contract — short writes, `fflush`, and `ferror` raise `JERR_FILE_WRITE`; foreign-manager reuse raises `JERR_BUFFER_SIZE` (P4-108)
-- [x] Full classic `jpeg_stdio_src()` contract — chunked `fread` through the caller's `FILE *`, trace-compared vs stock (P4-109, 2026-08-14)
+- [x] Full classic `jpeg_stdio_src()` contract — chunked `fread` through the caller's `FILE *`, trace-compared vs stock (P4-109, 2026-08-14); the window after finish/abort/tables-only is in live memory, stock's after finish (or an abort after it) and a tables-only header, and the next header parses from it (P4-164 gaps 1–2, 2026-12-04, `capi_p4_164_source_window`). Open: a mid-image abort leaves the window ahead of stock's (P4-164 gap 4, #752)
 - [x] Full classic `jpeg_mem_dest()` ownership/reallocation contract — caller capacity honoured, caller buffers never freed, doubling growth into library memory (P4-108)
 - [x] Full classic `jpeg_mem_src()` validation/manager-replacement contract — trace-compared vs stock (P4-109, 2026-08-14)
 - [x] Custom `jpeg_destination_mgr` — User-defined output stream (`stream::compress_to_writer`)
@@ -469,7 +470,7 @@ named explicitly rather than implied complete:
 
 - **Arithmetic table count widened 4 → 16** per spec F.2.4.3 (DAC parser/writer + `ArithDecoder`/`ArithEncoder`); spec-compliant streams with `tbl_no > 3` now decode/encode correctly.
 - **Abbreviated datastream** (JPEG spec F.1.2.4): `jpeg_write_tables()`, `HeaderResult::TablesOnly`, `Decoder::new_with_tables()` inter-session table reuse, `Encoder::suppress_tables(bool)` body-only output.
-- **12-bit raw planar I/O**: `compress_raw_12()` / `decompress_raw_12()` have stock-C odd-size coverage for baseline Huffman S420/S422/S444/S440/S411/S441. S410/S24 and progressive/arithmetic mode coverage remain P4-115.
+- **12-bit raw planar I/O**: `compress_raw_12()` / `decompress_raw_12()` have stock-C odd-size coverage for single-scan sequential Huffman S420/S422/S444/S440/S411/S441/S410/S24. Native 12-bit DCT encoding and decoding do not support progressive, multi-scan or arithmetic coding (P4-115, P4-223).
 - **12/16-bit PPM file I/O**: `load_ppm_12bit()` / `save_ppm_12bit()` / `load_ppm_16bit()` / `save_ppm_16bit()` matching C scope (PPM only).
 - **TjHandle gaps**: `TJPARAM_NOREALLOC` (`compress_into()` returns `BufferTooSmall{need,got}`), `TJPARAM_SAVEMARKERS` behavioral wiring, `tj3GetICCProfile()` handle symmetry with `Image.icc_profile()`.
 - **Session-reset APIs**: `Encoder::reset_colorspace()` (`jpeg_default_colorspace`), `Encoder::reset_quant_tables(force_baseline)` (`jpeg_default_qtables`).
@@ -481,7 +482,7 @@ named explicitly rather than implied complete:
 
 - **A4 restored** (reverted revert after confirming the earlier corpus-test crash was classification-only, not an A4 regression): arithmetic table count widened 4 → 16 per spec F.2.4.3 is live on `main`.
 - **FFI A1-11 export milestone**: the named decode symbols and public v8 struct mirror landed. Their remaining behavioral contracts are now tracked in P4-96..P4-114, not in the historical coordinator notes.
-- **tj3 auxiliary surfaces** added by B9-5: `tj3GetScalingFactors`, `tj3YUVBufSize`, `tj3YUVPlaneSize`, `tj3YUVPlaneWidth`, `tj3YUVPlaneHeight`, `tj3JPEGBufSize`, `tj3InitVersion`, `tj3LoadImage{8,12,16}`/`tj3SaveImage{8,12,16}`, `TJBUFSIZE`, `TJBUFSIZEYUV`, `tjBufSizeYUV`, process-global no-handle error slot for `tj3GetErrorStr(NULL)`.
+- **tj3 auxiliary surfaces** added by B9-5: `tj3GetScalingFactors`, `tj3YUVBufSize`, `tj3YUVPlaneSize`, `tj3YUVPlaneWidth`, `tj3YUVPlaneHeight`, `tj3JPEGBufSize`, `tj3InitVersion`, `tj3LoadImage{8,12,16}`/`tj3SaveImage{8,12,16}`, `TJBUFSIZE`, `TJBUFSIZEYUV`, `tjBufSizeYUV`, and the no-handle error string for `tj3GetErrorStr(NULL)` (per thread since P4-301, as upstream's `errStr`).
 - **`tj3Init` enum fix**: `TJINIT_COMPRESS/DECOMPRESS/TRANSFORM` were previously treated as bit flags (1/2/4) instead of enum values (0/1/2); every C caller was getting NULL. Fixed, and exercised by the tjunittest link harness.
 - **`tj3Compress8` NOREALLOC in-place fix**: when `TJPARAM_NOREALLOC == 1` and the caller pre-supplies `*jpegBuf`, we now write in place via `copy_nonoverlapping` instead of allocating a fresh libc buffer and swapping the pointer. The old behavior leaked every iteration of the tjunittest `doTest` loop and eventually corrupted the malloc heap (SIGSEGV at `_os_unfair_lock_unlock_slow` inside `mfm_alloc`). Now tjunittest runs to completion on our shim.
 - **Which upstream release each C oracle runs against (P4-130)**: apt ships 2.1.x on Ubuntu 24.04, which lacks `-lossless`, `-precision`, and SOF3 decode, so CI installs upstream's own `libjpeg-turbo-official_${VERSION}_${ARCH}.deb` under `/opt/libjpeg-turbo` instead. Since 2026-08-17 there are **two tool legs, not one**, and `docs/oracle_versions.tsv` is the machine-checked statement of what each one is:
@@ -534,14 +535,14 @@ closed 2026-08-08.
 - **Fuzz corpus**: expanded from 22 → ~2,194 seeds across 7 targets (Cartesian product of subsamp × quality × content × entropy-mode); new `fuzz_encode_roundtrip` target; `scripts/fuzz_minimize.sh`; OSS-Fuzz stub at `oss-fuzz/`; nightly `.github/workflows/fuzz-smoke.yml`.
 - **Cross-arch CI matrix** (`.github/workflows/cross-arch.yml`): `ubuntu-24.04-arm` (aarch64 NEON), x86_64 AVX2 default, an x86_64 AVX2-disabled **build check** via `-C target-feature=-avx2,-sse4.2` (compile-time only — the workflow's own comment records that it does not exercise the runtime fallback; the CPUID-masked `test-linux-x86_64-no-avx2-emulated` job is what tests it, #320), macOS arm64 retained, WASM SIMD128 smoke on every PR.
 - **Per-SIMD bit-exact parity suite** (`src/simd/simd_parity_tests.rs`, relocated from `tests/simd_parity.rs` by P4-135 criterion 2): 20 kernel × backend combinations (NEON / AVX2 / SSE2 / WASM), 1000-iteration Mulberry32 PRNG, scalar↔SIMD bit-exact assertions.
-- **`unsafe` gates** (P4-141): `tests/parser_unsafe_gate.rs` holds thirty-three parser / control-plane sources and seven scalar kernels at zero `unsafe` (criterion 5), and `tests/unsafe_inventory_gate.rs` diffs `docs/UNSAFE_INVENTORY.md` and `docs/UNSAFE_INVENTORY_CAPI.md` — every root-crate and C-ABI-crate `unsafe` site keyed by file and enclosing item, with invariant, reachability, regression test, tool coverage and reviewer — against their trees, failing on any added, removed or moved site (criterion 4, closed 2026-09-09 when `jpeglib.rs`'s 501 sites landed and the gate's `DEFERRED` list emptied). Both share the lexer in `tests/helpers/unsafe_scan.rs`.
-- **Miri coverage suites and their gate** (P4-141 criterion 1, 2026-09-09): `tests/miri_public_api.rs` (progressive output and the `BitWriter` arena through the public API), `tests/miri_alloc_failure.rs` (a `#[global_allocator]` that refuses one exact size on the calling thread, with a committed selftest that it fires) and `tests/miri_once_init.rs` (six threads racing the standard-table once-cell under `-Zmiri-many-seeds`), plus the doctests, are all selected by the `miri` job. `tests/miri_coverage_gate.rs` reads that job out of `ci.yml` and fails when a step stops naming a suite, drops `--doc` or `-Zmiri-many-seeds`, becomes non-executing (`--no-run`, `--list`, `if:`, `continue-on-error:`), narrows a suite with a libtest filter, or when a suite grows a `cfg` on `miri`.
+- **`unsafe` gates** (P4-141): `tests/parser_unsafe_gate.rs` holds thirty-five parser / control-plane sources and seven scalar kernels at zero `unsafe` (criterion 5), and `tests/unsafe_inventory_gate.rs` diffs `docs/UNSAFE_INVENTORY.md` and `docs/UNSAFE_INVENTORY_CAPI.md` — every root-crate and C-ABI-crate `unsafe` site keyed by file and enclosing item, with invariant, reachability, regression test, tool coverage and reviewer — against their trees, failing on any added, removed or moved site (criterion 4, closed 2026-09-09 when `jpeglib.rs`'s 501 sites landed and the gate's `DEFERRED` list emptied). Both share the lexer in `tests/helpers/unsafe_scan.rs`.
+- **Miri coverage suites and their gate** (P4-141 criterion 1, 2026-09-09): `tests/miri_public_api.rs` (progressive output and the `BitWriter` arena through the public API), `tests/miri_alloc_failure.rs` (a `#[global_allocator]` that refuses one exact size on the calling thread, with a committed selftest that it fires) and `tests/miri_once_init.rs` (six threads racing the standard-table once-cell under `-Zmiri-many-seeds`), plus the doctests, are all selected by the `miri` job. `tests/miri_coverage_gate.rs` reads that job out of `ci.yml` and fails when a step stops naming a suite, drops `--doc` or `-Zmiri-many-seeds`, becomes non-executing (`--no-run`, `--list`, `if:`, `continue-on-error:`), narrows a suite with a libtest filter, or when a suite grows a `cfg` on `miri`. Since 2026-12-04 (P4-193) it also fails when a surface's named test leaves the top level or carries a `#[cfg(...)]`, or its suite carries an inner `cfg`/`cfg_attr` other than the wasm32 exclusion.
 - **Conformance suite**: `scripts/fetch_conformance.sh` + `tests/worker_b3_conformance_t83*.rs` iterating `references/libjpeg-turbo/testimages/*.jpg` for pixel-exact djpeg comparison + decoded-pixel hash regression in `tests/reference_hashes_conformance.json`.
 - **Real-world corpus**: fetch scripts + seed fixtures for Kodak PhotoCD (PSNR round-trip), USC-SIPI Miscellaneous (djpeg byte-exact), EXIF Orientation 1..8, CMYK scanner, JPEG-in-RAW thumbnail.
 - **DoS bounds**: cross-platform peak-RSS + wall-clock measure helper, Huffman bomb (max 16-bit codes), progressive 5000-scan bomb with `SCANLIMIT` mitigation, restart-interval=1 4096×4096 bomb. Bounds documented from measured reality per CLAUDE.md tolerance rule.
 - **Concurrency stress**: rayon-substituted `std::thread` stress (1000 concurrent decodes, interleaved Encoder/Decoder handoff via mpsc, shared custom quant table), plus loom permutation skeleton gated on `#[cfg(loom)]`.
 - **CI C-tool enforcement**: `require_c_tool!` panics in CI when a required stock tool is missing, `helpers::optional_c_tool` does the same for a cross-check that is one part of a larger test, and `helpers::skip_missing_c_capability` does it for a probed switch the installed toolchain lacks. The earlier 90-file root-suite migration did not cover every workspace-private helper or exact matrix accounting; that residual audit closed as P4-116 on 2026-08-08.
-- **libtiff end-to-end test wired** (`examples/libtiff_integration/` + `crates/libjpeg-turbo-rs-capi/tests/libtiff_integration.rs`): a C program opens a TIFF with `COMPRESSION_JPEG`, writes/reads strips via `TIFFWriteEncodedStrip` / `TIFFReadEncodedStrip`, with our cdylib staged as the JPEG provider via `DYLD_LIBRARY_PATH` / `LD_LIBRARY_PATH`. This exercises the real downstream consumer of `jpeg_write_raw_data` / `jpeg_read_raw_data` (PR #240/#241). The test is active now; it soft-skips only when `cc`/libtiff are absent or on Windows. The former `JPEG_HEADER_TABLES_ONLY` gap is closed by the tables-only prefix splice path recorded in `docs/LAST_MILE.md`.
+- **libtiff end-to-end test wired** (`examples/libtiff_integration/` + `crates/libjpeg-turbo-rs-capi/tests/libtiff_integration.rs`): a C program opens a TIFF with `COMPRESSION_JPEG`, writes/reads strips via `TIFFWriteEncodedStrip` / `TIFFReadEncodedStrip`, with our cdylib staged as the JPEG provider via `DYLD_LIBRARY_PATH` / `LD_LIBRARY_PATH`. It writes `PHOTOMETRIC_RGB`, so libtiff uses 1x1 sampling and the scanline calls; libtiff reaches `jpeg_write_raw_data` / `jpeg_read_raw_data` only for subsampled `PHOTOMETRIC_YCBCR` (`tif_jpeg.c`, by reading), which this harness does not cover (corrected 2026-12-04 by the P4-195 docs audit). That read's allocation and call shape is replayed without libtiff, against stock, by `libtiff_shaped_raw_read_matches_stock` (`capi_p4_303_header_block_geometry.rs`; P4-303 criterion 4, closed 2026-12-04) (PR #240/#241). The test is active now; it soft-skips only when `cc`/libtiff are absent or on Windows. The former `JPEG_HEADER_TABLES_ONLY` gap is closed by the tables-only prefix splice path recorded in `docs/LAST_MILE.md`.
 
 ## Documentation Policy
 

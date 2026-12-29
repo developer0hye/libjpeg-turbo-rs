@@ -99,9 +99,9 @@ python3 experiments/downstream/budgets.py <new report.json> \
 - **Binary size and build time:** the probe contributions below are the
   reference. Growth over 5 % needs a stated reason.
 - **Regenerate the reference when the consumer or the compiler changes.** A
-  new `consumer_source_sha256` or a new stable `rustc` (the workflow uses
-  `dtolnay/rust-toolchain@stable`; the reference was built by rustc 1.99.0)
-  makes the old set unusable by construction. Dispatch
+  new `consumer_source_sha256` or a new stable `rustc` (the workflow passes
+  `toolchain: stable` to `dtolnay/rust-toolchain`; the reference was built
+  by rustc 1.99.0) makes the old set unusable by construction. Dispatch
   three runs, keep those on one CPU model, and replace the set and the tables
   below.
 

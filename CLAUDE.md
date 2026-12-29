@@ -20,7 +20,7 @@ Rust port of libjpeg-turbo with equivalent or better performance.
 - **Read `docs/LAST_MILE.md` first, every session, before any other work.** It is the single source of truth for what is OPEN / PARTIAL / CLOSED across the project. Even for "small" tasks (bug fix, perf tweak, doc edit) — read it. The index is intentionally short (~150 lines).
 - **Read `docs/FEATURE_PARITY.md` before starting any feature work.** It is the checklist of every feature with `[x]`/`[ ]` status.
 - **Use `docs/C_API_REFERENCE.md` as the definitive mapping** of every C function → Rust equivalent (✅/❌/🔶).
-- **Discovered mid-work? File it immediately.** If during any task you uncover a bug, missing feature, perf gap, or follow-up that is not already in LAST_MILE.md, add it to the appropriate `docs/last_mile/phaseN.md` (or `phase4.md` if no phase fits; use `backlog.md` only for explicitly deferred coverage programs) AND register it in the OPEN Items table of `docs/LAST_MILE.md` **before** the PR that surfaced it merges. Don't rely on memory or commit messages — if it isn't tracked in LAST_MILE.md, it doesn't exist for the next session.
+- **Discovered mid-work? File it immediately.** If during any task you uncover a bug, missing feature, perf gap, or follow-up that is not already in LAST_MILE.md, add it to the appropriate `docs/last_mile/phaseN.md` (or `phase4.md` if no phase fits; use `backlog.md` only for explicitly deferred coverage programs) AND register it in the OPEN Items table of `docs/LAST_MILE.md` **before** the PR that surfaced it merges. Don't rely on memory or commit messages — if it isn't tracked in LAST_MILE.md, it doesn't exist for the next session. **Exception:** a memory-safety or soundness defect in a published release goes privately through `SECURITY.md` (draft advisory), not into LAST_MILE or a public issue, until a release fixes it.
 - After implementing a feature, update **all three** docs: checkbox in FEATURE_PARITY.md, status entry in the relevant `docs/last_mile/phaseN.md` when it closes a tracked gap (and the index in `docs/LAST_MILE.md` if the OPEN list changes), and status in C_API_REFERENCE.md.
 - Follow `docs/LAST_MILE.md` **Next up** first; use a phase file's Suggested Order for items the index does not rank. Both take priority over FEATURE_PARITY.md.
 
@@ -198,8 +198,8 @@ When optimizing performance, follow the experiment-driven workflow in `experimen
 
 ## Unattended Issue Loop
 
-`scripts/issue_loop.sh` works through the open issues without supervision: it picks the
-oldest open issue, starts a **fresh** `claude -p` for it, and repeats. One agent per
+`scripts/issue_loop.sh` works through the open issues without supervision: it picks an
+issue, starts a **fresh** `claude -p` for it, and repeats. One agent per
 issue is the point — a single long session fills its context, auto-compaction drops the
 early instructions, and quality decays; a new process starts empty every time, with
 GitHub holding the state between runs.
@@ -209,17 +209,41 @@ scripts/issue_loop.sh --once --max-issues 1   # trial one issue
 scripts/issue_loop.sh --model claude-opus-5   # then run it unattended
 ```
 
+Without `--queue-file` it picks the oldest eligible issue. Age is not impact, so to work
+by priority pass a ranked queue: one issue per line, `#615 why it ranks here` (or
+`615 …`, `#615: …`), other lines are comments (format and parser: `scripts/issue_loop_queue.py`).
+Before every pick the loop re-reads the file and looks the entries up in order, taking the
+first that is an open issue (not a pull request) without `autofix-blocked`/`autofix-skip`;
+re-ranking needs no restart, and the reason travels into that agent's prompt. A line that
+looks like an entry but does not parse is warned about; a GitHub error is an error, not an
+empty queue. An exhausted queue idles like an empty one unless `--queue-then-oldest` is
+given, so every ranked item must be an issue. Check the queue with `--show-queue`.
+
+```sh
+scripts/issue_loop.sh --queue-file target/issue-loop-logs/QUEUE --show-queue
+scripts/issue_loop.sh --queue-file target/issue-loop-logs/QUEUE --once \
+  --cargo-target-dir '/Volumes/T7/targets/libjpeg-turbo-rs-loop-{issue}'
+```
+
+`--cargo-target-dir` with `{issue}` gives each issue its own build dir: one dir shared by
+several worktrees can link or `dlopen` another tree's build and pass against it. It must be
+absolute and is applied only while it exists (with `{issue}`, the directory holding the
+placeholder: `/Volumes/T7/targets` above), so an unmounted volume gets no phantom dir; the
+loop logs when it is not.
+
 `scripts/issue_loop_prompt.md` carries the repository-specific half of each agent's
 prompt — the LAST_MILE reading order, the C cross-validation rule, the `.githooks`
-install, and the instruction to land one honest milestone rather than fake a whole
-program. Edit that file, not the driver, when these rules change.
+install, the no-dependency-changes rule, and the instruction to land one honest milestone
+rather than fake a whole program. Edit that file, not the driver, when these rules change.
+The driver gives each agent the absolute command that halts the loop (`touch …/STOP`) and an owner-only findings dir (`target/issue-loop-logs/security/`) for vulnerabilities the prompt forbids publishing. It logs each finding once (a ledger inside it lists those announced by checksum and name, so one left by an interrupted run is announced at the next start; run logs are owner-only too) and each standalone `SECURITY-FIX:` line of the final message, and `terminal-notifier` (or `$ISSUE_LOOP_NOTIFIER`) raises a desktop notification for those and for every stop of the loop, including failed startup checks and signals, with its reason. It refuses a log dir that anyone else can write, that carries an ACL, or that sits under a directory another user could change (`scripts/issue_loop_private_dir.py`; macOS and Linux only). A signal (INT, TERM, HUP) stops the agent's process group, not what the agent started in a group of its own (P4-313), before the stop is reported. A `claude` the launcher cannot exec stops the loop without counting an attempt or touching the issue; one that starts and fails counts (P4-314).
 
 A run counts as progress when the issue closes **or** a pull request citing it merges,
 because the gaps tracked here are programs that advance one milestone at a time and stay
 open meanwhile. Two attempts with neither outcome label the issue `autofix-blocked` and
 take it out of the queue; three consecutive no-progress runs trip a circuit breaker; a
 usage limit pauses for an hour instead of counting as failure; and a disk-space floor
-stops the loop before the filesystem fills. Label an umbrella issue `autofix-skip` so no
+(`--min-free-gb`, on the repository's filesystem and on the agents' build dir) stops the
+loop before either fills. Label an umbrella issue `autofix-skip` so no
 agent tries to "fix" a tracker that closes with its children.
 
 The agent inside a run is headless, so it must never background the CI wait — the

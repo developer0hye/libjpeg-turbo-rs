@@ -3,7 +3,7 @@ members = [".", "crates/libjpeg-turbo-rs-wasm", "crates/libjpeg-turbo-rs-image",
 
 [package]
 name = "libjpeg-turbo-rs"
-version = "0.10.0"
+version = "0.10.2"
 edition = "2021"
 rust-version = "1.87"
 description = "Pure-Rust libjpeg-turbo: NEON/AVX2/SSE2/WASM-SIMD128 JPEG decode + encode, no_std-capable, C-cross-validated"
@@ -84,6 +84,14 @@ loom = "0.7"
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(loom)'] }
 
 [[bench]]
+name = "precision"
+harness = false
+
+[[bench]]
+name = "lossless"
+harness = false
+
+[[bench]]
 name = "decode"
 harness = false
 
@@ -93,6 +101,10 @@ harness = false
 
 [[bench]]
 name = "encode"
+harness = false
+
+[[bench]]
+name = "yuv"
 harness = false
 
 [profile.release]

@@ -201,7 +201,7 @@ fn tj_load_image_reports_error_for_missing_file() {
     // first arg is `filename`, no `tjhandle`. Loading a
     // non-existent path returns NULL **and** the diagnostic must be
     // recoverable via `tjGetErrorStr2(NULL)` (the legacy
-    // handle-less ABI uses the global no-handle error slot).
+    // handle-less ABI uses the thread's no-handle error string).
     let path: PathBuf = cdylib_path();
     let lib: libloading::Library =
         unsafe { libloading::Library::new(&path) }.expect("dlopen cdylib");
@@ -229,7 +229,10 @@ fn tj_load_image_reports_error_for_missing_file() {
         );
 
         // The handle-less ABI must surface the failure through the
-        // global no-handle error slot so callers can diagnose it.
+        // calling thread's no-handle error string so callers can
+        // diagnose it. That string is per thread (P4-301, #734), so the
+        // other tests in this binary cannot overwrite it between the
+        // load and this read.
         let msg_ptr: *const c_char = tj_get_err2(std::ptr::null_mut());
         assert!(!msg_ptr.is_null(), "tjGetErrorStr2(NULL) must not be NULL");
         let msg: &str = std::ffi::CStr::from_ptr(msg_ptr).to_str().expect("utf8");

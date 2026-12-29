@@ -70,17 +70,19 @@ fn twelve_bit_subsampled_edges_match_djpeg_at_every_size() {
         helpers::skip_missing_c_capability("cjpeg", "-precision 12");
         return;
     }
-    let samplings: [(&str, &str); 5] = [
+    let samplings: [(&str, &str); 7] = [
         ("420", "2x2,1x1,1x1"),
         ("422", "2x1,1x1,1x1"),
         ("440", "1x2,1x1,1x1"),
         ("411", "4x1,1x1,1x1"),
         ("410", "4x2,1x1,1x1"),
+        ("441", "1x4,1x1,1x1"),
+        ("24", "2x4,1x1,1x1"),
     ];
     // Even, odd and whole-MCU sizes, the widths where the h2 filters switch
     // to replication (two chroma samples or fewer), and frames one or two
     // samples tall or wide, where the vertical filters run out of rows.
-    let sizes: [(usize, usize); 15] = [
+    let sizes: [(usize, usize); 20] = [
         (62, 46),
         (63, 47),
         (64, 48),
@@ -96,15 +98,26 @@ fn twelve_bit_subsampled_edges_match_djpeg_at_every_size() {
         (5, 1),
         (1, 62),
         (2, 62),
+        // Wrap the two-row buffer around a group boundary. The taller
+        // cases also cross restart markers in the middle of the strip.
+        (17, 63),
+        (18, 64),
+        (33, 65),
+        (37, 67),
+        (63, 97),
     ];
     let mut failures: Vec<String> = Vec::new();
     for (name, sample) in samplings {
         for (width, height) in sizes {
             let label: String = format!("issue_693_{name}_{width}x{height}");
+            let mut options = vec!["-precision", "12", "-quality", "95", "-sample", sample];
+            if height > 64 {
+                options.extend(["-restart", "2B"]);
+            }
             let jpeg: Vec<u8> = helpers::encode_with_c_cjpeg(
                 &cjpeg,
                 &ppm_12bit_noise(width, height),
-                &["-precision", "12", "-quality", "95", "-sample", sample],
+                &options,
                 &label,
             );
             let image: Image12 = decompress_12bit(&jpeg)
@@ -163,4 +176,116 @@ fn twelve_bit_padding_chroma_does_not_reach_the_output() {
         "{differing} of {} samples differ from djpeg",
         image.data.len()
     );
+}
+
+/// In a one-component JPEG a scan MCU is one data unit, even if the SOF
+/// sampling factors would group several blocks in an interleaved scan.
+#[test]
+fn grayscale_nonunit_sampling_uses_the_block_raster() {
+    let djpeg = require_c_tool!("djpeg");
+    let cjpeg = require_c_tool!("cjpeg");
+    if !cjpeg_supports_precision(&cjpeg) {
+        helpers::skip_missing_c_capability("cjpeg", "-precision 12");
+        return;
+    }
+    for (width, height) in [(16usize, 16usize), (19, 33)] {
+        let pixels: Vec<_> = (0..width * height)
+            .map(|i| (200 + 333 * (i % width / 8) + 583 * (i / width / 8)) as i16)
+            .collect();
+        let mut pgm = format!("P5\n{width} {height}\n4095\n").into_bytes();
+        for value in pixels {
+            pgm.extend_from_slice(&value.to_be_bytes());
+        }
+        for restart in ["0", "2B"] {
+            let label = format!("gray12_{width}x{height}_{restart}");
+            let mut jpeg = helpers::encode_with_c_cjpeg(
+                &cjpeg,
+                &pgm,
+                &["-precision", "12", "-restart", restart, "-quality", "100"],
+                &label,
+            );
+            let sof = jpeg.windows(2).position(|w| w == [0xff, 0xc1]).unwrap();
+            assert_eq!(jpeg[sof + 9], 1);
+            let expected = decompress_12bit(&jpeg).unwrap();
+            for sampling in [0x12, 0x21, 0x22, 0x14, 0x41] {
+                jpeg[sof + 11] = sampling;
+                let label = format!("{label}_{sampling:02x}");
+                let image = decompress_12bit(&jpeg).unwrap();
+                assert_eq!(
+                    samples_differing_from_djpeg(&djpeg, &jpeg, &image, &label),
+                    0,
+                    "{label}"
+                );
+                assert_eq!(image.data, expected.data);
+                assert_eq!(
+                    libjpeg_turbo_rs::decompress(&jpeg).unwrap().data,
+                    expected
+                        .data
+                        .iter()
+                        .map(|&x| (x as u32 * 255 / 4095) as u8)
+                        .collect::<Vec<_>>()
+                );
+                let raw = libjpeg_turbo_rs::raw_data_12::decompress_raw_12(&jpeg).unwrap();
+                let padded_width = width.next_multiple_of(usize::from(sampling >> 4) * 8);
+                let padded_height = height.next_multiple_of(usize::from(sampling & 15) * 8);
+                assert_eq!(raw.plane_widths, [padded_width]);
+                assert_eq!(raw.plane_heights, [padded_height]);
+                for (y, row) in expected.data.chunks_exact(width).enumerate() {
+                    assert_eq!(
+                        row,
+                        &raw.planes[0][y * padded_width..y * padded_width + width]
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// A single sequential Huffman scan cannot stand in for these coding modes.
+/// In particular, filling MJPEG tables in the byte decoder must not turn
+/// arithmetic bytes into apparently successful Huffman output (P4-223).
+#[test]
+fn unsupported_twelve_bit_scans_never_return_the_first_scan_as_pixels() {
+    use libjpeg_turbo_rs::precision::decompress_12bit_lenient;
+    use libjpeg_turbo_rs::raw_data_12::{decompress_raw_12, decompress_raw_12_lenient};
+    use libjpeg_turbo_rs::tj3::TjHandle;
+    use libjpeg_turbo_rs::{decompress, JpegError};
+    let djpeg = require_c_tool!("djpeg");
+    let cjpeg = require_c_tool!("cjpeg");
+    if !cjpeg_supports_precision(&cjpeg) {
+        helpers::skip_missing_c_capability("cjpeg", "-precision 12");
+        return;
+    }
+    let make = |arg: &str| {
+        helpers::encode_with_c_cjpeg(
+            &cjpeg,
+            &ppm_12bit_noise(16, 16),
+            &["-precision", "12", arg],
+            &format!("twelve{arg}"),
+        )
+    };
+    for (mode, jpeg) in [
+        ("arithmetic", make("-arithmetic")),
+        ("progressive", make("-progressive")),
+        (
+            "multi-scan",
+            include_bytes!("inputs/p4199_noninterleaved12_16x16_444.jpg").to_vec(),
+        ),
+    ] {
+        let (w, h, count, peak, pixels) = helpers::decode_with_c_djpeg_i16(&djpeg, &jpeg, mode);
+        assert_eq!((w, h, count, peak, pixels.len()), (16, 16, 3, 4095, 768));
+        for result in [
+            decompress_12bit(&jpeg).map(|_| ()),
+            decompress_12bit_lenient(&jpeg).map(|_| ()),
+            decompress_raw_12(&jpeg).map(|_| ()),
+            decompress_raw_12_lenient(&jpeg).map(|_| ()),
+            decompress(&jpeg).map(|_| ()),
+            TjHandle::new().decompress_12bit(&jpeg).map(|_| ()),
+        ] {
+            assert!(
+                matches!(&result, Err(JpegError::Unsupported(reason)) if reason.contains(mode)),
+                "{mode}: {result:?}"
+            );
+        }
+    }
 }

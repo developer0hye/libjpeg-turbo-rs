@@ -8,7 +8,7 @@
 
 Pure-Rust reimplementation of [libjpeg-turbo](https://github.com/libjpeg-turbo/libjpeg-turbo) with NEON/AVX2/SSE2/WASM-SIMD128 acceleration. No C dependencies, no FFI to a C codec, `no_std`-capable — and byte-for-byte cross-validated against C libjpeg-turbo in CI.
 
-> **Safety status.** "No C dependencies" is not "no unsafe code" — the SIMD kernels are `unsafe`, and the boundary between them and the safe API has been audited (P4-135..P4-138 closed; P4-139 and the P4-141 verification program are still partial — see [`docs/LAST_MILE.md`](docs/LAST_MILE.md)). No *known* memory-safety defect in the safe API is open as of 2026-10-07, but the fixes are unreleased ([`docs/security/AFFECTED_VERSIONS.md`](docs/security/AFFECTED_VERSIONS.md)) and this project makes **no memory-safety guarantee** and no unqualified drop-in-replacement claim. Every `unsafe` under a workspace crate's `src/` is listed, with its invariant and test coverage, in [`docs/UNSAFE_INVENTORY.md`](docs/UNSAFE_INVENTORY.md) (root crate) and [`docs/UNSAFE_INVENTORY_CAPI.md`](docs/UNSAFE_INVENTORY_CAPI.md) (C ABI); CI fails when the code and those inventories disagree.
+> **Safety status.** "No C dependencies" is not "no unsafe code" — the SIMD kernels are `unsafe`, and the boundary between them and the safe API has been audited (P4-135..P4-138 closed; P4-139 and the P4-141 verification program are still partial — see [`docs/LAST_MILE.md`](docs/LAST_MILE.md)). No *known* memory-safety defect in the safe API was open at the review of 2026-10-07, and `0.9.0` released the fixes it names ([`docs/security/AFFECTED_VERSIONS.md`](docs/security/AFFECTED_VERSIONS.md)). This project makes **no memory-safety guarantee** and no unqualified drop-in-replacement claim. Every `unsafe` under a workspace crate's `src/` is listed, with its invariant and test coverage, in [`docs/UNSAFE_INVENTORY.md`](docs/UNSAFE_INVENTORY.md) (root crate) and [`docs/UNSAFE_INVENTORY_CAPI.md`](docs/UNSAFE_INVENTORY_CAPI.md) (C ABI); CI fails when the code and those inventories disagree.
 >
 > **C compatibility tiers.** **TurboJPEG 3 is the primary target.** The classic libjpeg leg targets the **v8 identity only** (`libjpeg.so.8`) and is experimental; **v6b (`libjpeg.so.62`) and v7 are explicit non-goals** — their struct layouts differ, so substituting this library for them corrupts memory rather than merely failing.
 
@@ -224,7 +224,7 @@ see [`SECURITY.md`](SECURITY.md).
 
 | flag | default | effect |
 |---|---|---|
-| `std` | ✅ | `std::io` streaming API (`decompress_from_reader`, `compress_to_writer`, bounded-memory `decompress_from_reader_incremental`), file-path helpers, PNG image I/O, runtime CPU-feature detection, and `std::io::Error` interop. |
+| `std` | ✅ | `std::io` streaming API (`decompress_from_reader`, `compress_to_writer`, bounded compressed input for eligible JPEGs with `decompress_from_reader_incremental`), file-path helpers, PNG image I/O, runtime CPU-feature detection, and `std::io::Error` interop. |
 | `simd` | ✅ | Architecture intrinsics: NEON (aarch64), SSE2/AVX2 (x86_64), SIMD128 (wasm32). |
 | `png` | ❌ | PNG support for `tj3LoadImage8` / `tj3SaveImage8` (implies `std`). |
 
@@ -290,6 +290,13 @@ the same with a configured decoder (limits, leniency, and a resync strategy
 where `decode_raw` consults it: sequential Huffman scans, not lenient
 interleaved ones); `Decoder::decode_yuv_planes_into_with_warnings` also
 returns the warnings a lenient decode recovered from.
+
+For color conversion without JPEG compression, `yuv::encode_yuv` and
+`yuv::decode_yuv` use a packed buffer. Their `_planes` variants work with
+separate planes. The Y stride is `yuv_plane_width(0, width, subsampling)`.
+Short planes return `JpegError::BufferTooSmall`. RGB565 output stores the low
+byte first on every host, including for a single grayscale plane. CMYK output is
+unsupported.
 
 ### Compress
 
@@ -397,6 +404,21 @@ if let Some(op) = orientation.and_then(TransformOp::from_exif_orientation) {
 
 ### Scanline-Level I/O
 
+`ScanlineDecoder` returns one decoded row at a time, but its first read
+decodes and keeps the full pixel buffer. `decompress_from_reader_incremental`
+limits compressed input buffering for eligible interleaved baseline JPEGs,
+not the size of the decoded image. For native component samples (not packed RGB) on 8-bit DCT frames at 1/1 scale
+without cropping, `Decoder::into_raw_strips` decodes single-scan Huffman JPEGs
+one iMCU row at a time; progressive, arithmetic, and multi-scan 8-bit DCT
+inputs use full component planes.
+
+For packed RGB without a full decoded buffer, use `for_each_rgb_row` (or
+`for_each_rgb_row_with_limits`) with 8-bit single-scan Huffman YCbCr 4:2:0 or
+4:4:4. The callback borrows each row until it returns. A late error can follow
+earlier rows, so only commit the result after the function succeeds. Other
+formats are refused rather than silently falling back to a full-frame
+allocation.
+
 ```rust
 use libjpeg_turbo_rs::ScanlineDecoder;
 
@@ -421,6 +443,13 @@ pipeline, `precision::decompress_12bit_with_limits` /
 `TjHandle`. What each limit bounds, and exactly which allocations the memory
 budget counts, is in
 [`docs/STABILITY.md`](docs/STABILITY.md#what-the-memory-budget-covers).
+
+The 12-bit DCT decoder accepts single-scan sequential Huffman images.
+It converts one row at a time, including when writing 8-bit pixels to
+`Decoder::decode_image_into`. `precision::read_scanlines_12` stores only
+the requested rows and checks the rest of the scan for errors.
+Progressive, multi-scan and arithmetic 12-bit DCT images return
+`JpegError::Unsupported`.
 
 ### Truncated input
 

@@ -182,8 +182,8 @@ fn strided_islow_idct_writes_exactly_its_footprint() {
     }
 }
 
-/// `simd::idct_islow_8x8_strided`, the safe front every decode 8x8 ISLOW
-/// store goes through, writes the same block as the scalar kernel into a
+/// `simd::idct_islow_8x8_strided`, the safe entry point for strided SIMD
+/// stores, writes the same block as the scalar kernel into a
 /// destination of exactly the footprint, and refuses (returning `false`,
 /// writing nothing) a destination one byte short, a stride below 8, or a
 /// stride whose footprint overflows `usize`, so no safe caller can hand a
