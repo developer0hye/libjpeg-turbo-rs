@@ -39,7 +39,7 @@ Measured with the in-repo harnesses (methodology: [#361](https://github.com/deve
 | vs | Result (decode) |
 | --- | --- |
 | **zune-jpeg** (the `image` crate's default) | **31 wins / 3 losses** of 34 scored cases (±2% threshold) across subsampling × progressive × 16×16→8K, quiet aarch64, 2026-07-28; e.g. 4K progressive **0.65×**, 4K 4:2:0 **0.74×** of zune's time. Through the `image`-crate bridge: **1.31× faster** at 1080p. Two losses are 16×16 fixed-cost cases (1.20×, 1.08×); the third is a 64×64 non-interleaved 4:4:0 image (1.78×) on the multi-scan path. Full output: [`experiments/zune_matrix_aarch64_2026-07-28.md`](experiments/zune_matrix_aarch64_2026-07-28.md). |
-| **C libjpeg-turbo** | **Decode** (stock `cargo build --release`): matches or beats C on most benchmarks on x86_64/AVX2 (i5-10400), within a few % on aarch64/NEON (M1 Pro). **Encode**: the x86_64 *portable* table below is a stock `cargo build --release` (1.05–1.10× C 3.2.0 at 1080p on Zen 3 and Zen 4 runners); the i5-10400 table is a `target-cpu=native` build and supplementary — see [Portable vs native builds](#portable-vs-native-builds) before quoting either. Dated per-platform tables below. |
+| **C libjpeg-turbo** | **Decode** (stock `cargo build --release`): faster than C 3.2.0 in 21 of 25 benchmark files on x86_64/AVX2 (i5-10400, 2026-12-30), slower at 64x64 and below, within a few % on aarch64/NEON (M1 Pro). **Encode**: the x86_64 *portable* table below is a stock `cargo build --release` (1.05–1.10× C 3.2.0 at 1080p on Zen 3 and Zen 4 runners); the i5-10400 table is a `target-cpu=native` build and supplementary — see [Portable vs native builds](#portable-vs-native-builds) before quoting either. Dated per-platform tables below. |
 
 ## Performance
 
@@ -47,21 +47,48 @@ Measured with the in-repo harnesses (methodology: [#361](https://github.com/deve
 
 #### Decoding
 
-Intel Core i5-10400 @ 2.90GHz (turbo off, `performance` governor), C libjpeg-turbo 3.1.2, quality 75:
+Intel Core i5-10400 (AVX2), one pinned thread, governor `powersave`, turbo on,
+2026-12-30: this crate built with Rust 1.101.0 (stock `cargo build --release`)
+against C libjpeg-turbo 3.2.0 (`tj3Decompress8`), from the bytes of a file to
+RGB in a new buffer. The files are in `tests/fixtures`; they have quality 90, the
+baseline 640x480 4:2:0 photo 75. Each time is the median over eight processes,
+run by turns, of the best time in each. Both decoders gave the same pixels for
+all 25 files.
 
-| Image | Subsampling | Rust (us) | C (us) | Ratio |
-|-------|-------------|-----------|--------|-------|
-| 64x64 | 4:2:0 | 60 | 49 | 1.23x |
-| 320x240 | 4:2:0 | 769 | 996 | **0.77x** |
-| 640x480 | 4:2:0 | 929 | 880 | 1.05x |
-| 640x480 | 4:2:2 | 3,267 | 3,480 | **0.94x** |
-| 640x480 | 4:4:4 | 4,794 | 5,525 | **0.87x** |
-| 1280x720 | 4:2:0 | 8,707 | 9,997 | **0.87x** |
-| 1920x1080 | 4:2:0 | 19,736 | 22,031 | **0.90x** |
-| 1920x1080 | 4:2:2 | 25,382 | 26,227 | **0.97x** |
-| 1920x1080 | 4:4:4 | 37,585 | 40,026 | **0.94x** |
-| 2560x1440 | 4:2:0 | 35,137 | 37,918 | **0.93x** |
-| 3840x2160 | 4:2:0 | 78,868 | 89,325 | **0.88x** |
+| Image | Subsampling | Content | Rust (µs) | C (µs) | Ratio |
+|-------|-------------|---------|-----------|--------|-------|
+| 64x64 | 4:2:0 | photo, baseline | 33 | 31 | 1.04x |
+| 320x240 | 4:2:0 | photo, baseline | 445 | 505 | **0.88x** |
+| 320x240 | 4:2:0 | photo, baseline, restart markers | 446 | 548 | **0.81x** |
+| 320x240 | 4:2:2 | photo, baseline | 567 | 639 | **0.89x** |
+| 320x240 | 4:4:4 | photo, baseline | 852 | 960 | **0.89x** |
+| 640x480 | 4:2:0 | photo, baseline | 944 | 1,084 | **0.87x** |
+| 640x480 | 4:2:2 | photo, baseline | 1,935 | 2,214 | **0.87x** |
+| 640x480 | 4:4:4 | photo, baseline | 2,940 | 3,360 | **0.87x** |
+| 1280x720 | 4:2:0 | photo, baseline | 5,150 | 5,940 | **0.87x** |
+| 1920x1080 | 4:2:0 | photo, baseline | 11,605 | 13,412 | **0.87x** |
+| 1920x1080 | 4:2:2 | photo, baseline | 14,922 | 16,971 | **0.88x** |
+| 1920x1080 | 4:4:4 | photo, baseline | 22,740 | 25,628 | **0.89x** |
+| 2560x1440 | 4:2:0 | photo, baseline | 20,640 | 23,817 | **0.87x** |
+| 3840x2160 | 4:2:0 | photo, baseline | 46,881 | 53,835 | **0.87x** |
+| 640x480 | 4:2:0 | graphic, baseline | 404 | 498 | **0.81x** |
+| 1920x1080 | 4:2:0 | graphic, baseline | 1,498 | 2,567 | **0.58x** |
+| 640x480 | 4:2:0 | checkerboard, baseline | 924 | 1,125 | **0.82x** |
+| 64x64 | 4:2:0 | photo, progressive | 101 | 79 | 1.29x |
+| 320x240 | 4:2:0 | photo, progressive | 1,401 | 1,404 | 1.00x |
+| 640x480 | 4:2:2 | photo, progressive | 6,181 | 6,154 | 1.00x |
+| 1920x1080 | 4:2:0 | photo, progressive | 36,691 | 39,216 | **0.94x** |
+| 1920x1080 | 4:4:4 | photo, progressive | 70,752 | 70,553 | 1.00x |
+| 3840x2160 | 4:2:0 | photo, progressive | 150,135 | 159,670 | **0.94x** |
+| 640x480 | 4:2:0 | graphic, progressive | 601 | 1,504 | **0.40x** |
+| 640x480 | 4:2:0 | checkerboard, progressive | 1,270 | 1,857 | **0.68x** |
+
+The crate is faster in 21 of the 25 files. C is faster at 64x64, and by less than
+0.5 % in two progressive files (the photos at 1920x1080 4:4:4 and 640x480 4:2:2).
+Built with Rust 1.98.0, C is ahead in the progressive photo at 320x240 as well,
+and by up to 1.2 % in these three. Smaller images are further behind: at 16x16,
+where building the Huffman tables is most of the work, a decode takes more than
+twice as long as C's.
 
 #### Encoding — portable build (stock `cargo build --release`)
 
@@ -132,7 +159,7 @@ Apple M1 Pro, C libjpeg-turbo 3.1.0, quality 75:
 
 **aarch64**: Decoding matches or beats C for 4:2:2 and 4:4:4; 4:2:0 has a 7% gap. Encoding matches or beats C in 7 of 8 configurations (see [`docs/ENCODING_PERFORMANCE.md`](docs/ENCODING_PERFORMANCE.md)); the remaining 1080p 4:2:0 gap (~4%) is structural function-call overhead.
 
-**x86_64**: Decoding beats C across most resolutions. The portable encoder trails C 3.2.0 by 0–14 % (5–10 % at 1080p) on Zen 3 and Zen 4 runners; the 2026-05 native i5-10400 build beat C 3.1.2 by 2–7 %. The encoder runs SSE2 Huffman + AVX2 FDCT/quantize/color/downsample, and the Huffman bitmap-iteration hot path dispatches at runtime on `bmi1 && lzcnt` (P4-8, `src/encode/huffman_encode.rs`), so a stock build already lights up TZCNT/BLSR/LZCNT. What `target-cpu=native` still adds was measured feature by feature in 2026-09 (P4-133 / [#464](https://github.com/developer0hye/libjpeg-turbo-rs/issues/464)): on the default integer DCT, BMI2 (`SHLX`-family shifts in the bit packer) is worth 1.3–2.9 % at 1080p and FMA is noise (≤ 1.7 %); on the non-default float DCT, FMA is worth 18–23 % because `f32::mul_add` is a libm call on a baseline build. Nothing in this port uses PEXT/PDEP. Both are now behind `cpu_has!` — a third BMI2 compilation of the Huffman AC loop, chosen once per encode on the operation's bit writer, and an FMA twin of the float FDCT installed once per encode in the kernel set — so a portable build reaches them. Measured on the branch (Zen 4 runner, C 3.2.0): the float-DCT portable build now sits at 1.39–1.41× C at 1080p where it was 1.72–1.94×, with compile-time `+fma` adding only 1–2 % more; on the integer DCT the remaining `+bmi2` margin over portable is 0.4–2.2 % against a 0.4–0.6 % noise bracket, which is inside cross-run variance; the same-run `main` column added to the A/B afterwards settled the float side (`main` 12–27 % slower than the branch on every case) and landed on a host too noisy to settle a 1–3 % BMI2 effect. A later run on a quiet Zen 3 host (2026-09-08, run 7 in the same file, after the tier moved onto the per-encode bit writer) put compile-time `+bmi2` over the dispatched portable build at 0.99–1.01 — noise — on the CPU model where it had been worth 1.3–2.9 % before the tier existed, and put the writer-carried tier 3–4 % ahead of the process-cached one on every 4:2:0 case.
+**x86_64**: Decoding beats C 3.2.0 from 320x240 up in the 2026-12-30 table, apart from two progressive files where C is less than 0.5 % ahead; C is ahead at 64x64. The portable encoder trails C 3.2.0 by 0–14 % (5–10 % at 1080p) on Zen 3 and Zen 4 runners; the 2026-05 native i5-10400 build beat C 3.1.2 by 2–7 %. The encoder runs SSE2 Huffman + AVX2 FDCT/quantize/color/downsample, and the Huffman bitmap-iteration hot path dispatches at runtime on `bmi1 && lzcnt` (P4-8, `src/encode/huffman_encode.rs`), so a stock build already lights up TZCNT/BLSR/LZCNT. What `target-cpu=native` still adds was measured feature by feature in 2026-09 (P4-133 / [#464](https://github.com/developer0hye/libjpeg-turbo-rs/issues/464)): on the default integer DCT, BMI2 (`SHLX`-family shifts in the bit packer) is worth 1.3–2.9 % at 1080p and FMA is noise (≤ 1.7 %); on the non-default float DCT, FMA is worth 18–23 % because `f32::mul_add` is a libm call on a baseline build. Nothing in this port uses PEXT/PDEP. Both are now behind `cpu_has!` — a third BMI2 compilation of the Huffman AC loop, chosen once per encode on the operation's bit writer, and an FMA twin of the float FDCT installed once per encode in the kernel set — so a portable build reaches them. Measured on the branch (Zen 4 runner, C 3.2.0): the float-DCT portable build now sits at 1.39–1.41× C at 1080p where it was 1.72–1.94×, with compile-time `+fma` adding only 1–2 % more; on the integer DCT the remaining `+bmi2` margin over portable is 0.4–2.2 % against a 0.4–0.6 % noise bracket, which is inside cross-run variance; the same-run `main` column added to the A/B afterwards settled the float side (`main` 12–27 % slower than the branch on every case) and landed on a host too noisy to settle a 1–3 % BMI2 effect. A later run on a quiet Zen 3 host (2026-09-08, run 7 in the same file, after the tier moved onto the per-encode bit writer) put compile-time `+bmi2` over the dispatched portable build at 0.99–1.01 — noise — on the CPU model where it had been worth 1.3–2.9 % before the tier existed, and put the writer-carried tier 3–4 % ahead of the process-cached one on every 4:2:0 case.
 
 ## Quick Start
 
@@ -494,7 +521,7 @@ Grayscale, RGB, BGR, RGBA, BGRA, ARGB, ABGR, RGBX, BGRX, XRGB, XBGR, CMYK, RGB56
 |----------|---------|--------|--------|
 | aarch64 | NEON | IDCT, color convert, upsample, dequantize | FDCT, color convert, quantize+zigzag, downsample, Huffman |
 | x86_64 | SSE2 | IDCT, color convert, upsample | Huffman bitmap+sign-correction |
-| x86_64 | AVX2 | IDCT, color convert, upsample, merged upsample+color | FDCT, color convert, quantize+zigzag, downsample (fused H2V1/H2V2) |
+| x86_64 | AVX2 | IDCT, color convert, upsample, fused and merged upsample+color, gray expansion | FDCT, color convert, quantize+zigzag, downsample (fused H2V1/H2V2) |
 
 aarch64 has comprehensive SIMD across the full pipeline. x86_64 decode and encode are both fully accelerated; encode pairs SSE2 Huffman bitmap construction with AVX2 fused FDCT/quantize/color/downsample.
 

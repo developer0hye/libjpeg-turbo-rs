@@ -16988,8 +16988,8 @@ which did.
 **Dedicated machine (decisive).** Intel Core i5-10400 (Comet Lake, AVX2),
 Ubuntu 24.04, `rustc` 1.100.0, 1-minute load under 0.10 at the start and no
 login during either batch. Turbo was on and the governor `powersave` (no
-root on that machine to change either, so not the fixed-clock setup
-of `README.md`'s i5-10400 decoding table); the pinned core read 4.0 to 4.3 GHz before and
+root on that machine to change either, so not the fixed-clock setup of the
+i5-10400 decoding table that `README.md` had until 2026-12-30); the pinned core read 4.0 to 4.3 GHz before and
 after every process but the first. The `experiments/downstream` consumer was built
 once from `v0.9.0` (`47ff06c`, "before") and once from `a5fe11a` ("after"),
 and the two binaries were run alternately, one fresh process per
