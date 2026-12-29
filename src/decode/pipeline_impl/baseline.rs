@@ -1,11 +1,14 @@
+use super::color::IdctLayout;
 use super::Decoder;
 use crate::common::error::{DecodeWarning, JpegError, Result, MAX_DECODE_WARNINGS};
 use crate::common::huffman_table::HuffmanTable;
+use crate::common::layout::checked_span;
 use crate::common::quant_table::QuantTable;
 use crate::common::try_alloc::{try_filled_vec, try_zeroed_bytes};
-use crate::common::types::FrameHeader;
+use crate::common::types::{FrameHeader, MAX_COMPONENTS};
 use crate::decode::bitstream::{short_segment_error, BitReader};
 use crate::decode::entropy::{self, McuDecoder};
+use crate::decode::huffman::DcOnlyTable;
 use alloc::{format, string::ToString, vec::Vec};
 
 /// A lenient decode's warnings, holding at most [`MAX_DECODE_WARNINGS`]
@@ -141,7 +144,7 @@ impl<'a> Decoder<'a> {
             .map(|(ci, comp)| {
                 let comp_w = mcus_x * comp.horizontal_sampling as usize * comp_block_sizes[ci];
                 let comp_h = mcus_y * comp.vertical_sampling as usize * comp_block_sizes[ci];
-                let size: usize = comp_w * comp_h;
+                let size: usize = checked_span(&[comp_w, comp_h], "baseline component plane")?;
                 // P4-209: frame-geometry sized, so refusal must be an error.
                 try_zeroed_bytes(size, "baseline component plane")
             })
@@ -164,25 +167,50 @@ impl<'a> Decoder<'a> {
             )));
         }
 
-        struct CompLayout {
-            comp_w: usize,
+        let entropy_data = &self.raw_data[self.metadata.entropy_data_offset..];
+        let blocks_per_mcu: usize = mcu_plan.iter().map(|plan| plan.num_blocks).sum();
+        let total_blocks = mcus_x * mcus_y * blocks_per_mcu;
+        let full_scan = !self.lenient && mcu_y_start == 0 && mcu_y_end == mcus_y;
+        // Keep the small layout records contiguous, separate from the
+        // 512-byte short-block tables. Neither needs a heap allocation.
+        let mut short_blocks: [Option<DcOnlyTable>; MAX_COMPONENTS] = Default::default();
+        if full_scan {
+            for (slot, plan) in short_blocks.iter_mut().zip(&mcu_plan) {
+                *slot = DcOnlyTable::for_scan(
+                    plan.dc_table,
+                    plan.ac_table,
+                    total_blocks,
+                    entropy_data.len(),
+                );
+            }
+        }
+
+        #[derive(Clone, Copy)]
+        struct CompLayout<'a> {
             h_blocks: usize,
             v_blocks: usize,
-            block_size: usize,
+            idct: IdctLayout,
+            short_blocks: Option<&'a DcOnlyTable>,
         }
-        let comp_layouts: Vec<CompLayout> = frame
-            .components
-            .iter()
-            .enumerate()
-            .map(|(ci, comp)| CompLayout {
-                comp_w: mcus_x * comp.horizontal_sampling as usize * comp_block_sizes[ci],
-                h_blocks: comp.horizontal_sampling as usize,
+        let layout_for = |ci: usize| -> Result<CompLayout<'_>> {
+            let comp = &frame.components[ci];
+            let h_blocks = comp.horizontal_sampling as usize;
+            let size = comp_block_sizes[ci];
+            Ok(CompLayout {
+                h_blocks,
                 v_blocks: comp.vertical_sampling as usize,
-                block_size: comp_block_sizes[ci],
+                idct: IdctLayout::new(size, mcus_x * h_blocks * size)?,
+                short_blocks: short_blocks[ci].as_ref(),
             })
-            .collect();
+        };
+        // A frame has 1..=MAX_COMPONENTS components. Seed the array with
+        // the first valid layout so no uninitialized slot is ever exposed.
+        let mut layouts = [layout_for(0)?; MAX_COMPONENTS];
+        let comp_layouts = &mut layouts[..frame.components.len()];
+        for (ci, layout) in comp_layouts.iter_mut().enumerate().skip(1) {
+            *layout = layout_for(ci)?;
+        }
 
-        let entropy_data = &self.raw_data[self.metadata.entropy_data_offset..];
         let mut bit_reader = BitReader::new(entropy_data);
         let mut mcu_decoder = McuDecoder::new(num_components);
         let mut mcu_count: u32 = 0;
@@ -190,9 +218,9 @@ impl<'a> Decoder<'a> {
         let mut warnings: WarningLog = WarningLog::new();
         let total_mcus = mcus_x * mcus_y;
 
-        // Fast path: non-lenient, no cropping — tight loop with minimal branching.
-        // The lenient/crop path is below with full error recovery support.
-        if !self.lenient && mcu_y_start == 0 && mcu_y_end == mcus_y {
+        // Strict decoding of every MCU row, including horizontal crops.
+        // Partial row ranges and lenient error recovery use the loop below.
+        if full_scan {
             let restart_interval: u32 = self.metadata.restart_interval as u32;
             let mut expected_rst: u8 = 0;
             for mcu_y in 0..mcus_y {
@@ -216,28 +244,29 @@ impl<'a> Decoder<'a> {
 
                         for v in 0..layout.v_blocks {
                             for h in 0..layout.h_blocks {
-                                mcu_decoder
-                                    .decode_block(
+                                let dc_only = mcu_decoder
+                                    .decode_block_with_lookup(
                                         &mut bit_reader,
                                         plan.comp_idx,
                                         plan.dc_table,
                                         plan.ac_table,
                                         &mut coeffs,
+                                        layout.short_blocks,
                                     )
                                     .map_err(|e| short_segment_error(&bit_reader, e))?;
 
-                                let bs: usize = layout.block_size;
-                                let block_x: usize = (mcu_x * layout.h_blocks + h) * bs;
-                                let block_y: usize = (mcu_y * layout.v_blocks + v) * bs;
-                                let dst_offset: usize = block_y * layout.comp_w + block_x;
+                                let dst_offset = layout.idct.offset(
+                                    mcu_x * layout.h_blocks + h,
+                                    mcu_y * layout.v_blocks + v,
+                                );
 
-                                self.idct_block_into(
+                                self.idct_block_with_layout(
                                     &coeffs,
                                     qt_values,
                                     &mut component_planes[comp_idx],
                                     dst_offset,
-                                    layout.comp_w,
-                                    bs,
+                                    &layout.idct,
+                                    dc_only,
                                 )?;
                             }
                         }
@@ -302,18 +331,18 @@ impl<'a> Decoder<'a> {
                                 }
 
                                 if mcu_y >= mcu_y_start && mcu_y < mcu_y_end {
-                                    let bs: usize = layout.block_size;
-                                    let block_x: usize = (mcu_x * layout.h_blocks + h) * bs;
-                                    let block_y: usize = (mcu_y * layout.v_blocks + v) * bs;
-                                    let dst_offset: usize = block_y * layout.comp_w + block_x;
+                                    let dst_offset = layout.idct.offset(
+                                        mcu_x * layout.h_blocks + h,
+                                        mcu_y * layout.v_blocks + v,
+                                    );
 
-                                    self.idct_block_into(
+                                    self.idct_block_with_layout(
                                         &coeffs,
                                         qt_values,
                                         &mut component_planes[comp_idx],
                                         dst_offset,
-                                        layout.comp_w,
-                                        bs,
+                                        &layout.idct,
+                                        false, // General decode, AC contents unknown.
                                     )?;
                                 }
                             }
@@ -368,7 +397,7 @@ impl<'a> Decoder<'a> {
                 let comp_w: usize =
                     mcus_x * comp.horizontal_sampling as usize * comp_block_sizes[ci];
                 let comp_h: usize = mcus_y * comp.vertical_sampling as usize * comp_block_sizes[ci];
-                let size: usize = comp_w * comp_h;
+                let size: usize = checked_span(&[comp_w, comp_h], "baseline component plane")?;
                 try_filled_vec(size, 128u8, "baseline component plane")
             })
             .collect::<Result<Vec<Vec<u8>>>>()?;
@@ -429,7 +458,7 @@ impl<'a> Decoder<'a> {
             // which may have more blocks than the encoded data.
             let plane_blocks_x: usize = mcus_x * h_samp;
             let bs: usize = comp_block_sizes[comp_idx];
-            let comp_w: usize = plane_blocks_x * bs;
+            let idct = IdctLayout::new(bs, plane_blocks_x * bs)?;
 
             // Resolve Huffman tables for this scan
             let dc_table: &HuffmanTable =
@@ -440,6 +469,14 @@ impl<'a> Decoder<'a> {
             let qt_values: &[u16; 64] = &quant_tables[comp_idx].values;
 
             let entropy_data: &[u8] = &self.raw_data[scan_info.data_offset..];
+            // The remaining data can include later scans. Overestimating
+            // the length just selects the ordinary block decoder.
+            let short_blocks = DcOnlyTable::for_scan(
+                dc_table,
+                ac_table,
+                encoded_blocks_x * encoded_blocks_y,
+                entropy_data.len(),
+            );
             let mut bit_reader: BitReader = BitReader::new(entropy_data);
             // Fresh DC prediction per scan (each non-interleaved scan starts at 0)
             let mut mcu_decoder: McuDecoder = McuDecoder::new(frame.components.len());
@@ -488,18 +525,19 @@ impl<'a> Decoder<'a> {
                     let segment_short: bool = bit_reader.insufficient_data();
                     let decode_result = if segment_short {
                         coeffs = [0i16; 64];
-                        Ok(())
+                        Ok(false)
                     } else {
-                        mcu_decoder.decode_block(
+                        mcu_decoder.decode_block_with_lookup(
                             &mut bit_reader,
                             comp_idx,
                             dc_table,
                             ac_table,
                             &mut coeffs,
+                            short_blocks.as_ref(),
                         )
                     };
-                    match decode_result {
-                        Ok(()) => {}
+                    let dc_only = match decode_result {
+                        Ok(dc_only) => dc_only,
                         // Lenient recovery (P4-23), mirroring the interleaved
                         // general path in `decode_baseline_planes` and libjpeg
                         // `jdhuff`'s "fake a zero" concealment: zero the offending
@@ -517,22 +555,19 @@ impl<'a> Decoder<'a> {
                                 scan_error = true;
                             }
                             mcu_decoder.reset();
+                            false
                         }
                         Err(e) => return Err(short_segment_error(&bit_reader, e)),
-                    }
+                    };
 
                     // IDCT and store into the component plane
-                    let block_x: usize = bx * bs;
-                    let block_y: usize = by * bs;
-                    let dst_offset: usize = block_y * comp_w + block_x;
-
-                    self.idct_block_into(
+                    self.idct_block_with_layout(
                         &coeffs,
                         qt_values,
                         &mut component_planes[comp_idx],
-                        dst_offset,
-                        comp_w,
-                        bs,
+                        idct.offset(bx, by),
+                        &idct,
+                        dc_only,
                     )?;
 
                     // This block read past the end of its segment (djpeg's

@@ -16,6 +16,10 @@ and `git log` between tags.
   through the pointer it published, so a caller may read the manager at any
   point, and a copy of the pointer taken before a second install still names
   it afterwards, as with upstream's permanent-pool managers.
+- Reduced per-block work on large, smooth baseline JPEGs, particularly
+  when decoding RGB thumbnails with `StreamingDecoder` (#793).
+- On 32-bit targets, baseline decode now rejects scaled component planes
+  whose byte count overflows `usize` before attempting to allocate them.
 
 ## [0.10.2] - 2026-12-11
 
