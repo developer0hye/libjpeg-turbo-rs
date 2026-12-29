@@ -2,8 +2,14 @@
 #[allow(unused_imports)]
 use alloc::boxed::Box;
 use alloc::sync::Arc;
+#[cfg(test)]
+use alloc::vec::Vec;
 
 use crate::common::error::{JpegError, Result};
+use crate::common::tables::{
+    AC_CHROMINANCE_BITS, AC_CHROMINANCE_VALUES, AC_LUMINANCE_BITS, AC_LUMINANCE_VALUES,
+    DC_CHROMINANCE_BITS, DC_CHROMINANCE_VALUES, DC_LUMINANCE_BITS, DC_LUMINANCE_VALUES,
+};
 
 const LOOKUP_BITS: usize = 10;
 const LOOKUP_SIZE: usize = 1 << LOOKUP_BITS;
@@ -135,11 +141,10 @@ impl HuffmanTable {
                 if ac_eligible {
                     let run: u8 = symbol >> 4;
                     let shift: usize = LOOKUP_BITS - total_bits as usize;
-                    for j in 0..fill_count {
-                        let idx: usize = code_shifted | j;
-                        let extra: i16 =
-                            ((idx >> shift) & ((1usize << mag_bits as usize) - 1)) as i16;
-                        let threshold: i16 = 1i16 << (mag_bits - 1);
+                    let threshold: i16 = 1i16 << (mag_bits - 1);
+                    // All indices with the same magnitude bits hold the same entry.
+                    let entries = fast[code_shifted..][..fill_count].chunks_exact_mut(1 << shift);
+                    for (extra, entries) in (0i16..).zip(entries) {
                         let value: i16 = if extra >= threshold {
                             extra
                         } else {
@@ -152,12 +157,10 @@ impl HuffmanTable {
                         } else {
                             base_entry
                         };
-                        fast[idx] = entry;
+                        entries.fill(entry);
                     }
                 } else {
-                    for j in 0..fill_count {
-                        fast[code_shifted | j] = base_entry;
-                    }
+                    fast[code_shifted..][..fill_count].fill(base_entry);
                 }
             }
         }
@@ -173,6 +176,21 @@ impl HuffmanTable {
             count: total_symbols,
             min_slow_length,
         })
+    }
+
+    /// The table of a DHT segment. Most files carry the tables of Annex K:
+    /// those segments get the process-wide table, any other one its own.
+    /// (Building four tables took 60 to 65% of the time to decode a 16x16
+    /// picture on an i5-10400.)
+    pub(crate) fn for_segment(bits: &[u8; 17], values: &[u8]) -> Result<Arc<Self>> {
+        // `bits[0]` stands for no code length.
+        match ANNEX_K
+            .iter()
+            .position(|(counts, symbols)| counts[1..] == bits[1..] && *symbols == values)
+        {
+            Some(index) => Ok(Arc::clone(&std_huffman_tables()[index])),
+            None => Ok(Arc::new(Self::build(bits, values)?)),
+        }
     }
 
     /// Look up a symbol from the first 16 bits of the bitstream.
@@ -295,6 +313,15 @@ impl<T: 'static> OnceBox<T> {
     }
 }
 
+/// Counts by code length and symbols of the tables in JPEG Annex K.3, in the
+/// order of [`std_huffman_tables`].
+const ANNEX_K: [(&[u8; 17], &[u8]); 4] = [
+    (&DC_LUMINANCE_BITS, &DC_LUMINANCE_VALUES),
+    (&DC_CHROMINANCE_BITS, &DC_CHROMINANCE_VALUES),
+    (&AC_LUMINANCE_BITS, &AC_LUMINANCE_VALUES),
+    (&AC_CHROMINANCE_BITS, &AC_CHROMINANCE_VALUES),
+];
+
 /// The four standard Huffman tables from JPEG Annex K.3, built once per
 /// process and shared by `Arc` (issue #351: they were previously rebuilt
 /// and deep-cloned on every `Decoder::new`).
@@ -305,30 +332,43 @@ impl<T: 'static> OnceBox<T> {
 pub fn std_huffman_tables() -> &'static [Arc<HuffmanTable>; 4] {
     static STD_TABLES: OnceBox<[Arc<HuffmanTable>; 4]> = OnceBox::new();
     STD_TABLES.get_or_init(|| {
-        use crate::common::tables::{
-            AC_CHROMINANCE_BITS, AC_CHROMINANCE_VALUES, AC_LUMINANCE_BITS, AC_LUMINANCE_VALUES,
-            DC_CHROMINANCE_BITS, DC_CHROMINANCE_VALUES, DC_LUMINANCE_BITS, DC_LUMINANCE_VALUES,
-        };
         // The Annex K constants are compile-time valid; `build` cannot fail.
-        [
-            Arc::new(
-                HuffmanTable::build(&DC_LUMINANCE_BITS, &DC_LUMINANCE_VALUES)
-                    .expect("Annex K DC luminance table is valid"),
-            ),
-            Arc::new(
-                HuffmanTable::build(&DC_CHROMINANCE_BITS, &DC_CHROMINANCE_VALUES)
-                    .expect("Annex K DC chrominance table is valid"),
-            ),
-            Arc::new(
-                HuffmanTable::build(&AC_LUMINANCE_BITS, &AC_LUMINANCE_VALUES)
-                    .expect("Annex K AC luminance table is valid"),
-            ),
-            Arc::new(
-                HuffmanTable::build(&AC_CHROMINANCE_BITS, &AC_CHROMINANCE_VALUES)
-                    .expect("Annex K AC chrominance table is valid"),
-            ),
-        ]
+        ANNEX_K.map(|(bits, values)| {
+            Arc::new(HuffmanTable::build(bits, values).expect("Annex K table is valid"))
+        })
     })
+}
+
+#[cfg(test)]
+mod tests_for_segment {
+    use super::*;
+
+    #[test]
+    fn segments_with_annex_k_tables_share_one_table() {
+        for (index, (bits, values)) in ANNEX_K.into_iter().enumerate() {
+            let shared: &Arc<HuffmanTable> = &std_huffman_tables()[index];
+            let table = HuffmanTable::for_segment(bits, values).expect("valid table");
+            assert!(Arc::ptr_eq(&table, shared), "table {index}");
+
+            // One other symbol, or one code moved to another length, is another table.
+            let mut other_values: Vec<u8> = values.to_vec();
+            other_values.swap(0, 1);
+            let table = HuffmanTable::for_segment(bits, &other_values).expect("valid table");
+            assert!(
+                !Arc::ptr_eq(&table, shared),
+                "table {index}, symbols swapped"
+            );
+            assert_eq!(table.values[..table.count], other_values);
+
+            let mut other_bits: [u8; 17] = *bits;
+            let last: usize = (1..=16).rev().find(|&length| bits[length] > 0).unwrap();
+            other_bits[last] -= 1;
+            let shorter: &[u8] = &values[..values.len() - 1];
+            let table = HuffmanTable::for_segment(&other_bits, shorter).expect("valid table");
+            assert!(!Arc::ptr_eq(&table, shared), "table {index}, one code less");
+            assert_eq!(table.count, shorter.len());
+        }
+    }
 }
 
 #[cfg(test)]
