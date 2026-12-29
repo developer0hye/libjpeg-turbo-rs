@@ -14,7 +14,7 @@
 //! as soon as the next strip decodes, reusing `saved_last_cb`/`saved_last_cr`
 //! as the top neighbor of the next strip's first chroma row.
 
-use super::color::{expand_nearest_row, fancy_h2v2_row_dispatch, MergedRows};
+use super::color::{expand_nearest_row, HalfChromaRows, MergedRows};
 use super::output::{expand_gray_row, pad_alpha_offset, take_out_buf, OutBuf};
 use super::raw_strips::{RawStreamState, ResolvedStripTables, StripLayout};
 use super::{Decoder, Image};
@@ -48,11 +48,9 @@ enum StripColorMode {
 /// Immutable per-decode parameters shared by the vertical fancy strip driver
 /// (`FancyH2V2` and `FancyH1V2`).
 struct VerticalFancyParams {
-    out_format: PixelFormat,
     out_width: usize,
     out_height: usize,
     row_bytes: usize,
-    full_width: usize,
     actual_cb_w: usize,
     actual_cb_h: usize,
     strip_count: usize,
@@ -62,6 +60,33 @@ struct VerticalFancyParams {
     y_off: usize,
     cb_off: usize,
     cr_off: usize,
+}
+
+impl VerticalFancyParams {
+    /// The luma and chroma samples that wait for the next strip.
+    fn border_lens(&self) -> (usize, usize) {
+        if self.strip_count > 1 {
+            (self.out_width, self.actual_cb_w)
+        } else {
+            (0, 0)
+        }
+    }
+
+    /// One allocation for `upsampled_len` bytes and the border rows behind them.
+    fn row_arena(&self, upsampled_len: usize) -> Result<Vec<u8>> {
+        let what: &'static str = "upsample row scratch";
+        let (border_y_len, border_c_len): (usize, usize) = self.border_lens();
+        let border_c_bytes: usize = checked_span(&[border_c_len, 2], "strip border chroma rows")?;
+        let arena_bytes: usize = upsampled_len
+            .checked_add(border_y_len)
+            .and_then(|n| n.checked_add(border_c_bytes))
+            .ok_or(crate::common::error::JpegError::LimitExceeded {
+                what,
+                actual: u64::MAX,
+                limit: isize::MAX as u64,
+            })?;
+        try_zeroed_bytes(arena_bytes, what)
+    }
 }
 
 impl<'a> Decoder<'a> {
@@ -100,10 +125,11 @@ impl<'a> Decoder<'a> {
     /// Shared single-pass strip driver for 2x vertical fancy upsampling
     /// (`FancyH2V2` 4:2:0 and `FancyH1V2` 4:4:0).
     ///
-    /// `filter_row(cur, neighbor, out, actual_cb_w, is_bottom_row)` computes
-    /// one upsampled chroma row from the current chroma row and its vertical
-    /// neighbor (`is_bottom_row == false` for the top pixel row of a chroma
-    /// pair, `true` for the bottom pixel row).
+    /// `convert_row(y, cur, neighbor, out, out_y)` converts output row `out_y`
+    /// from its luma row, the current chroma rows (Cb, Cr) and their vertical
+    /// neighbors: those above for the top pixel row of a chroma pair (`out_y`
+    /// even), those below for the bottom pixel row. `border` is what
+    /// `VerticalFancyParams::row_arena` put behind the upsampled rows.
     #[inline]
     #[allow(clippy::too_many_arguments)]
     fn decode_vertical_fancy_strips<F>(
@@ -114,27 +140,14 @@ impl<'a> Decoder<'a> {
         scratch: &mut [Vec<u8>; 3],
         out_bytes: &mut [u8],
         p: &VerticalFancyParams,
-        filter_row: F,
+        border: &mut [u8],
+        mut convert_row: F,
     ) -> Result<()>
     where
-        F: Fn(&[u8], &[u8], &mut [u8], usize, bool),
+        F: FnMut(&[u8], [&[u8]; 2], [&[u8]; 2], &mut [u8], usize),
     {
-        let border_y_len: usize = if p.strip_count > 1 { p.out_width } else { 0 };
-        let border_c_len: usize = if p.strip_count > 1 { p.actual_cb_w } else { 0 };
-        let upsample_bytes: usize = checked_span(&[p.full_width, 2], "upsample row scratch")?;
-        let border_c_bytes: usize = checked_span(&[border_c_len, 2], "strip border chroma rows")?;
-        let arena_bytes: usize = upsample_bytes
-            .checked_add(border_y_len)
-            .and_then(|n| n.checked_add(border_c_bytes))
-            .ok_or(crate::common::error::JpegError::LimitExceeded {
-                what: "upsample row scratch",
-                actual: u64::MAX,
-                limit: isize::MAX as u64,
-            })?;
-        let mut row_arena: Vec<u8> = try_zeroed_bytes(arena_bytes, "upsample row scratch")?;
-        let (cb_row, rest): (&mut [u8], &mut [u8]) = row_arena.split_at_mut(p.full_width);
-        let (cr_row, rest): (&mut [u8], &mut [u8]) = rest.split_at_mut(p.full_width);
-        let (saved_last_y, rest): (&mut [u8], &mut [u8]) = rest.split_at_mut(border_y_len);
+        let (border_y_len, border_c_len): (usize, usize) = p.border_lens();
+        let (saved_last_y, rest): (&mut [u8], &mut [u8]) = border.split_at_mut(border_y_len);
         let (saved_last_cb, saved_last_cr): (&mut [u8], &mut [u8]) =
             rest.split_at_mut(border_c_len);
         let mut deferred_out_y: Option<usize> = None;
@@ -152,15 +165,11 @@ impl<'a> Decoder<'a> {
             if let Some(out_y_bot) = deferred_out_y.take() {
                 let cb_below: &[u8] = &cb_strip[p.cb_off..p.cb_off + p.actual_cb_w];
                 let cr_below: &[u8] = &cr_strip[p.cr_off..p.cr_off + p.actual_cb_w];
-                filter_row(saved_last_cb, cb_below, cb_row, p.actual_cb_w, true);
-                filter_row(saved_last_cr, cr_below, cr_row, p.actual_cb_w, true);
-                self.color_convert_row(
-                    p.out_format,
+                convert_row(
                     saved_last_y,
-                    cb_row,
-                    cr_row,
-                    &mut out_bytes[out_y_bot * p.row_bytes..],
-                    p.out_width,
+                    [saved_last_cb, saved_last_cr],
+                    [cb_below, cr_below],
+                    &mut out_bytes[out_y_bot * p.row_bytes..][..p.row_bytes],
                     out_y_bot,
                 );
             }
@@ -189,15 +198,11 @@ impl<'a> Decoder<'a> {
 
                 let out_y_top: usize = cy * 2;
                 if out_y_top < p.out_height {
-                    filter_row(cb_cur, cb_above, cb_row, p.actual_cb_w, false);
-                    filter_row(cr_cur, cr_above, cr_row, p.actual_cb_w, false);
-                    self.color_convert_row(
-                        p.out_format,
-                        &y_strip[(cy_in_strip * 2) * p.y_w + p.y_off..],
-                        cb_row,
-                        cr_row,
-                        &mut out_bytes[out_y_top * p.row_bytes..],
-                        p.out_width,
+                    convert_row(
+                        &y_strip[(cy_in_strip * 2) * p.y_w + p.y_off..][..p.out_width],
+                        [cb_cur, cr_cur],
+                        [cb_above, cr_above],
+                        &mut out_bytes[out_y_top * p.row_bytes..][..p.row_bytes],
                         out_y_top,
                     );
                 }
@@ -226,15 +231,11 @@ impl<'a> Decoder<'a> {
                     } else {
                         (cb_cur, cr_cur)
                     };
-                    filter_row(cb_cur, cb_below, cb_row, p.actual_cb_w, true);
-                    filter_row(cr_cur, cr_below, cr_row, p.actual_cb_w, true);
-                    self.color_convert_row(
-                        p.out_format,
-                        &y_strip[(cy_in_strip * 2 + 1) * p.y_w + p.y_off..],
-                        cb_row,
-                        cr_row,
-                        &mut out_bytes[out_y_bot * p.row_bytes..],
-                        p.out_width,
+                    convert_row(
+                        &y_strip[(cy_in_strip * 2 + 1) * p.y_w + p.y_off..][..p.out_width],
+                        [cb_cur, cr_cur],
+                        [cb_below, cr_below],
+                        &mut out_bytes[out_y_bot * p.row_bytes..][..p.row_bytes],
                         out_y_bot,
                     );
                 }
@@ -625,11 +626,9 @@ impl<'a> Decoder<'a> {
             StripColorMode::FancyH2V2 => {
                 debug_assert_eq!(cb_w, cr_w, "uniform_chroma implies equal plane strides");
                 let params: VerticalFancyParams = VerticalFancyParams {
-                    out_format,
                     out_width,
                     out_height,
                     row_bytes,
-                    full_width,
                     actual_cb_w,
                     actual_cb_h,
                     strip_count,
@@ -640,6 +639,13 @@ impl<'a> Decoder<'a> {
                     cb_off,
                     cr_off,
                 };
+                let upsampled_len: usize =
+                    HalfChromaRows::upsampled_len(self, out_format, full_width)?;
+                let mut row_arena: Vec<u8> = params.row_arena(upsampled_len)?;
+                let (upsampled, border): (&mut [u8], &mut [u8]) =
+                    row_arena.split_at_mut(upsampled_len);
+                let mut rows: HalfChromaRows<'_> =
+                    HalfChromaRows::new(self, out_format, actual_cb_w, upsampled)?;
                 self.decode_vertical_fancy_strips(
                     &mut state,
                     comps,
@@ -647,17 +653,20 @@ impl<'a> Decoder<'a> {
                     &mut scratch,
                     out_bytes,
                     &params,
-                    |cur, neighbor, out, width, _is_bottom| {
-                        fancy_h2v2_row_dispatch(cur, neighbor, out, width);
+                    border,
+                    |y, cur, neighbor, out, out_y| {
+                        rows.convert(self, y, cur, Some(neighbor), out, out_y);
                     },
                 )?;
             }
             StripColorMode::FancyH2V1 => {
                 debug_assert_eq!(cb_w, cr_w, "uniform_chroma implies equal plane strides");
-                let arena_bytes: usize = checked_span(&[full_width, 2], "upsample row scratch")?;
-                let mut row_arena: Vec<u8> = try_zeroed_bytes(arena_bytes, "upsample row scratch")?;
-                let (cb_row, cr_row): (&mut [u8], &mut [u8]) = row_arena.split_at_mut(full_width);
-
+                let upsampled_len: usize =
+                    HalfChromaRows::upsampled_len(self, out_format, full_width)?;
+                let mut upsampled: Vec<u8> =
+                    try_zeroed_bytes(upsampled_len, "upsample row scratch")?;
+                let mut rows: HalfChromaRows<'_> =
+                    HalfChromaRows::new(self, out_format, actual_cb_w, &mut upsampled)?;
                 for strip in 0..strip_count {
                     self.raw_stream_strip_with_tables(
                         &mut state,
@@ -677,17 +686,15 @@ impl<'a> Decoder<'a> {
                     let cr_strip: &[u8] = &scratch[2];
                     for r in 0..active_rows {
                         let out_y: usize = y_start + r;
-                        let cb_src: &[u8] = &cb_strip[r * cb_w + cb_off..][..actual_cb_w];
-                        let cr_src: &[u8] = &cr_strip[r * cb_w + cr_off..][..actual_cb_w];
-                        self.fancy_upsample_h2v1(cb_src, actual_cb_w, cb_row);
-                        self.fancy_upsample_h2v1(cr_src, actual_cb_w, cr_row);
-                        self.color_convert_row(
-                            out_format,
-                            &y_strip[r * y_w + y_off..],
-                            cb_row,
-                            cr_row,
-                            &mut data[out_y * row_bytes..],
-                            out_width,
+                        rows.convert(
+                            self,
+                            &y_strip[r * y_w + y_off..][..out_width],
+                            [
+                                &cb_strip[r * cb_w + cb_off..][..actual_cb_w],
+                                &cr_strip[r * cb_w + cr_off..][..actual_cb_w],
+                            ],
+                            None,
+                            &mut data[out_y * row_bytes..][..row_bytes],
                             out_y,
                         );
                     }
@@ -696,11 +703,9 @@ impl<'a> Decoder<'a> {
             StripColorMode::FancyH1V2 => {
                 debug_assert_eq!(cb_w, cr_w, "uniform_chroma implies equal plane strides");
                 let params: VerticalFancyParams = VerticalFancyParams {
-                    out_format,
                     out_width,
                     out_height,
                     row_bytes,
-                    full_width,
                     actual_cb_w,
                     actual_cb_h,
                     strip_count,
@@ -711,6 +716,11 @@ impl<'a> Decoder<'a> {
                     cb_off,
                     cr_off,
                 };
+                let upsampled_len: usize = checked_span(&[full_width, 2], "upsample row scratch")?;
+                let mut row_arena: Vec<u8> = params.row_arena(upsampled_len)?;
+                let (upsampled, border): (&mut [u8], &mut [u8]) =
+                    row_arena.split_at_mut(upsampled_len);
+                let (cb_row, cr_row): (&mut [u8], &mut [u8]) = upsampled.split_at_mut(full_width);
                 self.decode_vertical_fancy_strips(
                     &mut state,
                     comps,
@@ -718,9 +728,14 @@ impl<'a> Decoder<'a> {
                     &mut scratch,
                     out_bytes,
                     &params,
-                    |cur, neighbor, out, width, is_bottom| {
-                        let bias: u16 = if is_bottom { 2 } else { 1 };
-                        Self::fancy_h1v2_row(cur, neighbor, out, width, bias);
+                    border,
+                    |y, cur, neighbor, out, out_y| {
+                        let bias: u16 = if out_y % 2 == 0 { 1 } else { 2 };
+                        Self::fancy_h1v2_row(cur[0], neighbor[0], cb_row, actual_cb_w, bias);
+                        Self::fancy_h1v2_row(cur[1], neighbor[1], cr_row, actual_cb_w, bias);
+                        self.color_convert_row(
+                            out_format, y, cb_row, cr_row, out, out_width, out_y,
+                        );
                     },
                 )?;
             }

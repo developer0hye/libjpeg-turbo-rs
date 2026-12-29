@@ -443,7 +443,9 @@ mod p4135_soundness_tests {
 
 #[cfg(test)]
 mod tests {
-    use crate::simd::x86_64::avx2_merged;
+    use crate::common::types::PixelFormat;
+    use crate::simd::x86_64::{avx2_half_chroma, avx2_merged};
+    use crate::simd::{half_chroma_scratch_len, HalfChromaRow};
 
     /// All 256 values of luma with all 65,536 pairs of chroma, through every
     /// kernel that uses this file's arithmetic, against `jdcolor.c`'s as the
@@ -455,6 +457,8 @@ mod tests {
             return;
         }
         const WIDTH: usize = 256;
+        let half: HalfChromaRow = avx2_half_chroma::kernel(PixelFormat::Rgb).expect("a kernel");
+        let mut sums: Vec<i16> = vec![0; half_chroma_scratch_len(WIDTH / 2)];
         let y: Vec<u8> = (0..=255).collect();
         let mut want: Vec<u8> = vec![0; 3 * WIDTH];
         let mut got: Vec<u8> = vec![0; 3 * WIDTH];
@@ -465,6 +469,10 @@ mod tests {
             assert!(got == want, "chroma as wide as luma, {pair:#06x}");
 
             let near: [&[u8]; 2] = [&cb[..WIDTH / 2], &cr[..WIDTH / 2]];
+            half(&y, near, Some(near), &mut sums, &mut got);
+            assert!(got == want, "4:2:0, {pair:#06x}");
+            half(&y, near, None, &mut sums, &mut got);
+            assert!(got == want, "4:2:2, {pair:#06x}");
             avx2_merged::avx2_merged_h2v1_ycbcr_to_rgb(&y, near[0], near[1], &mut got, WIDTH);
             assert!(got == want, "merged, {pair:#06x}");
         }

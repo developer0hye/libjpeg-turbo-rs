@@ -24,6 +24,8 @@
 // `SimdRoutines` for which fields that covers and why the rest are exempt.
 pub(crate) mod scalar;
 
+use crate::common::types::PixelFormat;
+
 #[cfg(test)]
 mod kernel_bounds_tests;
 #[cfg(test)]
@@ -43,7 +45,7 @@ mod simd_neon_encode_tests;
 #[cfg(test)]
 mod simd_neon_scaled_tests;
 #[cfg(test)]
-mod simd_parity_tests;
+pub(crate) mod simd_parity_tests;
 #[cfg(test)]
 mod simd_x86_tests;
 
@@ -108,12 +110,31 @@ fn require_bytes(entry: &str, plane: &str, slice_len: usize, width: usize, bpp: 
     );
 }
 
+/// Converts one row of `y.len()` pixels whose chroma has half as many columns:
+/// libjpeg's triangle filter ("fancy upsampling") and the color conversion in
+/// one pass.
+///
+/// `near` holds the nearest row of Cb and of Cr, `far` the second nearest ones
+/// (4:2:0) or nothing (4:2:2); each row holds at least `y.len().div_ceil(2)`
+/// samples. `sums` is scratch memory of [`half_chroma_scratch_len`] words, and
+/// `out` holds at least the bytes of the row. A kernel of this type checks the
+/// lengths itself and panics if one is too short.
+pub(crate) type HalfChromaRow =
+    fn(y: &[u8], near: [&[u8]; 2], far: Option<[&[u8]; 2]>, sums: &mut [i16], out: &mut [u8]);
+
+/// Words of scratch memory that a [`HalfChromaRow`] needs for `columns`
+/// columns of chroma: both planes, with the columns that a vector of 16
+/// reads before the first and behind the last.
+pub(crate) const fn half_chroma_scratch_len(columns: usize) -> usize {
+    2 * (columns + 18)
+}
+
 /// Function-pointer dispatch table for SIMD-accelerated decode operations.
 ///
 /// # Why some fields are public and others are not
 ///
-/// The kernels behind this table are `target_feature` functions that index on a
-/// `width` argument using unchecked loads and stores. A field is `pub` only
+/// Kernels behind this table are `target_feature` functions, and some index on
+/// a `width` argument using unchecked loads and stores. A field is `pub` only
 /// where the type alone makes that impossible to get wrong (P4-135, #474):
 ///
 /// * `idct_islow` / `idct_ifast` / `idct_float` — **`pub`**. Every parameter is
@@ -123,6 +144,8 @@ fn require_bytes(entry: &str, plane: &str, slice_len: usize, width: usize, bpp: 
 ///   length precondition that the type does not express, so calling them is
 ///   only safe once that precondition is checked. External callers go through
 ///   the identically named methods below, which check it first.
+/// * `half_chroma_row` — **`pub(crate)`**. It hands out a kernel that checks its
+///   lengths itself; only the decoder needs it.
 pub struct SimdRoutines {
     /// Combined dequant + IDCT (ISLOW) + level-shift + clamp → u8 output.
     /// `coeffs` and `quant` are both in natural (row-major) order.
@@ -148,6 +171,11 @@ pub struct SimdRoutines {
     /// `output` at least `in_width * 2`. Call
     /// [`SimdRoutines::fancy_upsample_h2v1()`] to have that checked.
     pub(crate) fancy_upsample_h2v1: fn(input: &[u8], in_width: usize, output: &mut [u8]),
+
+    /// The kernel that upsamples 4:2:0 or 4:2:2 chroma and converts to a pixel
+    /// format in one pass, where this build and CPU have one. Without it the
+    /// decoder upsamples a row of each plane and converts them afterwards.
+    pub(crate) half_chroma_row: fn(format: PixelFormat) -> Option<HalfChromaRow>,
 }
 
 impl SimdRoutines {

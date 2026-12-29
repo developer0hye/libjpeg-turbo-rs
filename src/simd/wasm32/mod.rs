@@ -25,6 +25,7 @@ pub fn routines() -> SimdRoutines {
         idct_float: crate::simd::scalar::scalar_idct_float,
         ycbcr_to_rgb_row: color::wasm_ycbcr_to_rgb_row,
         fancy_upsample_h2v1: upsample::wasm_fancy_upsample_h2v1,
+        half_chroma_row: |_| None,
     }
 }
 

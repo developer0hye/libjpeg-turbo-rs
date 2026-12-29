@@ -368,6 +368,9 @@ type RowKernel<'a> = Box<dyn FnMut(&mut [u8]) + 'a>;
 enum RowKind {
     /// Chroma as wide as luma.
     Full,
+    /// Chroma of half the width, filtered: 4:2:0 and 4:2:2.
+    HalfH2V2,
+    HalfH2V1,
     /// Chroma of half the width, repeated; RGB only.
     MergedH2V1,
     MergedH2V2,
@@ -379,17 +382,21 @@ enum RowKind {
 struct RowInput {
     luma: Vec<u8>,
     chroma: [Vec<u8>; 2],
+    /// The second nearest rows of 4:2:0.
+    far: [Vec<u8>; 2],
+    sums: Vec<i16>,
 }
 
 #[cfg(target_arch = "x86_64")]
 impl RowInput {
     fn new(rng: &mut Mulberry32, kind: RowKind, width: usize) -> Self {
-        use crate::simd::simd_parity_tests::random_plane_u8;
+        use crate::simd::{half_chroma_scratch_len, simd_parity_tests::random_plane_u8};
         let columns: usize = match kind {
             RowKind::Full => width,
             _ => width.div_ceil(2),
         };
-        // Noise reaches the limits of every channel, rows of 0 and 255 more so.
+        // Noise reaches the limits of every channel; the rows of 0 and 255
+        // reach the largest and the smallest sums of the filter.
         let mut plane = |len: usize| -> Vec<u8> {
             let mut plane: Vec<u8> = random_plane_u8(rng, len);
             if rng.next_u32().is_multiple_of(3) {
@@ -400,14 +407,19 @@ impl RowInput {
         Self {
             luma: plane(width),
             chroma: [plane(columns), plane(columns)],
+            far: [plane(columns), plane(columns)],
+            // What an earlier row left behind must not matter.
+            sums: vec![0x7A7A; half_chroma_scratch_len(columns)],
         }
     }
 
     /// The row by the scalar code, one format at a time from its RGB pixels.
     fn expected(&self, kind: RowKind, format: PixelFormat) -> Vec<u8> {
-        use crate::decode::{color, merged_upsample};
+        use crate::decode::{color, merged_upsample, upsample};
         let width: usize = self.luma.len();
+        let columns: usize = self.chroma[0].len();
         let mut rgb: Vec<u8> = vec![0; 3 * width];
+        let mut wide: [Vec<u8>; 2] = [vec![0; 2 * columns], vec![0; 2 * columns]];
         match kind {
             RowKind::MergedH2V1 | RowKind::MergedH2V2 => {
                 merged_upsample::merged_h2v1_ycbcr_to_rgb(
@@ -418,9 +430,15 @@ impl RowInput {
                     width,
                 );
             }
-            RowKind::Full => {
-                let [cb, cr]: &[Vec<u8>; 2] = &self.chroma;
-                color::ycbcr_to_rgb_row(&self.luma, cb, cr, &mut rgb, width);
+            RowKind::Full | RowKind::HalfH2V2 | RowKind::HalfH2V1 => {
+                for ((wide, near), far) in wide.iter_mut().zip(&self.chroma).zip(&self.far) {
+                    match kind {
+                        RowKind::HalfH2V2 => upsample::fancy_h2v2_row(near, far, wide, columns),
+                        RowKind::HalfH2V1 => upsample::fancy_h2v1(near, columns, wide, 2 * columns),
+                        _ => wide[..columns].copy_from_slice(near),
+                    }
+                }
+                color::ycbcr_to_rgb_row(&self.luma, &wide[0], &wide[1], &mut rgb, width);
             }
         }
         let bytes: usize = format.bytes_per_pixel();
@@ -439,11 +457,13 @@ impl RowInput {
     }
 
     /// The kernel under test, on these samples.
-    fn kernel(&self, kind: RowKind, format: PixelFormat) -> RowKernel<'_> {
-        use crate::simd::x86_64::{avx2_color, avx2_merged};
+    fn kernel(&mut self, kind: RowKind, format: PixelFormat) -> RowKernel<'_> {
+        use crate::simd::x86_64::{self, avx2_color, avx2_merged};
+        let routines: crate::simd::SimdRoutines = x86_64::routines();
         let width: usize = self.luma.len();
-        let y: &[u8] = &self.luma;
+        let (y, sums): (&[u8], &mut [i16]) = (&self.luma, &mut self.sums);
         let [cb, cr]: [&[u8]; 2] = [&self.chroma[0], &self.chroma[1]];
+        let far: [&[u8]; 2] = [&self.far[0], &self.far[1]];
         match kind {
             RowKind::Full => {
                 let convert = match format {
@@ -460,6 +480,11 @@ impl RowInput {
                     _ => unreachable!("not a packed format"),
                 };
                 Box::new(move |out| convert(y, cb, cr, out, width))
+            }
+            RowKind::HalfH2V2 | RowKind::HalfH2V1 => {
+                let kernel = (routines.half_chroma_row)(format).expect("a kernel");
+                let far: Option<[&[u8]; 2]> = (kind == RowKind::HalfH2V2).then_some(far);
+                Box::new(move |out| kernel(y, [cb, cr], far, sums, out))
             }
             RowKind::MergedH2V1 => Box::new(move |out| {
                 avx2_merged::avx2_merged_h2v1_ycbcr_to_rgb(y, cb, cr, out, width);
@@ -479,7 +504,9 @@ impl RowInput {
 fn row_kernels() -> Vec<(RowKind, PixelFormat)> {
     let mut kernels: Vec<(RowKind, PixelFormat)> = Vec::new();
     for format in PACKED_FORMATS {
-        kernels.push((RowKind::Full, format));
+        for kind in [RowKind::Full, RowKind::HalfH2V2, RowKind::HalfH2V1] {
+            kernels.push((kind, format));
+        }
     }
     kernels.push((RowKind::MergedH2V1, PixelFormat::Rgb));
     kernels.push((RowKind::MergedH2V2, PixelFormat::Rgb));
@@ -499,8 +526,15 @@ fn avx2_row_kernels_match_scalar_at_every_width() {
     }
     let mut rng: Mulberry32 = Mulberry32::new(0xB0B0_0011);
     for (kind, format) in row_kernels() {
-        for width in (1..=100).chain([255, 256, 257]) {
-            let input: RowInput = RowInput::new(&mut rng, kind, width);
+        // The filter has a rule of its own for one and two columns, which the
+        // decoder handles before it asks for a kernel.
+        let least: usize = if matches!(kind, RowKind::HalfH2V2 | RowKind::HalfH2V1) {
+            5
+        } else {
+            1
+        };
+        for width in (least..=100).chain([255, 256, 257]) {
+            let mut input: RowInput = RowInput::new(&mut rng, kind, width);
             let want: Vec<u8> = input.expected(kind, format);
             let mut exact: Vec<u8> = vec![0; want.len()];
             input.kernel(kind, format)(&mut exact);
@@ -535,12 +569,20 @@ fn avx2_row_kernels_refuse_slices_that_are_one_item_short() {
         for width in [32usize, 33, 64, 97] {
             let columns: usize = RowInput::new(&mut rng, kind, width).chroma[0].len();
             let bytes: usize = format.bytes_per_pixel() * width;
-            // (which slice, how it is cut)
+            // (which slice, how it is cut); luma defines the width of a row in
+            // the kernels that take none, so those cannot see it cut.
             type Cut = fn(&mut RowInput);
             let mut cuts: Vec<(&str, Cut)> = Vec::new();
             cuts.push(("Cb", |input| _ = input.chroma[0].pop()));
             cuts.push(("Cr", |input| _ = input.chroma[1].pop()));
-            let refused = |what: &str, input: &RowInput, len: usize| {
+            if kind == RowKind::HalfH2V2 {
+                cuts.push(("Cb of the other row", |input| _ = input.far[0].pop()));
+                cuts.push(("Cr of the other row", |input| _ = input.far[1].pop()));
+            }
+            if matches!(kind, RowKind::HalfH2V2 | RowKind::HalfH2V1) {
+                cuts.push(("scratch", |input| _ = input.sums.pop()));
+            }
+            let refused = |what: &str, input: &mut RowInput, len: usize| {
                 let mut out: Vec<u8> = vec![0xA5; len];
                 let mut kernel: RowKernel<'_> = input.kernel(kind, format);
                 let result = catch_unwind(AssertUnwindSafe(|| kernel(&mut out)));
@@ -557,10 +599,10 @@ fn avx2_row_kernels_refuse_slices_that_are_one_item_short() {
                 let mut input: RowInput = RowInput::new(&mut rng, kind, width);
                 assert_eq!(input.chroma[0].len(), columns);
                 cut(&mut input);
-                refused(what, &input, bytes);
+                refused(what, &mut input, bytes);
             }
-            let input: RowInput = RowInput::new(&mut rng, kind, width);
-            refused("output", &input, bytes - 1);
+            let mut input: RowInput = RowInput::new(&mut rng, kind, width);
+            refused("output", &mut input, bytes - 1);
         }
     }
 }

@@ -369,6 +369,7 @@
 - [x] AVX2 color conversion for every packed 8-bit format (8- and 16-bit lanes, 32 pixels a step)
 - [x] AVX2 upsample
 - [x] AVX2 vertical blend for H2V2
+- [x] AVX2 fancy upsampling and color conversion in one pass for H2V2 and H2V1
 - [x] AVX2 merged H2V1 upsample + color convert
 - [x] AVX2 merged H2V2 upsample + color convert
 - [x] Row-streaming H2V2 / H2V1 / H1V2 upsample+color pipeline (fused, no full-plane alloc)

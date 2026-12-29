@@ -75,6 +75,26 @@ pub(super) fn load_widened(from: &[u8; 16]) -> __m256i {
     _mm256_cvtepu8_epi16(unsafe { _mm_loadu_si128(from.as_ptr().cast()) })
 }
 
+/// The 16 words from `from[AT]` on.
+#[inline]
+#[target_feature(enable = "avx2")]
+pub(super) fn load_words<const AT: usize, const N: usize>(from: &[i16; N]) -> __m256i {
+    const { assert!(AT + 16 <= N) };
+    // SAFETY: reads 16 words that lie inside the array (asserted above); the
+    // load has no alignment need.
+    unsafe { _mm256_loadu_si256(from.as_ptr().add(AT).cast()) }
+}
+
+/// The 16 words of `v` to `to[AT..]`.
+#[inline]
+#[target_feature(enable = "avx2")]
+pub(super) fn store_words<const AT: usize, const N: usize>(v: __m256i, to: &mut [i16; N]) {
+    const { assert!(AT + 16 <= N) };
+    // SAFETY: writes 16 words that lie inside the array (asserted above); the
+    // store has no alignment need.
+    unsafe { _mm256_storeu_si256(to.as_mut_ptr().add(AT).cast(), v) }
+}
+
 /// The lower 16 bytes of `v` to `to[AT..]`, the upper 16 to `to[AT + FAR..]`.
 ///
 /// Written with intrinsics, LLVM joins neighbouring stores of this kind into
@@ -154,6 +174,8 @@ macro_rules! two_registers {
     )* }
 }
 two_registers! {
+    /// Words to signed bytes with saturation, in each half `a` before `b`.
+    pack_words = "vpacksswb {r}, {a}, {b}";
     /// Words to unsigned bytes with saturation, in each half `a` before `b`.
     pack_words_unsigned = "vpackuswb {r}, {a}, {b}";
     low_bytes = "vpunpcklbw {r}, {a}, {b}";
@@ -162,6 +184,10 @@ two_registers! {
     high_words = "vpunpckhwd {r}, {a}, {b}";
     low_dwords = "vpunpckldq {r}, {a}, {b}";
     high_dwords = "vpunpckhdq {r}, {a}, {b}";
+    /// The lower halves of `a` and `b`.
+    lower_halves = "vperm2i128 {r}, {a}, {b}, 0x20";
+    /// The upper halves of `a` and `b`.
+    upper_halves = "vperm2i128 {r}, {a}, {b}, 0x31";
 }
 
 /// Words of `a`, or of `b` where `MASK` (for each half the same 8 bits) is set.

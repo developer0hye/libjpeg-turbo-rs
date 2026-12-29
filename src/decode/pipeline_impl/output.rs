@@ -1,4 +1,4 @@
-use super::color::{fancy_h2v2_row_dispatch, fancy_h2v2_strided_dispatch};
+use super::color::{fancy_h2v2_strided_dispatch, HalfChromaRows};
 use super::{upsample_generic_nearest, Decoder, Image, ImageInfo};
 use crate::common::error::{DecodeWarning, JpegError, Result};
 use crate::common::quant_table::QuantTable;
@@ -1414,11 +1414,12 @@ impl<'a> Decoder<'a> {
                     // Process 2 output rows at a time, keeping data in L1/L2 cache.
                     let mut data = take_out_buf(sink, data_size)?;
 
-                    // Small per-row upsample buffers (2 rows × full_width per component)
-                    let mut cb_row_top = vec![0u8; full_width];
-                    let mut cb_row_bot = vec![0u8; full_width];
-                    let mut cr_row_top = vec![0u8; full_width];
-                    let mut cr_row_bot = vec![0u8; full_width];
+                    let upsampled_len: usize =
+                        HalfChromaRows::upsampled_len(self, out_format, full_width)?;
+                    let mut upsampled: Vec<u8> =
+                        try_zeroed_bytes(upsampled_len, "upsample row scratch")?;
+                    let mut rows: HalfChromaRows<'_> =
+                        HalfChromaRows::new(self, out_format, actual_cb_w, &mut upsampled)?;
 
                     // Use actual chroma dimensions for upsample (not MCU-padded).
                     let cb_off: usize = comp_x_offsets[1];
@@ -1453,39 +1454,23 @@ impl<'a> Decoder<'a> {
                             cr_cur
                         };
 
-                        // Fused vertical+horizontal upsample for top output row
-                        fancy_h2v2_row_dispatch(cb_cur, cb_above, &mut cb_row_top, actual_cb_w);
-                        fancy_h2v2_row_dispatch(cr_cur, cr_above, &mut cr_row_top, actual_cb_w);
-
-                        // Fused vertical+horizontal upsample for bottom output row
-                        fancy_h2v2_row_dispatch(cb_cur, cb_below, &mut cb_row_bot, actual_cb_w);
-                        fancy_h2v2_row_dispatch(cr_cur, cr_below, &mut cr_row_bot, actual_cb_w);
-
-                        // Color convert both output rows immediately
-                        let out_y_top = cy * 2;
-                        let out_y_bot = cy * 2 + 1;
+                        // The top output row takes the chroma row above as
+                        // its second nearest, the bottom one the row below.
                         let y_off: usize = comp_x_offsets[0];
-                        if out_y_top < out_height {
-                            self.color_convert_row(
-                                out_format,
-                                &y_plane[out_y_top * y_width + y_off..],
-                                &cb_row_top,
-                                &cr_row_top,
-                                &mut data[out_y_top * out_width * bpp..],
-                                out_width,
-                                out_y_top,
-                            );
-                        }
-                        if out_y_bot < out_height {
-                            self.color_convert_row(
-                                out_format,
-                                &y_plane[out_y_bot * y_width + y_off..],
-                                &cb_row_bot,
-                                &cr_row_bot,
-                                &mut data[out_y_bot * out_width * bpp..],
-                                out_width,
-                                out_y_bot,
-                            );
+                        for (out_y, far) in [
+                            (cy * 2, [cb_above, cr_above]),
+                            (cy * 2 + 1, [cb_below, cr_below]),
+                        ] {
+                            if out_y < out_height {
+                                rows.convert(
+                                    self,
+                                    &y_plane[out_y * y_width + y_off..][..out_width],
+                                    [cb_cur, cr_cur],
+                                    Some(far),
+                                    &mut data[out_y * out_width * bpp..][..out_width * bpp],
+                                    out_y,
+                                );
+                            }
                         }
                     }
 
@@ -1526,9 +1511,12 @@ impl<'a> Decoder<'a> {
                 {
                     let mut data = take_out_buf(sink, data_size)?;
 
-                    // Per-row upsample scratch (full_width per component).
-                    let mut cb_row: Vec<u8> = vec![0u8; full_width];
-                    let mut cr_row: Vec<u8> = vec![0u8; full_width];
+                    let upsampled_len: usize =
+                        HalfChromaRows::upsampled_len(self, out_format, full_width)?;
+                    let mut upsampled: Vec<u8> =
+                        try_zeroed_bytes(upsampled_len, "upsample row scratch")?;
+                    let mut rows: HalfChromaRows<'_> =
+                        HalfChromaRows::new(self, out_format, actual_cb_w, &mut upsampled)?;
 
                     let cb_off: usize = comp_x_offsets[1];
                     let cr_off: usize = comp_x_offsets[2];
@@ -1549,15 +1537,12 @@ impl<'a> Decoder<'a> {
                             [y * cb_w + cb_off..y * cb_w + cb_off + actual_cb_w];
                         let cr_src = &component_planes[2]
                             [y * cb_w + cr_off..y * cb_w + cr_off + actual_cb_w];
-                        self.fancy_upsample_h2v1(cb_src, actual_cb_w, &mut cb_row);
-                        self.fancy_upsample_h2v1(cr_src, actual_cb_w, &mut cr_row);
-                        self.color_convert_row(
-                            out_format,
-                            &y_plane[y * y_width + y_off..],
-                            &cb_row,
-                            &cr_row,
-                            &mut data[y * out_width * bpp..],
-                            out_width,
+                        rows.convert(
+                            self,
+                            &y_plane[y * y_width + y_off..][..out_width],
+                            [cb_src, cr_src],
+                            None,
+                            &mut data[y * out_width * bpp..][..out_width * bpp],
                             y,
                         );
                     }
