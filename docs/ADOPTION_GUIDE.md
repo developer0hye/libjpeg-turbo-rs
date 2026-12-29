@@ -175,7 +175,7 @@ Open on `main` (the [OPEN Items table](LAST_MILE.md#open-items) is the full list
 | [P4-213](last_mile/phase4.md#p4-213-cmykycck-12-bit-and-lossless-decodes-stage-a-full-size-copy-even-when-given-a-caller-buffer--open) | 8-bit CMYK/YCCK and lossless decodes stage a full-size copy even into a caller buffer, and `max_memory` does not count it. |
 | [P4-219](last_mile/phase4.md#p4-219-12-bit-decodes-ignore-the-horizontal-crop-and-tjhandles-1216-bit-decompress-ignores-the-cropping-region-entirely--open) | 12-bit decodes ignore the horizontal crop. |
 | [P4-221](last_mile/phase4.md#p4-221-encode-path-allocations-still-need-fallible-storage-and-a-coverage-gate--open) | Some encoder allocations, including writer growth, can still abort on refusal. |
-| [P4-217](last_mile/phase4.md#p4-217-no-written-release-semver-msrv-or-security-policy-no-private-reporting-route-and-no-api-check-before-publish--partial-policy-api-gate-and-affected-version-record-landed-private-reporting-route-not-enabled-oss-fuzz-not-submitted) | GitHub private vulnerability reporting is not enabled yet; [`SECURITY.md`](../SECURITY.md) gives the fallback. |
+| [P4-217](last_mile/phase4.md#p4-217-no-written-release-semver-msrv-or-security-policy-no-private-reporting-route-and-no-api-check-before-publish--partial-policy-api-gate-affected-version-record-and-private-reporting-route-landed-oss-fuzz-not-submitted) | OSS-Fuzz enrollment is not submitted. GitHub private vulnerability reporting is enabled; [`SECURITY.md`](../SECURITY.md) describes it. |
 
 Also open on `main`, filed by the pull requests linked:
 

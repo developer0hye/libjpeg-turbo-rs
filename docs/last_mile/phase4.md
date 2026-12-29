@@ -267,7 +267,7 @@ The companion C-boundary sanitizer harness is implemented as part of this closur
 
 The single remaining follow-up is the actual upstream PR to `google/oss-fuzz`, which is a maintainer action requiring a `google/oss-fuzz` fork + write access (not an in-repo engineering change). Tracked under **P2-H** in `/Users/yhkwon/.claude/plans/dreamy-moseying-swing.md`.
 
-**Re-checked 2026-10-07 ([P4-217](#p4-217-no-written-release-semver-msrv-or-security-policy-no-private-reporting-route-and-no-api-check-before-publish--partial-policy-api-gate-and-affected-version-record-landed-private-reporting-route-not-enabled-oss-fuzz-not-submitted)):** "ready" did not hold. OSS-Fuzz supports only `address` for Rust, so `undefined`/`memory` were removed, and the `cargo install … || true` step was dropped; the files have never been built with `helper.py`. Submission is tracked under P4-217.
+**Re-checked 2026-10-07 ([P4-217](#p4-217-no-written-release-semver-msrv-or-security-policy-no-private-reporting-route-and-no-api-check-before-publish--partial-policy-api-gate-affected-version-record-and-private-reporting-route-landed-oss-fuzz-not-submitted)):** "ready" did not hold. OSS-Fuzz supports only `address` for Rust, so `undefined`/`memory` were removed, and the `cargo install … || true` step was dropped; the files have never been built with `helper.py`. Submission is tracked under P4-217.
 
 ## P4-12. Encoder / Decoder Hard-Case Parity Corpus — **CLOSED 2026-05-17**
 
@@ -14022,7 +14022,7 @@ missing feature on a different decode path, overlapping
 [P4-199](#p4-199-setdecompparameters-publishes-thirteen-handle-parameters-our-8-bit-decode-publishes-eight-and-the-1216-bit-ones-publish-three-and-ignore-the-handles-limits--closed-2026-10-07)'s
 work on what the 12/16-bit entry points read from the handle.
 
-## P4-217. No Written Release, SemVer, MSRV or Security Policy, No Private Reporting Route, and No API Check Before Publish — **PARTIAL: policy, API gate and affected-version record landed; private reporting route not enabled, OSS-Fuzz not submitted**
+## P4-217. No Written Release, SemVer, MSRV or Security Policy, No Private Reporting Route, and No API Check Before Publish — **PARTIAL: policy, API gate, affected-version record and private reporting route landed; OSS-Fuzz not submitted**
 
 **GitHub:** [#638](https://github.com/developer0hye/libjpeg-turbo-rs/issues/638) — #635 Milestone E (first execution ticket 8, policy half) and Milestone A's disclosure review.
 
@@ -14037,9 +14037,9 @@ previous one, while `main` already carries breaking changes since 0.8.0.
 1. `SECURITY.md` (supported versions, backport rule, private route, scope) and
    `docs/security/AFFECTED_VERSIONS.md` (every known memory-safety/abort finding
    mapped to the published versions it affects, from the crates.io tarballs).
-   **Remaining:** the route it names — GitHub private vulnerability reporting —
-   must be enabled on the repository by the maintainer, and the 7-day
-   acknowledgement it promises confirmed.
+   The route it names, GitHub private vulnerability reporting, is enabled
+   (the command above returned `{"enabled":true}` on 2026-12-29).
+   **Remaining (maintainer):** confirm the 7-day acknowledgement it promises.
 2. `docs/STABILITY.md` (SemVer per crate, what is public API — the low-level
    `pub mod`s are explicitly not covered yet — MSRV, features, deprecation,
    `#[non_exhaustive]` errors, threads, resource limits per #516) and
@@ -14063,7 +14063,10 @@ previous one, while `main` already carries breaking changes since 0.8.0.
    `project.yaml` listed `undefined` and `memory`, which OSS-Fuzz does not
    support for Rust (address only), and `build.sh` installed `cargo-fuzz` at
    build time with `|| true`; both fixed, and `oss-fuzz/README.md` no longer
-   claims readiness. **Remaining (maintainer):** confirm the contact address in
+   claims readiness. `build.sh` builds ten targets since 2026-12-29:
+   `fuzz_decompress_precision`, `fuzz_transform_options` and
+   `fuzz_api_sequence` were missing (noted in #713).
+   **Remaining (maintainer):** confirm the contact address in
    `project.yaml` (it names a work address), run `helper.py build_fuzzers`, and
    submit to `google/oss-fuzz` — or run an equivalent sustained campaign.
 
@@ -19492,3 +19495,27 @@ raster and counts restarts in blocks while preserving the raw API's padded
 strides. `grayscale_nonunit_sampling_uses_the_block_raster` covers 1×2,
 2×1, 2×2, 1×4 and 4×1 with and without restart markers. All 20 decodes
 match `djpeg` at 16×16 and 19×33.
+
+## P4-346. A Failed npm Publish Keeps a Release From Getting Its GitHub Release and Native Bundles — **OPEN**
+
+**GitHub:** none; first recorded in #713, checked again 2026-12-29.
+
+**What it is.** `Publish to npm` (`publish-wasm` in `release.yml`) failed in
+all four tag runs since v0.9.0: 41303820398 (v0.9.0), 46435021511 (v0.10.0),
+47344983764 (v0.10.1) and 48909688993 (v0.10.2). The last one ends with
+`npm error 404 Not Found - PUT https://registry.npmjs.org/libjpeg-turbo-rs-wasm`.
+The registry has the package, with 0.2.2 as its newest version, so the likely
+cause is a token that may not publish it; that has not been confirmed.
+
+`github-release` needs `publish-wasm` to succeed, so all four runs skipped it.
+v0.9.0, v0.10.0 and v0.10.1 are on crates.io and have attested bundles in
+their runs, but no GitHub Release. The one of v0.10.2 was created outside its
+run.
+
+**Acceptance criteria.**
+
+1. The npm step succeeds for a tag (a maintainer has to renew the token or set
+   up trusted publishing), or npm is dropped as a channel and the documents
+   say so.
+2. A failure of the npm step no longer skips `github-release`: the release and
+   the bundles are published and the run still ends red.

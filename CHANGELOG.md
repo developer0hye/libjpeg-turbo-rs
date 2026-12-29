@@ -19,7 +19,62 @@ and `git log` between tags.
 - Reduced per-block work on large, smooth baseline JPEGs, particularly
   when decoding RGB thumbnails with `StreamingDecoder` (#793).
 - On 32-bit targets, baseline decode now rejects scaled component planes
-  whose byte count overflows `usize` before attempting to allocate them.
+  whose byte count overflows `usize` before attempting to allocate them, and
+  packed output checks its byte count before allocating or slicing the
+  caller's buffer (#801).
+- Packed decodes of CMYK and YCCK JPEGs whose components are sampled
+  independently no longer panic: each component is upsampled on its own grid,
+  and the output matches libjpeg-turbo (#795, #725, P4-161). A four-component
+  image that needs a fractional expansion is refused for packed output, as
+  libjpeg-turbo refuses it, and its raw samples still decode (P4-294, still
+  open for the other entry points). The offset of a scaled horizontal crop no
+  longer overflows beyond column 65535.
+- `compress_lossless_arithmetic` (SOF11) coded a wrong difference where its
+  running sum left the 16-bit range, so the round trip of a 640x480 RGB photo
+  changed 583,778 channel values. The encoder now codes each difference
+  directly, and the decoder also reads the files that earlier releases wrote
+  (#798, P4-341). Decoding SOF11 resets prediction and statistics at every
+  restart marker, which it ignored before (P4-253).
+- Lossless decoding with predictors 5 to 7 used a neighbour that had already
+  been cut to the output precision, which changed single samples (#798).
+- 12-bit grayscale frames with a sampling factor other than 1x1 decoded their
+  blocks in the wrong order (#798, P4-345). Progressive, multi-scan and
+  arithmetic 12-bit DCT frames, which this port does not decode, are refused.
+  Before, they were read as one sequential Huffman scan and returned wrong
+  samples with `Ok` (#650, P4-223).
+- Encoding refuses a width or height above 65,535 in the 12-bit, 16-bit and
+  arbitrary-precision APIs, which wrote a wrapped frame size before (#798,
+  P4-342, P4-344).
+- Optimized Huffman tables keep symbols whose code would be longer than 32
+  bits before the length limit and count beyond one billion samples (#798,
+  P4-343).
+- `yuv::decode_yuv` and `yuv::decode_yuv_planes` returned zeros for a single
+  grayscale plane decoded to RGB565 or CMYK. RGB565 is now converted, and
+  CMYK is refused with `JpegError::CorruptData`, as it already was for three
+  planes (#796).
+- The floating-point IDCT no longer overflows in builds with overflow checks
+  when a sample saturates (#800, P4-74a). Its output is unchanged.
+
+### Changed
+
+- Several paths are faster than in 0.10.2 with unchanged output, apart from
+  the fixes above. The times are for a 1920x1080 photo on Apple M2, and each
+  pull request also reports a Linux x86-64 run:
+  - standalone YUV conversion (`yuv::encode_yuv`, `yuv::decode_yuv` and their
+    `_planes` variants): RGB to 4:2:0 11.5 to 2.6 ms, 4:2:0 to RGB 12.6 to
+    0.9 ms (#796);
+  - encoding with 4:4:0 and 4:1:1 chroma or optimized Huffman tables: 4:4:0
+    at quality 75 36.3 to 17.4 ms, optimized 4:2:0 at quality 85 34.7 to
+    24.6 ms (#797);
+  - lossless and 12-bit coding, which now work row by row: 8-bit lossless RGB
+    encoding 35.5 to 19.3 ms and decoding 66.4 to 29.8 ms, 12-bit 4:2:0
+    encoding 34.6 to 17.8 ms and decoding 34.1 to 16.2 ms (#798);
+  - arithmetic coding: sequential encoding 157.8 to 99.7 ms and decoding
+    157.2 to 110.7 ms (#799);
+  - decoding with the fast and floating-point IDCT: 15.5 to 12.5 ms and 13.5
+    to 11.4 ms (#800);
+  - nearest-neighbour upsampling: 4:2:0 to RGB 18.4 to 15.9 ms, 4:2:2 to
+    RGB565 31.5 to 20.9 ms (#801).
 
 ## [0.10.2] - 2026-12-11
 

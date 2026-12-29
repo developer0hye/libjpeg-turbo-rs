@@ -32,7 +32,7 @@ python infra/helper.py build_fuzzers --sanitizer address libjpeg-turbo-rs
 python infra/helper.py run_fuzzer libjpeg-turbo-rs fuzz_decompress -- -max_total_time=30
 ```
 
-## Status — not enrolled (re-checked 2026-10-07, P4-217)
+## Status — not enrolled (re-checked 2026-10-07, targets 2026-12-29, P4-217)
 
 Files in this directory are **not** evidence of enrollment: no
 `projects/libjpeg-turbo-rs` exists in `google/oss-fuzz` until a maintainer
@@ -45,8 +45,10 @@ submits it. Re-checked against the current
       listed until 2026-10-07.)
 - [x] No build-time tool install: `cargo-fuzz` is preinstalled in the base
       image. (`build.sh` used to `cargo install` a pinned copy with `|| true`.)
-- [x] Fuzz target set covers decode, encode round-trip, transform,
-      progressive, and coefficient surfaces.
+- [x] Fuzz target set covers decode, 12- and 16-bit decode, lenient decode,
+      encode round-trip, transforms and their options, progressive,
+      coefficient and API-sequence surfaces: the ten targets that need no C
+      library. (Three of them were missing from `build.sh` until 2026-12-29.)
 - [ ] **Maintainer decision:** `primary_contact` / `auto_ccs` in
       `project.yaml` name a work address; OSS-Fuzz sends crash reports there,
       so it must be the address the maintainer wants for security reports.
