@@ -19752,3 +19752,57 @@ run.
    say so.
 2. A failure of the npm step no longer skips `github-release`: the release and
    the bundles are published and the run still ends red.
+
+## P4-357. Float Decoding Differs From `djpeg -dct float` in Some Samples — **OPEN**
+
+**GitHub:** none. Found by an independent check of #803, which does not change
+it.
+
+**What it is.** `DctMethod::Float` runs the scalar `idct_float_8x8`
+(`src/decode/idct.rs`) on every backend. On 272 pictures (the fixtures in
+`tests/fixtures` and cuts of photographs, graphics and checkerboards) against
+libjpeg-turbo 3.2.0:
+
+| Scale | x86-64: pictures that differ | Apple M2 |
+|---|---:|---:|
+| 1/1 | 113 | 35 |
+| 1/2 | 51 | 14 |
+| 1/4, 1/8 | 0 | 0 |
+
+Only the 8x8 transform differs: at 1/2 it is the one of 4:2:0 chroma. Counted
+at 1/1, `photo_640x480_420.jpg` has 2,051 other samples of 921,600 on x86-64
+and 19 on the M2, `photo_1920x1080_444.jpg` 128 and 36 of 6,220,800, none by
+more than 2. The x86-64 figures were taken under Rosetta and are the same with
+and without AVX2. `DctMethod::IsLow`, the default, has no other sample in the
+same 1,088 decodes of each machine.
+
+The two suites that compare with `djpeg -dct float` do not show it:
+`cross_check_dct_decode.rs` uses two small gradients, and
+`baseline_strip_parity.rs` allows a difference of 2 on x86-64.
+
+**Hypothesis (not checked).** C runs `jsimd_idct_float_sse2` on x86-64, which
+rounds to nearest where `jidctflt.c` adds 0.5 and truncates. On Arm C has no
+SIMD kernel, and its compiler may join multiplications and additions of
+`jidctflt.c`.
+
+**Acceptance criteria.** Either decode as C's own backend does on each
+architecture, with a comparison on the photographs of `tests/fixtures`, or say
+in `docs/FEATURE_PARITY.md` that float decoding is not bit-exact and by how
+much.
+
+## P4-358. `DctMethod::IsFast` Decoding on x86-64 Does Not Wrap Like libjpeg-turbo's SSE2 Kernel — **OPEN**
+
+**GitHub:** none. Found by an independent check of #803, which does not change
+it.
+
+**What it is.** `DctMethod::IsFast` runs the scalar transform in 32 bits. C's
+x86-64 build runs `jsimd_idct_ifast_sse2` in 16 bits, which wraps where a
+block's values are too large for them. One of the 272 pictures of P4-357 has
+such blocks: `real_world/zune_synthetic_progressive_533x800.jpg`. At 1/1,
+740,600 of its 1,279,200 samples differ from `djpeg -dct fast` of
+libjpeg-turbo 3.2.0, by up to 254; at 1/2 it differs too. With
+`JSIMD_FORCENONE=1`, `djpeg` gives our output. On the Apple M2 there is no
+difference. The other 271 pictures have none on either machine.
+
+**Acceptance criteria.** That picture decodes like `djpeg -dct fast` on x86-64
+too, at 1/1 and 1/2, by a 16-bit kernel or by wrapping in the scalar one.
