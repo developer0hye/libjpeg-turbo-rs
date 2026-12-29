@@ -3,13 +3,11 @@
 //! The criterion names "post-allocation-failure state" as a surface no job
 //! covered, and the reason is that nothing in this repository could produce the
 //! state at all: every existing test asks the allocator for what it can supply.
-//! The fallible-allocation work (P4-136, P4-144) routes every input-derived size
-//! through `common::try_alloc` so a refusal becomes
-//! [`JpegError::AllocationFailed`] instead of an `abort`, and
-//! `tests/decode_limits.rs` proves the *limit* checks reject oversized
-//! geometry — but a limit refusing a header is not the allocator refusing a
-//! buffer. The difference is the half-built object: which buffers exist, which
-//! are partially written, and whether the next call reads them.
+//! The fallible-allocation work (P4-136, P4-144 and P4-216) routes
+//! selected input-derived allocations through `common::try_alloc`.
+//! An allocator refusing a buffer can leave partially built objects.
+//! The limit checks in `tests/decode_limits.rs` run before allocation
+//! and therefore cannot test this state.
 //!
 //! So this suite injects the refusal. A `#[global_allocator]` fails any
 //! allocation of an **exact size** armed **on the calling thread only**, so one
@@ -20,17 +18,15 @@
 //! `try_zeroed_bytes`'s `alloc_zeroed` (which the allocator below also
 //! intercepts), and a `>=` rule would also catch whatever else happens
 //! to be large — including an *infallible* allocation, which aborts the process
-//! instead of failing an assertion. Then it asserts three
-//! things per case, in this order:
+//! instead of failing an assertion.
 //!
-//! 1. the call reports `AllocationFailed` rather than aborting or succeeding;
-//! 2. the injector actually fired — a refusal count, because "returns an error
-//!    while armed" is also what a limit check does, and a test that cannot tell
-//!    those apart is measuring nothing;
-//! 3. the object is still usable: the *same* decoder, after disarming, produces
-//!    exactly the bytes a never-refused decode produces.
+//! The tests verify that the injector fired and that required storage
+//! failures return `AllocationFailed`. Optional compaction can instead
+//! keep the original, complete JPEG. For stateful decoders we exercise
+//! the same decoder again. Stateless operations can be retried after the
+//! injector has been disarmed.
 //!
-//! Under Miri the third point is the one that matters. A refusal path that
+//! Under Miri the cleanup and retries matter. A refusal path that
 //! leaves a `Vec` with a length covering unwritten bytes, or frees a buffer the
 //! object still references, is invisible to a native run that happens not to
 //! read the wrong byte; the interpreter reports it. This suite is in the Miri
@@ -457,18 +453,13 @@ fn a_refused_merged_upsample_buffer_reports_instead_of_aborting() {
     assert_eq!(refusals, 1, "exactly the merged RGB buffer must be refused");
 }
 
-/// Lossless fixture: a grayscale SOF3 frame whose sample plane is `u16`, so the
-/// plane is `50 * 30 * 2` = 3000 bytes against a 1500-byte 8-bit destination
-/// and 100-byte row scratch.
+/// A 50×30 grayscale SOF3 image has a 1500-byte output and two
+/// 100-byte prediction rows. P4-209 formerly used a 3000-byte plane.
 const LOSSLESS_WIDTH: usize = 50;
 const LOSSLESS_HEIGHT: usize = 30;
 
-/// Issue #632: the lossless pipeline (`decode/pipeline_impl/lossless.rs`)
-/// allocates its reconstructed sample plane at frame geometry before any output
-/// exists. Before P4-209 that was `vec![0u16; width * height]` and this test
-/// died with `SIGABRT` (`memory allocation of 3000 bytes failed`).
 #[test]
-fn a_refused_lossless_sample_plane_reports_instead_of_aborting() {
+fn a_refused_lossless_buffer_reports_instead_of_aborting() {
     let pixels: Vec<u8> = (0..LOSSLESS_WIDTH * LOSSLESS_HEIGHT)
         .map(|i| ((i * 7) % 251) as u8)
         .collect();
@@ -483,17 +474,21 @@ fn a_refused_lossless_sample_plane_reports_instead_of_aborting() {
     .expect("lossless encode");
     let decoder: Decoder<'_> = Decoder::new(&jpeg).expect("parse headers");
 
-    let bytes: usize = LOSSLESS_WIDTH * LOSSLESS_HEIGHT * 2;
-    let (error, refusals) = refuse_once_on(&decoder, bytes);
-    assert!(
-        matches!(
-            &error,
-            JpegError::AllocationFailed { what, bytes: refused }
-                if *what == "lossless sample plane" && *refused == bytes as u64
-        ),
-        "want the lossless sample plane refused, got {error:?}"
-    );
-    assert_eq!(refusals, 1, "exactly the sample plane must be refused");
+    for (bytes, storage) in [
+        (LOSSLESS_WIDTH * 2, "lossless previous row"),
+        (LOSSLESS_WIDTH * LOSSLESS_HEIGHT, "lossless output"),
+    ] {
+        let (error, refusals) = refuse_once_on(&decoder, bytes);
+        assert!(
+            matches!(
+                &error,
+                JpegError::AllocationFailed { what, bytes: refused }
+                    if *what == storage && *refused == bytes as u64
+            ),
+            "want {storage} refused, got {error:?}"
+        );
+        assert_eq!(refusals, 1, "only {storage} must be refused");
+    }
 
     // And the lossless round trip is still exact after the refusal.
     let image: Image = decoder.decode_image().expect("decode after refusal");
@@ -538,4 +533,133 @@ fn a_refused_vertical_crop_copy_reports_instead_of_aborting() {
         "want the vertical-crop copy refused, got {error:?}"
     );
     assert_eq!(refusals, 1, "exactly the cropped copy must be refused");
+}
+
+/// High-precision predictors reconstruct in the interleaved result.
+/// Both callers must propagate refusal of that allocation (P4-216).
+#[test]
+fn a_refused_lossless_high_precision_result_is_an_error() {
+    use libjpeg_turbo_rs::precision::{
+        compress_16bit, decompress_16bit, decompress_lossless_arbitrary,
+    };
+    let pixels: Vec<u16> = (0..50 * 30).map(|i| (i * 911) as u16).collect();
+    let jpeg = compress_16bit(&pixels, 50, 30, 1, 1, 0).unwrap();
+    for decode in [decompress_16bit, decompress_lossless_arbitrary] {
+        let (result, refusals) = with_refusals_of(3000, || decode(&jpeg));
+        assert!(matches!(
+            result,
+            Err(JpegError::AllocationFailed {
+                what: "lossless samples",
+                bytes: 3000
+            })
+        ));
+        assert_eq!(refusals, 1);
+        assert_eq!(decode(&jpeg).unwrap().data, pixels);
+    }
+}
+
+/// The encoder reserves one difference row and one output arena. Failure
+/// of either request must drop any earlier allocation and allow a retry.
+#[test]
+fn a_refused_lossless_encode_buffer_is_an_error() {
+    use libjpeg_turbo_rs::{compress_16bit, decompress_16bit};
+    let pixels: Vec<u16> = (0..17 * 11 * 3).map(|i| (i * 739) as u16).collect();
+    for (size, expected) in [
+        (17 * 3 * 2, "lossless encode differences"),
+        (pixels.len() * 4 + 512, "lossless encode output"),
+    ] {
+        let (result, refusals) =
+            with_refusals_of(size, || compress_16bit(&pixels, 17, 11, 3, 6, 0));
+        assert!(matches!(
+            result, Err(JpegError::AllocationFailed { what, bytes }) if what == expected && bytes == size as u64
+        ));
+        assert_eq!(refusals, 1);
+    }
+    let jpeg = compress_16bit(&pixels, 17, 11, 3, 6, 0).unwrap();
+    assert_eq!(decompress_16bit(&jpeg).unwrap().data, pixels);
+}
+
+/// Releasing excess capacity is optional. If a smaller allocation is
+/// refused the already completed JPEG must still be returned intact.
+#[test]
+fn a_refused_lossless_compaction_preserves_the_finished_scan() {
+    use libjpeg_turbo_rs::compress_16bit;
+    let pixels = vec![32768u16; 150 * 120];
+    let encode = || compress_16bit(&pixels, 150, 120, 1, 1, 0);
+    let expected = encode().unwrap();
+    let (result, refusals) = with_refusals_of(expected.len(), encode);
+    assert_eq!(refusals, 1);
+    assert_eq!(result.unwrap(), expected);
+}
+
+/// The 33x18 image has a padded 48x24 luma plane in raw mode. The
+/// interleaved decoder needs just 48x8 luma samples and one 33-sample
+/// expansion row per chroma component.
+#[test]
+fn a_refused_twelve_bit_plane_or_row_is_an_error() {
+    use libjpeg_turbo_rs::precision::{compress_12bit, decompress_12bit, read_scanlines_12};
+    use libjpeg_turbo_rs::raw_data_12::decompress_raw_12;
+    use libjpeg_turbo_rs::Subsampling;
+
+    let jpeg = compress_12bit(&[1273; 33 * 18 * 3], 33, 18, 3, 92, Subsampling::S422).unwrap();
+    for (size, label) in [
+        (768, "12-bit plane"),
+        (66, "12-bit upsampling row"),
+        (3564, "12-bit samples"),
+    ] {
+        let (result, refusals) = with_refusals_of(size, || decompress_12bit(&jpeg));
+        assert!(
+            matches!(
+                result,
+                Err(JpegError::AllocationFailed { what, bytes })
+                    if what == label && bytes == size as u64
+            ),
+            "{label} {size}"
+        );
+        assert_eq!(refusals, 1);
+    }
+    let (raw, refusals) = with_refusals_of(2304, || decompress_raw_12(&jpeg));
+    assert!(matches!(
+        raw,
+        Err(JpegError::AllocationFailed {
+            what: "12-bit plane",
+            bytes: 2304
+        })
+    ));
+    assert_eq!(refusals, 1);
+
+    let (row, refusals) = with_refusals_of(198, || read_scanlines_12(&jpeg, 1));
+    assert!(matches!(
+        row,
+        Err(JpegError::AllocationFailed {
+            what: "high-precision scanline",
+            bytes: 198
+        })
+    ));
+    assert_eq!(refusals, 1);
+
+    let image = decompress_12bit(&jpeg).unwrap();
+    assert_eq!(read_scanlines_12(&jpeg, 1).unwrap()[0], image.data[..99]);
+    assert_eq!(decompress_raw_12(&jpeg).unwrap().planes[0].len(), 48 * 24);
+}
+
+/// A 33x34 4:2:0 frame has three columns of three iMCU rows, each with six
+/// blocks. The input strip is 48x16 and each reduced plane is 24x8.
+#[test]
+fn a_refused_twelve_bit_encode_strip_is_an_error() {
+    use libjpeg_turbo_rs::compress_12bit;
+    let pixels = [1273; 33 * 34 * 3];
+    let encode = || compress_12bit(&pixels, 33, 34, 3, 92, Subsampling::S420);
+    for (size, label) in [
+        (3 * 3 * 6 * 128, "12-bit block grid"),
+        (48 * 16 * 3 * 2, "12-bit color rows"),
+        (24 * 8 * 2 * 2, "12-bit sampled rows"),
+    ] {
+        let (result, refusals) = with_refusals_of(size, encode);
+        assert!(
+            matches!(result, Err(JpegError::AllocationFailed { what, bytes }) if what == label && bytes == size as u64)
+        );
+        assert_eq!(refusals, 1);
+    }
+    assert!(encode().is_ok());
 }

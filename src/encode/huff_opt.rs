@@ -75,57 +75,59 @@ pub fn gather_ac_symbols(coeffs: &[i16; 64], freq: &mut [u32; 257]) {
 /// Generate optimal Huffman table from symbol frequencies.
 ///
 /// Returns (bits\[17\], huffval) in JPEG DHT format.
-/// `freq[256]` is the pseudo-symbol (must have count >= 1).
+/// `freq[256]` is the pseudo-symbol. A zero count defaults to one.
 ///
 /// Implements JPEG Annex K.2: build Huffman tree, compute code sizes,
 /// limit to 16-bit max code length, and generate bits[]/huffval[].
 pub fn gen_optimal_table(freq: &[u32; 257]) -> ([u8; 17], Vec<u8>) {
-    // Match C's jchuff.c jpeg_gen_optimal_table exactly:
-    // Compact nonzero frequencies in original symbol order (0..256),
-    // preserving nz_index mapping. Do NOT sort by frequency.
-    let mut freq_work = [0i64; 257];
-    let mut nz_index = [0usize; 257];
-    let mut n: usize = 0;
-    // Ensure pseudo-symbol 256 has nonzero count
-    let mut freq_copy = *freq;
-    freq_copy[256] = freq_copy[256].max(1);
-    for (i, &f) in freq_copy.iter().enumerate() {
-        if f > 0 {
-            nz_index[n] = i;
-            freq_work[n] = f as i64;
+    build_table(&freq[..256], u64::from(freq[256].max(1)))
+}
+
+/// An interleaved lossless scan may have 3 * 65535 * 65535 samples.
+/// Rescaling the frequencies would alter ties and change the DHT.
+pub(super) fn gen_lossless_table(counts: &[u64; 17]) -> ([u8; 17], Vec<u8>) {
+    build_table(counts, 1)
+}
+
+/// Summed chroma counts can exceed u32 on a full-sized 4:4:4 frame.
+pub(super) fn gen_wide_table(counts: &[u64; 256]) -> ([u8; 17], Vec<u8>) {
+    build_table(counts, 1)
+}
+
+fn build_table<T: Copy + Into<u64>>(frequencies: &[T], pseudo: u64) -> ([u8; 17], Vec<u8>) {
+    // Compact in ascending symbol order, as in jpeg_gen_optimal_table.
+    // Keep the pseudo-symbol last so it wins ties against real symbols.
+    let mut freq_work = [0u64; 257];
+    let mut nz_index = [0u8; 256];
+    let mut n = 0;
+    for (symbol, &value) in frequencies.iter().enumerate() {
+        let count = value.into();
+        if count != 0 {
+            nz_index[n] = symbol as u8;
+            freq_work[n] = count;
             n += 1;
         }
     }
-
-    if n <= 1 {
-        // n==0: no symbols at all; n==1: only the pseudo-symbol (256).
-        // Either way, there are no real symbols to encode.
+    if n == 0 {
         return ([0u8; 17], Vec::new());
     }
+    freq_work[n] = pseudo;
+    n += 1;
 
-    // symbols array for compatibility with sym_codesize mapping later
-    let symbols: Vec<(u32, usize)> = (0..n).map(|i| (freq_work[i] as u32, nz_index[i])).collect();
-
-    // Build Huffman tree using the package-merge-like approach from jchuff.c.
-    // We use the standard algorithm: repeatedly merge two smallest nodes.
-    // codesize[i] = code length for symbol index i in the sorted array.
-    let mut codesize = vec![0u32; n];
-
-    // "others" array for tree traversal (-1 = no link)
-    let mut others = vec![-1i32; n];
-
-    // Repeatedly merge the two smallest-frequency nodes.
-    // Matches C jchuff.c lines 974-1024 exactly.
-    const MERGED: i64 = 1_000_000_001;
+    let mut codesize = [0u16; 257];
+    let mut others = [-1i16; 257];
+    // Both accepted histograms sum to far less than u64::MAX. C's
+    // 1_000_000_001 sentinel can also occur as a real symbol frequency.
+    const MERGED: u64 = u64::MAX;
 
     loop {
         // Find the two smallest active nodes.
         // Use <= (not <) to match C's tie-breaking: "In case of ties,
         // take the larger symbol number" (jchuff.c line 976-977).
-        let mut c1: i32 = -1;
-        let mut c2: i32 = -1;
-        let mut v: i64 = 1_000_000_000;
-        let mut v2: i64 = 1_000_000_000;
+        let mut c1: i16 = -1;
+        let mut c2: i16 = -1;
+        let mut v = MERGED - 1;
+        let mut v2 = MERGED - 1;
 
         for (i, &fw) in freq_work[..n].iter().enumerate() {
             if fw <= v2 {
@@ -133,10 +135,10 @@ pub fn gen_optimal_table(freq: &[u32; 257]) -> ([u8; 17], Vec<u8>) {
                     c2 = c1;
                     v2 = v;
                     v = fw;
-                    c1 = i as i32;
+                    c1 = i as i16;
                 } else {
                     v2 = fw;
-                    c2 = i as i32;
+                    c2 = i as i16;
                 }
             }
         }
@@ -151,7 +153,7 @@ pub fn gen_optimal_table(freq: &[u32; 257]) -> ([u8; 17], Vec<u8>) {
 
         // Merge c2 into c1
         freq_work[v1u] += freq_work[v2u];
-        freq_work[v2u] = MERGED; // mark merged (matching C's 1000000001L)
+        freq_work[v2u] = MERGED;
 
         // Increment code sizes for all symbols in v1's chain
         codesize[v1u] += 1;
@@ -173,77 +175,46 @@ pub fn gen_optimal_table(freq: &[u32; 257]) -> ([u8; 17], Vec<u8>) {
         }
     }
 
-    // Count how many symbols have each code size
-    let mut bits = [0u8; 33]; // temporary, larger than needed
-    for &cs_val in &codesize[..n] {
-        if cs_val > 0 {
-            let cs = cs_val as usize;
-            if cs < 33 {
-                bits[cs] += 1;
+    // A binary tree with n leaves has depth at most n - 1. Highly
+    // skewed counts can exceed 32 before JPEG length limiting. Record
+    // the original lengths once and prefix-sum their counts to place
+    // each real symbol by length and then by increasing symbol value.
+    let mut bits = [0u16; 257];
+    let mut longest = 0;
+    for &len in &codesize[..n] {
+        bits[len as usize] += 1;
+        longest = longest.max(len as usize);
+    }
+    let mut next = [0u16; 257];
+    let pseudo_len = codesize[n - 1] as usize;
+    for len in 1..=longest {
+        let real = bits[len - 1] - u16::from(len - 1 == pseudo_len);
+        next[len] = next[len - 1] + real;
+    }
+    let mut huffval = vec![0u8; n - 1];
+    for i in 0..n - 1 {
+        let slot = &mut next[codesize[i] as usize];
+        huffval[*slot as usize] = nz_index[i];
+        *slot += 1;
+    }
+
+    // JPEG Annex K length limiting preserves the symbol order.
+    for i in (17..=longest).rev() {
+        while bits[i] != 0 {
+            let mut j = i - 2;
+            while bits[j] == 0 {
+                j -= 1;
             }
+            bits[i] -= 2;
+            bits[i - 1] += 1;
+            bits[j + 1] += 2;
+            bits[j] -= 1;
         }
     }
-
-    // Limit code lengths to 16 bits (JPEG maximum).
-    // Matches C jchuff.c lines 1058-1074 exactly.
-    {
-        let mut i: usize = 32.min(bits.len() - 1);
-        while i > 16 {
-            while bits[i] > 0 {
-                let mut j: usize = i - 2;
-                while bits[j] == 0 {
-                    j -= 1;
-                }
-                bits[i] -= 2;
-                bits[i - 1] += 1;
-                bits[j + 1] += 2;
-                bits[j] -= 1;
-            }
-            i -= 1;
-        }
-        // Remove pseudo-symbol (256) from largest codelength still in use
-        while bits[i] == 0 {
-            i -= 1;
-        }
-        bits[i] -= 1;
-    }
-
-    // Build JPEG bits[1..=16]
-    let mut jpeg_bits = [0u8; 17];
-    jpeg_bits[1..=16].copy_from_slice(&bits[1..=16]);
-
-    // Generate huffval: C uses bit_pos[codesize[i]] with nz_index ordering
-    // (jchuff.c lines 1041-1085). nz_index is in ascending symbol value order.
-    // Since Rust's `symbols` is sorted by frequency, we need to map back
-    // to symbol value order.
-    //
-    // Build sym_codesize[symbol_value] = codesize for that symbol.
-    let mut sym_codesize = [0u32; 257];
-    for i in 0..n {
-        sym_codesize[symbols[i].1] = codesize[i];
-    }
-
-    // Compute bit_pos from original codesizes
-    let mut bit_pos = [0usize; 33];
-    {
-        let mut p: usize = 0;
-        for (len, bp) in bit_pos.iter_mut().enumerate().skip(1) {
-            *bp = p;
-            p += sym_codesize.iter().filter(|&&cs| cs == len as u32).count();
-        }
-    }
-
-    // Place symbols in ascending symbol value order, grouped by code length.
-    let total_symbols: usize = sym_codesize[..256].iter().filter(|&&cs| cs > 0).count();
-    let mut huffval = vec![0u8; total_symbols];
-    for (sym, &cs) in sym_codesize[..256].iter().enumerate() {
-        if cs > 0 {
-            let cs_usize = cs as usize;
-            huffval[bit_pos[cs_usize]] = sym as u8;
-            bit_pos[cs_usize] += 1;
-        }
-    }
-
+    // Discard the last code to leave the all-ones sequence unused.
+    let last = (1..=16).rev().find(|&i| bits[i] != 0).unwrap();
+    bits[last] -= 1;
+    let jpeg_bits = core::array::from_fn(|i| bits[i] as u8);
     (jpeg_bits, huffval)
 }
 
@@ -418,5 +389,39 @@ mod tests {
         let total: usize = bits[1..=16].iter().map(|&b| b as usize).sum();
         assert_eq!(total, 20);
         assert_eq!(values.len(), 20);
+    }
+
+    #[test]
+    fn gen_optimal_table_keeps_categories_above_the_old_merge_sentinel() {
+        let mut freq = [0u32; 257];
+        // The weight-1 pseudo-symbol merges with the 1, then with 2,
+        // then 4. Removing its length-4 code leaves one real code per level.
+        freq[..4].copy_from_slice(&[u32::MAX, 4, 2, 1]);
+        let (bits, values) = gen_optimal_table(&freq);
+        assert_eq!(&bits[1..=4], &[1, 1, 1, 1]);
+        assert_eq!(values, [0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn gen_optimal_table_limits_deep_trees_and_counts_all_256_symbols() {
+        let mut skewed = [0u32; 257];
+        skewed[..2].copy_from_slice(&[1, 2]);
+        for i in 2..40 {
+            skewed[i] = skewed[i - 1] + skewed[i - 2];
+        }
+        for (freq, count) in [(skewed, 40), ([1; 257], 256)] {
+            let (bits, mut values) = gen_optimal_table(&freq);
+            let n: usize = bits.iter().map(|&v| usize::from(v)).sum();
+            assert_eq!(n, count);
+            values.sort_unstable();
+            assert_eq!(values, (0..count).map(|q| q as u8).collect::<Vec<_>>());
+            let occupied: u32 = bits
+                .iter()
+                .enumerate()
+                .skip(1)
+                .map(|(len, &n)| u32::from(n) << (16 - len))
+                .sum();
+            assert!(occupied < 65536, "all-ones code must remain unused");
+        }
     }
 }

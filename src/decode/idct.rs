@@ -87,45 +87,63 @@ pub fn idct_8x8_12bit(coeffs: &[i16; 64]) -> [i16; 64] {
     const PASS1_BITS_12: i32 = 1;
     let mut workspace = [0i32; 64];
 
-    // Pass 1: process columns
+    // With only the first coefficient row present, the first pass simply
+    // shifts row zero and replicates it. Transform that row only once.
+    if coeffs[8..].iter().fold(0i16, |any, &v| any | v) == 0 {
+        if coeffs[1..8].iter().fold(0i16, |any, &v| any | v) == 0 {
+            return [descale(i32::from(coeffs[0]), 3) as i16; 64];
+        }
+        let [a, b, c, d, e, f, g, h]: [i32; 8] =
+            core::array::from_fn(|i| i32::from(coeffs[i]) << PASS1_BITS_12);
+        let row = idct_1d(a, b, c, d, e, f, g, h)
+            .map(|v| descale(v, CONST_BITS + PASS1_BITS_12 + 3) as i16);
+        let mut output = [0i16; 64];
+        for line in output.chunks_exact_mut(8) {
+            line.copy_from_slice(&row);
+        }
+        return output;
+    }
+
+    // Uniform passes keep all eight columns independent. LLVM can
+    // process adjacent columns together with 32-bit intermediates.
+    // Column-major storage keeps the eight row DC inputs contiguous.
     for col in 0..8 {
         let s = |row: usize| coeffs[row * 8 + col] as i32;
-
-        if s(1) == 0 && s(2) == 0 && s(3) == 0 && s(4) == 0 && s(5) == 0 && s(6) == 0 && s(7) == 0 {
-            let dcval: i32 = s(0) << PASS1_BITS_12;
-            for row in 0..8 {
-                workspace[row * 8 + col] = dcval;
-            }
-            continue;
-        }
-
-        let result: [i32; 8] = idct_1d(s(0), s(1), s(2), s(3), s(4), s(5), s(6), s(7));
-        for (row, &val) in result.iter().enumerate() {
-            workspace[row * 8 + col] = descale(val, CONST_BITS - PASS1_BITS_12);
+        let result = idct_1d(s(0), s(1), s(2), s(3), s(4), s(5), s(6), s(7));
+        for (row, &value) in result.iter().enumerate() {
+            workspace[col * 8 + row] = descale(value, CONST_BITS - PASS1_BITS_12);
         }
     }
-
-    // Pass 2: process rows
     let mut output = [0i16; 64];
-    let descale_bits: i32 = CONST_BITS + PASS1_BITS_12 + 3;
-
     for row in 0..8 {
-        let w = |col: usize| workspace[row * 8 + col];
-
-        if w(1) == 0 && w(2) == 0 && w(3) == 0 && w(4) == 0 && w(5) == 0 && w(6) == 0 && w(7) == 0 {
-            let dcval: i16 = descale(w(0), PASS1_BITS_12 + 3) as i16;
-            for col in 0..8 {
-                output[row * 8 + col] = dcval;
-            }
-            continue;
-        }
-
-        let result: [i32; 8] = idct_1d(w(0), w(1), w(2), w(3), w(4), w(5), w(6), w(7));
-        for (col, &val) in result.iter().enumerate() {
-            output[row * 8 + col] = descale(val, descale_bits) as i16;
+        let w = |col: usize| workspace[col * 8 + row];
+        let result = idct_1d(w(0), w(1), w(2), w(3), w(4), w(5), w(6), w(7));
+        for (col, &value) in result.iter().enumerate() {
+            output[row * 8 + col] = descale(value, CONST_BITS + PASS1_BITS_12 + 3) as i16;
         }
     }
-
+    // A zero-AC row in jidctint.c rounds the DC directly. The full
+    // butterfly gives the same value unless (dc + bias) << CONST_BITS
+    // overflows. The bias belongs inside this check. The shift and
+    // descale's wrapping addition work modulo 2^32, so an initial wrap
+    // on a negative DC may be cancelled by adding the rounding bias.
+    // Check all eight DCs together before inspecting ACs.
+    let bias = 1 << (PASS1_BITS_12 + 2);
+    let magnitude_mask = workspace[..8]
+        .iter()
+        .fold(0, |mask, &dc| mask | (dc + bias).unsigned_abs());
+    if magnitude_mask >= 1 << (31 - CONST_BITS) {
+        #[cold]
+        fn restore_dc_rows(workspace: &[i32; 64], output: &mut [i16; 64]) {
+            for row in 0..8 {
+                if (1..8).all(|col| workspace[col * 8 + row] == 0) {
+                    output[row * 8..row * 8 + 8]
+                        .fill(descale(workspace[row], PASS1_BITS_12 + 3) as i16);
+                }
+            }
+        }
+        restore_dc_rows(&workspace, &mut output);
+    }
     output
 }
 
@@ -516,4 +534,80 @@ pub fn idct_8x8(coeffs: &[i16; 64]) -> [i16; 64] {
     }
 
     output
+}
+
+#[cfg(test)]
+#[test]
+fn twelve_bit_idct_rounds_extreme_vertical_dc_without_a_shift() {
+    // A full row transform on row 4 would wrap its 13-bit left shift
+    // and produce 16140. Preserve the scalar zero-AC result.
+    let mut block = [0i16; 64];
+    let column = [-29923, 30616, 20883, -29158, -7251, 30911, -7624, -3597];
+    for (row, value) in block.chunks_exact_mut(8).zip(column) {
+        row[0] = value;
+    }
+    assert_eq!(idct_8x8_12bit(&block)[32..40], [-16628; 8]);
+
+    // First-pass row 4 at -262154, -262152 and -262150. The last
+    // shift wraps twice including rounding and needs no correction.
+    for (dc, expected) in [(-27976, -16385), (-27975, -16384), (-27974, -16384)] {
+        block[0] = dc;
+        assert_eq!(idct_8x8_12bit(&block)[32..40], [expected; 8]);
+    }
+    for value in &mut block {
+        *value = -*value;
+    }
+    // At +262136 the bias alone pushes the shifted value out of range.
+    for (dc, expected) in [(27966, 16383), (27967, 16384)] {
+        block[0] = dc;
+        assert_eq!(idct_8x8_12bit(&block)[32..40], [expected; 8]);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn twelve_bit_idct_matches_scalar_columns_and_rows() {
+    // Independent column and row traversal, including full-range
+    // synthetic inputs for which the i32 butterflies can wrap.
+    let mut state = 0x2e1e7u32;
+    let count = if cfg!(miri) { 8 } else { 6144 };
+    for sample in 0..count {
+        let mut block = [0i16; 64];
+        for (i, coeff) in block.iter_mut().enumerate() {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            let present = match sample % 7 {
+                0 => false,
+                1 => i == 0,
+                2 => i < 8,
+                3 => i % 8 == 0,
+                4 => i < 1 + sample % 64 && state >> 30 == 0,
+                5 => i == sample % 64,
+                _ => true,
+            };
+            if present {
+                *coeff = (state >> 16) as i16 >> (sample % 4);
+            }
+        }
+        let mut work = [[0i32; 8]; 8];
+        for x in 0..8 {
+            let [a, b, c, d, e, f, g, h]: [i32; 8] =
+                core::array::from_fn(|y| i32::from(block[y * 8 + x]));
+            for (out, value) in work.iter_mut().zip(idct_1d(a, b, c, d, e, f, g, h)) {
+                out[x] = descale(value, 12);
+            }
+        }
+        let mut expected = [0i16; 64];
+        for (out, [a, b, c, d, e, f, g, h]) in expected.chunks_exact_mut(8).zip(work) {
+            // jidctint.c's zero-row shortcut skips a left shift by 13
+            // that could wrap for extreme first-pass values.
+            if [b, c, d, e, f, g, h] == [0; 7] {
+                out.fill(descale(a, 4) as i16);
+            } else {
+                out.copy_from_slice(
+                    &idct_1d(a, b, c, d, e, f, g, h).map(|v| descale(v, 17) as i16),
+                );
+            }
+        }
+        assert_eq!(idct_8x8_12bit(&block), expected, "block {sample}");
+    }
 }

@@ -45,7 +45,7 @@
 | `ARITHMETIC` | Arithmetic entropy coding | `compress_arithmetic()`, `TransformOptions::arithmetic` | ✅ |
 | `LOSSLESS` | Lossless JPEG mode | `compress_lossless()` | ✅ |
 | `LOSSLESSPSV` | Lossless predictor 1-7 | `Encoder::lossless_predictor()` | ✅ |
-| `LOSSLESSPT` | Lossless point transform 0-15 | `Encoder::lossless_point_transform()` | ✅ |
+| `LOSSLESSPT` | Lossless point transform below the sample precision (0–15 at 16 bits) | `Encoder::lossless_point_transform()` (0–7 at 8 bits) | ✅ |
 | `RESTARTBLOCKS` | Restart interval (MCU blocks) | `Encoder::restart_blocks()`; `tj3Compress12` / `tj3Compress16` drop it ([P4-252](last_mile/phase4.md#p4-252-12--and-16-bit-turbojpeg-compression-drops-the-restart-interval--open)) | 🔶 |
 | `RESTARTROWS` | Restart interval (MCU rows) | `Encoder::restart_rows()`; `tj3Compress12` / `tj3Compress16` drop it ([P4-252](last_mile/phase4.md#p4-252-12--and-16-bit-turbojpeg-compression-drops-the-restart-interval--open)) | 🔶 |
 | `XDENSITY` | Horizontal pixel density | `Encoder::density()` + `TjHandle` compress/decompress wiring | ✅ |
@@ -120,8 +120,8 @@
 | C Function | Description | Rust | Status |
 |---|---|---|---|
 | `tj3Decompress8(handle, jpeg, size, dst, pitch, pf)` | Decompress JPEG to 8-bit pixels | `decompress()`, `decompress_to()`, `decompress_into()` (caller buffer, #354); `TjHandle::decompress()` publishes the 13 parameters `setDecompParameters` writes (P4-199, #620); refuses, after publishing, a frame above 8 bits ("Unsupported JPEG data precision N") and a two-component `JCS_UNKNOWN` frame, as stock does (P4-226, #653) — `Decoder` / `decompress()` still downscale a one- or three-component 12-bit frame and refuse any other with `Unsupported` (P4-264); `TJPF_GRAY` from a colour frame is P4-167 | ✅ |
-| `tj3Decompress12(handle, jpeg, size, dst, pitch, pf)` | Decompress to 12-bit | `TjHandle::decompress_12bit()` / `decompress_12bit()` — **12-bit sources only**: upstream 3.2 also decompresses an 8-bit lossy JPEG to 12-bit output, which we refuse (P4-171); decodes only the first scan of a progressive or multi-scan frame (P4-223); refuses a stored cropping region instead of applying it (P4-219). Publishes the 13 parameters and applies the handle's limits (P4-199, #620) | 🔶 |
-| `tj3Decompress16(handle, jpeg, size, dst, pitch, pf)` | Decompress to 16-bit | `TjHandle::decompress_16bit()` / `decompress_16bit()` / `decompress_16bit_with_limits()` — publishes the 13 parameters and applies the handle's limits (P4-199, #620) |; whether a stored cropping region is refused (ours) or ignored (upstream) is P4-219, and its staging allocations are P4-216 | 🔶 |
+| `tj3Decompress12(handle, jpeg, size, dst, pitch, pf)` | Decompress to 12-bit (single-scan sequential Huffman) | `TjHandle::decompress_12bit()` / `decompress_12bit()` — **12-bit sources only**: upstream 3.2 also decompresses an 8-bit lossy JPEG to 12-bit output, which we refuse (P4-171); refuses progressive, multi-scan and arithmetic frames (P4-223) and a stored cropping region (P4-219). Publishes the 13 parameters and applies the handle's limits (P4-199, #620) | 🔶 |
+| `tj3Decompress16(handle, jpeg, size, dst, pitch, pf)` | Decompress to 16-bit | `TjHandle::decompress_16bit()` / `decompress_16bit()` / `decompress_16bit_with_limits()` — publishes the 13 parameters and applies the handle's limits (P4-199, #620). Refuses a stored cropping region, which upstream ignores (P4-219). Uses fallible output allocation (P4-216). | 🔶 |
 
 ### Decompression to YUV
 

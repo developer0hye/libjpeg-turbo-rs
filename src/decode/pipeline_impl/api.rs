@@ -292,7 +292,11 @@ impl<'a> Decoder<'a> {
         // (codex P2: removing this gate would have Rust accept inputs
         // djpeg rejects, the opposite of the drop-in regression we just
         // fixed).
-        if metadata.frame.is_progressive {
+        // Annex K's defaults are for 8-bit DCT data. A 12-bit DCT
+        // stream must supply its own tables, even on the byte-output path.
+        if metadata.frame.is_progressive
+            || (metadata.frame.precision == 12 && !metadata.frame.is_lossless)
+        {
             return;
         }
 

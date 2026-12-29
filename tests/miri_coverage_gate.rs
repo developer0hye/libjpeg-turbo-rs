@@ -176,7 +176,12 @@ const SURFACES: [Surface; 4] = [
             // P4-209 (#632): three more converted decode sites, each reached
             // through a different public configuration.
             "a_refused_merged_upsample_buffer_reports_instead_of_aborting",
-            "a_refused_lossless_sample_plane_reports_instead_of_aborting",
+            "a_refused_lossless_buffer_reports_instead_of_aborting",
+            "a_refused_lossless_high_precision_result_is_an_error",
+            "a_refused_twelve_bit_plane_or_row_is_an_error",
+            "a_refused_twelve_bit_encode_strip_is_an_error",
+            "a_refused_lossless_encode_buffer_is_an_error",
+            "a_refused_lossless_compaction_preserves_the_finished_scan",
             "a_refused_vertical_crop_copy_reports_instead_of_aborting",
         ],
     },

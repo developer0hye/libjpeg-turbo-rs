@@ -118,6 +118,19 @@ impl<'a> Decoder<'a> {
         // packed-output term even for decode_raw — one conservative
         // model, one enforcement point.
         if self.limits.max_memory.is_some() {
+            if frame.precision == 12 && !frame.is_lossless {
+                let default = if frame.components.len() == 1 {
+                    PixelFormat::Grayscale
+                } else {
+                    PixelFormat::Rgb
+                };
+                let bytes = crate::decode::precision12::byte_decode_memory(
+                    frame,
+                    self.output_format.unwrap_or(default),
+                    self.dither_565,
+                )?;
+                return self.limits.check_memory(bytes);
+            }
             let nc = frame.components.len();
             let out_bpp = self
                 .output_format
@@ -317,8 +330,8 @@ impl<'a> Decoder<'a> {
     /// short buffer is a typed [`JpegError::BufferTooSmall`], never a
     /// panic or truncation. The standard baseline/progressive output
     /// paths (grayscale, 4:4:4, and every streamed subsampling mode)
-    /// write pixels directly into `out` with no output-sized heap
-    /// allocation; the remaining paths (CMYK, 12-bit, lossless, output
+    /// and the 12-bit to 8-bit path write directly into `out` with no
+    /// output-sized heap allocation. Other paths (CMYK, lossless, output
     /// colourspace overrides, vertical crop) stage through an internal
     /// buffer and copy, which is still allocation-neutral versus
     /// `decode_image` and byte-identical to it.
@@ -459,13 +472,12 @@ impl<'a> Decoder<'a> {
         Ok(image)
     }
 
-    /// Decode a 12-bit JPEG by delegating to `decompress_12bit`, then scaling
-    /// the 12-bit samples (0-4095) down to 8-bit (0-255). Converts to the
-    /// requested output pixel format if one was set.
-    pub(super) fn decode_12bit_as_8bit(
+    /// Scale a 12-bit JPEG to the requested byte layout one row at a time.
+    fn decode_12bit_as_8bit(
         &self,
         icc_profile: Option<Vec<u8>>,
         exif_data: Option<Vec<u8>>,
+        sink: &mut Option<&mut [u8]>,
     ) -> Result<Image> {
         // Defense in depth: decode_image_inner rejects Cmyk-for-non-CMYK
         // before dispatching here (P4-68), and a 12-bit source never
@@ -473,6 +485,11 @@ impl<'a> Decoder<'a> {
         if self.output_format == Some(PixelFormat::Cmyk) {
             return Err(JpegError::Unsupported(
                 "cannot convert 12-bit JPEG to Cmyk".to_string(),
+            ));
+        }
+        if self.metadata.frame.is_lossless {
+            return Err(JpegError::Unsupported(
+                "decompress_12bit does not support lossless JPEG".into(),
             ));
         }
         // The arms below read one sample (gray) or three (RGB) a pixel. A
@@ -486,201 +503,50 @@ impl<'a> Decoder<'a> {
                  (use precision::decompress_12bit)"
             )));
         }
-        // Lenient decoding recovers from a short entropy segment as djpeg
-        // does, and reports it (P4-254).
-        let mut warnings: Vec<DecodeWarning> = Vec::new();
-        let img12 = crate::api::precision::decompress_12bit_impl(
-            self.raw_data,
-            &crate::common::types::DecodeLimits::default(),
-            self.lenient,
-            &mut warnings,
-        )?;
-        let num_components: usize = img12.num_components;
-
-        // Determine output format: default to Grayscale for 1-component,
-        // RGB for 3-component, same as the 8-bit path.
-        let default_format: PixelFormat = if num_components == 1 {
+        let frame = &self.metadata.frame;
+        let width = usize::from(frame.width);
+        let height = usize::from(frame.height);
+        let default = if frame_components == 1 {
             PixelFormat::Grayscale
         } else {
             PixelFormat::Rgb
         };
-        let out_format: PixelFormat = self.output_format.unwrap_or(default_format);
-
-        // Scale 12-bit i16 samples to 8-bit u8: val * 255 / 4095.
-        // This matches C djpeg's 12-to-8 bit downscaling.
-        let width: usize = img12.width;
-        let height: usize = img12.height;
-
-        if num_components == 1 {
-            // Scale to 8-bit gray first, then honour the requested output
-            // format with the same expansion family as the 8-bit grayscale
-            // path — this arm used to hard-code Grayscale and silently
-            // ignore `output_format` while `output_buffer_size()`
-            // advertised the requested bpp (issue #394 / P4-65; C's
-            // `djpeg -rgb` expands instead of ignoring).
-            // Scale each 12-bit sample inline (v * 255 / 4095, matching C
-            // djpeg's 12->8 downscale) straight into the output buffer:
-            // no intermediate 8-bit plane, so peak memory stays within
-            // what check_header_limits estimated (codex P1 on #394 —
-            // a staging plane pushed RGBA to 7 bytes/pixel against a
-            // 5 bytes/pixel estimate under max_memory).
-            let scale = |v: i16| (v.clamp(0, 4095) as u32 * 255 / 4095) as u8;
-            let pad_off: Option<usize> = pad_alpha_offset(out_format);
-            let bpp: usize = out_format.bytes_per_pixel();
-            let data: Vec<u8> = match out_format {
-                PixelFormat::Grayscale => {
-                    // `collect()` into a `Vec` allocates infallibly too; the
-                    // gate's patterns do not see it, the allocator does.
-                    let mut out: Vec<u8> =
-                        try_reserved_vec(img12.data.len(), "12-bit downscaled output")?;
-                    out.extend(img12.data.iter().map(|&v| scale(v)));
-                    out
-                }
-                PixelFormat::Rgb | PixelFormat::Bgr => {
-                    let mut out: Vec<u8> =
-                        try_reserved_vec(width * height * bpp, "12-bit downscaled output")?;
-                    for &v12 in &img12.data {
-                        let v: u8 = scale(v12);
-                        out.extend_from_slice(&[v, v, v]);
-                    }
-                    out
-                }
-                PixelFormat::Rgba
-                | PixelFormat::Bgra
-                | PixelFormat::Rgbx
-                | PixelFormat::Bgrx
-                | PixelFormat::Xrgb
-                | PixelFormat::Xbgr
-                | PixelFormat::Argb
-                | PixelFormat::Abgr => {
-                    let pad: usize = pad_off.expect("4bpp format has a pad offset");
-                    let mut out: Vec<u8> =
-                        try_reserved_vec(width * height * bpp, "12-bit downscaled output")?;
-                    for &v12 in &img12.data {
-                        let mut px: [u8; 4] = [scale(v12); 4];
-                        px[pad] = 255;
-                        out.extend_from_slice(&px);
-                    }
-                    out
-                }
-                PixelFormat::Rgb565 => {
-                    if self.dither_565 {
-                        // Same row-aware ordered dither as the 8-bit
-                        // grayscale path (codex review on issue #394:
-                        // set_dither_565 must not be silently ignored).
-                        // One row of 8-bit scratch, not a full plane.
-                        let mut out: Vec<u8> =
-                            try_zeroed_bytes(width * height * 2, "12-bit downscaled output")?;
-                        let mut row8: Vec<u8> = vec![0u8; width];
-                        for y in 0..height {
-                            for (dst, &v12) in
-                                row8.iter_mut().zip(&img12.data[y * width..(y + 1) * width])
-                            {
-                                *dst = scale(v12);
-                            }
-                            crate::decode::color::gray_to_rgb565_dithered_row(
-                                &row8,
-                                &mut out[y * width * 2..(y + 1) * width * 2],
-                                width,
-                                y,
-                            );
-                        }
-                        out
-                    } else {
-                        let mut out: Vec<u8> =
-                            try_reserved_vec(width * height * 2, "12-bit downscaled output")?;
-                        for &v12 in &img12.data {
-                            let v: u8 = scale(v12);
-                            let packed: u16 = (((v as u16) >> 3) << 11)
-                                | (((v as u16) >> 2) << 5)
-                                | ((v as u16) >> 3);
-                            out.extend_from_slice(&packed.to_ne_bytes());
-                        }
-                        out
-                    }
-                }
-                PixelFormat::Cmyk => unreachable!("rejected above"),
-            };
-            Ok(Image {
-                xmp_data: try_clone_opt(&self.metadata.xmp_data, "XMP metadata")?,
-                iptc_data: try_clone_opt(&self.metadata.iptc_data, "IPTC metadata")?,
-                width,
-                height,
-                pixel_format: out_format,
-                precision: 8,
-                data,
-                icc_profile,
-                exif_data,
-                comment: try_clone_opt_string(&self.metadata.comment, "COM comment")?,
-                density: self.metadata.density,
-                saved_markers: try_clone_saved_markers(&self.metadata.saved_markers)?,
-                warnings,
-            })
-        } else {
-            // Color image: img12.data is interleaved RGB (3 values per pixel).
-            // Convert to the requested output format.
-            let bpp: usize = out_format.bytes_per_pixel();
-            let mut data: Vec<u8> =
-                try_zeroed_bytes(width * height * bpp, "12-bit downscaled output")?;
-
-            let r_off: Option<usize> = out_format.red_offset();
-            let g_off: Option<usize> = out_format.green_offset();
-            let b_off: Option<usize> = out_format.blue_offset();
-
-            for i in 0..(width * height) {
-                let src_idx: usize = i * 3;
-                let r: u8 = (img12.data[src_idx].clamp(0, 4095) as u32 * 255 / 4095) as u8;
-                let g: u8 = (img12.data[src_idx + 1].clamp(0, 4095) as u32 * 255 / 4095) as u8;
-                let b: u8 = (img12.data[src_idx + 2].clamp(0, 4095) as u32 * 255 / 4095) as u8;
-                let dst_idx: usize = i * bpp;
-
-                match out_format {
-                    PixelFormat::Rgb => {
-                        data[dst_idx] = r;
-                        data[dst_idx + 1] = g;
-                        data[dst_idx + 2] = b;
-                    }
-                    PixelFormat::Grayscale => {
-                        // Approximate luminance from RGB.
-                        data[dst_idx] =
-                            ((r as u32 * 77 + g as u32 * 150 + b as u32 * 29) >> 8) as u8;
-                    }
-                    _ => {
-                        // Use offset-based mapping for all other RGB-derived formats.
-                        if let (Some(ro), Some(go), Some(bo)) = (r_off, g_off, b_off) {
-                            data[dst_idx + ro] = r;
-                            data[dst_idx + go] = g;
-                            data[dst_idx + bo] = b;
-                            // Fill alpha/padding byte to 0xFF for 4-bpp formats.
-                            if bpp == 4 {
-                                let alpha_off: usize = 6 - ro - go - bo;
-                                data[dst_idx + alpha_off] = 0xFF;
-                            }
-                        } else {
-                            return Err(JpegError::Unsupported(format!(
-                                "cannot convert 12-bit color JPEG to {:?}",
-                                out_format
-                            )));
-                        }
-                    }
-                }
-            }
-            Ok(Image {
-                xmp_data: try_clone_opt(&self.metadata.xmp_data, "XMP metadata")?,
-                iptc_data: try_clone_opt(&self.metadata.iptc_data, "IPTC metadata")?,
-                width,
-                height,
-                pixel_format: out_format,
-                precision: 8,
-                data,
-                icc_profile,
-                exif_data,
-                comment: try_clone_opt_string(&self.metadata.comment, "COM comment")?,
-                density: self.metadata.density,
-                saved_markers: try_clone_saved_markers(&self.metadata.saved_markers)?,
-                warnings,
-            })
+        let format = self.output_format.unwrap_or(default);
+        if frame_components == 3 && format == PixelFormat::Rgb565 {
+            return Err(JpegError::Unsupported(format!(
+                "cannot convert 12-bit color JPEG to {format:?}"
+            )));
         }
+        let size = crate::common::layout::checked_span(
+            &[width, height, format.bytes_per_pixel()],
+            "12-bit downscaled output",
+        )?;
+        let mut warnings = Vec::new();
+        let output = crate::decode::precision12::downscale(
+            self.raw_data,
+            &self.metadata,
+            &self.limits,
+            format,
+            self.dither_565,
+            self.lenient,
+            &mut warnings,
+            || take_out_buf(sink, size),
+        )?;
+        Ok(Image {
+            xmp_data: try_clone_opt(&self.metadata.xmp_data, "XMP metadata")?,
+            iptc_data: try_clone_opt(&self.metadata.iptc_data, "IPTC metadata")?,
+            width,
+            height,
+            pixel_format: format,
+            precision: 8,
+            data: output.into_vec(),
+            icc_profile,
+            exif_data,
+            comment: try_clone_opt_string(&self.metadata.comment, "COM comment")?,
+            density: self.metadata.density,
+            saved_markers: try_clone_saved_markers(&self.metadata.saved_markers)?,
+            warnings,
+        })
     }
 
     /// The YCbCr colour path's refusal of a non-integer luma/chroma ratio
@@ -781,15 +647,11 @@ impl<'a> Decoder<'a> {
         // API churn the item anticipated.
         let icc_profile = self.icc_profile()?;
         let exif_data = try_clone_opt(&self.metadata.exif_data, "EXIF metadata")?;
+        if frame.precision == 12 {
+            return self.decode_12bit_as_8bit(icc_profile, exif_data, sink);
+        }
         let xmp_data = try_clone_opt(&self.metadata.xmp_data, "XMP metadata")?;
         let iptc_data = try_clone_opt(&self.metadata.iptc_data, "IPTC metadata")?;
-
-        // Handle 12-bit JPEG transparently: decode via the 12-bit path, then
-        // scale samples from 0-4095 to 0-255 so callers get standard 8-bit output.
-        // This matches C djpeg behavior which handles 12-bit JPEGs automatically.
-        if frame.precision == 12 {
-            return self.decode_12bit_as_8bit(icc_profile, exif_data);
-        }
 
         if frame.precision != 8 {
             return Err(JpegError::Unsupported(format!(
