@@ -1457,8 +1457,10 @@ on SSE2 and AVX2, legal and corrupt, without a difference. The parity tests
 cover every backend, `tests/cross_check_reduced_idct.rs` decodes blocks that
 no encoder writes next to `djpeg`, and
 `strided_reduced_idct_writes_exactly_its_footprint` holds the stores to their
-span. On corrupt blocks whose 16-bit sums overflow, the output now follows
-libjpeg-turbo's vector kernels instead of its C kernels, as `djpeg` does.
+span. On corrupt blocks whose 16-bit sums overflow, the output is now that of
+libjpeg-turbo's vector kernels, as `djpeg` gives it. The scalar kernels
+compute in 32 bits and saturate at the end; on such blocks that matched neither
+of libjpeg-turbo's backends.
 
 The per-arch measurements are in `experiments/idct.tsv` and
 `experiments/x86_64_idct.tsv`. simd128 has no timing.

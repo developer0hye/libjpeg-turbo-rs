@@ -411,6 +411,7 @@ pub(crate) fn idct_islow_8x8_strided(
 ///
 /// libjpeg has one DCT method for the reduced sizes, so this does not depend
 /// on the decoder's `DctMethod` (`jddctmgr.c`).
+/// Nor does it look at `JSIMD_FORCENONE`, like the 8x8 kernel above.
 #[inline(always)]
 pub(crate) fn idct_4x4_strided(
     coeffs: &[i16; 64],
@@ -461,6 +462,7 @@ pub(crate) fn idct_4x4_strided(
 /// apart, with the build's kernel. Returns `false`, having written nothing,
 /// when there is none, when `stride` is below 2, or when `dst` is shorter than
 /// the block's `stride + 2` bytes; the caller then takes its safe path.
+/// `DctMethod` and `JSIMD_FORCENONE` make no difference here either.
 #[inline(always)]
 pub(crate) fn idct_2x2_strided(
     coeffs: &[i16; 64],
