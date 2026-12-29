@@ -89,7 +89,14 @@ and `git log` between tags.
   - decoding with the fast and floating-point IDCT: 15.5 to 12.5 ms and 13.5
     to 11.4 ms (#800);
   - nearest-neighbour upsampling: 4:2:0 to RGB 18.4 to 15.9 ms, 4:2:2 to
-    RGB565 31.5 to 20.9 ms (#801).
+    RGB565 31.5 to 20.9 ms (#801);
+  - decoding at 1/2 and 1/4 size, whose 4x4 and 2x2 transforms now run vector
+    kernels on NEON, SSE2, AVX2 and simd128 (P4-71, #803). For a 1920x1200
+    photo the time at 1/2 fell by 20% and at 1/4 by 19%; on an Intel i5-10400
+    by 18% and 20%;
+  - on 64-bit Arm, encoding RGB, RGBA, BGR and BGRA with one Huffman pass:
+    4:2:0 at quality 75 5.8 to 3.2 ms, 4:4:4 9.2 to 5.0 ms, where
+    libjpeg-turbo 3.2.0 takes 5.1 and 8.3 ms (#804).
 - Decoding on x86-64 with AVX2 is faster: new kernels for the accurate integer
   IDCT, for YCbCr to every packed 8-bit format, for 4:2:0 and 4:2:2 chroma
   (upsampled and converted in one pass) and for gray to the same formats. On an

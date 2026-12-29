@@ -19,7 +19,9 @@ pub struct HuffTable {
 ///
 /// `bits[0]` is unused; `bits[1]..bits[16]` give the number of codes of each length.
 /// `values` lists the symbol values in order of increasing code length.
-pub fn build_huff_table(bits: &[u8; 17], values: &[u8]) -> HuffTable {
+///
+/// `const`, so that the Annex K tables can be expanded at compile time.
+pub const fn build_huff_table(bits: &[u8; 17], values: &[u8]) -> HuffTable {
     let mut ehufco = [0u16; 256];
     let mut ehufsi = [0u8; 256];
 
@@ -29,11 +31,15 @@ pub fn build_huff_table(bits: &[u8; 17], values: &[u8]) -> HuffTable {
 
     // Figure C.1: generate size table
     let mut k = 0usize;
-    for i in 1..=16u8 {
-        for _ in 0..bits[i as usize] {
+    let mut i = 1u8;
+    while i <= 16 {
+        let mut left = bits[i as usize];
+        while left > 0 {
             huffsize[k] = i;
             k += 1;
+            left -= 1;
         }
+        i += 1;
     }
     huffsize[k] = 0;
     let last_k = k;
@@ -53,10 +59,12 @@ pub fn build_huff_table(bits: &[u8; 17], values: &[u8]) -> HuffTable {
     }
 
     // Figure C.3: order codes by symbol value
-    for k in 0..last_k {
+    k = 0;
+    while k < last_k {
         let symbol = values[k] as usize;
         ehufco[symbol] = huffcode[k];
         ehufsi[symbol] = huffsize[k];
+        k += 1;
     }
 
     HuffTable { ehufco, ehufsi }
@@ -566,6 +574,70 @@ pub(crate) unsafe fn local_drain_bits(pb: &mut u64, fb: &mut i32, buf: &mut *mut
         *pb = 0;
         *fb = 64;
     }
+}
+
+/// For a coder that writes a part of the scan on its own, as
+/// [`huffman_batch`](super::huffman_batch) does.
+#[cfg(any(
+    test,
+    all(target_arch = "aarch64", target_endian = "little", feature = "simd")
+))]
+impl BitWriter {
+    /// The accumulator and how many of its low bits (0..=64) are not written
+    /// yet. The coder continues from there and hands back what it wrote with
+    /// [`Self::append_coded`].
+    pub(crate) fn pending_bits(&self) -> (u64, u32) {
+        (self.put_buffer, (64 - self.free_bits) as u32)
+    }
+
+    /// Append entropy-coded bytes, stuffing a zero behind every 0xFF, and
+    /// continue with the low `bits` bits of `put_buffer` pending.
+    ///
+    /// `coded` begins with the bits that [`Self::pending_bits`] returned.
+    pub(crate) fn append_coded(&mut self, mut coded: &[u8], put_buffer: u64, bits: u32) {
+        debug_assert!(bits <= 64);
+        // Growth policy as for every other write; stuffing at most doubles.
+        self.ensure_capacity(
+            coded
+                .len()
+                .checked_mul(2)
+                .expect("BitWriter capacity overflow"),
+        );
+        self.publish();
+        while let Some(at) = position_of_ff(coded) {
+            let (head, tail): (&[u8], &[u8]) = coded.split_at(at + 1);
+            self.buf.extend_from_slice(head);
+            self.buf.push(0x00);
+            coded = tail;
+        }
+        self.buf.extend_from_slice(coded);
+        self.pos = self.buf.len();
+        self.put_buffer = put_buffer;
+        self.free_bits = 64 - bits as i32;
+    }
+}
+
+/// Index of the first 0xFF in `bytes`.
+#[cfg(any(
+    test,
+    all(target_arch = "aarch64", target_endian = "little", feature = "simd")
+))]
+fn position_of_ff(bytes: &[u8]) -> Option<usize> {
+    const LOW: u64 = 0x7F7F_7F7F_7F7F_7F7F;
+    let mut words: core::slice::ChunksExact<'_, u8> = bytes.chunks_exact(8);
+    let mut at: usize = 0;
+    for word in &mut words {
+        let inverted: u64 = !u64::from_le_bytes(word.try_into().expect("eight bytes"));
+        // The top bit of a byte is set where `inverted` is zero there. Unlike
+        // the shorter test in `flush_buffer` this one has no false positives.
+        let found: u64 = !(((inverted & LOW) + LOW) | inverted | LOW);
+        if found != 0 {
+            return Some(at + found.trailing_zeros() as usize / 8);
+        }
+        at += 8;
+    }
+    let rest: &[u8] = words.remainder();
+    rest.iter().position(|&byte| byte == 0xFF).map(|k| at + k)
 }
 
 /// Huffman encoder for JPEG 8x8 blocks.
@@ -1605,6 +1677,34 @@ mod tests {
         writer.reset();
         writer.put_bits(0x23, 8);
         assert_eq!(writer.into_vec(), [0x23]);
+    }
+
+    #[test]
+    fn appended_codes_are_stuffed_like_single_bytes() {
+        // Every byte is 0xFF, 0x00 or one bit off, so each word of eight has
+        // its own pattern, and all lengths up to four words end differently.
+        let bytes = [0xFF, 0xFE, 0x7F, 0x00, 0x80, 0xFF, 0xEF, 0x01];
+        let mut state: u32 = 1;
+        for length in (0..33usize)
+            .cycle()
+            .take(if cfg!(miri) { 66 } else { 3300 })
+        {
+            let coded: Vec<u8> = (0..length)
+                .map(|_| {
+                    state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    bytes[(state >> 29) as usize]
+                })
+                .collect();
+            let (mut writer, mut expected) = (BitWriter::new(0), BitWriter::new(0));
+            writer.append_coded(&coded, 0b101, 3);
+            for &byte in &coded {
+                expected.put_bits(byte as u32, 8);
+            }
+            expected.put_bits(0b101, 3);
+            writer.flush();
+            expected.flush();
+            assert_eq!(writer.into_vec(), expected.into_vec(), "{coded:02x?}");
+        }
     }
 
     /// Both figures `tests/miri_public_api.rs` re-derives, pinned where they

@@ -15,6 +15,7 @@ pub mod avx2_upsample;
 pub mod color;
 pub(crate) mod fma_fdct;
 pub mod idct;
+pub(crate) mod idct_scaled;
 pub mod upsample;
 mod ymm;
 

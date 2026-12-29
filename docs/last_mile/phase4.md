@@ -1439,11 +1439,33 @@ config with no kernels has no green tests claiming parity.
 
 **Acceptance criteria.** The `-A` flags are deleted from the second clippy invocation in `.github/workflows/ci.yml` and the job stays green; no `#[allow]` may be added to library (non-`#[cfg(test)]`) code to get there. Blanket module-level allows in test files are acceptable only with a one-line why-comment.
 
-## P4-71. Scaled Decode Never Dispatches to SIMD Reduced-Size IDCT on Any Arch — **OPEN**
+## P4-71. Scaled Decode Never Dispatches to SIMD Reduced-Size IDCT on Any Arch — **CLOSED 2026-12-29**
 
 **Motivation.** Filed 2026-07-28 by the #390 docs-drift audit, which caught `tests/simd_parity.rs` producing `unused_variables` hard-errors under the newly widened x86_64 clippy gate: the `parity_idct_4x4/2x2/1x1` comparison blocks are `cfg(target_arch = "aarch64")`-only because `src/simd/x86_64/` has no reduced-size IDCT kernels (`avx2_idct.rs`/`idct.rs` cover 8x8 only), and wasm32 likewise. C libjpeg-turbo ships SSE2 4x4/2x2 kernels (`jidctred-sse2.asm`). Worse (codex P2 on the fix commit): **even on aarch64 the `neon_idct_4x4/2x2/1x1` kernels have no production caller** — `Decoder::idct_scaled_strided` (now `src/decode/pipeline_impl/color.rs`, re-verified 2026-08-02) dispatches the sizes 4/2/1 unconditionally to the scalar `idct_scaled::*_strided` while its `8 =>` arm delegates to the SIMD `idct_islow_strided`, so the NEON routines are exercised only by the parity test. Today `Decoder::idct_block_with_layout` handles size 1 before the size match. Sizes 4 and 2 use the scalar fixed-size IDCT followed by a row copy, unless the DC-only fill applies. No production path calls the reduced NEON kernels. Blocks that stay at size 8 in a scaled decode (e.g. 4:2:0 chroma at 1/2 scale) still use the SIMD ISLOW path where available unless the decoder can fill the block directly. The same audit found `avx2_rgba/bgr/bgra_to_ycbcr_row` existed but were never parity-tested — that half was fixed on the spot (the x86_64 block in `parity_rgb_to_ycbcr_rows` now mirrors the NEON/WASM four-format coverage).
 
 **Acceptance criteria.** (1) Wire the existing `neon_idct_*` kernels into the size dispatch in `Decoder::idct_block_with_layout` (`src/decode/pipeline_impl/color.rs`), or reject them with a benchmark showing scalar wins. The NEON kernels are contiguous-output, which is now the shape sizes 4 and 2 already take (a stack block, then a row copy; size 1 is one direct store), so the adapter cost the original criterion worried about is gone. (2) Port the reduced-size kernels to x86_64 (SSE2 baseline per `jidctred-sse2.asm`; AVX2 optional) and wasm32, wired behind the same dispatch. (3) Extend the three parity tests' comparison blocks to those arches, deleting the `cfg_attr(not(aarch64), allow(unused_variables))` shims. (4) Record the per-arch perf delta in `experiments/idct.tsv`. Benchmark-gated per the experiment protocol, scoped to the three SIMD backends (aarch64/NEON, x86_64/SSE2+AVX2, wasm32/SIMD128 — intentionally scalar targets stay P4-60's business): a closure that leaves one of *those* backends scalar must cite the losing measurement, not silence.
+
+**Status (2026-12-29): closed.** `simd::idct_4x4_strided` and
+`simd::idct_2x2_strided` store straight into the component plane, and
+`Decoder::idct_block_with_layout` tries them first for the sizes 4 and 2. They
+dispatch to NEON, AVX2 (4x4), SSE2 and simd128. The SSE2 and simd128 kernels
+are new ports of `jidctred-sse2.asm`. The scalar kernels remain for targets
+without a vector backend. The 1x1 NEON kernel is gone: that size reads one
+coefficient and never had a caller.
+
+The kernels were compared with libjpeg-turbo 3.2.0's own `jsimd_idct_4x4` and
+`jsimd_idct_2x2` block by block: four million blocks on NEON and two million
+on SSE2 and AVX2, legal and corrupt, without a difference. The parity tests
+cover every backend, `tests/cross_check_reduced_idct.rs` decodes blocks that
+no encoder writes next to `djpeg`, and
+`strided_reduced_idct_writes_exactly_its_footprint` holds the stores to their
+span. On corrupt blocks whose 16-bit sums overflow, the output is now that of
+libjpeg-turbo's vector kernels, as `djpeg` gives it. The scalar kernels
+compute in 32 bits and saturate at the end; on such blocks that matched neither
+of libjpeg-turbo's backends.
+
+The per-arch measurements are in `experiments/idct.tsv` and
+`experiments/x86_64_idct.tsv`. simd128 has no timing.
 
 ## P4-72. Grayscale Colorspace Override Cannot Convert — It Only Copies a Full-Resolution Luma Plane — **CLOSED 2026-08-02**
 
@@ -19735,6 +19757,81 @@ run.
 2. A failure of the npm step no longer skips `github-release`: the release and
    the bundles are published and the run still ends red.
 
+## P4-347. RGBX, BGRX, XRGB, XBGR, ARGB and ABGR Input Codes Blocks Outside the Picture Unlike C — **OPEN**
+
+**GitHub:** none. Found in the review of the batched Huffman encoder,
+2026-12-29. 0.10.2 has it too.
+
+**What it is.** These six formats take the last branch of
+`compress_with_params` (`src/encode/pipeline_impl/baseline.rs`), which pads the
+planes to whole MCUs and codes the padded samples in every block. C codes a
+block that lies wholly outside the picture as a dummy, with the DC of the block
+before and no AC coefficient (`jccoefct.c`, `compress_data`). RGB, RGBA, BGR
+and BGRA do as C does.
+
+**Evidence.** A 17×16 picture of noise at 4:2:0 and quality 75: `cjpeg` 3.2.0
+and RGB input write the same 829 bytes, RGBX input 855. Of all remainders of
+width and height by an MCU, RGBX differs from RGB in 192 of 256 at 4:2:0, 64 of
+128 at 4:2:2 and 4:4:0, 192 of 256 at 4:1:1 and none at 4:4:4: exactly where a
+whole block lies outside. The visible pixels are the same, the files are larger
+than they have to be.
+
+**Acceptance criteria.**
+
+1. For every remainder, every subsampling and each of the six formats the file
+   equals the one that RGB input gives, which `c_xval_encoder_binary_geometry`
+   compares with `cjpeg`.
+2. The comment in the branch says what is then true, and
+   `tests/encode_pipeline_golden.rs`, which pins today's files of these
+   formats, is recorded anew.
+
+## P4-348. A Caller's Huffman Table Is Used Without a Check — **OPEN**
+
+**GitHub:** none. Found in the review of the batched Huffman encoder,
+2026-12-29. 0.10.2 has it too.
+
+**What it is.** `Encoder::huffman_dc_table`, `Encoder::huffman_ac_table` and
+`CompressParams::custom_huffman` pass a `HuffmanTableDef` to `build_huff_table`
+(`src/encode/huffman_encode.rs`), which trusts it. C refuses such a table with
+`JERR_BAD_HUFF_TABLE` (`jpeg_make_c_derived_tbl` in `jchuff.c`).
+
+**Evidence** (`main` at `8d020857`):
+
+- fewer symbols than codes: panic, `index out of bounds`;
+- more than 256 codes: panic, `index out of bounds`;
+- three codes of one bit: `Ok` with a file whose codes are ambiguous. `djpeg`
+  refuses it. #804 changes the bytes of such files on 64-bit Arm.
+
+**Acceptance criteria.**
+
+1. `encode` returns an error for what C refuses: more than 256 codes, more
+   codes of a length than fit (a code of ones only included), a symbol twice,
+   and a DC symbol above 15 (16 in lossless mode). Also for fewer symbols than
+   codes, which C's fixed-size array cannot show.
+2. Tests for each of them, for the DC and the AC table, on every path that
+   takes a caller's table. `tests/encode_pipeline_golden.rs` uses a DC table
+   with a code of ones only and needs another one.
+
+## P4-349. Quantization Steps That Are Multiples of 8,192 Do Not Give C's File — **OPEN**
+
+**GitHub:** none. Found in the review of the batched Huffman encoder,
+2026-12-29. 0.10.2 wraps the same way; only `main` was compared.
+
+**What it is.** The accurate integer DCT divides by eight times the step, kept
+in 16 bits as in C, so these steps become a divisor of 0. C takes 0 as 1 and
+then uses its scalar quantizer, which leaves the coefficient undivided
+(`compute_reciprocal` in `jcdctmgr.c`). The NEON and AVX2 kernels here have no
+such exception and give 0. On x86-64 the paths without AVX2 give C's result, so
+the same call writes different files on different machines.
+
+**Evidence.** Blocks with the largest possible coefficients, all steps equal, on
+an Apple M2: at 8,192, 16,384 and 24,576 `cjpeg` 3.2.0 writes 5,412 bytes at
+4:4:4 and this encoder 977. At 8,184 and 8,193 the files are equal. Only tables
+that a caller makes by hand have such steps.
+
+**Acceptance criteria.** All paths write C's file for these steps, or refuse
+them, and a test covers 8,192 and one of its multiples on every backend.
+
 ## P4-350. The Compiler Adds Instructions to the x86-64 Kernels That Still Use Pack and Shuffle Intrinsics — **OPEN**
 
 **GitHub:** none; found on 2026-12-29 while the AVX2 decode kernels were
@@ -19781,3 +19878,57 @@ looked at: the narrowing intrinsics of WebAssembly and NEON.
    supported Rust version; the faster form stays. SSE2 kernels need the
    non-VEX forms of the instructions.
 2. A note in `experiments/` for what was tried and dropped.
+
+## P4-357. Float Decoding Differs From `djpeg -dct float` in Some Samples — **OPEN**
+
+**GitHub:** none. Found by an independent check of #803, which does not change
+it.
+
+**What it is.** `DctMethod::Float` runs the scalar `idct_float_8x8`
+(`src/decode/idct.rs`) on every backend. On 272 pictures (the fixtures in
+`tests/fixtures` and cuts of photographs, graphics and checkerboards) against
+libjpeg-turbo 3.2.0:
+
+| Scale | x86-64: pictures that differ | Apple M2 |
+|---|---:|---:|
+| 1/1 | 113 | 35 |
+| 1/2 | 51 | 14 |
+| 1/4, 1/8 | 0 | 0 |
+
+Only the 8x8 transform differs: at 1/2 it is the one of 4:2:0 chroma. Counted
+at 1/1, `photo_640x480_420.jpg` has 2,051 other samples of 921,600 on x86-64
+and 19 on the M2, `photo_1920x1080_444.jpg` 128 and 36 of 6,220,800, none by
+more than 2. The x86-64 figures were taken under Rosetta and are the same with
+and without AVX2. `DctMethod::IsLow`, the default, has no other sample in the
+same 1,088 decodes of each machine.
+
+The two suites that compare with `djpeg -dct float` do not show it:
+`cross_check_dct_decode.rs` uses two small gradients, and
+`baseline_strip_parity.rs` allows a difference of 2 on x86-64.
+
+**Hypothesis (not checked).** C runs `jsimd_idct_float_sse2` on x86-64, which
+rounds to nearest where `jidctflt.c` adds 0.5 and truncates. On Arm C has no
+SIMD kernel, and its compiler may join multiplications and additions of
+`jidctflt.c`.
+
+**Acceptance criteria.** Either decode as C's own backend does on each
+architecture, with a comparison on the photographs of `tests/fixtures`, or say
+in `docs/FEATURE_PARITY.md` that float decoding is not bit-exact and by how
+much.
+
+## P4-358. `DctMethod::IsFast` Decoding on x86-64 Does Not Wrap Like libjpeg-turbo's SSE2 Kernel — **OPEN**
+
+**GitHub:** none. Found by an independent check of #803, which does not change
+it.
+
+**What it is.** `DctMethod::IsFast` runs the scalar transform in 32 bits. C's
+x86-64 build runs `jsimd_idct_ifast_sse2` in 16 bits, which wraps where a
+block's values are too large for them. One of the 272 pictures of P4-357 has
+such blocks: `real_world/zune_synthetic_progressive_533x800.jpg`. At 1/1,
+740,600 of its 1,279,200 samples differ from `djpeg -dct fast` of
+libjpeg-turbo 3.2.0, by up to 254; at 1/2 it differs too. With
+`JSIMD_FORCENONE=1`, `djpeg` gives our output. On the Apple M2 there is no
+difference. The other 271 pictures have none on either machine.
+
+**Acceptance criteria.** That picture decodes like `djpeg -dct fast` on x86-64
+too, at 1/1 and 1/2, by a 16-bit kernel or by wrapping in the scalar one.
