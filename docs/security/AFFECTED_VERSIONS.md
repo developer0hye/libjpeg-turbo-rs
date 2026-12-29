@@ -137,7 +137,7 @@ All rows below were introduced before the `v0.6.0` tag (2026-04-18/19 unless sta
     - P4-170: test-only. The release-only divergence was undefined behaviour in a test helper of `capi_classic_source_mgr.rs`, which held a `&mut` to the decompressor while the C-ABI calls wrote it through a raw pointer. No shim source was involved (phase4, resolved 2026-12-05).
     - P4-126: phase4 says no out-of-bounds write is reachable.
     - P4-166: compresses the caller's own uninitialized buffer. The library makes no out-of-bounds access.
-    - P4-184: a narrow pitch or stride is caller misuse.
+    - P4-184: a narrow pitch or stride is caller misuse. (All of them are refused since 2026-12-30; before, `tj3EncodeYUVPlanes8` could write past a plane that was sized for a negative stride.)
     - The panic cluster (P4-74/P4-75 fixed 2026-07-30 and unreleased; P4-161 open): recoverable panics in Rust. In capi 0.1.0 they become aborts (the P4-4 row). In 0.1.1+, P4-161 surfaces as a silent zero-size success, which is a correctness issue, not a memory-safety one.
 
 11. **P4-134 is not a soundness item.** On `main`, P4-134 is "No RISC-V RVV SIMD backend" (performance). The 2026-08-09 audit items were renumbered to P4-135..P4-141 after an ID collision (`5fc72c9`). Older notes that tie "P4-134" to the unsound-safe-API headline mean today's P4-135.

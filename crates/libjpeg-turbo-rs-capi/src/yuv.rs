@@ -150,6 +150,48 @@ fn tjpf_from_handle(inst: &TjInstance) -> Option<PixelFormat> {
     pixel_format_from_tj(inst.inner.get(libjpeg_turbo_rs::tj3::TjParam::ColorSpace))
 }
 
+/// Whether one of a planar image's strides is shorter than its plane, which
+/// upstream refuses in all four planar functions (`turbojpeg.c:1377`, `:1676`,
+/// `:2254`, `:2654`): zero stands for the plane's width, and any other stride
+/// must reach it, so a negative one never does.
+///
+/// Nothing shorter can be honoured. The rows would overlap, and `strides` is
+/// all the caller has said about the size of its planes: upstream's
+/// `tj3YUVPlaneSize` sizes them by it, a negative one by its absolute value
+/// (P4-184, P4-234).
+///
+/// # Safety
+///
+/// `strides` is null, or holds one entry for each of `plane_widths`.
+unsafe fn has_short_stride(strides: *const c_int, plane_widths: &[usize]) -> bool {
+    if strides.is_null() {
+        return false;
+    }
+    // SAFETY: non-null, and long enough by this function's contract.
+    let strides: &[c_int] = unsafe { std::slice::from_raw_parts(strides, plane_widths.len()) };
+    strides.iter().zip(plane_widths).any(|(&stride, &width)| {
+        stride != 0 && usize::try_from(stride).map_or(true, |stride: usize| stride < width)
+    })
+}
+
+/// Samples from one row of plane `component` to the next: the caller's stride,
+/// or the plane's width where there is none. [`has_short_stride`] has accepted
+/// the strides.
+///
+/// # Safety
+///
+/// `strides` is null, or holds more than `component` entries.
+unsafe fn plane_stride(strides: *const c_int, component: usize, plane_width: usize) -> usize {
+    if strides.is_null() {
+        return plane_width;
+    }
+    // SAFETY: non-null, and long enough by this function's contract.
+    match usize::try_from(unsafe { *strides.add(component) }) {
+        Ok(stride) if stride != 0 => stride,
+        _ => plane_width,
+    }
+}
+
 /// Reverse the row order of a buffer in-place. `row_bytes` is the
 /// stride in bytes; trailing bytes (if `bytes.len() % row_bytes !=
 /// 0`) are left alone. Used to honour `TJPARAM_BOTTOMUP` in the
@@ -483,6 +525,18 @@ pub unsafe extern "C" fn tj3EncodeYUVPlanes8(
             };
             let w: usize = width as usize;
             let h: usize = height as usize;
+            let plane_widths: Vec<usize> = (0..current_plane_count(inst))
+                .map(|c: usize| yuv_plane_width(c, w, ss))
+                .collect();
+            // SAFETY: the caller's `strides` is null or has an entry for each
+            // plane of the subsampling (`turbojpeg.h`).
+            if unsafe { has_short_stride(strides, &plane_widths) } {
+                inst.set_error(
+                    "tj3EncodeYUVPlanes8: Invalid argument (stride smaller than the plane width)",
+                    TJERR_FATAL,
+                );
+                return -1;
+            }
             let bpp: usize = pf.bytes_per_pixel();
             let mut dense: Vec<u8> = match densify_pitched_bytes(src_buf, w, h, bpp, pitch) {
                 Some(v) => v,
@@ -534,16 +588,7 @@ pub unsafe extern "C" fn tj3EncodeYUVPlanes8(
                         inst.set_error("tj3EncodeYUVPlanes8: NULL destination plane", TJERR_FATAL);
                         return -1;
                     }
-                    let stride: usize = if strides.is_null() {
-                        pw
-                    } else {
-                        let s: c_int = *strides.add(i);
-                        if s <= 0 {
-                            pw
-                        } else {
-                            s as usize
-                        }
-                    };
+                    let stride: usize = plane_stride(strides, i, pw);
                     for row in 0..ph {
                         let src_row = plane[row * pw..row * pw + pw].as_ptr();
                         let dst_row = dst.add(row * stride);
@@ -799,10 +844,22 @@ pub unsafe extern "C" fn tj3CompressFromYUVPlanes8(
             // and its NULL check exempts GRAY (`:1347-1348`), so a caller may
             // legally supply a one-element array.
             let plane_count: usize = current_plane_count(inst);
+            let plane_widths: Vec<usize> = (0..plane_count)
+                .map(|c: usize| yuv_plane_width(c, width as usize, ss))
+                .collect();
+            // SAFETY: the caller's `strides` is null or has an entry for each
+            // plane of the subsampling (`turbojpeg.h`).
+            if unsafe { has_short_stride(strides, &plane_widths) } {
+                inst.set_error(
+                    "tj3CompressFromYUVPlanes8: Invalid argument (stride smaller than the plane \
+                     width)",
+                    TJERR_FATAL,
+                );
+                return -1;
+            }
             // SAFETY: caller guarantees `plane_count` plane pointers + strides valid.
             let mut owned_planes: Vec<Vec<u8>> = Vec::with_capacity(plane_count);
-            for c in 0..plane_count {
-                let pw: usize = yuv_plane_width(c, width as usize, ss);
+            for (c, &pw) in plane_widths.iter().enumerate() {
                 let ph: usize = yuv_plane_height(c, height as usize, ss);
                 unsafe {
                     let plane_ptr: *const u8 = *src_planes.add(c);
@@ -810,16 +867,7 @@ pub unsafe extern "C" fn tj3CompressFromYUVPlanes8(
                         inst.set_error("tj3CompressFromYUVPlanes8: NULL plane", TJERR_FATAL);
                         return -1;
                     }
-                    let stride: usize = if strides.is_null() {
-                        pw
-                    } else {
-                        let s: c_int = *strides.add(c);
-                        if s <= 0 {
-                            pw
-                        } else {
-                            s as usize
-                        }
-                    };
+                    let stride: usize = plane_stride(strides, c, pw);
                     let mut dense: Vec<u8> = Vec::with_capacity(pw * ph);
                     for row in 0..ph {
                         let row_ptr = plane_ptr.add(row * stride);
@@ -1164,26 +1212,25 @@ pub unsafe extern "C" fn tj3DecompressToYUVPlanes8(
             // overwrite the previous one's tail and the last would run
             // `pw - stride` bytes past a buffer sized `stride * ph` (P4-234).
             // Zero means "the plane width"; a negative stride is refused too.
-            if !strides.is_null() {
-                // Against the scaled plane, as upstream's per-component loop
-                // checks it after `jpeg_calc_output_dimensions`.
-                let (width, _): (c_int, c_int) = scaled_frame(inst);
-                for i in 0..plane_count {
-                    // SAFETY: `strides` is non-NULL here and, per
-                    // `turbojpeg.h`, holds one entry per plane; `i` is below
-                    // `plane_count`, at most `MAX_YUV_PLANES`.
-                    let stride: c_int = unsafe { *strides.add(i) };
-                    let plane_width: c_int =
-                        crate::bufsize::tj3YUVPlaneWidth(i as c_int, width, tjsamp);
-                    if stride != 0 && stride < plane_width {
-                        inst.set_error(
-                            "tj3DecompressToYUVPlanes8: Invalid argument (stride smaller than the \
-                             plane width)",
-                            TJERR_FATAL,
-                        );
-                        return -1;
-                    }
-                }
+            // Against the scaled plane, as upstream's per-component loop checks
+            // it after `jpeg_calc_output_dimensions`.
+            let (scaled_width, _): (c_int, c_int) = scaled_frame(inst);
+            let plane_widths: Vec<usize> = (0..plane_count)
+                .map(|i: usize| {
+                    let width: c_int =
+                        crate::bufsize::tj3YUVPlaneWidth(i as c_int, scaled_width, tjsamp);
+                    usize::try_from(width).unwrap_or(0)
+                })
+                .collect();
+            // SAFETY: the caller's `strides` is null or has an entry for each
+            // plane (`turbojpeg.h`); `plane_count` is at most `MAX_YUV_PLANES`.
+            if unsafe { has_short_stride(strides, &plane_widths) } {
+                inst.set_error(
+                    "tj3DecompressToYUVPlanes8: Invalid argument (stride smaller than the plane \
+                     width)",
+                    TJERR_FATAL,
+                );
+                return -1;
             }
             // Under the handle's limits — SCANLIMIT and MAXMEMORY, which the
             // handle-less `decompress_to_yuv_planes` cannot see (P4-225).
@@ -1225,13 +1272,9 @@ pub unsafe extern "C" fn tj3DecompressToYUVPlanes8(
                         inst.set_error("tj3DecompressToYUVPlanes8: NULL plane dst", TJERR_FATAL);
                         return -1;
                     }
-                    let stride: usize = if strides.is_null() || *strides.add(i) == 0 {
-                        pw
-                    } else {
-                        // Checked `>= pw` above, against the published plane
-                        // width, which the loop before this block proved equal.
-                        *strides.add(i) as usize
-                    };
+                    // Checked `>= pw` above, against the published plane
+                    // width, which the loop before this block proved equal.
+                    let stride: usize = plane_stride(strides, i, pw);
                     for row in 0..ph {
                         let src_row = plane[row * pw..row * pw + pw].as_ptr();
                         let dst_row = dst.add(row * stride);
@@ -1446,9 +1489,20 @@ pub unsafe extern "C" fn tj3DecodeYUVPlanes8(
             // array. One plane also selects `decode_yuv_planes`' grayscale
             // path, which writes R = G = B = Y.
             let plane_count: usize = current_plane_count(inst);
+            let plane_widths: Vec<usize> = (0..plane_count)
+                .map(|c: usize| yuv_plane_width(c, w, ss))
+                .collect();
+            // SAFETY: the caller's `strides` is null or has an entry for each
+            // plane of the subsampling (`turbojpeg.h`).
+            if unsafe { has_short_stride(strides, &plane_widths) } {
+                inst.set_error(
+                    "tj3DecodeYUVPlanes8: Invalid argument (stride smaller than the plane width)",
+                    TJERR_FATAL,
+                );
+                return -1;
+            }
             let mut owned: Vec<Vec<u8>> = Vec::with_capacity(plane_count);
-            for c in 0..plane_count {
-                let pw: usize = yuv_plane_width(c, w, ss);
+            for (c, &pw) in plane_widths.iter().enumerate() {
                 let ph: usize = yuv_plane_height(c, h, ss);
                 unsafe {
                     let plane_ptr: *const u8 = *src_planes.add(c);
@@ -1456,16 +1510,7 @@ pub unsafe extern "C" fn tj3DecodeYUVPlanes8(
                         inst.set_error("tj3DecodeYUVPlanes8: NULL plane", TJERR_FATAL);
                         return -1;
                     }
-                    let stride: usize = if strides.is_null() {
-                        pw
-                    } else {
-                        let s: c_int = *strides.add(c);
-                        if s <= 0 {
-                            pw
-                        } else {
-                            s as usize
-                        }
-                    };
+                    let stride: usize = plane_stride(strides, c, pw);
                     let mut dense: Vec<u8> = Vec::with_capacity(pw * ph);
                     for row in 0..ph {
                         let row_ptr = plane_ptr.add(row * stride);

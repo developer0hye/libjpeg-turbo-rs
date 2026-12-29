@@ -101,6 +101,11 @@ and `git log` between tags.
 
 ### Fixed
 
+- `tj3EncodeYUVPlanes8`, `tj3CompressFromYUVPlanes8` and `tj3DecodeYUVPlanes8`
+  refuse a stride that is shorter than its plane, as libjpeg-turbo does since
+  3.2.0 (P4-184, #590). They took a negative stride for the plane's width, so
+  an encode could write past a plane that was sized for the stride, and a
+  short one made the rows overlap. **Behaviour change:** such calls return -1.
 - `cinfo->src` and `cinfo->dest`, as `jpeg_mem_src` / `jpeg_stdio_src` and
   `jpeg_mem_dest` / `jpeg_stdio_dest` publish them, stay usable for as long
   as upstream's do (P4-335): the library now writes those managers only

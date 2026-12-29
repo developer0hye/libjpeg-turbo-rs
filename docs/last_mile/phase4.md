@@ -11574,6 +11574,23 @@ narrow pitch before the bump accept one after it, and the 3.2.0 legs never
 sent one.
 
 
+**Status (2026-12-30): every pitch and stride is refused; the wording is
+open.** The three planar functions left were `tj3EncodeYUVPlanes8`,
+`tj3CompressFromYUVPlanes8` and `tj3DecodeYUVPlanes8` (P4-234 had closed
+`tj3DecompressToYUVPlanes8`). They took a negative stride for the plane's
+width and honoured a short one. Upstream's `tj3YUVPlaneSize` sizes a plane
+from the absolute value of the stride (this library's refuses such a stride),
+so the encoder wrote past a plane sized for a stride of -1: 1,562 of 28,512
+calls over sampling, size, format and stride did, by up to 3,453 bytes.
+`has_short_stride` in `yuv.rs` refuses both before anything
+is read or written, in all four functions, and
+`tests/capi_p4_184_plane_strides.rs` covers each plane of the seven samplings
+with five such strides. The pitch half was closed on the way by P4-193: a
+pitch of 95, 1 or -1 for a 96-sample row is refused by `tj3Compress8/12/16`,
+`tj3Decompress8/12/16` and `tj3SaveImage8` (run 2026-12-30). What remains is
+criterion 1's exact text `"Invalid argument"`, which each function words in
+its own way, and criteria 2 and 3 for that text.
+
 **Also noted (2026-10-07, P4-197):** every decompress error here carries the
 prefix `tj3Decompress8: …` where upstream writes `tj3Decompress8(): …`
 (`turbojpeg.c` `THROW` uses the function name with `()`); recorded in
