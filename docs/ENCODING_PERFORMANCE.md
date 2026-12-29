@@ -81,7 +81,7 @@ and only 5% less than C (623, 512 and 539 µs), the other nine pictures 28 to
 
 There are two costs. Every image pays for the batch's buffers: at quality 50 a
 photo of 16×16 pixels took 2.3 µs before and takes 2.5 now, one of 32×32 took
-3.8 and takes 3.3. And the program grows by about 117 KB, most of it tables.
+3.8 and takes 3.3. And the program grows by about 116 KB, most of it tables.
 
 `experiments/encode.tsv` and `experiments/color.tsv` have the single steps,
 also those that did not pay.
