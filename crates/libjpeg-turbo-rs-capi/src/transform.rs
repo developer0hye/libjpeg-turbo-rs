@@ -132,7 +132,8 @@ fn op_from_c(op: c_int) -> Option<TransformOp> {
 /// an error rather than a resize (P4-145).
 ///
 /// Two output slots that hold the same non-null pointer are refused before the
-/// first transform, with nothing written or freed (P4-354).
+/// first transform, with nothing written or freed (P4-354). `jpeg_buf` itself
+/// may be one of the outputs, as with upstream.
 #[no_mangle]
 pub unsafe extern "C" fn tj3Transform(
     handle: *mut c_void,
@@ -294,6 +295,27 @@ pub unsafe extern "C" fn tj3Transform(
                     return -1;
                 }
             }
+
+            // The loop below reads the source again for every transform, where
+            // upstream reads its coefficients once and before the first output
+            // (`turbojpeg.c:3018`). A caller's buffer in an earlier slot
+            // can be the source, or a block that contains it, and its delivery
+            // then frees or overwrites what the later transforms read. They
+            // get a copy (P4-354's second case).
+            let an_output_may_replace_the_source: bool = slots[..slots.len() - 1]
+                .iter()
+                .any(|slot: &*mut u8| !slot.is_null());
+            let mut copy: Vec<u8> = Vec::new();
+            let jpeg: &[u8] = if an_output_may_replace_the_source {
+                if copy.try_reserve_exact(jpeg.len()).is_err() {
+                    inst.set_error("tj3Transform(): Memory allocation failure", TJERR_FATAL);
+                    return -1;
+                }
+                copy.extend_from_slice(jpeg);
+                &copy
+            } else {
+                jpeg
+            };
 
             // Process each transform independently. libjpeg-turbo does this in a
             // loop too; there's no shared decode state across transforms.

@@ -14,6 +14,11 @@
 //! that is repeated in any two slots that receive output, whatever slots lie
 //! between them, because it delivers each output by freeing what the slot held
 //! (see `repeats_a_destination`).
+//!
+//! The second case is a source that is also one of the outputs. Upstream serves
+//! it, because it reads the source once and before the first output; this
+//! library read it again for every transform, after an earlier delivery had
+//! freed or overwritten it.
 
 use std::ffi::{c_int, c_void, CStr};
 
@@ -265,6 +270,63 @@ fn slots_that_share_no_output_buffer_are_still_served() {
         // SAFETY: slot 1 is `shared` itself under NOREALLOC and its
         // replacement otherwise; slot 0 owns nothing either way.
         unsafe { tj3Free(slots[1].cast::<c_void>()) };
+    }
+}
+
+/// Every transform is applied to the source, also when the source is one of
+/// the outputs, whichever slot holds it. Stock 3.2.0 and a09e1684 give the same
+/// result for a C program that does this.
+#[test]
+fn a_source_that_is_also_an_output_is_read_for_every_transform() {
+    let jpeg: Vec<u8> = source();
+    // The first transform has no output, so its slot is NULL and the first
+    // buffer is not in the first slot.
+    let ops: [c_int; 4] = [TJXOP_NONE, TJXOP_HFLIP, TJXOP_ROT90, TJXOP_ROT180];
+    let batch: Vec<TjTransform> = ops
+        .iter()
+        .enumerate()
+        .map(|(i, &op)| transform(op, if i == 0 { TJXOPT_NOOUTPUT } else { 0 }))
+        .collect();
+    let expected: Vec<Vec<u8>> = ops
+        .iter()
+        .map(|&op| single(&jpeg, transform(op, 0)))
+        .collect();
+    // NOREALLOC first, as above: there the second transform read the first
+    // one's output, a valid JPEG; the reallocating run read freed memory.
+    for norealloc in [true, false] {
+        for source_slot in 1..batch.len() {
+            let mut slots: Vec<*mut u8> = vec![std::ptr::null_mut(); batch.len()];
+            for slot in &mut slots[1..] {
+                *slot = tj3Alloc(ROOMY).cast::<u8>();
+                assert!(!slot.is_null());
+            }
+            let mut sizes: Vec<usize> = vec![ROOMY; batch.len()];
+            let handle: Handle = Handle::new(norealloc);
+            // SAFETY: the source slot holds `ROOMY` bytes, more than the JPEG.
+            // The call gets raw pointers, since it may write to its source.
+            let rc: c_int = unsafe {
+                std::ptr::copy_nonoverlapping(jpeg.as_ptr(), slots[source_slot], jpeg.len());
+                tj3Transform(
+                    handle.0,
+                    slots[source_slot],
+                    jpeg.len(),
+                    batch.len() as c_int,
+                    slots.as_mut_ptr(),
+                    sizes.as_mut_ptr(),
+                    batch.as_ptr(),
+                )
+            };
+            let label: String = format!("norealloc {norealloc}, source in slot {source_slot}");
+            assert_eq!(rc, 0, "{label}: {:?}", handle.error());
+            for i in 1..batch.len() {
+                // SAFETY: the call succeeded, so each slot holds `sizes[i]` bytes.
+                let got: &[u8] = unsafe { std::slice::from_raw_parts(slots[i], sizes[i]) };
+                assert!(got == expected[i].as_slice(), "{label}: output {i}");
+                // SAFETY: the caller's own block under NOREALLOC, otherwise the
+                // one that replaced it.
+                unsafe { tj3Free(slots[i].cast::<c_void>()) };
+            }
+        }
     }
 }
 

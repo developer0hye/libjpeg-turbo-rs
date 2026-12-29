@@ -20,6 +20,13 @@ and `git log` between tags.
   destination buffer", as libjpeg-turbo does since 3.2.1. **Behaviour
   change:** the NOREALLOC form returned 0 before. Repeated NULL slots and
   slots of `TJXOPT_NOOUTPUT` transforms are not affected.
+- **Use after free in `tj3Transform` / `tjTransform` when an output buffer is
+  also the source** (P4-354, its second case; every published capi,
+  0.1.0-0.3.2, reproduced on builds of the same four tags). libjpeg-turbo reads
+  the source once, before it delivers the first output. This library read it
+  again for every transform of the batch, after an earlier delivery had freed
+  it, or overwritten it under `TJPARAM_NOREALLOC`. The later transforms now
+  read a copy.
 - **Heap overflow in `tjDecompress2`, which ignored `width` and `height`**
   (P4-351; every published capi, 0.1.0-0.3.2). The two arguments are the size
   of the caller's buffer. The function always wrote the whole image, so any

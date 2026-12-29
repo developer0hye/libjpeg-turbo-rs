@@ -19832,6 +19832,23 @@ before the fix. A C program ran 112 batches on this library under a
 page-guarded heap: the 32 that repeat a pointer are refused with every slot and
 buffer untouched, and the other 80 are served.
 
+**Second case (2026-12-30): the source is one of the outputs.** Found while
+listing every function that writes caller memory. A caller may pass the buffer
+that holds the source JPEG as a destination. Upstream allows it: it reads the
+coefficients once (`turbojpeg.c:3018`) and delivers afterwards. The loop here
+decodes the source again for every transform, so with two transforms the
+second one read freed memory (SIGSEGV under libgmalloc at `8d020857` and on
+builds of `v0.6.1`, `v0.8.0`, `v0.9.0` and `v0.10.2`). With the flag set it
+read the first output and transformed that. `tj3Transform` now copies the
+source before the loop when a slot before the last one holds a caller's
+buffer, whatever that buffer is: without the flag its size is not known, so
+the source could lie anywhere in it. The copy is allocated fallibly.
+`a_source_that_is_also_an_output_is_read_for_every_transform` puts the source
+in each of three slots, with and without the flag, and compares every output
+with a transform from a separate source. It failed before the fix. A C program
+with the same calls gives the same bytes with stock 3.2.0, a09e1684 and this
+library.
+
 ## P4-355. The Image File Loaders Believed the Size in a File's Header — **CLOSED 2026-12-29**
 
 **GitHub:** none. Found by an audit against upstream's 3.2.1 changes (item 4,
