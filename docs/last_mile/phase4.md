@@ -9671,6 +9671,11 @@ The crate-root *Ownership transfer* note and all five `# Safety` sections drop
 the caveat (criterion 4) and now state the rule positively: the slot is freed
 only when the flag is unset.
 
+**Since P4-366 (2026-12-30)** the slot is freed only when the flag is unset and
+the output does not fit. Upstream does not `realloc` the caller's buffer for
+each output, as the paragraphs above have it. It writes into it and replaces it
+when it is full.
+
 **Review found the first version got a case wrong that no self-consistent test
 could have caught.** With the flag set and the output slot **NULL**, it
 allocated. Upstream refuses: `jdatadst-tj.c:198-206` takes the
@@ -19867,7 +19872,8 @@ it again: with a 100-byte `tj3Alloc` buffer the process died in macOS's
 allocator (SIGTRAP, or SIGABRT under libgmalloc) at `8d020857`, and with
 builds of the release tags `v0.6.1`, `v0.8.0`, `v0.9.0` and `v0.10.2`; the
 other three release trees read the same. With the flag set, the second output
-overwrote the first in place and the call returned 0.
+overwrote the first in place and the call returned 0. (Since P4-366 an output
+that fits is written in place without the flag too.)
 
 Upstream refuses such a batch since 3.2.1 (2fa570c5), after reading the
 coefficients and before the first transform (`turbojpeg.c` `tj3Transform`).
@@ -20430,9 +20436,16 @@ the output is longer than that. Only
 a new block that is as long as the last file, at the address of a buffer that
 was larger than that file, is still taken for the old one.
 
+Three consequences. The size slot is an input now, as it is upstream: a caller
+whose slot claims more than the buffer has is overrun, where 0.3.2 never wrote
+into the buffer. An output exactly as long as the buffer stays in it, where
+upstream needs one byte more and moves it (P4-206). And a block that is too
+small is still freed, also one that is not from `malloc`; stock 3.2.0 aborts in
+`free` for such a block as well (run).
+
 **Status (2026-12-30): closed.** `examples/output_buffer_oracle.c` calls the
 eight functions with a buffer that is large enough and not from `malloc`, three
 times more with the slot left alone, too large and 0, then with a new buffer of
-size 0, and with a block that is too small. Its 56 lines are the same on stock 3.2.0 and on this library
-(`tests/capi_p4_366_output_buffer.rs`); the builds of all seven published tags
-abort in it. Two unit tests in `alloc.rs` pin the choice of the size.
+size 0, and with a block that is too small. Its 56 lines are the same on stock
+3.2.0 and on this library (`tests/capi_p4_366_output_buffer.rs`); the builds of
+all seven published tags abort in it. Two unit tests in `alloc.rs` pin the choice of the size.

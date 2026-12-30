@@ -117,7 +117,9 @@ and `git log` between tags.
   kept its own pointer to a buffer of `tj3JPEGBufSize` bytes used freed memory.
   An output that fits is now written into the buffer, as in libjpeg-turbo. A
   program that checks `*jpegBuf` after each call, as `turbojpeg.h` asks for, was
-  not affected.
+  not affected. **Behaviour change:** `*jpegSize` has to be the size of the
+  buffer when the call is made, as `turbojpeg.h` says; it was ignored without
+  `TJPARAM_NOREALLOC` before.
 - **A short image file could end the process in the BMP and PNG loaders**
   (P4-355; every published core, 0.1.0-0.10.2, and capi, 0.1.0-0.3.2). The BMP
   loader took its pixel buffer from the header before it compared the size
