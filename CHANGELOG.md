@@ -100,9 +100,9 @@ and `git log` between tags.
 - Decoding on x86-64 with AVX2 is faster: new kernels for the accurate integer
   IDCT, for YCbCr to every packed 8-bit format, for 4:2:0 and 4:2:2 chroma
   (upsampled and converted in one pass) and for gray to the same formats. On an
-  Intel i5-10400 the 25 files of the README's decode table take 0.7 to 33.6%
-  less time than with the old kernels when built with Rust 1.101.0, and 2.1 to
-  39.9% less with 1.98.0. The structure of the IDCT and the fused chroma pass
+  Intel i5-10400 the 25 files of the README's decode table take 2.5 to 33.1%
+  less time than with the old kernels when built with Rust 1.101.0, and 2.6 to
+  40.0% less with 1.98.0. The structure of the IDCT and the fused chroma pass
   follow ideas from
   [lamelle-jpeg](https://github.com/AzAvalon/lamelle-jpeg) and
   [Bun](https://github.com/oven-sh/bun/pull/49024).

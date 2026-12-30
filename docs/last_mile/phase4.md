@@ -19932,3 +19932,37 @@ difference. The other 271 pictures have none on either machine.
 
 **Acceptance criteria.** That picture decodes like `djpeg -dct fast` on x86-64
 too, at 1/1 and 1/2, by a 16-bit kernel or by wrapping in the scalar one.
+
+## P4-359. Scales Other Than 1/4, 1/2 and 1/1 Clamp Samples Where C Wraps Them — **OPEN**
+
+**GitHub:** none. Known from comments in the code, measured on 2026-12-30 with
+the AVX2 kernels.
+
+**What it is.** `level_shift_clamp` (`src/decode/idct_extended.rs`,
+`src/decode/idct_scaled.rs`) limits a sample to 0 to 255. `jidctint.c` and
+`jidctred.c` look it up in `range_limit[value & RANGE_MASK]`, which is the same
+for -512 to 511 and wraps beyond. The range is left by blocks that no picture
+gives, as in corrupt or hand-made files. Six gray files of 128x128 with random
+coefficients of up to ±1023, against `djpeg` of libjpeg-turbo 3.2.0 on x86-64
+with AVX2 (under Rosetta) and on an Apple M2:
+
+| Quantization step | Coefficients set | 2/8, 4/8, 8/8 | 1/8 | 3/8 | 5/8 to 7/8 | 9/8 to 16/8 |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 64 of 64 | 0 | 0 | 1.8% | 16.5 to 30.2% | 33.5 to 34.6% |
+| 4 | 6 of 64 | 0 | 0 | 7.6% | 21.7 to 32.9% | 36.9 to 38.1% |
+| 16 | 6 of 64 | 0 | 6.2% | 27.3% | 46.5 to 55.2% | 55.1 to 56.4% |
+| 16 | 64 of 64 | 0 | 60.9% | 57.6% | 60.4 to 61.8% | 60.2 to 61.3% |
+| 255 | 6 of 64 | 0 | 8.6% | 31.8% | 50.7 to 59.7% | 60.6 to 62.4% |
+| 255 | 64 of 64 | 0 | 62.5% | 63.8% | 61.5 to 63.4% | 62.3 to 63.2% |
+
+The columns give the share of samples that differ, the same on both machines.
+2/8, 4/8 and 8/8 have vector kernels there, and those wrap and saturate like
+C's. Without AVX2 8/8 differs too, on up to 52.9% of the samples (P4-20).
+
+**Hypothesis (not checked).** The clamp explains it where the 32-bit sums do not
+wrap. C on a 64-bit system computes in 64 bits, so the first pass may differ as
+well for the largest steps.
+
+**Acceptance criteria.** The six files decode like `djpeg` at all 16 scales, on
+x86-64 and AArch64, and in a build without vector kernels like `djpeg` with
+`JSIMD_FORCENONE=1`. Ordinary pictures take no more time at 1/8.
