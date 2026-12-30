@@ -42,6 +42,20 @@ const EXPECTED: &[(&str, i32, &str)] = &[
         13,
         "Wrong JPEG library version: library is %d, caller expects %d",
     ),
+    // Added with P4-374: the sampling factors that upstream refuses at the
+    // start of an image, and those of an interleaved scan with more than ten
+    // blocks in an MCU.
+    ("JERR_BAD_SAMPLING", 19, "Bogus sampling factors"),
+    (
+        "JERR_FRACT_SAMPLE_NOTIMPL",
+        39,
+        "Fractional sampling not implemented yet",
+    ),
+    (
+        "JERR_BAD_MCU_SIZE",
+        14,
+        "Sampling factors too large for interleaved scan",
+    ),
     // Added with P4-194: what `alloc_sarray` / `alloc_barray` raise for a
     // pool id other than `JPOOL_PERMANENT` / `JPOOL_IMAGE`
     // (`jmemmgr.c:294-295`), defined in `memmgr.rs`.
@@ -67,6 +81,13 @@ const EXPECTED: &[(&str, i32, &str)] = &[
         "Buffer passed to JPEG library is too small",
     ),
     ("JERR_CANT_SUSPEND", 25, "Suspension not allowed here"),
+    // Added with P4-364: more components than `comp_info` has entries, or than
+    // a scan can take.
+    (
+        "JERR_COMPONENT_COUNT",
+        27,
+        "Too many color components: %d, max %d",
+    ),
     // Added with P4-267: what `jpeg_start_decompress` raises for a 12/16-bit
     // `out_color_space` the native decode does not deliver, as `jdcolor.c`
     // does for a conversion it does not implement.
@@ -90,7 +111,21 @@ const EXPECTED: &[(&str, i32, &str)] = &[
     ("JERR_INPUT_EOF", 44, "Premature end of input file"),
     ("JERR_NOTIMPL", 48, "Requested features are incompatible"),
     ("JERR_NO_IMAGE", 53, "JPEG datastream contains no image"),
+    // Added with P4-379: `jpeg_read_header` on data that is no JPEG.
+    (
+        "JERR_NO_SOI",
+        55,
+        "Not a JPEG file: starts with 0x%02x 0x%02x",
+    ),
     ("JERR_OUT_OF_MEMORY", 56, "Insufficient memory (case %d)"),
+    // Added with P4-353: `jpeg_read_coefficients` on a source that was
+    // installed behind another file's header. libjpeg meets the SOI marker of
+    // the new file (`jdmarker.c:210`).
+    (
+        "JERR_SOI_DUPLICATE",
+        63,
+        "Invalid JPEG file structure: two SOI markers",
+    ),
     (
         "JERR_TOO_LITTLE_DATA",
         69,

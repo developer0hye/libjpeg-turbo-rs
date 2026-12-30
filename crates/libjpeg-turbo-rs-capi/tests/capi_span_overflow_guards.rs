@@ -50,6 +50,7 @@ use libjpeg_turbo_rs_capi::{
 
 /// The version and struct size the create guard expects (P4-110).
 const JPEG_LIB_VERSION: c_int = 80;
+const JCS_RGB: c_int = 2;
 
 /// `jcmaster.c:190-194` — "Image too wide for this implementation".
 const JERR_WIDTH_OVERFLOW: c_int = 72;
@@ -99,7 +100,11 @@ fn scanline_width_beyond_jdimension_raises_width_overflow() {
         (*err_ptr).error_exit = Some(ignore_error_exit);
         (*err_ptr).msg_code = NO_ERROR;
 
+        // `jpeg_set_defaults` chooses the components from these two.
+        cinfo.in_color_space = JCS_RGB;
+        cinfo.input_components = 3;
         jpeg_set_defaults(&mut *cinfo as *mut JpegCompressPublic as *mut c_void);
+        assert_eq!((*err_ptr).msg_code, NO_ERROR);
         cinfo.image_width = 65_500;
         cinfo.image_height = 8;
         cinfo.input_components = 65_573;
@@ -137,10 +142,13 @@ fn ordinary_geometry_still_starts_compress() {
         (*err_ptr).error_exit = Some(ignore_error_exit);
         (*err_ptr).msg_code = NO_ERROR;
 
+        // `jpeg_set_defaults` chooses the components from these two.
+        cinfo.in_color_space = JCS_RGB;
+        cinfo.input_components = 3;
         jpeg_set_defaults(&mut *cinfo as *mut JpegCompressPublic as *mut c_void);
+        assert_eq!((*err_ptr).msg_code, NO_ERROR);
         cinfo.image_width = 64;
         cinfo.image_height = 64;
-        cinfo.input_components = 3;
 
         jpeg_start_compress(&mut *cinfo as *mut JpegCompressPublic as *mut c_void, 1);
 

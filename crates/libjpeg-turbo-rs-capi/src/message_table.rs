@@ -172,14 +172,19 @@ static JPEG_MESSAGES: [&[u8]; JPEG_MESSAGE_COUNT] = [
 /// The pointers address `'static` byte strings in read-only memory and are
 /// never written through — which is exactly the guarantee C's
 /// `const char * const []` makes, and what `jpeg_error_mgr` expects.
-struct MessageTable([*const u8; JPEG_MESSAGE_COUNT]);
+///
+/// Like C's, the table ends with a NULL (`jerror.c:49-52`), for a program that
+/// reads it to the end instead of to `last_jpeg_message` (P4-365).
+struct MessageTable([*const u8; JPEG_MESSAGE_COUNT + 1]);
 
-// SAFETY: every pointer targets a `'static` NUL-terminated byte string that is
-// never mutated, so sharing the table across threads cannot race.
+// SAFETY: every pointer but the closing NULL targets a `'static` NUL-terminated
+// byte string that is never mutated, so sharing the table across threads cannot
+// race.
 unsafe impl Sync for MessageTable {}
 
 const fn build_table() -> MessageTable {
-    let mut table: [*const u8; JPEG_MESSAGE_COUNT] = [core::ptr::null(); JPEG_MESSAGE_COUNT];
+    let mut table: [*const u8; JPEG_MESSAGE_COUNT + 1] =
+        [core::ptr::null(); JPEG_MESSAGE_COUNT + 1];
     let mut i: usize = 0;
     while i < JPEG_MESSAGE_COUNT {
         table[i] = JPEG_MESSAGES[i].as_ptr();
@@ -202,4 +207,22 @@ pub(crate) fn message_table_ptr() -> *const *const u8 {
 /// `jpeg_std_error` sets it (`JMSG_LASTMSGCODE - 1`).
 pub(crate) fn last_jpeg_message() -> std::ffi::c_int {
     (JPEG_MESSAGE_COUNT - 1) as std::ffi::c_int
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The length is the array's own, so an entry too few fails here and not
+    /// in what happens to lie behind the table.
+    #[test]
+    fn the_table_ends_with_a_null_like_upstreams() {
+        let table: &[*const u8] = &JPEG_MESSAGE_TABLE.0;
+        let last: usize = last_jpeg_message() as usize;
+        assert_eq!(table.len(), last + 2, "entries and the closing NULL");
+        assert!(table[..=last]
+            .iter()
+            .all(|entry: &*const u8| !entry.is_null()));
+        assert!(table[last + 1].is_null(), "the last entry is the NULL");
+    }
 }

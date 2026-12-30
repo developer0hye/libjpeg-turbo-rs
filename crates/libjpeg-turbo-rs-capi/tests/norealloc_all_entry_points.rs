@@ -29,6 +29,10 @@ use libjpeg_turbo_rs_capi::{
     tj3CompressFromYUVPlanes8, tj3Destroy, tj3Free, tj3Init, tj3Set, tj3Transform, TjTransform,
 };
 
+#[path = "support/unsigned_long.rs"]
+mod unsigned_long;
+use unsigned_long::ULong;
+
 const TJINIT_COMPRESS: c_int = 0;
 ///  — a plain enum, so 0/1/2, not bit flags.
 const TJINIT_TRANSFORM: c_int = 2;
@@ -669,7 +673,7 @@ fn fixture_case(
 
     let original: *mut u8 = if use_legacy && norealloc {
         // What a compliant legacy caller allocates for a grayscale source.
-        caller_buffer(tjBufSize(WIDTH, HEIGHT, TJSAMP_GRAY))
+        caller_buffer(tjBufSize(WIDTH, HEIGHT, TJSAMP_GRAY) as usize)
     } else {
         std::ptr::null_mut()
     };
@@ -680,16 +684,21 @@ fn fixture_case(
     // complete datastream.
     let rc: c_int = if use_legacy {
         unsafe {
-            tjTransform(
+            let mut legacy_sizes: [ULong; 1] = [0];
+            let rc: c_int = tjTransform(
                 handle,
                 jpeg.as_ptr(),
-                jpeg.len(),
+                jpeg.len() as ULong,
                 1,
                 dst_bufs.as_mut_ptr(),
-                dst_sizes.as_mut_ptr(),
+                legacy_sizes.as_mut_ptr(),
                 transforms.as_ptr(),
                 if norealloc { TJFLAG_NOREALLOC } else { 0 },
-            )
+            );
+            #[allow(clippy::unnecessary_cast)] // A cast on Windows only.
+            let size: usize = legacy_sizes[0] as usize;
+            dst_sizes[0] = size;
+            rc
         }
     } else {
         unsafe {
@@ -740,7 +749,7 @@ fn legacy_null_source_case(label: &str) -> String {
     assert!(!handle.is_null(), "tj3Init(TJINIT_TRANSFORM)");
     let original: *mut u8 = caller_buffer(ROOMY);
     let mut dst_bufs: [*mut u8; 1] = [original];
-    let mut dst_sizes: [usize; 1] = [0];
+    let mut dst_sizes: [ULong; 1] = [0];
     // SAFETY: `#[repr(C)]` plain data; all-zero is identity.
     let transforms: [TjTransform; 1] = [unsafe { std::mem::zeroed() }];
 
@@ -792,18 +801,18 @@ fn legacy_transform_case(label: &str) -> String {
     // SAFETY: `#[repr(C)]` plain data; all-zero is identity.
     let transforms: [TjTransform; 1] = [unsafe { std::mem::zeroed() }];
 
-    let bound: usize = tjBufSize(WIDTH, HEIGHT, TJSAMP_444);
+    let bound: usize = tjBufSize(WIDTH, HEIGHT, TJSAMP_444) as usize;
     assert!(bound > 0, "tjBufSize must report a bound");
     let original: *mut u8 = caller_buffer(bound);
     let mut dst_bufs: [*mut u8; 1] = [original];
-    let mut dst_sizes: [usize; 1] = [0];
+    let mut dst_sizes: [ULong; 1] = [0];
 
     // SAFETY: each array has the one slot `n = 1` declares.
     let rc: c_int = unsafe {
         tjTransform(
             handle,
             jpeg.as_ptr(),
-            jpeg.len(),
+            jpeg.len() as ULong,
             1,
             dst_bufs.as_mut_ptr(),
             dst_sizes.as_mut_ptr(),
@@ -957,9 +966,9 @@ fn fixture_norealloc_on(handle: *mut c_void, label: &str, jpeg: &[u8]) -> String
     /// `turbojpeg.h`: `TJSAMP_GRAY`.
     const TJSAMP_GRAY: c_int = 3;
 
-    let original: *mut u8 = caller_buffer(tjBufSize(WIDTH, HEIGHT, TJSAMP_GRAY));
+    let original: *mut u8 = caller_buffer(tjBufSize(WIDTH, HEIGHT, TJSAMP_GRAY) as usize);
     let mut dst_bufs: [*mut u8; 1] = [original];
-    let mut dst_sizes: [usize; 1] = [0];
+    let mut dst_sizes: [ULong; 1] = [0];
     // SAFETY: `#[repr(C)]` plain data; all-zero is identity.
     let transforms: [TjTransform; 1] = [unsafe { std::mem::zeroed() }];
 
@@ -969,7 +978,7 @@ fn fixture_norealloc_on(handle: *mut c_void, label: &str, jpeg: &[u8]) -> String
         tjTransform(
             handle,
             jpeg.as_ptr(),
-            jpeg.len(),
+            jpeg.len() as ULong,
             1,
             dst_bufs.as_mut_ptr(),
             dst_sizes.as_mut_ptr(),
@@ -977,7 +986,7 @@ fn fixture_norealloc_on(handle: *mut c_void, label: &str, jpeg: &[u8]) -> String
             TJFLAG_NOREALLOC,
         )
     };
-    let size: usize = if rc == 0 { dst_sizes[0] } else { 0 };
+    let size: ULong = if rc == 0 { dst_sizes[0] } else { 0 };
     let line: String = format!(
         "{label} {rc} {} {size}\n",
         i32::from(dst_bufs[0] == original)
@@ -1011,7 +1020,7 @@ fn fixture_state_cases(jpeg: &[u8]) -> String {
     let handle: *mut c_void = tj3Init(TJINIT_TRANSFORM);
     assert!(!handle.is_null(), "tj3Init(TJINIT_TRANSFORM)");
     let mut dst_bufs: [*mut u8; 1] = [std::ptr::null_mut()];
-    let mut dst_sizes: [usize; 1] = [0];
+    let mut dst_sizes: [ULong; 1] = [0];
     // SAFETY: `#[repr(C)]` plain data; all-zero is identity.
     let transforms: [TjTransform; 1] = [unsafe { std::mem::zeroed() }];
     // SAFETY: one slot per the arrays; reallocating path (flags = 0).
@@ -1019,7 +1028,7 @@ fn fixture_state_cases(jpeg: &[u8]) -> String {
         tjTransform(
             handle,
             jpeg.as_ptr(),
-            jpeg.len(),
+            jpeg.len() as ULong,
             1,
             dst_bufs.as_mut_ptr(),
             dst_sizes.as_mut_ptr(),
@@ -1051,13 +1060,13 @@ fn fixture_state_cases(jpeg: &[u8]) -> String {
     copynone.options |= TJXOPT_COPYNONE;
     let transforms: [TjTransform; 1] = [copynone];
     let mut dst_bufs: [*mut u8; 1] = [std::ptr::null_mut()];
-    let mut dst_sizes: [usize; 1] = [0];
+    let mut dst_sizes: [ULong; 1] = [0];
     // SAFETY: as the warm-up above.
     let rc: c_int = unsafe {
         tjTransform(
             handle,
             jpeg.as_ptr(),
-            jpeg.len(),
+            jpeg.len() as ULong,
             1,
             dst_bufs.as_mut_ptr(),
             dst_sizes.as_mut_ptr(),
@@ -1107,7 +1116,7 @@ fn legacy_tj_compress2_honours_tjflag_norealloc() {
     let src: Vec<u8> = rgb_source();
     let original: *mut u8 = caller_buffer(ROOMY);
     let mut buf: *mut u8 = original;
-    let mut size: usize = ROOMY;
+    let mut size: ULong = ROOMY as ULong;
 
     // SAFETY: live handle; `src` holds the declared geometry; `buf`/`size` are
     // a valid out-pair over a `ROOMY`-byte buffer.
@@ -1214,7 +1223,7 @@ fn legacy_tj_compress2_treats_the_size_slot_as_an_output() {
     let mut buf: *mut u8 = original;
     // The legacy idiom: the caller sized its buffer with `tjBufSize()` and
     // never wrote this slot.
-    let mut size: usize = 0;
+    let mut size: ULong = 0;
 
     // SAFETY: live handle; `src` holds the declared geometry; `buf` is a
     // `ROOMY`-byte buffer and `size` is the legacy output slot.
@@ -1273,7 +1282,7 @@ fn legacy_tj_transform_maps_the_flag_with_a_nonzero_size_slot() {
     // The slot is nonzero; the bridge replaces it with the geometry bound
     // (as upstream does) and the pointer survives.
     let mut dst_bufs: [*mut u8; 1] = [original];
-    let mut dst_sizes: [usize; 1] = [ROOMY];
+    let mut dst_sizes: [ULong; 1] = [ROOMY as ULong];
     // SAFETY: `TjTransform` is `#[repr(C)]` plain data; all-zero is identity.
     let transforms: [TjTransform; 1] = [unsafe { std::mem::zeroed() }];
 
@@ -1283,7 +1292,7 @@ fn legacy_tj_transform_maps_the_flag_with_a_nonzero_size_slot() {
         tjTransform(
             handle,
             jpeg.as_ptr(),
-            jpeg.len(),
+            jpeg.len() as ULong,
             1,
             dst_bufs.as_mut_ptr(),
             dst_sizes.as_mut_ptr(),
@@ -1326,7 +1335,7 @@ fn legacy_invalid_arguments_do_not_change_ownership_state() {
 
     let src: Vec<u8> = rgb_source();
     let mut buf: *mut u8 = std::ptr::null_mut();
-    let mut size: usize = 0;
+    let mut size: ULong = 0;
 
     // Quality 500 is out of range, so this must fail — *without* having
     // enabled NOREALLOC on the way.
@@ -1449,7 +1458,7 @@ fn legacy_tj_transform_fills_a_zero_dst_size_from_geometry() {
     let original: *mut u8 = caller_buffer(bound);
     let mut dst_bufs: [*mut u8; 1] = [original];
     // The whole point: left at zero, as the legacy contract permits.
-    let mut dst_sizes: [usize; 1] = [0];
+    let mut dst_sizes: [ULong; 1] = [0];
 
     // SAFETY: each array has the one slot `n = 1` declares; `original` is
     // `bound` bytes, which is what a legacy caller would have allocated.
@@ -1457,7 +1466,7 @@ fn legacy_tj_transform_fills_a_zero_dst_size_from_geometry() {
         tjTransform(
             handle,
             jpeg.as_ptr(),
-            jpeg.len(),
+            jpeg.len() as ULong,
             1,
             dst_bufs.as_mut_ptr(),
             dst_sizes.as_mut_ptr(),
@@ -1476,7 +1485,7 @@ fn legacy_tj_transform_fills_a_zero_dst_size_from_geometry() {
         "the caller's destination must still be the one written"
     );
     assert!(
-        dst_sizes[0] > 0 && dst_sizes[0] <= bound,
+        dst_sizes[0] > 0 && dst_sizes[0] <= bound as ULong,
         "dstSizes must come back as the produced size ({}), within the bound \
          the caller sized against ({bound})",
         dst_sizes[0]
@@ -1543,7 +1552,7 @@ fn legacy_tj_transform_does_not_parse_the_source_into_the_handle() {
     let jpeg: Vec<u8> = source_jpeg();
     let original: *mut u8 = caller_buffer(ROOMY);
     let mut dst_bufs: [*mut u8; 1] = [original];
-    let mut dst_sizes: [usize; 1] = [0];
+    let mut dst_sizes: [ULong; 1] = [0];
     // SAFETY: `#[repr(C)]` plain data; all-zero is identity.
     let transforms: [TjTransform; 1] = [unsafe { std::mem::zeroed() }];
 
@@ -1552,7 +1561,7 @@ fn legacy_tj_transform_does_not_parse_the_source_into_the_handle() {
         tjTransform(
             handle,
             jpeg.as_ptr(),
-            jpeg.len(),
+            jpeg.len() as ULong,
             1,
             dst_bufs.as_mut_ptr(),
             dst_sizes.as_mut_ptr(),
@@ -1641,9 +1650,9 @@ fn legacy_tj_transform_sizes_a_grayscale_source_as_gray() {
     .encode()
     .expect("encode grayscale source");
 
-    let gray_bound: usize = tjBufSize(WIDTH, HEIGHT, TJSAMP_GRAY);
+    let gray_bound: usize = tjBufSize(WIDTH, HEIGHT, TJSAMP_GRAY) as usize;
     assert!(
-        gray_bound < tjBufSize(WIDTH, HEIGHT, TJSAMP_444),
+        gray_bound < tjBufSize(WIDTH, HEIGHT, TJSAMP_444) as usize,
         "the grayscale bound must be the smaller of the two, or this test \
          cannot distinguish them"
     );
@@ -1657,14 +1666,14 @@ fn legacy_tj_transform_sizes_a_grayscale_source_as_gray() {
     // instead: the canary past `gray_bound` records that bytes the caller never
     // owned were written.
     const CANARY: u8 = 0x5A;
-    let slack: usize = tjBufSize(WIDTH, HEIGHT, TJSAMP_444) + 4096;
+    let slack: usize = tjBufSize(WIDTH, HEIGHT, TJSAMP_444) as usize + 4096;
     let handle: *mut c_void = tj3Init(TJINIT_TRANSFORM);
     assert!(!handle.is_null(), "tj3Init(TJINIT_TRANSFORM)");
     let original: *mut u8 = caller_buffer(gray_bound + slack);
     // SAFETY: `original` is `gray_bound + slack` bytes from `tj3Alloc`.
     unsafe { std::ptr::write_bytes(original.add(gray_bound), CANARY, slack) };
     let mut dst_bufs: [*mut u8; 1] = [original];
-    let mut dst_sizes: [usize; 1] = [0];
+    let mut dst_sizes: [ULong; 1] = [0];
     // SAFETY: `#[repr(C)]` plain data; all-zero is identity.
     let transforms: [TjTransform; 1] = [unsafe { std::mem::zeroed() }];
 
@@ -1674,7 +1683,7 @@ fn legacy_tj_transform_sizes_a_grayscale_source_as_gray() {
         tjTransform(
             handle,
             jpeg.as_ptr(),
-            jpeg.len(),
+            jpeg.len() as ULong,
             1,
             dst_bufs.as_mut_ptr(),
             dst_sizes.as_mut_ptr(),
@@ -1698,7 +1707,7 @@ fn legacy_tj_transform_sizes_a_grayscale_source_as_gray() {
          drops every marker on this path and succeeds within the bound"
     );
     assert!(
-        dst_sizes[0] <= gray_bound,
+        dst_sizes[0] <= gray_bound as ULong,
         "reported {} bytes against the {gray_bound}-byte grayscale bound: \
          either the marker-drop quirk regressed (the ICC survived) or the \
          capacity came from the 4:4:4 bound",
@@ -1740,7 +1749,7 @@ fn legacy_tj_transform_rejects_a_null_source_under_norealloc() {
     assert!(!handle.is_null(), "tj3Init(TJINIT_TRANSFORM)");
     let original: *mut u8 = caller_buffer(ROOMY);
     let mut dst_bufs: [*mut u8; 1] = [original];
-    let mut dst_sizes: [usize; 1] = [0];
+    let mut dst_sizes: [ULong; 1] = [0];
     // SAFETY: `#[repr(C)]` plain data; all-zero is identity.
     let transforms: [TjTransform; 1] = [unsafe { std::mem::zeroed() }];
 

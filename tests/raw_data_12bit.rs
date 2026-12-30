@@ -498,3 +498,49 @@ fn raw12_matrix_subsamp_24_baseline_huffman() {
         subsamp_name: "24",
     });
 }
+
+/// Raw planes give the file that the same picture gives from pixels, also where
+/// an MCU reaches beyond it. The first component has blocks there that only
+/// repeat a DC value, as in C (`compress_output`, `jccoefct.c`).
+#[test]
+fn raw12_planes_give_the_file_of_the_pixels() {
+    let (width, height): (usize, usize) = (100, 40);
+    let gray: Vec<i16> = (0..width * height)
+        .map(|at| ((at % width * 37 + at / width * 91) % 4096) as i16)
+        .collect();
+    // Equal red, green and blue have this luma, and no colour.
+    let pixels: Vec<i16> = gray.iter().flat_map(|&value| [value; 3]).collect();
+    for subsampling in [
+        Subsampling::S444,
+        Subsampling::S422,
+        Subsampling::S420,
+        Subsampling::S440,
+        Subsampling::S411,
+        Subsampling::S441,
+        Subsampling::S410,
+        Subsampling::S24,
+    ] {
+        let (h, v): (u8, u8) = subsampling.sampling_factors();
+        let (chroma_width, chroma_height): (usize, usize) =
+            (width.div_ceil(h.into()), height.div_ceil(v.into()));
+        let chroma: Vec<i16> = vec![2048; chroma_width * chroma_height];
+        let raw: Vec<u8> = compress_raw_12(
+            &[&gray, &chroma, &chroma],
+            &[width, chroma_width, chroma_width],
+            &[height, chroma_height, chroma_height],
+            width,
+            height,
+            90,
+            subsampling,
+        )
+        .expect("encode planes");
+        let whole: Vec<u8> =
+            compress_12bit(&pixels, width, height, 3, 90, subsampling).expect("encode pixels");
+        assert!(
+            raw == whole,
+            "{subsampling:?}: {} and {} bytes",
+            raw.len(),
+            whole.len()
+        );
+    }
+}

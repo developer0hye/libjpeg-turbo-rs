@@ -2076,6 +2076,12 @@ struct harness to cross-validate SOF sampling factors, DRI/RST structure, and
 stock-`djpeg` pixels for all eight standard layouts plus at least two valid
 non-standard layouts, including RGB-direct sampling.
 
+**Status (2026-12-31): open.** 4x2 and 2x4 are written, and factors that
+upstream refuses are refused with its codes (P4-374). The files of all eight
+standard layouts equal stock's in `examples/sampling_factors_oracle.c`. Of the
+layouts that upstream accepts from rows of pixels, 26 of that program's cases
+still get another one of the eight.
+
 ## P4-93. Classic Scanline Compression Ignores Requested JPEG Colorspace — **OPEN**
 
 **Motivation.** Filed 2026-08-02 during the same public-field audit.
@@ -2087,6 +2093,14 @@ can still encode a different colorspace while returning success.
 RGB component metadata, while `JCS_YCbCr` input falls back to `PixelFormat::Rgb`
 and is color-converted a second time. Native `Encoder::colorspace` support from
 P4-53/P4-54 does not reach this shim boundary.
+
+**Through libtiff** (measured 2026-12-30 with the review of P4-353). libtiff
+writes RGB strips, and YCbCr strips at 4:4:4, without a conversion. This
+library converts them, so stock reads (88, 191, 137) from a strip of (100, 60,
+200) that it wrote. This library reads its own files right, because the
+decompressor converts where it should not (P4-99). The two have to be repaired
+together, and files written by earlier releases will then read as they do in
+stock.
 
 **Acceptance criteria.** (1) Translate input and requested JPEG colorspaces
 independently, preserving direct YCbCr/CMYK/RGB data where upstream does; (2)
@@ -2140,6 +2154,10 @@ modes, custom tables/scripts, and both restart controls using marker/SOF/SOS/
 DRI/DAC inventories plus stock-decoded samples. Default quality-only round
 trips do not close this item.
 
+**Status (2026-12-31): open.** Layouts that the raw encoders do not have made
+`jpeg_finish_compress` panic. They are refused at the start now, with
+`JERR_NOTIMPL` (P4-374).
+
 ## P4-96. Classic Decompression Color Quantization and Colormap Switching Are Not Wired — **OPEN**
 
 **Motivation.** Filed 2026-08-02 during the final classic C-ABI audit. Native
@@ -2160,6 +2178,11 @@ behavior, and output component counts. Buffered-image mode must also switch an
 external palette through `jpeg_new_colormap` and prove re-quantized output.
 Unsupported state transitions fail visibly; no test may infer completion from
 only a one-component row length.
+
+**Since P4-353 (2026-12-30)** `jpeg_start_decompress` refuses
+`quantize_colors` for 8-bit files with `JERR_NOTIMPL` (at 12 and 16 bits since
+P4-267). Before that, rows of one byte a pixel received three. Honouring the
+request is what remains.
 
 ## P4-97. `jpeg_resync_to_restart` Is an Unconditional Success No-Op — **CLOSED 2026-08-14**
 
@@ -2315,9 +2338,9 @@ through `error_exit` instead, and honouring it is what remains here:
 - on 12-bit lossy, the colour spaces, `-scale` and `-colors` stock honours;
 - on 16-bit lossless, the RGB layouts other than `JCS_RGB`/`JCS_EXT_RGB`
   (`JCS_EXT_BGR`, `JCS_EXT_RGBX`, ...), which upstream reorders RGB into;
-- any scale libjpeg maps to the 8/8 IDCT (15/16, for instance) is refused,
-  because `jpeg_calc_output_dimensions` publishes the literal fraction
-  rather than libjpeg's scaled IDCT size (P4-99's 2026-10-07 note);
+- ~~any scale libjpeg maps to the 8/8 IDCT (15/16, for instance)~~: served
+  since P4-353 (2026-12-30), which made `jpeg_calc_output_dimensions` publish
+  libjpeg's scaled IDCT size instead of the literal fraction;
 - a caller's `jpeg_color_space` override (found by reading in the P4-267
   review, not run). On 12-bit lossy, `decompress_12bit` converts from the
   frame's own classification whatever the caller declared, so
@@ -2442,6 +2465,20 @@ DCT and downsampled sizes still differ from stock; that part of the
 acceptance criteria is filed on its own as
 [P4-307](#p4-307-a-scaled-jpeg_calc_output_dimensions-publishes-unscaled-dct-and-downsampled-sizes--open).
 
+**Note (2026-12-30, from P4-353).** The safety-relevant part is closed:
+criteria (2) and (6), the scale factors and rows of (3), the "forbidden
+conversions without a fallback" of (4), the literal fraction of the
+2026-10-07 note and `JCS_RGB565` of note (b) above.
+`capi_p4_353_classic_scaled_rows.rs` compares them with stock 3.2.0. What
+keeps this item open, none of which changes the size of a row:
+
+- `dct_method`, `do_fancy_upsampling` and `do_block_smoothing` are ignored;
+- `JCS_YCbCr`, and the stored samples of a YCbCr-coded file (`JCS_UNKNOWN`
+  for both colour spaces), are answered with RGB samples; `JCS_YCCK` and the
+  stored samples of a YCCK-coded file are refused where stock serves them;
+- the colour labels: `out_color_space` is rewritten to `JCS_RGB` for the
+  `JCS_EXT_*` layouts, and criterion (5), with notes (a), (c) and (d).
+
 ## P4-100. Classic Codec Failures Are Reported as Suspension or Silent Success — **PARTIAL: translator + finish/start entry points landed; batch continues**
 
 **Motivation.** Filed 2026-08-02 after P4-94 showed that a void
@@ -2498,6 +2535,17 @@ reported" from "failed silently".
 for the `extern "C"` entry point to raise. `error_reported` is gone: the
 `run_*_and_flush` helpers return their failure as
 `Result<(), ClassicRaise>`, and `jpeg_finish_compress` raises it once.
+
+*Since 2026-12-31 (P4-374):* a panic that `unwind_guard!` catches in a function
+of the classic API raises as well. Until then it returned like a success.
+
+*Since 2026-12-31 (P4-300, P4-311, P4-379):* `jpeg_read_header`,
+`jpeg_read_coefficients`, the 12- and 16-bit scanline reads, both raw-data reads
+and the allocation in `jpeg_read_icc_profile` raise their failures, so in a read
+0, `FALSE` and NULL stand for a suspended source. What is left: a NULL `data`
+pointer and a handle without private state return 0, and in buffered-image mode
+the scanline reads return 0 until `jpeg_consume_input` has read the source
+(P4-13).
 
 `tests/capi_classic_error_codes.rs` asks the C compiler for every `JERR_*` the
 shim defines — value *and* message text — and fails if the shim adds one the
@@ -2589,6 +2637,15 @@ read has no such check and depends on `decompress_raw` failing. The
 acceptance above includes an 8-bit lossless frame reaching `error_exit` with
 `JERR_NOTIMPL`.
 
+**Since P4-353 (2026-12-30)** both reads refuse a lossless frame with
+`JERR_NOTIMPL`, after the precision and before the state as upstream does,
+which is the last sentence of the note above. Outside a raw-data output they
+raise `JERR_BAD_STATE`. Another scale than 1/1 is refused with `JERR_NOTIMPL`
+at both precisions, by the start or, if `raw_data_out` was set after it, by
+the read; the reads delivered unscaled planes for it. Planes that are larger
+than the header's block counts, from a source replaced after the header, are
+refused with `JERR_BUFFER_SIZE`; they were copied past the caller's rows.
+
 ## P4-103. `jpeg_crop_scanline` Does Not Implement iMCU-Aligned C Semantics — **OPEN**
 
 **Motivation.** Filed 2026-08-02 after the existing aligned-crop test was found
@@ -2611,6 +2668,15 @@ out-of-bounds half is concrete: for `xoffset + width > output_width` (and for
 `JERR_BAD_CROP_SPEC`. `jpeg12_crop_scanline` had the same clamp until P4-267
 (2026-12-04) gave it upstream's guards; this 8-bit entry point still clamps. The Rust
 `Decoder` and TurboJPEG paths now refuse such regions; this one does not.
+
+**Since P4-353 (2026-12-30)** the 8-bit entry point shares the 12-bit one's
+guards, upstream's in upstream's order, `raw_data_out` included (the
+extension below), and publishes the window's width as `output_width`, which it
+did not. What remains is the geometry: `x` is not aligned down to an iMCU
+column, the width is not widened for it, the component fields are not
+updated, and the chroma at the edges of the window comes from the whole
+image where stock upsamples the edge as the image's own (24 of the 10,095
+requests of `capi_p4_353_classic_scaled_rows.rs`, first and last column only).
 
 **Extended 2026-08-17 by the [P4-130](#p4-130-c-parity-oracle-is-pinned-to-3141-upstream-stable-is-320--partial-every-oracle-provisioning-job-is-pinned-checked-and-measured-and-the-submodule-is-at-320-two-jobs-still-on-one-release-and-the-four-filed-gaps-remain)
 3.2 delta triage.** 3.2.0 note 3 hardened this entry point, and the delta is
@@ -9656,6 +9722,11 @@ The crate-root *Ownership transfer* note and all five `# Safety` sections drop
 the caveat (criterion 4) and now state the rule positively: the slot is freed
 only when the flag is unset.
 
+**Since P4-366 (2026-12-30)** the slot is freed only when the flag is unset and
+the output does not fit. Upstream does not `realloc` the caller's buffer for
+each output, as the paragraphs above have it. It writes into it and replaces it
+when it is full.
+
 **Review found the first version got a case wrong that no self-consistent test
 could have caught.** With the flag set and the output slot **NULL**, it
 allocated. Upstream refuses: `jdatadst-tj.c:198-206` takes the
@@ -10210,7 +10281,11 @@ stream returns coefficient arrays whose dump matches stock's byte-for-byte
 (the P4-34 dump-comparison harness shape), pinned by a test using the
 committed fixture; a red-check shows the test fails on today's NULL.
 
-## P4-160. Default `error_exit` Presents as `abort()` + Raw `msg_code`, Not Stock's Rendered Message + `exit` — **OPEN**
+**Since 2026-12-31 (P4-311)** the call raises `error_exit` instead of returning
+NULL, so `jpegtran` no longer crashes on such a file. It still cannot transform
+it.
+
+## P4-160. Default `error_exit` Presents as `abort()` + Raw `msg_code`, Not Stock's Rendered Message + `exit` — **CLOSED 2026-12-31**
 
 **Motivation.** Found by the P4-14 adversarial review (2026-08-13), running
 real stock `djpeg` against our dylib via `DYLD_LIBRARY_PATH`. On any fatal
@@ -10232,6 +10307,19 @@ after `jpeg_destroy`, matching `jerror.c`; verified end-to-end with stock
 `djpeg` on a truncated file (message text and exit status compared against
 stock's dylib), with the abort-on-unwind safety rationale for the current
 behaviour either preserved behind it or explicitly retired.
+
+**Status (2026-12-31): closed.** The handler calls the `output_message` that is
+installed, and then `exit(EXIT_FAILURE)`. An application that replaces only the
+output gets the message. There is no `jpeg_destroy`: upstream calls it to have
+temporary files deleted, and this port makes none. `exit` unwinds nothing, so
+the reason for `abort` does not hold, and it writes out what the program has
+buffered. `tests/capi_p4_160_default_error_exit.rs` runs
+`examples/default_error_exit_oracle.c` on stock 3.2.0 and on this library, and
+compares the output and the exit status for nine errors. Homebrew's `djpeg` on
+this library prints stock's message and ends with status 1 for a PNG file, and
+for a file that is cut off in the header it says "Bogus marker length" as stock
+does, without stock's warning before it. A file that is cut off in the scan it
+refuses, where stock warns and writes the picture (P4-164 gap 3).
 
 ## P4-161. CMYK Progressive With 2×2 Luma Panics in Color Conversion, Then Surfaces as Silent Zero-Size Success — **PARTIAL**
 
@@ -10406,6 +10494,10 @@ reproduces through `jpeg_mem_src` too.
    decode path (P4-100's theme), recorded here because the measurements
    came from this path's probes. Issue #753 (filed 2026-12-04; not
    re-measured then).
+   **The no-SOI half is closed since 2026-12-31 (P4-379):** the code and both
+   bytes are stock's. A header that is cut off or damaged raises
+   `JERR_BAD_LENGTH` (12) whatever is wrong. Stock says which part it is: 53 or
+   61 for most cuts, 9, 32 or 4 for some.
 
 4. **Before finish the stdio drain is ahead of stock's reader.** Found
    2026-12-04 while closing gap 1. `jpeg_read_header` drains through the
@@ -11567,6 +11659,23 @@ differential tests, and nothing regresses meanwhile — the paths that accepted 
 narrow pitch before the bump accept one after it, and the 3.2.0 legs never
 sent one.
 
+
+**Status (2026-12-30): every pitch and stride is refused; the wording is
+open.** The three planar functions left were `tj3EncodeYUVPlanes8`,
+`tj3CompressFromYUVPlanes8` and `tj3DecodeYUVPlanes8` (P4-234 had closed
+`tj3DecompressToYUVPlanes8`). They took a negative stride for the plane's
+width and honoured a short one. Upstream's `tj3YUVPlaneSize` sizes a plane
+from the absolute value of the stride (this library's refuses such a stride),
+so the encoder wrote past a plane sized for a stride of -1: 1,562 of 28,512
+calls over sampling, size, format and stride did, by up to 3,453 bytes.
+`has_short_stride` in `yuv.rs` refuses both before anything
+is read or written, in all four functions, and
+`tests/capi_p4_184_plane_strides.rs` covers each plane of the seven samplings
+with five such strides. The pitch half was closed on the way by P4-193: a
+pitch of 95, 1 or -1 for a 96-sample row is refused by `tj3Compress8/12/16`,
+`tj3Decompress8/12/16` and `tj3SaveImage8` (run 2026-12-30). What remains is
+criterion 1's exact text `"Invalid argument"`, which each function words in
+its own way, and criteria 2 and 3 for that text.
 
 **Also noted (2026-10-07, P4-197):** every decompress error here carries the
 prefix `tj3Decompress8: …` where upstream writes `tj3Decompress8(): …`
@@ -12791,7 +12900,8 @@ behind a test-infrastructure review.
    iMCU-aligned origin or an origin at an iMCU-aligned width, which `decode()`
    then refuses;
    the classic `jpeg_crop_scanline` still clamps where upstream raises
-   `JERR_WIDTH_OVERFLOW` (`jpeg12_crop_scanline` refuses since P4-267) —
+   `JERR_WIDTH_OVERFLOW` (`jpeg12_crop_scanline` refuses since P4-267, and
+   this one since P4-353) —
    recorded under
    [P4-103](#p4-103-jpeg_crop_scanline-does-not-implement-imcu-aligned-c-semantics--open),
    which owns that entry point.
@@ -14094,6 +14204,17 @@ JPEG images"), so the 16-bit half is a refusal to add, not a crop to apply.
    `tj3Decompress12` / `tj3Decompress16` in the `cabi_misuse_harness`
    `cropping_region` case or a sibling case.
 3. A lossless `Decoder` decode with a crop matches djpeg's refusal.
+4. (Added 2026-12-29, from
+   [P4-352](#p4-352-tj3decompress12-ignored-the-scaling-factor-and-wrote-the-whole-image--closed-2026-12-29).)
+   12-bit decodes scale. Only the full-size 12-bit inverse DCT exists, so
+   `TjHandle::decompress_12bit` refuses a factor other than 1/1 and
+   `Decoder::set_scale` leaves a 12-bit frame unscaled, where stock scales
+   both. `TjHandle::decompress_12bit` is compared with `tj3Decompress12` at
+   the sixteen factors (`examples/precision_scaling_oracle.c` prints them;
+   `capi_p4_352_high_precision_scaling.rs` counts today's refusals, so it
+   fails when the decode lands), `Decoder` with `djpeg -scale`. The classic
+   12-bit rows are P4-98's. The same comparison shows `tj3Decompress12`
+   refusing a lossless 12-bit frame that stock decodes.
 
 **Why deferred.** P4-197 is about regions that exceed the image; this is a
 missing feature on a different decode path, overlapping
@@ -16318,8 +16439,8 @@ they read as EOF.
    the over-budget check and the input clone (a `longjmp` would leak it).
    It runs only in `DSTATE_READY`, where upstream runs master selection, so
    a start once reading has begun — which upstream refuses with
-   `JERR_BAD_STATE` and the shim still accepts
-   ([P4-298](#p4-298-jpeg_start_decompress-accepts-a-call-in-any-state-where-libjpeg-raises-jerr_bad_state--open))
+   `JERR_BAD_STATE` and the shim still accepted until P4-353
+   ([P4-298](#p4-298-jpeg_start_decompress-accepts-a-call-in-any-state-where-libjpeg-raises-jerr_bad_state--closed-2026-12-30))
    — leaves the published row and the crop window alone. As upstream's
    `master_selection` does, a lossless start first switches `raw_data_out`
    off and resets the scale to 1/1 (the shim used to stay in
@@ -16347,7 +16468,7 @@ they read as EOF.
    caught it. Lossless output is no longer scaled, as upstream hardwires.
    One exception to "start refuses what the reads cannot deliver": a
    lossless frame below 16 bits starts, but no read can decode it yet, and
-   the read returns 0 without `error_exit`, as on `main`
+   the read returned 0 without `error_exit` until 2026-12-31, as on `main`
    ([P4-300](#p4-300-classic-1216-bit-scanline-reads-cannot-decode-a-lossless-frame-below-16-bits-and-return-0-without-error_exit--open), #733).
 2. `jpeg12_read_scanlines` and `jpeg16_read_scanlines` run upstream's read
    guards in its order: data of the other precision is
@@ -16435,22 +16556,22 @@ frames are tested here; the JFIF and component-ID cases come from
 16-bit reads still refuse the RGB layouts other than `JCS_RGB`/`JCS_EXT_RGB`
 that upstream reorders into, and a scale such as 15/16, which libjpeg maps
 to the 8/8 IDCT and full size, is refused because the shim publishes the
-literal fraction (P4-98; the fraction is P4-99's 2026-10-07 note). Neither
-writes past a row.
+literal fraction (P4-98; the fraction is P4-99's 2026-10-07 note, and served
+since P4-353). Neither writes past a row.
 
 Other members of the class: the raw-data copy (`jpeg_read_raw_data` /
 `jpeg12_read_raw_data` wrote MCU-aligned plane widths) is
 [P4-195](#p4-195-jpeg_read_raw_data-copies-mcu-aligned-plane-widths-into-caller-buffers-libjpegtxt-sizes-to-dct-blocks--closed-2026-12-04)
 (#615, closed 2026-12-04); 8-bit rows sized from `jpeg_calc_output_dimensions` before start
-are P4-99's acceptance (2) and (6), which also covers `JCS_RGB565`
+are P4-99's acceptance (2) and (6) (closed 2026-12-30 by P4-353), which also covers `JCS_RGB565`
 (`out_color_components` publishes the frame's component count where
 upstream publishes 3, and the 8-bit start decodes it as 3-byte RGB). The
 reviews also found that `jpeg_read_header` does not restore the per-image
 request defaults on a reused handle, so a scale or quantization request
 outlives its image
-([P4-299](#p4-299-jpeg_read_header-keeps-the-previous-images-decompression-parameters--open)),
+([P4-299](#p4-299-jpeg_read_header-keeps-the-previous-images-decompression-parameters--closed-2026-12-30)),
 that `jpeg_start_decompress` has no entry state check
-([P4-298](#p4-298-jpeg_start_decompress-accepts-a-call-in-any-state-where-libjpeg-raises-jerr_bad_state--open)),
+([P4-298](#p4-298-jpeg_start_decompress-accepts-a-call-in-any-state-where-libjpeg-raises-jerr_bad_state--closed-2026-12-30)),
 that `tjGetErrorStr2(NULL)` returns a pointer the next no-handle error
 frees
 ([P4-301](#p4-301-tjgeterrorstr2null--tj3geterrorstrnull-return-a-pointer-into-a-process-global-string-the-next-no-handle-error-frees--closed-2026-12-05),
@@ -17909,6 +18030,18 @@ assert full-range and grayscale ordered-dithered RGB565 directly against
 defects predating P4-218; `strip_output.rs` calls the shared `color_convert_row`
 and `expand_gray_row` helpers identically to `output.rs`.
 
+**Noted 2026-12-30 (P4-353).** The classic C API serves `JCS_RGB565` since
+P4-353, dithered unless the caller sets `dither_mode = JDITHER_NONE`, so C
+callers reach this now. An RGB-coded file is not dithered at all: its rows are
+the same with and without. Undithered rows equal stock 3.2.0 for every
+sampling, scale and coded colour space of P4-353's suite. So do the dithered
+rows of its YCbCr files, if the application's rows start at a multiple of
+four. In a row that starts between two, stock converts the first pixel on its
+own and does not advance the pattern (`PACK_NEED_ALIGNMENT`,
+`jdcol565.c:132-146`), so its pixels depend on the address of the row; ours do
+not. `a_dithered_rgb565_row_has_the_published_size` counts the files that
+differ, and changes with this item.
+
 ## P4-291. `ProgressiveDecoder` Panicked on 4-Component Frames Sampled Below the Maximum and Decoded Every Precision as 8-Bit — **CLOSED 2026-12-03**
 
 Found by Fuzz Smoke: `fuzz_progressive_decoder` failed on `main` at the
@@ -18135,7 +18268,7 @@ Acceptance:
    intermediate outputs against a libjpeg buffered-image harness, or
    documents that it does not.
 
-## P4-299. `jpeg_read_header` Keeps the Previous Image's Decompression Parameters — **OPEN**
+## P4-299. `jpeg_read_header` Keeps the Previous Image's Decompression Parameters — **CLOSED 2026-12-30**
 
 **GitHub:** #730.
 
@@ -18156,8 +18289,13 @@ Upstream's `jpeg_read_header` reaches the first SOS through
 only the two colour spaces, so on a reused handle every other request
 outlives the image it was made for: a `scale 1/2` or `quantize_colors`
 asked for once is applied to the next 8-bit image, and refused for the
-next 12-bit one (P4-267) where upstream decodes the default. Not a memory
-hazard since P4-267: the published row follows the request either way.
+next 12-bit one (P4-267) where upstream decodes the default. In capi 0.3.2 and
+earlier it was not a memory hazard for rows sized from `image_width`: the
+8-bit decode ignored the scale. Since
+[P4-353](#p4-353-the-classic-8-bit-decompressor-served-other-rows-than-it-published--closed-2026-12-30)
+the scale is honoured, so it was one from there until this item was closed,
+which no release contains: a 2/1 left by one image doubled the rows of the
+next.
 (Filed as P4-297 at first; renumbered because #729 had already claimed that
 ID.)
 
@@ -18167,7 +18305,24 @@ sets holds its default, compared field by field with stock libjpeg through
 a C harness, and a decode that then changes nothing matches `djpeg`'s
 default output.
 
-## P4-298. `jpeg_start_decompress` Accepts a Call in Any State Where libjpeg Raises `JERR_BAD_STATE` — **OPEN**
+**Status (2026-12-30): closed.** `set_default_decompress_parms` sets the
+sixteen fields and `out_color_space` where upstream does: once per datastream,
+when its first scan has been reached, whether `jpeg_read_header` or the
+application's own `jpeg_consume_input` reads it. A datastream of tables only
+leaves them alone, an option set while the header waits for input is
+overwritten, and one set between the header and the start counts.
+`examples/header_defaults_oracle.c` leaves each option (and all of them)
+behind after an abort before the start, an abort after three rows and a
+finish, reads four second images in four ways, and once after a tables-only
+stream, and decodes them into rows of the default size with guard bytes behind
+them. It is built against stock 3.2.0 and against this library, and the 1,216
+lines are the same
+(`tests/capi_p4_299_header_defaults.rs`). Without the repair 44 of the images
+went past their rows. The options that are not honoured yet for the image they
+are set for (P4-96, P4-99, and the state of buffered-image mode, P4-13) are
+compared by value only.
+
+## P4-298. `jpeg_start_decompress` Accepts a Call in Any State Where libjpeg Raises `JERR_BAD_STATE` — **CLOSED 2026-12-30**
 
 **GitHub:** #731.
 
@@ -18200,6 +18355,16 @@ through a C harness for at least: before the header, after a
 `require_image = FALSE` header on a tables-only stream, mid-scan, after
 `jpeg_finish_decompress`, and in buffered-image mode after
 `jpeg_start_output`. The suspension retry keeps working.
+
+**Status (2026-12-30): closed** by
+[P4-353](#p4-353-the-classic-8-bit-decompressor-served-other-rows-than-it-published--closed-2026-12-30).
+A second start published the whole row again over the one a crop had
+narrowed, so for 8-bit files it was a memory hazard after all. The five
+calls above and the suspension retry are modes of
+`examples/classic_scaled_rows_oracle.c` (`startfirst`, `tables`,
+`startagain`, `startended`, `startpass`, `slow`) and equal stock 3.2.0, code
+and state. `DSTATE_PRESCAN` belongs to two-pass quantization (P4-96), and the
+shim never enters it.
 
 ## P4-300. Classic 12/16-Bit Scanline Reads Cannot Decode a Lossless Frame Below 16 Bits, and Return 0 Without `error_exit` — **OPEN**
 
@@ -18252,6 +18417,18 @@ does at 16 bits. Suggested fix: decode lossless frames through
 16-bit lossless colour rule (the null-conversion clause in
 `high_precision_decode_delivers`, keyed on `data_precision == 16` today) to
 every lossless frame.
+
+**Progress (2026-12-31): acceptance (2) is met.** `jpeg12_read_scanlines`,
+`jpeg16_read_scanlines`, `jpeg_read_raw_data` and `jpeg12_read_raw_data` raise
+`error_exit` when the decode fails, and `jpeg12_read_raw_data` waits for an
+arriving source as the 8-bit read does
+(`tests/capi_p4_300_refused_reads.rs`). The silent 0 was in every published
+capi. With the libraries of `v0.6.1`, `v0.8.0`, `v0.9.0` and `v0.10.2`,
+Homebrew's `djpeg` had not ended after five seconds with 12-bit files of
+`cjpeg -progressive` and `cjpeg -arithmetic` and with a 10-bit lossless one.
+Stock writes the picture from all three, so decoding them here stays open: (1),
+(3), (4), and the 12-bit files with several scans or arithmetic coding, which
+the crate refuses (P4-223).
 
 ## P4-301. `tjGetErrorStr2(NULL)` / `tj3GetErrorStr(NULL)` Return a Pointer Into a Process-Global String the Next No-Handle Error Frees — **CLOSED 2026-12-05**
 
@@ -18597,8 +18774,8 @@ and downsampled sizes
 ([P4-307](#p4-307-a-scaled-jpeg_calc_output_dimensions-publishes-unscaled-dct-and-downsampled-sizes--open),
 #744), `natural_order` stays NULL
 ([P4-310](#p4-310-natural_order-stays-null-on-the-decompress-and-compress-structs--open),
-#747), and other native coefficient-read failures still return NULL to
-`jpegtran`
+#747), and other native coefficient-read failures returned NULL to
+`jpegtran` until 2026-12-31
 ([P4-311](#p4-311-jpeg_read_coefficients-returns-null-without-error_exit-when-the-native-read-fails-so-jpegtran-dereferences-null--open),
 #748).
 
@@ -18782,6 +18959,11 @@ shim's own scaled decode does not read them.
    starting point).
 2. The `TODO(P4-307)` goes away.
 
+**Since P4-353 (2026-12-30)** a raw-data start at another scale is refused,
+because the raw-data reads deliver unscaled planes. `min_DCT_*_scaled_size` is
+part of how both the caller and the reads size an iMCU row, so publishing the
+scaled values and serving scaled planes belong together.
+
 ## P4-308. Stock `djpeg -bmp` Crashes Through the Shim: Requested Virtual Arrays Are Never Realized — **OPEN**
 
 **GitHub:** #745 — found 2026-12-04 while checking P4-303's criterion 3.
@@ -18896,6 +19078,18 @@ read); see `docs/security/AFFECTED_VERSIONS.md`.
    SOF.
 3. [P4-159](#p4-159-jpeg_read_coefficients-returns-null-on-multi-scan-sequential-streams--open)'s
    multi-scan-sequential NULL is fixed or raises instead of returning NULL.
+
+**Progress (2026-12-31): the crash is gone.** Every failure raises, so
+criterion 3 is met. Homebrew's `jpegtran -rotate 90` ends with a message and
+status 1 where it crashed with the libraries of `v0.6.1`, `v0.8.0`, `v0.9.0` and
+`v0.10.2`: for the undefined table, for damaged codes and for a file with
+several sequential scans. A scan that is cut off crashed it from `v0.9.0` on.
+`tests/capi_p4_300_refused_reads.rs` holds the reads. Open: for the undefined
+table stock says `JERR_NO_HUFF_TABLE` (52) and the shim `JERR_BAD_DCT_COEF` (6),
+and a SOF segment that is one byte too short is read as if it were right, where
+stock raises `JERR_BAD_LENGTH`. Files with damaged or cut scans stock transforms
+with a warning (P4-164 gap 3), and those with several scans without one
+(P4-159).
 
 ## P4-312. 12-bit Classic Decode Refuses a Caller-Declared Null Conversion That capi 0.3.0 Served — **OPEN**
 
@@ -19832,6 +20026,794 @@ run.
    say so.
 2. A failure of the npm step no longer skips `github-release`: the release and
    the bundles are published and the run still ends red.
+
+## P4-354. `tj3Transform` Freed a Destination Buffer Twice When Two Transforms Named It — **CLOSED 2026-12-29**
+
+**GitHub:** none. Found by an audit against upstream's 3.2.1 changes (item
+14) and handled privately until a release contains the fix (`SECURITY.md`).
+
+**What it was.** `tj3Transform` (and `tjTransform`, which calls it) delivers
+the outputs of a batch one after the other. Without `TJPARAM_NOREALLOC` each
+delivery allocates a new buffer and frees the one in the slot. When
+`dstBufs[0]` and `dstBufs[1]` held the same pointer, the second delivery freed
+it again: with a 100-byte `tj3Alloc` buffer the process died in macOS's
+allocator (SIGTRAP, or SIGABRT under libgmalloc) at `8d020857`, and with
+builds of the release tags `v0.6.1`, `v0.8.0`, `v0.9.0` and `v0.10.2`; the
+other three release trees read the same. With the flag set, the second output
+overwrote the first in place and the call returned 0. (Since P4-366 an output
+that fits is written in place without the flag too.)
+
+Upstream refuses such a batch since 3.2.1 (2fa570c5), after reading the
+coefficients and before the first transform (`turbojpeg.c` `tj3Transform`).
+
+**Acceptance criteria.** Refuse the batch before the first transform with
+upstream's text, with and without `TJPARAM_NOREALLOC`, for any two slots.
+Write, free, replace and resize nothing. Keep serving repeated NULL slots and
+a pointer shared with a `TJXOPT_NOOUTPUT` slot, as upstream does.
+
+**Status (2026-12-29): closed.** `repeats_a_destination` in the crate's
+`transform.rs` compares every pair, after the header's own refusals
+(`TJPARAM_MAXPIXELS`, `TJXOPT_PERFECT`, the crop region). The four tests of
+`tests/capi_p4_354_duplicate_destination.rs` cover both flags, four layouts,
+the slots that stay served and the legacy entry point; two of them failed
+before the fix. A C program ran 112 batches on this library under a
+page-guarded heap: the 32 that repeat a pointer are refused with every slot and
+buffer untouched, and the other 80 are served.
+
+**Second case (2026-12-30): the source is one of the outputs.** Found while
+listing every function that writes caller memory. A caller may pass the buffer
+that holds the source JPEG as a destination. Upstream allows it: it reads the
+coefficients once (`turbojpeg.c:3018`) and delivers afterwards. The loop here
+decodes the source again for every transform, so with two transforms the
+second one read freed memory (SIGSEGV under libgmalloc at `8d020857` and on
+builds of `v0.6.1`, `v0.8.0`, `v0.9.0` and `v0.10.2`). With the flag set it
+read the first output and transformed that. `tj3Transform` now copies the
+source before the loop when a slot before the last one holds a caller's
+buffer, whatever that buffer is: without the flag its size is not known, so
+the source could lie anywhere in it. The copy is allocated fallibly.
+`a_source_that_is_also_an_output_is_read_for_every_transform` puts the source
+in each of three slots, with and without the flag, and compares every output
+with a transform from a separate source. It failed before the fix. A C program
+with the same calls gives the same bytes with stock 3.2.0, a09e1684 and this
+library.
+
+## P4-355. The Image File Loaders Believed the Size in a File's Header — **CLOSED 2026-12-29**
+
+**GitHub:** none. Found by an audit against upstream's 3.2.1 changes (item 4,
+the same class) and handled privately until a release contains the fix
+(`SECURITY.md`).
+
+**What it was.** `load_bmp_from_bytes` called `Vec::with_capacity(width *
+height * 3)` with the header's dimensions and looked at the file's length one
+row at a time afterwards. A 54-byte file that claims 10^9 x 10^9 pixels ended
+the process, from safe Rust and from C ("memory allocation of
+3000000000000000000 bytes failed", SIGABRT), and `i32::MAX` squared panicked,
+which the C ABI turned into NULL with "No error". The PNG loader did the same
+with `vec![0; output_buffer_size]`: 68 bytes that claim 2^31 rows abort a
+build with the `png` feature. In the PPM loader `width * height * 3` wrapped,
+so `P6 4294967296 4294967296 255` was `Ok` with no pixels. On 32-bit targets
+the BMP loader's `pixel_offset + row * stride` wrapped too, and it indexed out
+of bounds (a panic). The savers compared the caller's buffer with a product
+that wrapped in the same way: `save_ppm` wrote a header for 2^32 x 2^32 pixels
+from an empty buffer, and `save_bmp` panicked.
+
+Upstream refuses a width or height above 65500 in its three readers
+(`rdbmp.c:520`, `rdppm.c:733`, `rdpng.c:495`). This port reads larger images,
+so its bound is the file itself.
+
+**Acceptance criteria.** (1) No allocation is sized by a header before the
+file has shown that it can hold the image. (2) Every size product in
+`src/api/image_io.rs` is checked, and every input-sized allocation can fail
+without ending the process. (3) Files that loaded before load with the same
+pixels. (4) The same files are read and refused as by stock TurboJPEG, apart
+from the BMPs that only this loader reads (stored top row first, or without
+the padding of the last row).
+
+**Status (2026-12-29): closed.** BMP and PPM compare the exact size with the
+file. For PNG the bound is what deflate can expand to, 1032 bytes for one (RFC
+1951, 3.2.5 and 3.2.7), so no valid file is refused; a flat 4000 x 4000 image
+(1000 to 1) is in the tests. `tests/image_io_header_limits.rs` measures the
+largest request of the calling thread and refuses chosen allocations; six of
+its nine tests failed before the fix, and it also runs on `wasm32-wasip1`,
+where `usize` has 32 bits. `tests/capi_p4_355_image_loader_limits.rs` in the C
+ABI crate compares sizes, formats and pixels with stock TurboJPEG and checks
+that a refusal has a text and leaves the outputs alone.
+`tests/decode_alloc_gate.rs` now scans `src/api/image_io.rs` as well.
+
+**A neighbour in old releases.** Running the same kind of file on the release
+tags showed that capi 0.1.0-0.1.2 with the `png` feature returned a block
+smaller than the image for an animated PNG with a small first frame, which a C
+caller then reads past. `png` 0.18 refuses such files since 0.2.0. The loader
+now compares the frame with the image itself, and the file is in the tests.
+
+**Not changed.** The C ABI's loader still ignores `TJPARAM_MAXPIXELS`, which
+upstream applies to image files too. A BMP or PPM now takes no more memory
+than its own length, but a valid PNG of 1 MB can hold 1 GB of pixels, and that
+parameter is the way to refuse it. A BMP whose pixel offset points into its
+headers is still read, where upstream says "Invalid BMP file: bad header
+length".
+
+## P4-351. `tjDecompress2` Wrote the Whole Image Whatever Size Its Caller Gave — **CLOSED 2026-12-29**
+
+**GitHub:** none. Found by an audit of the decoders against upstream's own
+tests and handled privately until a release contains the fix (`SECURITY.md`).
+
+**What it was.** In the TurboJPEG 2.x API the destination's size is an
+argument: `tjDecompress2(..., width, pitch, height, ...)` decodes the image
+with the largest scaling factor whose result fits `width` x `height`, and
+fails when none does (`turbojpeg.c:2121-2170`). This export named the two
+arguments `_width` and `_height`, called them "legacy artifacts", and handed
+the rest to `tj3Decompress8`, which wrote the whole image at the handle's own
+factor. A 128x95 file decoded into a buffer for 64x48 RGB pixels wrote 27,264
+bytes past its 9,216 and returned 0. Clients of that API ask for a thumbnail
+this way, or pass the size of a fixed buffer, so the file alone decides how
+far the write goes. Builds of the release tags `v0.6.1`, `v0.8.0`, `v0.9.0`
+and `v0.10.2` do the same (SIGBUS under libgmalloc).
+
+`flags` was ignored too: with `TJFLAG_BOTTOMUP` the image came out upright.
+
+**Acceptance criteria.** (1) No byte is written outside the caller's size, at
+any pitch, and a size nothing fits into is refused before the first write.
+(2) The chosen factor, the pixels, the refusals, the parameters the flags set
+and what stays on the handle are stock TurboJPEG's. (3) The bound holds at the
+write itself, not only through the choice of the factor.
+
+**Status (2026-12-29): closed.** `factor_that_fits` (`legacy.rs`) reads the
+header and searches `ScalingFactor::SUPPORTED`, whose order is upstream's
+table; the factor, the flags and the removed cropping region then go on the
+handle in upstream's order. `decompress8_within` (`decompress.rs`), the body
+of `tj3Decompress8`, takes the caller's size and compares the decoded image
+with it before the first write.
+
+`tests/capi_p4_351_legacy_decompress_size.rs` decodes twelve streams (five
+samplings, progressive, lossless, gray, CMYK, 12-bit, 1x1) into every scaled
+size, one row and one column less, one more, and the sizes that are not one
+(0, negative, `INT_MAX`). Before the fix 1,488 of 3,344 decodes wrote past
+their buffer. 18,240 calls, with five sets of flags, now equal stock 3.2.0:
+result, refusal text, handle parameters, and every byte of the block,
+touched or not.
+
+**The other 2.x functions** were checked for a dropped size by reading:
+`tjCompress2`, `tjTransform`, `tjEncodeYUV3`, `tjDecodeYUV` and `tjSaveImage`
+pass theirs on. `tjCompress2` ignored `TJFLAG_BOTTOMUP`,
+`TJFLAG_PROGRESSIVE` and the DCT flags, which changes the file and not a
+size, until P4-361.
+
+## P4-352. `tj3Decompress12` Ignored the Scaling Factor and Wrote the Whole Image — **CLOSED 2026-12-29**
+
+**GitHub:** none. Found by an audit of the decoders against upstream's own
+tests and handled privately until a release contains the fix (`SECURITY.md`).
+
+**What it was.** `turbojpeg.h:2079-2098` has the caller of a decompression
+function provide `dstBuf` for the scaled image, `TJSCALED(width, factor)` by
+`TJSCALED(height, factor)`. `TjHandle::decompress_12bit` never read the
+factor, and `tj3Decompress12` wrote what it returned. A 48x48 colour file at
+1/2 wrote 10,368 bytes past a buffer of 3,456, at 1/8 13,608 bytes past 216,
+and returned 0. At 2/1 it filled a quarter of the buffer. Builds of the
+release tags `v0.6.1`, `v0.8.0`, `v0.9.0` and `v0.10.2` write the same bytes.
+
+`tj3Decompress16` decodes lossless frames only, which take no factor.
+`tj3Decompress8` has applied the factor since it exists, but not to 12-bit
+frames: it wrote them unscaled, and a region's rows at their full width, until
+P4-226 made it refuse them. `tj3Decompress12` ignored the region until P4-197.
+Both belong to this class. Capi 0.2.0 fixed them, and `AFFECTED_VERSIONS.md`
+has a row for them now.
+
+**Acceptance criteria.** (1) No `tj3Decompress*` call writes a byte outside
+the documented size, at any factor, region, pitch and precision, and a
+refused call writes none. (2) Every call either equals stock TurboJPEG, bytes
+left alone included, or is a refusal listed by name and number. (3) The bound
+holds at the write itself, whatever the decoder did with the factor.
+
+**Status (2026-12-29): closed.** The library has only the full-size 12-bit
+inverse DCT, so the factor cannot be honoured as stock honours it.
+`TjHandle::refuse_unhonoured_scale` refuses it for a lossy 12-bit frame, after
+the header is published. The scaled decode is P4-219's criterion 4.
+`has_documented_size` (`decompress.rs` of the C ABI crate) compares the size
+of the decoded image with the handle's region, or with the frame at the
+factor, before the first write of each of the three functions; it reads the
+region through the new `TjHandle::cropping_region`. No file makes it say no
+today, so `every_decompressor_asks_before_its_first_write` (a unit test there)
+tells it of one column too many, and fails if one of the three functions does
+not ask, or writes first.
+
+`tests/capi_p4_352_high_precision_scaling.rs` sends nine streams (12-bit gray,
+4:4:4, 4:2:0 and 1x1; lossless at 8, 12 and 16 bits; 8-bit 4:2:0) through the
+three functions at the sixteen factors, cropped and not, at two pitches: 1,728
+calls. Before the fix 46 of them wrote past the buffer. Now none does; 1,382
+equal stock 3.2.0 to the byte, and 346 are the refusals listed in the test.
+(The first version refused an image of one pixel below 1/1 as well, in 28 of
+these calls. It is that pixel at every such factor, and is served since the
+review of 2026-12-30, through the classic API too. Larger images that keep
+their size, such as 7x7 at 7/8, stay refused: in all 236 cases tried, up to 7x7
+in four samplings, stock's samples are not those of the full-size decode.)
+
+## P4-353. The Classic 8-bit Decompressor Served Other Rows Than It Published — **CLOSED 2026-12-30**
+
+**GitHub:** none. Found by an audit of the decoders against upstream's own
+tests and handled privately until a release contains the fix (`SECURITY.md`).
+It is the memory-safety part of
+[P4-99](#p4-99-classic-decode-dispatcher-ignores-output-options-and-colorspace-metadata--open),
+criteria (2) and (6) there.
+
+**What it was.** `libjpeg.txt` has the application size its rows from
+`output_width` and `output_components`, as `jpeg_calc_output_dimensions` or
+`jpeg_start_decompress` leaves them. The shim published the row of the
+caller's request, and then decoded the whole image, into three-byte RGB for
+every colour space it had no format for. Rows sized before the start were
+overrun wherever the two differ:
+
+- at a scale below 1/1: a 64x64 file at 1/2 wrote 96 bytes past rows of 96;
+- `JCS_RGB565`: three bytes a pixel instead of two;
+- `quantize_colors`: three bytes a pixel instead of one;
+- `JCS_GRAYSCALE` from a file it cannot be made from (CMYK, YCCK, lossless
+  colour), also at 1/1: the file's own three or four bytes a pixel instead of
+  one. libjpeg refuses the request with `JERR_CONVERSION_NOTIMPL`;
+- `JCS_UNKNOWN`. libtiff sets it for both colour spaces when it wants the
+  stored samples, which is its default. Reading a grayscale TIFF with JPEG
+  strips through a libtiff that uses this library as its libjpeg wrote three
+  bytes for each pixel of the strip. CMYK strips came out as three bytes a
+  pixel too, in rows of four.
+
+Three sequences had the same effect: `jpeg_calc_output_dimensions` for
+another request while a start waits for input (129 bytes past a 21-byte row),
+a second start after a crop, and `jpeg_mem_src` with a larger file between a
+raw-data start and its first read (112 bytes past each luma row). Builds of
+the release tags `v0.6.1`, `v0.8.0`, `v0.9.0` and `v0.10.2` do the same,
+except that `v0.6.1` cannot read the TIFF or wait for input. Grayscale output
+also overran from RGB-coded files in `v0.8.0`, and from every colour file
+tried in `v0.6.1`.
+
+**Acceptance criteria.** (1) The calculated, the published and the delivered
+row are the same one, for every fraction, `out_color_space`, way of reading
+and kind of source; any other request ends in `error_exit` before a row is
+written. (2) What is served equals stock libjpeg to the byte, and every
+difference is listed by name and number. (3) The bound holds at the write
+itself, whatever the decoder did with the request and whatever changed the
+published fields.
+
+**Status (2026-12-30): closed.** In `jpeglib.rs`, `master_selection` runs once,
+in `DSTATE_READY`, as upstream's does. It publishes the row, refuses what the
+decoder does not deliver, and keeps the rest as a `RowRequest`. The size is
+libjpeg's choice among sixteen IDCT sizes (`idct_output_size`, on the root
+crate's port of `jpeg_core_output_dimensions`), and the decoder is given the
+same one. `decode_requested_rows` compares the decoded image with the request,
+and `jpeg_read_scanlines` compares its row with the published fields. The
+raw-data reads need a started raw-data output at full size, and stay inside
+the header's block counts. The start, the calculation, both kinds of read and
+the crop raise `JERR_BAD_STATE` out of order as upstream does, which closes
+[P4-298](#p4-298-jpeg_start_decompress-accepts-a-call-in-any-state-where-libjpeg-raises-jerr_bad_state--closed-2026-12-30).
+
+`tests/capi_p4_353_classic_scaled_rows.rs` sends fifteen streams (six
+samplings, progressive, RGB-, CMYK- and YCCK-coded, grayscale, lossless, two
+components, tables only) through 673 requests: 26 fractions, every
+`J_COLOR_SPACE`, cropped, skipped, in one call, in buffered-image mode, from a
+source that suspends every 100 bytes, as raw data, quantized, and with the
+calls out of order. Before the fix 3,473 of the 10,095 wrote past a row and
+1,683 equalled stock 3.2.0. Now none writes past a row and 7,833 equal stock:
+size, window, error, state and every sample. The other 2,262 are the nine
+differences that the test names. None of the 1,683 is among them. All requests
+leave `dct_method`, `do_fancy_upsampling` and `do_block_smoothing` at their
+defaults, because the decode still ignores these options (P4-99). These
+requests switch the dithering of `JCS_RGB565` off. Another test leaves it on,
+as `jpeg_read_header` does, at five scales: the rows have the same size, and
+only the pixels of gray and RGB-coded files differ from stock's (P4-290).
+
+These tests failed before the fix. So did `libtiff_integration`, which now
+also reads grayscale and CMYK strips, each into a buffer of the strip's size
+with guard bytes behind it: the first grayscale strip went 128 bytes past its
+512.
+
+**Not changed.** The remaining differences are open items of their own:
+quantization (P4-96), the DCT, upsampling and smoothing options, `JCS_YCbCr`
+output, and the unconverted samples of a YCbCr- or YCCK-coded file, as
+`JCS_YCCK` or as `JCS_UNKNOWN` (P4-99), scaled raw data (P4-307, P4-102), the iMCU alignment
+of a crop (P4-103), and dithered RGB565 (P4-290). RGB from CMYK, YCCK and
+lossless grayscale is still served beyond stock (P4-64). Two-component frames
+are refused at the start as before.
+
+The stored samples of a YCbCr-coded file (182 of the 2,262) need about 25 lines
+in the start, and must not be served alone. Tried on 2026-12-30: libtiff writes
+three-component strips without a conversion too, but the compressor ignores
+`jpeg_color_space` and converts them (P4-93). Of a strip of (100, 60, 200) that
+this library wrote through libtiff, stock reads (88, 191, 137), and so did this
+library with that change, where it reads (101, 60, 200) without it.
+`libtiff_integration` fails then. The strips that stock writes are the other
+way round: this library reads (201, 72, 0) from a YCbCr TIFF that stock reads
+as (100, 61, 200). P4-93 has to come first or with it, and files that earlier
+releases wrote will read as stock reads them.
+
+`jpeg_skip_scanlines` has none of
+upstream's guards and skips in a lossless frame, which stock refuses; it
+writes nothing to the caller.
+
+**The rest of the class.** The other functions that write into a buffer of
+their caller's were called with guard bytes around buffers of the documented
+size. That found two more, both fixed: the second case of
+[P4-354](#p4-354-tj3transform-freed-a-destination-buffer-twice-when-two-transforms-named-it--closed-2026-12-29)
+and the planar strides of
+[P4-184](#p4-184-turbojpeg-320-rejects-a-pitch-narrower-than-a-row-and-a-stride-narrower-than-a-plane-the-1216-bit-and-planar-entry-points-here-do-not--open).
+`tests/capi_caller_buffer_bounds.rs` keeps the check for the YUV functions,
+the compressors and the transforms.
+
+Random call sequences then showed a neighbour of the third sequence above.
+After `jpeg_mem_src` with a smaller file behind the header,
+`jpeg_read_coefficients` returned the arrays of that file, while the
+application indexes them by `comp_info`: with a 4:4:4 header and a 4:2:0 file
+it read past each chroma row. Stock meets the second SOI marker and raises
+`JERR_SOI_DUPLICATE`, and so does this library now, whenever an array would
+have fewer blocks than `comp_info` names. The block counts are real since
+P4-303, so capi 0.3.1 and 0.3.2 are affected. An application has to change
+the source in mid-image for it, so it is no security item of its own.
+
+A longer run of the same sequences found the last two. In both the
+application is at fault, and stock serves neither: its state follows the live
+flag (`jdapistd.c:170`), and a start for raw data builds no output pipeline
+(`jdmaster.c:731`).
+
+- `raw_data_out` switched on after the start of a lossless file. The start
+  switches it off, and stock's raw reads refuse the frame anyway. The 8-bit
+  read here handed the file to `decompress_raw`, which did not look at the
+  frame type. If the file held DCT tables, it read the lossless scan as DCT
+  data and wrote rows of whole blocks into planes of single samples.
+  `decompress_raw`, `read_coefficients` and what is built on them now refuse a
+  lossless frame themselves (`tests/regression_p4_353_lossless_frame_is_not_dct.rs`),
+  as `jdapistd.c` and `jdtrans.c` do, and `tj3Transform` with them.
+- Rows read after a start for raw data with `JCS_RGB565`: three bytes a pixel
+  in rows of two. The state check refused them already, but not in
+  buffered-image mode, nor with `raw_data_out` switched off again while the
+  start waits for input. The start now records that it accepted raw data, and
+  the row reads take that for stock's `DSTATE_RAW_OK`.
+
+Every option was then changed at every later moment (while the start waits for
+input, after it, after the input is complete, after the first read), with both
+kinds of source and with and without buffered-image mode: 552,160 combinations
+of one change for 40 files, 3,078,768 of two in a row for 14 of them. Nothing
+was written past a row or a plane. Before P4-353, 43,699 of the 552,160 were.
+
+## P4-360. Asking for a File's Markers Lost Its Standard Huffman Tables — **CLOSED 2026-12-30**
+
+Found 2026-12-30 by an independent review of the P4-353 change. A sequential
+file may leave its Huffman tables out, as Motion-JPEG frames do:
+`jinit_huff_decoder` gives every empty slot the table of Annex K
+(`std_huff_tables`, `jdhuff.c:823`). `Decoder::new` does the same, after it
+has parsed the file. `Decoder::save_markers` walks the file a second time for
+its APP and COM segments, and replaced all that the decoder knew with the
+result, so the added tables were gone and the decode ended with "missing DC
+Huffman table 0". The rows of the classic API came from such a decoder only
+since P4-353; before, a failure fell back to a plain decode, and no release
+refuses these files there. `tj3Decompress8`, which saves the markers unless
+`TJPARAM_SAVEMARKERS` is 0, and `tjDecompress2` refused them in every release
+since `save_markers` was wired to that parameter (0.6.0). Files without one
+table only failed alike.
+
+The second walk now contributes the segments and nothing else. The other
+places of the class:
+
+- `Decoder::set_marker_processor` replaced the state in the same way, and with
+  it the segments that an earlier processor or `save_markers` had asked for.
+  It adds its own to them now.
+- Tables given to `Decoder::new_with_tables` were lost by both calls, and a
+  slot that neither datastream defines stayed empty.
+- `read_coefficients`, and with it `transform_jpeg_with_options`,
+  `tj3Transform` and `jpeg_read_coefficients`, never supplied the standard
+  tables. `jdtrans.c` starts the same entropy decoder as a decode to pixels.
+- Progressive frames get no standard tables (`jinit_phuff_decoder`), nor do
+  12-bit ones here (as before).
+
+**Status (2026-12-30): closed.** Files in five samplings, without any DHT
+segment and without each single one, give the pixels, planes, coefficients and
+transforms of the whole file: through the Rust API with every
+`MarkerSaveConfig` and a marker processor, equal to stock `djpeg` and
+`jpegtran` (`tests/regression_p4_360_missing_huffman_tables.rs`); through
+`tj3Decompress8`, `tjDecompress2`, `tj3DecompressToYUV8` and `tj3Transform`
+(`capi_p4_360_missing_huffman_tables.rs`); and through the classic reads, in
+one call, skipped, scaled, in buffered-image mode and from a suspending
+source, equal to stock libjpeg (`capi_p4_353_classic_scaled_rows.rs`). Without
+the repair all of these tests fail.
+
+## P4-361. The Flags of One TurboJPEG 2.x Call Acted on the Next — **CLOSED 2026-12-30**
+
+Found 2026-12-30 by an independent review of the P4-351 change. In the
+TurboJPEG 2.x API the `flags` argument is the whole state: `processFlags`
+(`turbojpeg.c:539-566`) sets the parameter of every flag that is given and
+clears that of every flag that is not, in all functions that take flags.
+`TJFLAG_LIMITSCANS` is the exception: it sets `TJPARAM_SCANLIMIT` to 500, and
+its absence leaves the parameter alone (`turbojpeg.c:565`). The same holds
+here.
+P4-351 gave `tjDecompress2` that rule, and it leaves the parameters on the
+handle, as upstream's does. `tjCompress2` and `tjTransform` still read
+`TJFLAG_NOREALLOC` alone, and `tjEncodeYUV3` three of the flags. So after a
+`tjDecompress2` with `TJFLAG_BOTTOMUP`, a `tjCompress2` without flags on the
+same handle wrote the image upside down, and one after `TJFLAG_PROGRESSIVE`
+wrote a progressive file. Before P4-351 the flags were ignored on both sides.
+
+One function, `process_flags` (`legacy.rs`), now serves `tjCompress2`,
+`tjDecompress2`, `tjTransform`, `tjEncodeYUV3`, `tjDecodeYUV`, `tjLoadImage`
+and `tjSaveImage`, with upstream's two rules for the DCT: decompression uses
+the fast one if `TJFLAG_FASTDCT` is given, compression uses it below quality
+96 unless `TJFLAG_ACCURATEDCT` is given. The bytes of `tjCompress2` change
+with that for most callers, to those of libjpeg-turbo.
+
+The other legacy functions with flags (`tjCompressFromYUV*`,
+`tjDecompressToYUV*`, `tjEncodeYUVPlanes`, `tjDecodeYUVPlanes` and the 1.x
+ones) are not exported.
+
+**Status (2026-12-30): closed.** `examples/legacy_flags_oracle.c` runs on
+stock 3.2.0 and on this crate's library, and prints the same 510 lines: each
+function with each flag alone, with none and with all, on a handle that has
+every parameter off and on one that has them on (`tjCompress2` at qualities
+30, 95, 96 and 100); each function after each other one; and the image files.
+A line holds the results, a digest of the output and all seven parameters.
+Before the repair 241 lines differed, and the review's sequence
+(`a_decompression_does_not_turn_the_next_file_upside_down`) failed
+(`tests/capi_p4_361_legacy_flags.rs`).
+
+## P4-362. A Compressor Stayed Lossless After `jpeg_set_defaults` — **CLOSED 2026-12-30**
+
+Found 2026-12-30 by going through what one image leaves for the next on the
+same `jpeg_compress_struct`. Upstream keeps the lossless mode in
+`cinfo->master`. `jpeg_set_defaults` clears it (`jcparam.c:224`), and
+`jpeg_simple_progression` clears it and chooses the colorspace again
+(`jcparam.c:488-491`). The shim keeps the mode in its private state, where only
+`jpeg_enable_lossless` wrote. After one lossless image, every later one of that
+compressor was lossless, whatever it asked for.
+
+Both functions leave the mode now. The checks of `jpeg_enable_lossless`
+itself are P4-107.
+
+**Status (2026-12-30): closed.** `examples/compressor_reuse_oracle.c` writes
+two images with one compressor: the first with one of 22 settings or none, as
+scanlines, raw data or coefficients, and finished, aborted or reset with
+`jpeg_abort`; the second after a new `jpeg_set_defaults` and, for the settings
+that the shim serves, without one. The 219 second images equal stock 3.2.0's.
+18 of them differed before the repair, and 6 or 3 differ if only one of the
+two functions has it (`tests/capi_p4_362_compressor_reuse.rs`). A second image
+that is started with `write_all_tables` false is P4-87.
+
+## P4-363. The Markers of One Image Were Written Into the Next — **CLOSED 2026-12-30**
+
+Found 2026-12-30 with P4-362. Upstream writes a marker to the destination at
+the call. The shim queues the markers of `jpeg_write_marker` and
+`jpeg_write_m_header`, and the profile of `jpeg_write_icc_profile`, and
+`jpeg_finish_compress` puts them behind the header of the encoded file. Only
+`jpeg_abort_compress` emptied the queue. An application that wrote a series of
+images with one compressor and finished each got the markers of all earlier
+images in every file, and the last profile in each file that had none of its
+own. The metadata of one photograph could reach the file of another. Every
+release since 0.6.0 does it.
+
+`jpeg_finish_compress` empties the queue once it has built the file, whether
+the destination took it or not. When the marker writers may be called, and
+whether the bytes match the declared length, is P4-105.
+
+**Status (2026-12-30): closed.** `examples/compressor_reuse_oracle.c` writes a
+comment, a marker byte by byte, or a profile into the first image, which is
+written as scanlines, raw data or coefficients and finished, aborted or reset,
+and none into the second. The 45 second images equal stock 3.2.0's. 15
+differed before the repair, all after a finished image
+(`the_markers_of_one_image_are_not_in_the_next` in
+`tests/capi_p4_362_compressor_reuse.rs`).
+
+## P4-364. A Compressor's `comp_info` Had Room for Four Components, Not Ten — **CLOSED 2026-12-30**
+
+Found 2026-12-30 by an independent review that ran ImageMagick on this
+library. `jpeg_set_defaults` of upstream allocates `MAX_COMPONENTS` (10)
+entries for `cinfo->comp_info`, "large enough for maximum component count"
+(`jcparam.c:192-199`), and an application may write to each of them.
+ImageMagick sets the sampling factors of all ten when it writes a JPEG, and so
+does libjpeg-turbo's own `cjpeg` for `-sample` (`rdswitch.c:406-426`).
+The shim allocated four, 384 bytes instead of 960, because it never encodes
+more components than that (`MAX_COMPS_OWNED`). Entries four to nine lay up to
+576 bytes behind the block, so the writes hit whatever the heap had there.
+
+The constant stood for two things. `MAX_COMPONENTS` is now the size of the
+array, and `MAX_COMPS_IN_SCAN` (4) what an image can have. The array has all
+ten entries, each with defined values (C leaves the spare ones undefined), is
+allocated once for each compressor, and stays where it is until the compressor
+is destroyed, as upstream's in the permanent pool does. With it:
+
+- An array that the application installed before `jpeg_set_defaults` is used
+  (`jcparam.c:195` allocates only if the pointer is NULL, and `libjpeg.txt`
+  lets an application bring its own). The shim replaced it. One that is
+  installed later was ignored; its sampling factors count now.
+- `jpeg_set_colorspace(JCS_UNKNOWN)` takes `num_components` from
+  `input_components`, with identifiers from 0, and refuses fewer than one or
+  more than ten (`jcparam.c:399-406`). It always said three.
+- `jpeg_start_compress` and `jpeg_write_coefficients` raise
+  `JERR_COMPONENT_COUNT` for more than ten components, and for more than four,
+  as upstream does without a scan script (`jcmaster.c:211-213`, `:466-468`).
+  The shim does not read the script (P4-91).
+- `jpeg_copy_critical_parameters` raises the same error for a source of more
+  than ten (`jctrans.c:118-120`). It returned without a word, and had read that
+  many entries of the source's array before.
+
+**Status (2026-12-30): closed.** `tests/capi_p4_364_component_array.rs` runs
+with an allocator that knows the size of each block. It asks for the bytes
+behind the published pointer before anything is written there, so without the
+repair it fails on any heap: "the array has room for 4 entries, jcparam.c
+allocates 10". Then it writes to every entry, before and after
+`jpeg_set_colorspace`, for one image and for a second after a finish and an
+abort, as scanlines and raw data: 60 files equal the ones without the writes.
+`examples/component_array_oracle.c` prints the same 28 lines on stock 3.2.0
+and on this library: files, own arrays with a canary behind them, `JCS_UNKNOWN`
+with 0 to 11 components, and the refusals. The stock `cjpeg -sample 2x2` wrote
+another image than stock through the build of `v0.10.2` in 40 of 40 runs, with
+no error, and writes the same file as stock in 40 of 40 through this one.
+
+## P4-365. Three More Blocks That a C Program Reaches Were Smaller Than Upstream's — **CLOSED 2026-12-30**
+
+Found 2026-12-30 by going through every block that this library owns and a C
+program reaches through a public struct or a returned pointer, after P4-364.
+Three were smaller than libjpeg-turbo's:
+
+- **The list of coefficient arrays.** `jpeg_read_coefficients` returned a list
+  with a slot for each component of the image. Upstream returns
+  `whole_image[MAX_COMPONENTS]` of a struct that it has zeroed
+  (`jdcoefct.h:52`, `jdcoefct.c:878`, `:913`). A program that walks all ten, or
+  stops at the first NULL, read behind the block. It has ten slots now, NULL
+  behind the components.
+- **The data of a saved marker.** Upstream keeps it behind the list node in one
+  block, whose size `alloc_large` rounds up to 32 bytes and gives 31 more for
+  the alignment (`jdmarker.c:782-790`, `jmemmgr.c`). So 7 to 54 bytes behind the
+  data belong to the block, and a program that takes a comment for a string, or
+  compares a signature before it looks at `data_length`, mostly gets away with
+  it. The shim's block ended with the data, and a marker without data pointed at
+  address 1. Each has 64 zero bytes behind its data now.
+- **The table of messages.** `jpeg_std_message_table` ends with a NULL
+  (`jerror.c:49-52`); the shim's ended with the last message. It has the NULL
+  now. `last_jpeg_message` is what it was.
+
+No program that keeps to `libjpeg.txt` reads any of these places. The rest of
+the list is the same as upstream's, larger, or a NULL pointer where upstream has
+a block (the private structs behind `main`, `coef`, `marker` and the others, and
+the state of P4-101). How long a saved marker lives while a suspended source is
+read is P4-26, and the buffer of a TurboJPEG output is P4-366.
+
+**Status (2026-12-30): closed.** `tests/capi_p4_365_published_blocks.rs`
+measures the blocks with the allocator of the test process before it reads
+behind the used part, and fails for the first two without their repair. The
+unit test in `src/message_table.rs` counts the entries of the table.
+
+## P4-366. TurboJPEG Outputs Freed a Caller's Buffer That Was Large Enough — **CLOSED 2026-12-30**
+
+Found 2026-12-30 with P4-365. `turbojpeg.h` gives a caller three ways to bring a
+buffer for a JPEG. The third is a buffer of `tj3JPEGBufSize` bytes, which
+"should ensure that the buffer never has to be re-allocated". Upstream writes
+into the caller's buffer and replaces it only when it is full
+(`jpeg_mem_dest_tj` and `empty_mem_output_buffer` in `jdatadst-tj.c`). The shim
+did that under `TJPARAM_NOREALLOC` alone. Without it, every output got a new
+block, and the caller's was freed. A program that went on with its own copy of
+the pointer read freed memory and freed it twice, and one whose buffer was not
+from `malloc` was stopped in `free`. `turbojpeg.h` also says to check the
+pointer after each call; a program that does, with a buffer from `tj3Alloc`,
+was served right.
+
+`deliver_compressed_output` (`alloc.rs`), which all six functions share, writes
+in place now if the output fits. The size is what the caller's slot says, and
+for the buffer of the handle's last output what the handle remembers, so a loop
+that leaves the slot alone, or sets it to 0, works as with upstream. Another
+buffer whose slot says 0 is neither written nor freed (`jdatadst-tj.c:198-201`).
+
+One choice is deliberate. A caller may free the last output and get a smaller
+block at the same address. So a slot that holds another number than the length
+of the last file counts here if it says less. The price is that a caller who
+uses the last buffer again with a smaller number in the slot gets a new block if
+the output is longer than that. Only
+a new block that is as long as the last file, at the address of a buffer that
+was larger than that file, is still taken for the old one.
+
+Four consequences. The size slot is an input now, as it is upstream: a caller
+whose slot claims more than the buffer has is overrun, where 0.3.2 never wrote
+into the buffer. An output exactly as long as the buffer stays in it, where
+upstream needs one byte more and moves it (P4-206). And a block that is too
+small is still freed, also one that is not from `malloc`; stock 3.2.0 aborts in
+`free` for such a block as well (run). With the choice above that includes the
+last buffer itself if a smaller number stands in its slot. And a program that
+sets the slot to 0 before each call and uses another handle for each image leaks
+each buffer, as with stock (run, 2,000 calls); 0.3.2 freed them.
+
+**Status (2026-12-30): closed.** `examples/output_buffer_oracle.c` calls the
+eight functions with a buffer that is large enough and not from `malloc`, three
+times more with the slot left alone, too large and 0, then with a new buffer of
+size 0, and with a block that is too small. Its 56 lines are the same on stock
+3.2.0 and on this library (`tests/capi_p4_366_output_buffer.rs`); the builds of
+all seven published tags abort in it. Two unit tests in `alloc.rs` pin the choice of the size.
+
+## P4-368. The TurboJPEG Functions Before Version 3 Had 64-Bit Sizes on Windows — **CLOSED 2026-12-30**
+
+Found 2026-12-30 by reading, in the review of P4-366. `turbojpeg.h` gives the
+functions before version 3 `unsigned long` for every size: the slot of
+`tjCompress2`, the slots of `tjTransform`, the length of the file for
+`tjDecompress2`, `tjDecompressHeader3` and `tjTransform`, and the results of
+`tjBufSize`, `TJBUFSIZE`, `tjBufSizeYUV`, `tjBufSizeYUV2`, `TJBUFSIZEYUV` and
+`tjPlaneSizeYUV`. That type has 32 bits on 64-bit Windows. `legacy.rs` had
+`usize` for it, "64-bit on modern targets". The classic functions have
+`c_ulong` and were right (`jpeg_mem_src`, `jpeg_mem_dest`).
+
+- Each call of `tjCompress2` set the four bytes behind `*jpegSize` to zero, and
+  `tjTransform` those behind the last entry of `dstSizes`. It also gave every
+  second output's length to the wrong entry.
+- With P4-366 the slot became an input, and the four bytes behind it would have
+  been the upper half of the buffer's size.
+- `tjBufSize` returned a size above 4 GiB, of which the caller kept the lower
+  32 bits. Upstream returns -1 (`turbojpeg.c:982-985`).
+
+The functions have C's type on Windows now (`src/unsigned_long.rs`). On the
+other platforms both have the same width, and the type is still `usize`, so Rust
+code that calls the functions compiles as before. `tjTransform` works on a list
+of its own and copies the lengths back, as upstream does
+(`turbojpeg.c:3130-3152`).
+
+**Status (2026-12-30): closed.** `tests/capi_p4_368_unsigned_long.rs` declares
+the functions as `turbojpeg.h` does. Under Miri for `x86_64-pc-windows-msvc`
+four of its tests failed before the repair (a read past the slot in three, a
+wrong return type in one), and all pass now. The fifth keeps the slot of a NULL
+buffer that gets no output as it was. No Windows machine has run them yet; the job
+*Workspace build + targeted tests (windows)* does so from the release on.
+Elsewhere the tests pass before and after. Another difference on that platform,
+the width of `boolean`, is P4-334.
+
+## P4-371. A Compressor Did Not Publish the Sizes of Its Components — **CLOSED 2026-12-31**
+
+Found 2026-12-31 in a review of P4-364. `jcmaster.c`'s `initial_setup` fills in
+`width_in_blocks`, `height_in_blocks`, `downsampled_width`,
+`downsampled_height` and four more fields of each entry of `cinfo->comp_info`
+when an image starts. The shim did so for `jpeg_write_coefficients` alone, and
+only for the blocks. After `jpeg_start_compress` the sizes were 0, or since
+P4-364, which keeps the array for the life of the compressor, those of the
+image that had been transcoded before.
+
+libtiff sizes its rows of raw data by these fields. With this library as its
+libjpeg, `TIFFWriteEncodedStrip` returned -1 for a strip of subsampled YCbCr
+with JPEG compression (run with 0.3.2). P4-303 was the same defect of a
+decompressor.
+
+**Status (2026-12-31): closed.** `publish_component_sizes` (`jpeglib.rs`) fills
+in all fields that `initial_setup` does, for both functions.
+`examples/component_array_oracle.c` prints them after the start of twelve
+images of one compressor, two of them transcoded, and the lines equal those of
+stock 3.2.0 (`tests/capi_p4_364_component_array.rs`).
+`examples/libtiff_integration` writes a YCbCr 4:2:0 TIFF and reads it as RGB.
+
+## P4-374. A Caught Panic Looked Like Success, and Raw Data in Other Layouts Caused One — **CLOSED 2026-12-31**
+
+Found 2026-12-30 when the files of a compressor were compared with C for all
+sampling factors. The entry points of the C ABI catch a panic (P4-4) and return
+the value that stands for failure. The classic API has none. It reports a
+failure through `error_exit`, many of its functions return nothing, and 0 or
+`FALSE` says that the source or destination is suspended. So after a caught
+panic `jpeg_finish_compress` looked as if it had written a file.
+
+Raw data caused one. The shim gathers the planes by the factors in `comp_info`,
+and then chose among six subsamplings by those of the first component alone,
+with 4:4:4 for all others (P4-92). For 3x1 the planes do not have the size that
+4:4:4 has, and a slice panicked. `jpeg_mem_dest` had allocated 4,096 bytes, and
+these came back as the file with whatever the process had left in them.
+
+`examples/sampling_factors_oracle.c` asks for all 64 combinations of factors
+from 1 to 4 for the first component and 1 or 2 for the others. On builds of
+`v0.8.0`, `v0.9.0` and `v0.10.2`, 40 of them came back without a file with 8
+bits, and 40 with 12. Stock writes 16 of these and refuses 24. The build of
+`v0.6.1` has no guard and aborts. Factors outside 1 to 4 were accepted as well.
+The program sets no row pointers for a negative one, and crashed, because the
+shim read at least eight.
+
+**Status (2026-12-31): closed.**
+
+- `unwind_guard!(raise cinfo, …)` leaves through `error_exit` with
+  `JERR_BAD_DCT_COEF`, the code of a codec that failed. The functions of the
+  classic API use it, except those that create, abort or destroy the object,
+  because `error_exit` may call them.
+- `jpeg_start_compress` and `jpeg_write_coefficients` refuse the factors that
+  `jcmaster.c` and `jcsample.c` refuse, with upstream's codes.
+- `jpeg_start_compress` refuses raw data that the encoder cannot write, with
+  `JERR_NOTIMPL`. It can write one component, or three in one of TurboJPEG's
+  eight layouts. Upstream writes the others too (P4-95).
+- The factors of a raw image are those at its start, as in upstream.
+- Lossless mode turns off raw data, smoothing and subsampling
+  (`jcmaster.c:752-762`), and `jpeg_write_raw_data` raises `JERR_NOTIMPL` in it
+  (`jcapistd.c:162`).
+- The 12-bit raw encoder repeats the last DC value in blocks outside the
+  picture, as `jccoefct.c` does and as the encoder for pixels did
+  (`raw12_planes_give_the_file_of_the_pixels`, `tests/raw_data_12bit.rs`).
+
+`tests/capi_p4_374_sampling_factors.rs` compares 276 images with stock 3.2.0.
+189 are equal, in every byte or in the error. In the other 87 stock writes a
+file. The shim raises `JERR_NOTIMPL` in 57 of them (P4-95), and writes other
+factors in 30 (P4-92). Of these, 2 are single components, where factors have no
+meaning, and 2 have four components and a scan script (P4-91).
+
+## P4-375. The Classic Compressor Accepts Its Functions in Every State — **OPEN**
+
+Found 2026-12-31 while P4-374 was repaired. libjpeg-turbo raises
+`JERR_BAD_STATE` when a function of the compressor is called out of order
+(`jcparam.c`, `jcapimin.c:307`, `jcapistd.c:46`, `jctrans.c:48`). The shim has
+that check in `jpeg_finish_compress` and in the raw-data writers only.
+
+A C program called twenty functions of the compressor in each of eight states,
+with stock 3.2.0 and with this library, and compared the error and the state
+after the call. 71 of 160 calls agree. In most of the others stock raises
+`JERR_BAD_STATE` and the shim goes on: `jpeg_set_defaults` and the other
+setters, `jpeg_start_compress`, `jpeg_write_tables`, `jpeg_write_coefficients`
+and `jpeg_copy_critical_parameters` after the start of an image, and the marker
+writers at any time (P4-105). `jpeg_write_scanlines` without a started image
+raises `JERR_BAD_DCT_COEF`, through a panic that the guard catches. An image
+without components starts, where stock raises `JERR_EMPTY_IMAGE`. No call
+crashed.
+
+The start does not look at the size of the picture either (`jcmaster.c`,
+`initial_setup`). A picture without rows, columns or input components ends in
+`JERR_BAD_DCT_COEF`, where stock raises `JERR_EMPTY_IMAGE`. One of 65,501 to
+65,535 rows or columns is written, where stock raises `JERR_IMAGE_TOO_BIG` with
+its limit of 65,500.
+
+A program that works with stock does not notice. One that calls these functions
+out of order gets a file here and an error there.
+
+**Fix scope:** the gates of the functions named above, the two errors for the
+size, and the program as a permanent oracle over all states.
+
+## P4-378. TurboJPEG Wrote Quantization Steps Above 255 Below Quality 24 — **PARTIAL: 8 bits fixed 2026-12-31; `tj3Compress12` open**
+
+Found 2026-12-31 when files of all qualities were compared with stock 3.2.0.
+`setCompDefaults` (`turbojpeg.c`) calls `jpeg_set_quality` with
+`force_baseline`, which caps the steps of the tables at 255. This library did
+not. At qualities 1 to 23 `tj3Compress8` and `tjCompress2` wrote 16-bit tables
+and SOF1, so the pixels differed from libjpeg-turbo's, and a decoder that reads
+baseline files only refused the file.
+
+**Status (2026-12-31).** The 8-bit functions ask for baseline tables below
+quality 24, where the first step would pass 255.
+`tests/regression_p4_378_turbojpeg_low_quality.rs` compares the files with those
+of `cjpeg -baseline` at 32 qualities in three samplings, sequential and
+progressive. A C program that wrote one picture at each of the 100 qualities in
+seven samplings got the 2,100 files of stock from `tj3Compress8`, sequential and
+progressive, and from `tj3CompressFromYUV8`, which was right before.
+
+**Open:** `tj3Compress12`. It writes steps above 255 at the same 23 qualities, in
+138 of 600 colour files. Its grayscale files differ at every quality for another
+reason: they have three components.
+
+## P4-379. `jpeg_read_header` Asked for More Data Where There Was No JPEG — **CLOSED 2026-12-31**
+
+Found 2026-12-31 by the comparison program of P4-160. When it could not read the
+header, `jpeg_read_header` returned `JPEG_SUSPENDED`, unless the data ended with
+an EOI marker. But no more data can come: `jpeg_mem_src` hands over all of it,
+and the shim reads a file to its EOI or its end before it parses. Stock raises
+`error_exit`, for a header that is cut off as well, because its sources put an
+EOI behind the data. `djpeg` went on with an object that had no picture, and
+failed at the next call with a message that did not fit.
+
+**Status (2026-12-31): closed.** Data without an SOI raises `JERR_NO_SOI` with
+its first two bytes, as in stock. A suspended source raises it as soon as these
+two have arrived. A header that is cut off or damaged raises `JERR_BAD_LENGTH`
+whatever is wrong with it (P4-164 gap 3).
+
+`examples/unreadable_header_oracle.c` gives stock 3.2.0 and this library every
+prefix of a JPEG file and of seven other starts, as a whole and from a source
+that waits for more. Of the 1,378 outcomes 747 are equal, and 627 are errors with
+another code. In the other 4 only the last bytes of the SOS segment are missing;
+stock takes those of its EOI for them and reads the header.
+`tests/capi_p4_379_unreadable_header.rs` compares the two outputs.
+
+## P4-380. The Control Blocks of Virtual Arrays Were Reached Through Their Owning `Box` — **CLOSED 2026-12-31**
+
+Found 2026-12-31 by a run of `tests/capi_p4_300_refused_reads.rs` under Miri,
+which had not seen `jpeg_read_coefficients` before. `request_virt_sarray` and
+`request_virt_barray` gave C a pointer into a `Box`, moved the `Box` into the
+list of the pool, and reached the block through it again in
+`realize_virt_arrays`. Under Rust's aliasing rules both take the permission of
+C's pointer away, so the next `access_virt_barray`, by the library or by the
+application, is undefined behaviour. It is P4-335 once more, and as there the
+compiled code read the right bytes: no effect on a result is known.
+
+**Status (2026-12-31): closed.** The pool holds the blocks as `PublishedBox`, as
+the source and destination managers are since P4-335.
+`virtual_array_pointers_held_across_requests_and_realize`
+(`tests/capi_library_manager_pointers.rs`, in CI's Miri step) requests two arrays
+of each kind and reads and writes them after `realize_virt_arrays`. Miri refuses
+it on the code before.
 
 ## P4-347. RGBX, BGRX, XRGB, XBGR, ARGB and ABGR Input Codes Blocks Outside the Picture Unlike C — **OPEN**
 

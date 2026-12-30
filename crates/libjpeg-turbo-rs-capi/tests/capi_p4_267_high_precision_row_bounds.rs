@@ -66,10 +66,10 @@ use std::process::Command;
 
 use libjpeg_turbo_rs_capi::jpeglib::{
     jpeg12_crop_scanline, jpeg12_read_scanlines, jpeg16_read_scanlines, jpeg_CreateDecompress,
-    jpeg_abort_decompress, jpeg_calc_output_dimensions, jpeg_crop_scanline,
-    jpeg_destroy_decompress, jpeg_finish_decompress, jpeg_mem_src, jpeg_read_header,
-    jpeg_start_decompress, jpeg_start_output, jpeg_std_error, JpegDecompressPublic, JpegErrorMgr,
-    JpegSourceMgr,
+    jpeg_abort_decompress, jpeg_calc_output_dimensions, jpeg_core_output_dimensions,
+    jpeg_crop_scanline, jpeg_destroy_decompress, jpeg_finish_decompress, jpeg_mem_src,
+    jpeg_read_header, jpeg_start_decompress, jpeg_start_output, jpeg_std_error,
+    JpegDecompressPublic, JpegErrorMgr, JpegSourceMgr,
 };
 
 #[path = "../../../tests/helpers/oracle_prefix.rs"]
@@ -215,6 +215,22 @@ impl Decompressor {
     fn calc_output_dimensions(&mut self) {
         // SAFETY: as above.
         unsafe { jpeg_calc_output_dimensions(self.ptr()) }
+    }
+
+    fn core_output_dimensions(&mut self) {
+        // SAFETY: as above.
+        unsafe { jpeg_core_output_dimensions(self.ptr()) }
+    }
+
+    fn assert_calc_refused_after_start(&mut self) {
+        self.calc_output_dimensions();
+        assert_eq!(
+            take_error(),
+            Some((
+                JERR_BAD_STATE,
+                "Improper call to JPEG library in state 205".to_string()
+            ))
+        );
     }
 
     /// Samples in one row as the caller sizes it: `output_width × output_components`.
@@ -622,23 +638,31 @@ fn twelve_bit_reused_handle_read_before_start_is_refused() {
     );
 }
 
-/// `jpeg_calc_output_dimensions` called again after a successful start
-/// republishes a narrower row (upstream refuses that call with
-/// `JERR_BAD_STATE`; the shim accepts it). The read holds its copy to the
-/// published fields, whatever last set them.
+/// `jpeg_calc_output_dimensions` called again after a successful start, for a
+/// narrower row, is refused as upstream refuses it (the shim accepted it until
+/// P4-353) and publishes nothing. `jpeg_core_output_dimensions` can be called
+/// in any state, and the read holds its copy to the published fields, whatever
+/// last set them.
 #[test]
 fn twelve_bit_rows_republished_after_start_are_never_overrun() {
     let mut dec: Decompressor = Decompressor::new(MONKEY12);
     assert_eq!(dec.start(), 1);
     assert_eq!(take_error(), None);
+    let (width, components): (u32, c_int) = (dec.cinfo.output_width, dec.cinfo.output_components);
     dec.cinfo.out_color_space = JCS_GRAYSCALE;
-    dec.calc_output_dimensions();
-    assert_eq!(dec.cinfo.output_components, 1);
+    dec.cinfo.scale_denom = 2;
+    dec.assert_calc_refused_after_start();
+    assert_eq!(
+        (dec.cinfo.output_width, dec.cinfo.output_components),
+        (width, components)
+    );
+    dec.core_output_dimensions();
+    assert_eq!(dec.cinfo.output_width, width.div_ceil(2));
     assert_read_refused_12(
         &mut dec,
         JERR_BUFFER_SIZE,
         "Buffer passed to JPEG library is too small",
-        "12-bit row republished as grayscale after start",
+        "12-bit row republished at half its width after start",
     );
 }
 
@@ -963,12 +987,12 @@ fn reads_of_the_other_precision_are_refused_like_libjpeg() {
     );
 }
 
-/// A second `jpeg_start_decompress` once reading has begun is refused by
-/// upstream with `JERR_BAD_STATE`; this shim still accepts it (P4-298). It must
-/// not republish the full width and drop the crop window the caller sized its
-/// rows from: the P4-267 checks belong to master selection, which upstream
-/// runs only on the first call, in `DSTATE_READY`. Running them again copied
-/// 149-pixel rows into rows sized for the 32-pixel window.
+/// A second `jpeg_start_decompress` once reading has begun is refused with
+/// `JERR_BAD_STATE`, as upstream refuses it (P4-298, closed with P4-353), and
+/// leaves the crop window alone that the caller sized its rows from. Master
+/// selection runs only on the first call, in `DSTATE_READY`. While the shim
+/// accepted this call, running the P4-267 checks in it copied 149-pixel rows
+/// into rows sized for the 32-pixel window.
 #[test]
 fn twelve_bit_second_start_after_a_read_keeps_the_crop_window() {
     let mut dec: Decompressor = Decompressor::new(MONKEY12);
@@ -986,14 +1010,18 @@ fn twelve_bit_second_start_after_a_read_keeps_the_crop_window() {
     assert_eq!(take_error(), None);
     first.assert_surroundings_intact("first cropped row");
 
-    // Whether this call is refused is P4-298's; either way it must leave the
-    // published row alone.
-    let _ = dec.start();
-    let _ = take_error();
+    assert_eq!(dec.start(), 0);
+    assert_eq!(
+        take_error(),
+        Some((
+            JERR_BAD_STATE,
+            "Improper call to JPEG library in state 205".to_string()
+        ))
+    );
     assert_eq!(dec.cinfo.output_width, 32, "the published row after start");
     let mut next: GuardedRow<i16> = GuardedRow::new(row_samples, SENTINEL_12);
-    let _ = dec.read12(&mut next);
-    let _ = take_error();
+    assert_eq!(dec.read12(&mut next), 1);
+    assert_eq!(take_error(), None);
     next.assert_surroundings_intact("cropped row after a second start");
 }
 
@@ -1516,8 +1544,11 @@ fn sixteen_bit_rows_republished_after_start_are_never_overrun() {
     assert_eq!(dec.start(), 1);
     assert_eq!(take_error(), None);
     dec.cinfo.out_color_space = JCS_GRAYSCALE;
-    dec.calc_output_dimensions();
-    assert_eq!(dec.cinfo.output_components, 1);
+    dec.assert_calc_refused_after_start();
+    assert_eq!(dec.cinfo.output_components, 3);
+    // Lossless output has no scale to narrow it with, so the application
+    // writes the field itself.
+    dec.cinfo.output_components = 1;
     assert_read_refused_16(
         &mut dec,
         JERR_BUFFER_SIZE,

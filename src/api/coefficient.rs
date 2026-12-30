@@ -281,10 +281,21 @@ pub fn copy_critical_parameters(coeffs: &JpegCoefficients) -> EncoderConfig {
 /// Read DCT coefficients from a JPEG byte stream.
 ///
 /// Decodes entropy data to recover quantized DCT coefficients
-/// without performing IDCT or color conversion.
+/// without performing IDCT or color conversion. A lossless frame has none and
+/// is refused.
 pub fn read_coefficients(data: &[u8]) -> Result<JpegCoefficients> {
     let mut reader = MarkerReader::new(data);
-    let metadata = reader.read_markers()?;
+    let mut metadata = reader.read_markers()?;
+    // `transdecode_master_selection` starts the same entropy decoder as a
+    // decode to pixels, so the standard tables stand in here too (P4-360).
+    crate::decode::pipeline::Decoder::fill_default_huffman_tables(&mut metadata);
+    // As in `jpeg_read_coefficients` (jdtrans.c:51-52). With the tables of a
+    // DCT file in front of it, the scan would decode as blocks (P4-353).
+    if metadata.frame.is_lossless {
+        return Err(JpegError::Unsupported(
+            "a lossless JPEG has no DCT coefficients".into(),
+        ));
+    }
     // Default frame-dimension guard (issue #355 review HIGH-1): this
     // entry point has no limits API, so the permissive defaults bound
     // the header bomb before block buffers are sized from the SOF.
@@ -294,12 +305,6 @@ pub fn read_coefficients(data: &[u8]) -> Result<JpegCoefficients> {
     )?;
 
     let frame = &metadata.frame;
-    // As in `jpeg_read_coefficients` (jdtrans.c:51-52).
-    if frame.is_lossless {
-        return Err(JpegError::Unsupported(
-            "a lossless JPEG has no DCT coefficients".into(),
-        ));
-    }
 
     let max_h = frame
         .components

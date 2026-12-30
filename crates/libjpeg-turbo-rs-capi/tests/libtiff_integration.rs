@@ -3,11 +3,14 @@
 //!
 //! # What this tests
 //!
-//! libtiff uses `jpeg_write_raw_data` / `jpeg_read_raw_data` (the iMCU-row
-//! delivery API wired by PR #240 / #241) when encoding or decoding a TIFF
-//! with `COMPRESSION_JPEG`.  Until this test existed we only validated that
-//! libtiff could *dlopen* our shim (symbol resolution) — the actual
-//! JPEG-compressed TIFF round-trip was never exercised.
+//! Until this test existed we only validated that libtiff could *dlopen* our
+//! shim (symbol resolution) — the actual JPEG-compressed TIFF round-trip was
+//! never exercised.  `main.c` writes and reads grayscale, RGB and CMYK strips.
+//! libtiff asks for the stored samples of all three, and passes its
+//! application's strip buffer to `jpeg_read_scanlines`; guard bytes behind
+//! each strip catch a row that is wider than that (P4-353).  Strips of
+//! subsampled YCbCr go through `jpeg_write_raw_data`, with rows that libtiff
+//! sizes by the component array (P4-371).
 //!
 //! This test:
 //!   1. Shells out to `examples/libtiff_integration/build.sh` to compile
@@ -66,6 +69,14 @@ fn assert_run_status(code: Option<i32>) {
             panic!(
                 "examples/libtiff_integration/run.sh could not find its binary \
                  or exact shim artifact; this is unexpected after a successful build"
+            );
+        }
+        Some(4) => {
+            panic!(
+                "examples/libtiff_integration/run.sh FAILED with exit 4: our \
+                 shim wrote past the end of a strip buffer. libtiff reads the \
+                 stored samples (JCS_UNKNOWN for both colour spaces) into the \
+                 buffer its application gave it (P4-353)."
             );
         }
         Some(code) => {

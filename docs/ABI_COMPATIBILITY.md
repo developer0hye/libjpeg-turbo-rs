@@ -360,7 +360,9 @@ to bind to the shipped names — cargo's own import library binds to
 `libjpeg_turbo_rs_capi.dll`, which the bundle does not contain. The `.pc`
 files keep `-ljpeg`, which under MSVC pkg-config (`--msvc-syntax`) is
 `jpeg.lib`; a MinGW consumer expects `libjpeg-8.dll` and `libjpeg.dll.a`
-instead, and no bundle ships that layout. The DLL links the dynamic Visual C++
+instead, and no bundle ships that layout. C's `unsigned long` has 32 bits on
+64-bit Windows, and so have the sizes of the TurboJPEG functions before
+version 3 (P4-368). `boolean` differs from stock's (P4-334). The DLL links the dynamic Visual C++
 runtime, as upstream's does. [`RELEASE_ARTIFACTS.md`](RELEASE_ARTIFACTS.md)
 has the install steps.
 

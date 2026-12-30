@@ -35,6 +35,8 @@ use std::alloc::{alloc, dealloc, Layout};
 use std::ffi::{c_int, c_long, c_void};
 use std::ptr::NonNull;
 
+use crate::jpeglib::PublishedBox;
+
 /// libjpeg `JDIMENSION` typedef is `unsigned int` in `jmorecfg.h`.
 type JDimension = u32;
 /// libjpeg `boolean` typedef is `int`.
@@ -290,18 +292,13 @@ pub struct MemPool {
     /// Per-pool lists of owned heap blocks. Dropping a pool walks its
     /// list and releases every block.
     blocks: [Vec<Block>; JPOOL_NUMPOOLS],
-    // `clippy::vec_box` suggests `Vec<Control>`, but pointer stability
-    // across subsequent `request_virt_*` calls is load-bearing: the C
-    // caller retains the raw pointer returned on request, and a plain
-    // `Vec` would reallocate its storage as it grows, invalidating
-    // every control pointer already in flight. `Vec<Box<T>>` pins each
-    // control block on the heap so the raw pointer survives `push`.
+    // The C caller keeps the raw pointer that the request returned. So each
+    // block stays where it is on the heap while the list grows, and the pool
+    // reaches it only through that same pointer (P4-380).
     /// Virtual sample-array control blocks.
-    #[allow(clippy::vec_box)]
-    virt_sarrays: Vec<Box<JVirtSarrayControl>>,
+    virt_sarrays: Vec<PublishedBox<JVirtSarrayControl>>,
     /// Virtual coefficient-array control blocks.
-    #[allow(clippy::vec_box)]
-    virt_barrays: Vec<Box<JVirtBarrayControl>>,
+    virt_barrays: Vec<PublishedBox<JVirtBarrayControl>>,
     /// Bytes handed out by this manager so far — upstream's
     /// `mem->total_space_allocated` (`jmemmgr.c:1140-1157`), and the third
     /// argument `jpeg_mem_available` subtracts from the budget. Without it the
@@ -367,7 +364,7 @@ impl MemPool {
         }
         // Virtual arrays live only in the IMAGE pool (upstream enforces
         // this in `request_virt_sarray`). Drop them before freeing the
-        // underlying blocks so `Box`-owned control pointers release.
+        // underlying blocks.
         for block in &self.blocks[idx] {
             self.total_space_allocated = self
                 .total_space_allocated
@@ -879,7 +876,7 @@ unsafe extern "C" fn request_virt_sarray_impl(
         Some(p) => p,
         None => return std::ptr::null_mut(),
     };
-    let mut ctrl: Box<JVirtSarrayControl> = Box::new(JVirtSarrayControl {
+    let ctrl: PublishedBox<JVirtSarrayControl> = PublishedBox::new(JVirtSarrayControl {
         mem_buffer: std::ptr::null_mut(),
         rows_in_array: numrows,
         samplesperrow,
@@ -888,7 +885,7 @@ unsafe extern "C" fn request_virt_sarray_impl(
         pre_zero,
         dirty: 0,
     });
-    let raw: *mut JVirtSarrayControl = ctrl.as_mut();
+    let raw: *mut JVirtSarrayControl = ctrl.as_ptr();
     pool.virt_sarrays.push(ctrl);
     raw
 }
@@ -910,7 +907,7 @@ unsafe extern "C" fn request_virt_barray_impl(
         Some(p) => p,
         None => return std::ptr::null_mut(),
     };
-    let mut ctrl: Box<JVirtBarrayControl> = Box::new(JVirtBarrayControl {
+    let ctrl: PublishedBox<JVirtBarrayControl> = PublishedBox::new(JVirtBarrayControl {
         mem_buffer: std::ptr::null_mut(),
         rows_in_array: numrows,
         blocksperrow,
@@ -919,7 +916,7 @@ unsafe extern "C" fn request_virt_barray_impl(
         pre_zero,
         dirty: 0,
     });
-    let raw: *mut JVirtBarrayControl = ctrl.as_mut();
+    let raw: *mut JVirtBarrayControl = ctrl.as_ptr();
     pool.virt_barrays.push(ctrl);
     raw
 }
@@ -989,6 +986,8 @@ fn virt_array_maximum_space(pool: &MemPool, sample_size: usize) -> Result<usize,
 
     let mut maximum_space: usize = 0;
     for ctrl in &pool.virt_sarrays {
+        // SAFETY: the pool owns the block, and nothing writes to it here.
+        let ctrl: &JVirtSarrayControl = unsafe { &*ctrl.as_ptr() };
         if !ctrl.mem_buffer.is_null() {
             continue;
         }
@@ -1002,6 +1001,8 @@ fn virt_array_maximum_space(pool: &MemPool, sample_size: usize) -> Result<usize,
             .ok_or(OOM_CASE_SARRAY)?;
     }
     for ctrl in &pool.virt_barrays {
+        // SAFETY: the pool owns the block, and nothing writes to it here.
+        let ctrl: &JVirtBarrayControl = unsafe { &*ctrl.as_ptr() };
         if !ctrl.mem_buffer.is_null() {
             continue;
         }
@@ -1123,13 +1124,16 @@ unsafe extern "C" fn realize_virt_arrays_impl(cinfo: *mut c_void) {
                 Some(p) => p,
                 None => return,
             };
-            let ctrl: &mut JVirtSarrayControl = pool.virt_sarrays[idx].as_mut();
+            let ctrl_raw: *mut JVirtSarrayControl = pool.virt_sarrays[idx].as_ptr();
+            // SAFETY: the pool owns the block, and this reference ends before
+            // the write through `ctrl_raw`.
+            let ctrl: &JVirtSarrayControl = unsafe { &*ctrl_raw };
             (
                 !ctrl.mem_buffer.is_null(),
                 ctrl.samplesperrow,
                 ctrl.rows_in_array,
                 ctrl.pre_zero,
-                ctrl as *mut JVirtSarrayControl,
+                ctrl_raw,
             )
         };
         if already_realized {
@@ -1172,8 +1176,8 @@ unsafe extern "C" fn realize_virt_arrays_impl(cinfo: *mut c_void) {
                 }
             }
         }
-        // SAFETY: `ctrl_raw` originated from a live `Box` in the pool;
-        // no one else holds a concurrent reference.
+        // SAFETY: `ctrl_raw` is that of a live `PublishedBox` in the pool,
+        // and no reference to the block is alive.
         unsafe {
             (*ctrl_raw).mem_buffer = buffer;
             (*ctrl_raw).rows_in_mem = numrows;
@@ -1192,13 +1196,16 @@ unsafe extern "C" fn realize_virt_arrays_impl(cinfo: *mut c_void) {
                 Some(p) => p,
                 None => return,
             };
-            let ctrl: &mut JVirtBarrayControl = pool.virt_barrays[idx].as_mut();
+            let ctrl_raw: *mut JVirtBarrayControl = pool.virt_barrays[idx].as_ptr();
+            // SAFETY: the pool owns the block, and this reference ends before
+            // the write through `ctrl_raw`.
+            let ctrl: &JVirtBarrayControl = unsafe { &*ctrl_raw };
             (
                 !ctrl.mem_buffer.is_null(),
                 ctrl.blocksperrow,
                 ctrl.rows_in_array,
                 ctrl.pre_zero,
-                ctrl as *mut JVirtBarrayControl,
+                ctrl_raw,
             )
         };
         if already_realized {
@@ -1229,7 +1236,7 @@ unsafe extern "C" fn realize_virt_arrays_impl(cinfo: *mut c_void) {
                 }
             }
         }
-        // SAFETY: `ctrl_raw` originated from a live `Box` in the pool.
+        // SAFETY: as for the sample arrays.
         unsafe {
             (*ctrl_raw).mem_buffer = buffer;
             (*ctrl_raw).rows_in_mem = numrows;

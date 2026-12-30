@@ -1,5 +1,6 @@
 //! P4-335: the `cinfo->src` / `cinfo->dest` pointer the library publishes
-//! stays usable for as long as upstream's does.
+//! stays usable for as long as upstream's does. So do the pointers to virtual
+//! arrays that its memory manager gives (P4-380).
 //!
 //! Upstream allocates the `jpeg_mem_src` / `jpeg_mem_dest` manager once, in
 //! the permanent pool, and rewrites its fields in place on every later call
@@ -43,6 +44,7 @@ use libjpeg_turbo_rs_capi::jpeglib::{
     jpeg_write_scanlines, JpegCompressPublic, JpegDecompressPublic, JpegDestinationMgr,
     JpegErrorMgr, JpegSourceMgr,
 };
+use libjpeg_turbo_rs_capi::memmgr::{JpegMemoryMgr, JPOOL_IMAGE};
 
 #[path = "../../../tests/helpers/oracle_prefix.rs"]
 mod oracle_prefix;
@@ -622,4 +624,41 @@ fn dest_pointer_held_across_jpeg_abort_compress() {
         assert_eq!(*buffer, caller_buffer.as_mut_ptr(), "the out-pointer moved");
     }
     drop(object);
+}
+
+/// The caller keeps what `request_virt_sarray` and `request_virt_barray`
+/// return until the image pool is freed. The next request and
+/// `realize_virt_arrays` do not end these pointers.
+#[test]
+fn virtual_array_pointers_held_across_requests_and_realize() {
+    let object: Object<JpegDecompressPublic> = new_decompress();
+    // SAFETY: the calls of the memory manager in their documented order, on a
+    // live decompressor. Every window is inside its array.
+    unsafe {
+        let memory: *mut JpegMemoryMgr = (*object.cinfo.as_ptr()).mem.cast();
+        let request_samples = (*memory).request_virt_sarray.expect("request_virt_sarray");
+        let request_blocks = (*memory).request_virt_barray.expect("request_virt_barray");
+        let access_samples = (*memory).access_virt_sarray.expect("access_virt_sarray");
+        let access_blocks = (*memory).access_virt_barray.expect("access_virt_barray");
+        let arrays = [4, 8].map(|rows: u32| {
+            (
+                rows,
+                request_samples(object.cv(), JPOOL_IMAGE, 1, 16, rows, 2),
+                request_blocks(object.cv(), JPOOL_IMAGE, 1, 3, rows, 2),
+            )
+        });
+        (*memory).realize_virt_arrays.expect("realize_virt_arrays")(object.cv());
+        for (rows, samples, blocks) in arrays {
+            for value in [0, 7] {
+                let sample: *mut u8 =
+                    (*access_samples(object.cv(), samples, rows - 2, 2, 1).add(1)).add(15);
+                assert_eq!(sample.read(), value, "{rows} rows of samples");
+                sample.write(7);
+                let block = (*access_blocks(object.cv(), blocks, rows - 2, 2, 1).add(1)).add(2);
+                assert_eq!((*block)[63], i16::from(value), "{rows} rows of blocks");
+                (*block)[63] = 7;
+            }
+        }
+    }
+    assert_eq!(take_raised(), None);
 }

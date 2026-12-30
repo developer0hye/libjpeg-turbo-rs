@@ -11,10 +11,10 @@
 //! - Returns 0 on success, -1 on failure.
 //! - `pitch == 0` means tightly packed rows (`width * bpp`).
 //! - On success, `*jpegBuf` is either (a) the buffer the caller pre-supplied,
-//!   written **in place**, when `TJPARAM_NOREALLOC` is set, or (b) a freshly
+//!   written **in place**, when `TJPARAM_NOREALLOC` is set (P4-145) or the
+//!   output fits into the `*jpegSize` bytes it has (P4-366), or (b) a freshly
 //!   libc-allocated buffer that the caller must release with `tj3Free` /
-//!   `free`, the previous pointee having been freed. Which one is decided by
-//!   the flag, as upstream decides it (P4-145).
+//!   `free`, the previous pointee having been freed.
 //!
 //!   This text used to say path (b) was always taken "so C callers can unify
 //!   on `free()`". Unifying was never safe: under the flag the caller may pass
@@ -279,7 +279,15 @@ pub unsafe extern "C" fn tj3Compress8(
             // SAFETY: both out-pointers were validated non-NULL above; the
             // caller's contract covers buffer validity and non-aliasing with
             // `jpeg`, which this function owns.
-            match unsafe { deliver_compressed_output(&jpeg, jpeg_buf, jpeg_size, norealloc) } {
+            match unsafe {
+                deliver_compressed_output(
+                    &jpeg,
+                    jpeg_buf,
+                    jpeg_size,
+                    norealloc,
+                    &mut inst.last_output,
+                )
+            } {
                 OutputDelivery::Delivered => {}
                 OutputDelivery::BufferTooSmall { needed, capacity } => {
                     inst.set_error(

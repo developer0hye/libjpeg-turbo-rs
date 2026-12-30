@@ -55,10 +55,13 @@ pub(crate) struct TjInstance {
     /// already registered and markers survive. Set whenever a batch would
     /// have registered processors upstream; never cleared (P4-156, #544).
     pub(crate) transform_markers_registered: bool,
+    /// The buffer of this handle's last output, for the calls that bring it
+    /// again (P4-366).
+    pub(crate) last_output: crate::alloc::LastOutput,
 }
 
 impl TjInstance {
-    fn new(init_type: c_int) -> Self {
+    pub(crate) fn new(init_type: c_int) -> Self {
         Self {
             inner: TjHandle::new(),
             init_type,
@@ -66,6 +69,7 @@ impl TjInstance {
             last_error_code: 0,
             is_instance_error: false,
             transform_markers_registered: false,
+            last_output: crate::alloc::LastOutput::default(),
         }
     }
 

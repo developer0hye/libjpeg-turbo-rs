@@ -15,6 +15,7 @@ use libjpeg_turbo_rs::tj3::TjParam;
 
 use crate::alloc::{deliver_compressed_output, OutputDelivery};
 use crate::convert::pixel_format_from_tj;
+use crate::decompress::has_documented_size;
 use crate::tj3::{with_handle, TJERR_FATAL};
 
 /// Bytes in one 12-bit or 16-bit sample. Both this module's element types
@@ -153,7 +154,7 @@ fn num_components_from_tjpf(tjpf: c_int) -> Option<usize> {
 /// error value rather than dereferenced.
 ///
 /// A non-null `*jpeg_buf` is **freed by this function only when
-/// `TJPARAM_NOREALLOC` is unset** — see
+/// `TJPARAM_NOREALLOC` is unset and the output does not fit** — see
 /// [Ownership transfer](crate#pointer-contract). With the flag set the output
 /// is written in place, your pointer comes back unchanged, and `*jpeg_size` is
 /// an *input* carrying the buffer's capacity: output that does not fit is an
@@ -329,7 +330,15 @@ pub unsafe extern "C" fn tj3Compress12(
             // SAFETY: both out-pointers were validated non-NULL above; the caller's
             // contract covers the buffer's validity and non-aliasing with `jpeg`,
             // which this function owns.
-            match unsafe { deliver_compressed_output(&jpeg, jpeg_buf, jpeg_size, norealloc) } {
+            match unsafe {
+                deliver_compressed_output(
+                    &jpeg,
+                    jpeg_buf,
+                    jpeg_size,
+                    norealloc,
+                    &mut inst.last_output,
+                )
+            } {
                 OutputDelivery::Delivered => {}
                 OutputDelivery::BufferTooSmall { needed, capacity } => {
                     inst.set_error(
@@ -423,6 +432,9 @@ pub unsafe extern "C" fn tj3Decompress12(
                 );
                 return -1;
             }
+            if !has_documented_size(inst, "tj3Decompress12", (img.width, img.height)) {
+                return -1;
+            }
 
             let grid: SampleGrid = match SampleGrid::new(
                 img.width,
@@ -490,7 +502,7 @@ pub unsafe extern "C" fn tj3Decompress12(
 /// error value rather than dereferenced.
 ///
 /// A non-null `*jpeg_buf` is **freed by this function only when
-/// `TJPARAM_NOREALLOC` is unset** — see
+/// `TJPARAM_NOREALLOC` is unset and the output does not fit** — see
 /// [Ownership transfer](crate#pointer-contract). With the flag set the output
 /// is written in place, your pointer comes back unchanged, and `*jpeg_size` is
 /// an *input* carrying the buffer's capacity: output that does not fit is an
@@ -704,7 +716,15 @@ pub unsafe extern "C" fn tj3Compress16(
             // SAFETY: both out-pointers were validated non-NULL above; the caller's
             // contract covers the buffer's validity and non-aliasing with `jpeg`,
             // which this function owns.
-            match unsafe { deliver_compressed_output(&jpeg, jpeg_buf, jpeg_size, norealloc) } {
+            match unsafe {
+                deliver_compressed_output(
+                    &jpeg,
+                    jpeg_buf,
+                    jpeg_size,
+                    norealloc,
+                    &mut inst.last_output,
+                )
+            } {
                 OutputDelivery::Delivered => {}
                 OutputDelivery::BufferTooSmall { needed, capacity } => {
                     inst.set_error(
@@ -799,6 +819,9 @@ pub unsafe extern "C" fn tj3Decompress16(
                     ),
                     TJERR_FATAL,
                 );
+                return -1;
+            }
+            if !has_documented_size(inst, "tj3Decompress16", (img.width, img.height)) {
                 return -1;
             }
 

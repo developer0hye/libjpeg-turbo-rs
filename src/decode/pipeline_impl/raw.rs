@@ -1,6 +1,6 @@
 use super::Decoder;
 use crate::common::error::{JpegError, Result};
-use alloc::{format, vec, vec::Vec};
+use alloc::{format, string::String, vec, vec::Vec};
 
 impl<'a> Decoder<'a> {
     /// Decode the raw component planes one iMCU row at a time, lending each
@@ -68,7 +68,8 @@ impl<'a> Decoder<'a> {
     ///
     /// Returns component planes at their native (potentially subsampled)
     /// resolution, without performing color conversion or upsampling.
-    /// This matches libjpeg-turbo's `jpeg_read_raw_data()` functionality.
+    /// This matches libjpeg-turbo's `jpeg_read_raw_data()` functionality,
+    /// so a lossless frame, which has no such planes, is refused.
     ///
     /// The warnings a lenient decode recovers from are dropped; call
     /// [`Self::decode_raw_with_warnings`] to keep them.
@@ -131,6 +132,14 @@ impl<'a> Decoder<'a> {
         self.check_marker_warnings(self.stop_on_warning)?;
         self.check_header_limits()?;
         let frame = &self.metadata.frame;
+        // Its scan holds sample differences. With the tables of a DCT file in
+        // front of it, it would decode as blocks (P4-353); libjpeg refuses it
+        // (`jdapistd.c:698-699`).
+        if frame.is_lossless {
+            return Err(JpegError::Unsupported(String::from(
+                "raw decode of a lossless frame (no DCT blocks)",
+            )));
+        }
         let width: usize = frame.width as usize;
         let height: usize = frame.height as usize;
         if frame.precision != 8 {
