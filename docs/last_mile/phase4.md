@@ -9169,7 +9169,11 @@ the harness first would only pin current behaviour.
     nothing — `codex review` found that, and the assertion that pins the fix is
     that the stripped stream still decodes to bytes identical to the unstripped
     one, which holds only because the omitted tables are the Annex K tables the
-    cell publishes (`djpeg` agrees on the same stream, diff = 0).
+    cell publishes (`djpeg` agrees on the same stream, diff = 0). Since
+    2026-12-30 the unstripped stream takes the cell's tables too, in the marker
+    parser, so only the `djpeg` test shows which tables they are. The pair
+    tables (`PairTables::of_annex_k`) publish through the same cell type since
+    then, and no test races them: a picture of 16x16 decodes without them.
     `-Zmiri-many-seeds` is the search: instrumenting the `compare_exchange`
     loser branch and counting on macOS aarch64, the default seed takes it 5
     times and the eight seeds the step passes take it 40. The figures are
@@ -11203,8 +11207,8 @@ can repoint, and nothing checks what arrived:
 - **twelve** deb downloads —
   `curl -fL .../releases/download/${VERSION}/libjpeg-turbo-official_${VERSION}_${ARCH}.deb`,
   installed with no digest: `ci.yml:70,460,794,1325`,
-  `cross-arch.yml:50,92,137,177,224,268`, `fuzz-smoke.yml:103`,
-  `full-c-parity.yml:103`. (`fuzz-smoke.yml:217` prints the same command as
+  `cross-arch.yml:50,92,137,177,224,268`, `fuzz-smoke.yml:106`,
+  `full-c-parity.yml:103`. (`fuzz-smoke.yml:218` prints the same command as
   reproduction instructions and does not fetch.) Three of the `cross-arch.yml`
   sites arrived on 2026-08-18 with P4-130's `-current-oracle` twins, which is
   the point: every leg this repository pairs adds a fetch, so the inventory
@@ -13344,7 +13348,7 @@ so plainly. **The parity documents do not**:
 callback for coefficient inspection/modification`, and
 `docs/C_API_REFERENCE.md` marks `tjtransform` ✅ with "(all fields incl.
 `custom_filter`)". Both are true of the *Rust* `TransformOptions::custom_filter`
-(`src/transform/mod.rs:157`, applied at `src/api/coefficient.rs:1157`) and false
+(`src/transform/mod.rs:166`, applied at `src/api/coefficient.rs:1313`) and false
 of the C ABI, which is the surface those two documents describe. The two
 sentences are corrected by the pull request that filed this item; the gap they
 were hiding is this one.
@@ -17346,7 +17350,9 @@ Huffman decoding onto `bitstream::HotBits`, a register copy of the
 only the 8-bit strip loops used it (`decode_block_hot`). P4-282 restored
 the out-of-line `decode_block` for general 8-bit sequential Huffman on
 2026-11-18. This measurement concerns the general path, independently
-of the short DC + EOB shortcut investigated in #793.
+of the short DC + EOB shortcut investigated in #793. Since 2026-12-30
+the whole-frame and strip loops call it only for the MCUs that `mcu_runs`
+leaves and for scans in which `scan_runs` (`run_rows.rs`) uses no runs.
 
 At filing, both 12-bit output paths (packed and raw) used the
 `BitReader` wrappers `huffman::decode_dc_coefficient` and
@@ -19903,7 +19909,7 @@ looked at: the narrowing intrinsics of WebAssembly and NEON.
 rows with the one that reads single symbols on damaged files.
 
 **What it was.** Where a restart marker is due and the data ends without one,
-`next_marker` (`jdmarker.c:890-937`) discards all bytes that are left, so
+`next_marker` (`jdmarker.c:890-934`) discards all bytes that are left, so
 `djpeg` leaves the blocks of the following interval grey. The search in
 `BitReader::reset` looks at pairs of bytes and stopped in front of the last
 one. That byte was then read as entropy-coded data, unless the reader had taken

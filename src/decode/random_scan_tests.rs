@@ -1,5 +1,6 @@
 //! Random Huffman tables and random entropy-coded segments for the tests of
-//! [`super::pair_tables`] and [`super::mcu_runs`].
+//! [`super::pair_tables`], [`super::mcu_runs`], `pipeline_impl/run_rows.rs` and
+//! `common/huffman_table.rs`.
 
 use crate::common::huffman_table::HuffmanTable;
 use alloc::vec;

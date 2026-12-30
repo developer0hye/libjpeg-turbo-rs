@@ -25,9 +25,9 @@ const IS_USED: bool = cfg!(any(target_pointer_width = "64", target_family = "was
 
 /// The least entropy-coded bytes for which runs are used, if tables of the
 /// file's own have to be made for them, and if all tables are those of Annex K,
-/// which are made once per process. Smaller files did not gain (pictures of 16
-/// to 256 pixels at three qualities, on an i5-10400 and an Apple M2: the times
-/// were equal at 2,400 to 3,000 bytes and at 250 to 450 bytes).
+/// which are made once per process. Smaller files gained little or lost
+/// (pictures of 16 to 256 pixels at three qualities: all gained from 3,045 and
+/// from 457 bytes on with an i5-10400, from 2,382 and from 236 with an Apple M2).
 const LEAST_BYTES: [usize; 2] = [3072, 384];
 
 /// The least blocks in a row of MCUs for which runs are used. A run costs

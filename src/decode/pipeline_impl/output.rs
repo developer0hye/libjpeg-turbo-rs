@@ -424,7 +424,9 @@ impl<'a> Decoder<'a> {
     ///   component planes. Uncropped grayscale frames whose width and height
     ///   are multiples of the strip geometry (8×8 for 1×1 sampling) decoded to
     ///   [`PixelFormat::Grayscale`] decode straight into `out` with no pixel
-    ///   strip scratch (a non-multiple tail allocates one strip scratch).
+    ///   strip scratch (a non-multiple tail allocates one strip scratch). Other
+    ///   grayscale strips of less than 4 KB are decoded several at a time, in at
+    ///   most 4 KB more.
     /// - Other direct-output paths (progressive, arithmetic, multi-scan
     ///   sequential, scaled, direct-RGB, inverted/non-integral sampling, and
     ///   mixed fancy/nearest chroma) write pixels directly into `out` with no

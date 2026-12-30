@@ -9,9 +9,9 @@ use crate::decode::bitstream::{BitReader, BitSource};
 
 /// Refuses a scan that reads DC values with a table that C refuses when the
 /// scan starts (`JERR_BAD_HUFF_TABLE`, jdhuff.c:248-260): symbols go up to 15,
-/// in lossless frames up to 16. A larger one asks for more bits than the reader
-/// may hold, so its value would depend on how far the reader has read ahead
-/// (P4-277). A missing table is reported where it is used.
+/// in lossless frames up to 16. A larger one can ask for more bits than the
+/// reader may hold, so its value could depend on how far the reader has read
+/// ahead (P4-277). A missing table is reported where it is used.
 pub(crate) fn check_dc_tables(
     scan: &ScanHeader,
     tables: &[Option<Arc<HuffmanTable>>; 4],
@@ -62,8 +62,8 @@ pub fn decode_dc_coefficient(reader: &mut BitReader, table: &HuffmanTable) -> Re
 /// [`decode_dc_coefficient`] over any [`BitSource`], so one body serves both
 /// a [`BitReader`] and a register-resident
 /// [`crate::decode::bitstream::HotBits`] cursor (the latter in
-/// `McuDecoder::decode_block`; the 12-bit, lossless and progressive DC paths
-/// use the `BitReader` wrappers).
+/// `McuDecoder::decode_block`; the 12-bit and progressive DC paths use the
+/// `BitReader` wrappers).
 #[inline(always)]
 pub(crate) fn decode_dc_from<R: BitSource>(reader: &mut R, table: &HuffmanTable) -> Result<i16> {
     let peek = reader.peek_bits(16);

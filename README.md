@@ -85,9 +85,10 @@ all 25 files.
 
 The crate is faster in 23 of the 25 files. C is 7 % faster in the progressive
 photo of 64x64, and the progressive one of 640x480 4:2:2 is level (0.2 %).
-Built with Rust 1.98.0, C is also 0.7 % faster in the progressive photo of
-1920x1080 4:4:4. A photo of 16x16 pixels takes 2.4 µs against C's 5.2 with the
-standard Huffman tables, and 4.9 µs against 4.2 with tables of its own.
+Built with Rust 1.98.0, C is 9 % and 1 % faster in these two, and 0.7 % in the
+progressive photo of 1920x1080 4:4:4. A photo of 16x16 pixels takes 2.4 µs
+against C's 5.2 with the standard Huffman tables, and 4.9 µs against 4.2 with
+tables of its own.
 
 #### Encoding — portable build (stock `cargo build --release`)
 

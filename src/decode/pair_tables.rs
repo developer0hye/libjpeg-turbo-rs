@@ -47,8 +47,7 @@ pub(super) const CLOSER: u32 = 128;
 ///   and `first`: the value of the first. (0 and 0 if there is one only.)
 ///
 /// x86-64 takes the fields as operands from memory, so each has an address of
-/// its own there. On Arm, one load for all of them and shifts were 3 to 7%
-/// faster (Apple M2).
+/// its own there. On Arm, one load for all of them and shifts were faster.
 #[cfg(not(target_arch = "aarch64"))]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(C, align(8))]

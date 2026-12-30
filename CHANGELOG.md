@@ -58,11 +58,11 @@ and `git log` between tags.
 - The floating-point IDCT no longer overflows in builds with overflow checks
   when a sample saturates (#800, P4-74a). Its output is unchanged.
 - Where a damaged file ends without a restart marker that was due, all bytes
-  behind the last interval are skipped, as `djpeg` skips them. The last one was
-  read as image data before (P4-356).
+  behind the last interval are skipped, as `djpeg` skips them. The last one
+  could be read as image data before (P4-356).
 - A scan whose DC Huffman table has a symbol above 15, in lossless files above
-  16, is refused with `CorruptData`, as `djpeg` refuses it. Such files decoded
-  to garbage before (P4-277).
+  16, is refused with `CorruptData`, as `djpeg` refuses it. Such files were
+  decoded before, to garbage if the scan used the symbol (P4-277).
 - On x86-64 with AVX2, blocks whose coefficients lie in the first row alone
   and are far out of range, as in damaged files, decode to the same samples as
   with libjpeg-turbo's AVX2 code (P4-20, still open for SSE2).
@@ -72,8 +72,10 @@ and `git log` between tags.
 - Full-size decodes of 8-bit baseline grayscale and YCbCr images (one Huffman
   scan, whole-number sampling ratios) work through one row of MCUs at a time
   instead of whole component planes (#714, P4-218). For a 39-megapixel 4:2:0
-  image `decompress_into` allocates at most 221 kB at a time instead of
-  58.8 MB, and a decode into a new buffer peaks at 117 MB instead of 176 MB.
+  image `decompress_into` allocates at most 287 kB at a time instead of
+  58.8 MB (209 kB if the image has the standard Huffman tables and is not the
+  first of the process), and a decode into a new buffer peaks at 117 MB
+  instead of 176 MB.
   The pixels are the same. On eleven images the decode took 25% less to 1%
   more time than with whole planes on an Intel i5-10400, and 2% less to 0.4%
   more on Apple M2. A caller's buffer that is too short is now reported
@@ -112,17 +114,18 @@ and `git log` between tags.
   follow ideas from
   [lamelle-jpeg](https://github.com/AzAvalon/lamelle-jpeg) and
   [Bun](https://github.com/oven-sh/bun/pull/49024).
-- Decoding 8-bit sequential JPEGs with Huffman codes is faster on every target.
-  One table lookup gives up to two symbols, the scan is read from a window
-  without its stuffed bytes, and blocks that only repeat the DC values before
-  them are filled together. Anything unusual in a scan goes to the decoder used
-  before, so errors, warnings and recovery are the same. On an Intel i5-10400,
-  with the kernels above, the 17 sequential files of the README's decode table
-  take 44 to 66% less time than in 0.10.2 (56% in the geometric mean) and the 8
-  progressive ones 2 to 22% less, built with Rust 1.101.0. A decode uses 5.5 KB
-  more working memory, and 21 KB for each pair of Huffman tables other than the
-  standard ones, at most four. The method follows ideas from lamelle-jpeg and
-  Bun; [`docs/PROVENANCE.md`](docs/PROVENANCE.md) names all sources.
+- Decoding 8-bit sequential JPEGs with Huffman codes is faster on 64-bit targets
+  and WebAssembly. One table lookup gives up to two symbols, the scan is read
+  from a window without its stuffed bytes, and blocks that only repeat the DC
+  values before them are filled together. Anything unusual in a scan goes to the
+  decoder used before, so errors, warnings and recovery are the same. On an
+  Intel i5-10400, with the kernels above, the 17 sequential files of the
+  README's decode table take 43 to 66% less time than in 0.10.2 (56% in the
+  geometric mean) and the 8 progressive ones 2 to 22% less, built with Rust
+  1.101.0. A decode uses 5.5 KB more working memory, and 21 KB for each pair of
+  Huffman tables, at most four; those for the two standard pairs are made once
+  per process and kept. The method follows ideas from lamelle-jpeg and Bun;
+  [`docs/PROVENANCE.md`](docs/PROVENANCE.md) names all sources.
 
 ## [0.10.2] - 2026-12-11
 

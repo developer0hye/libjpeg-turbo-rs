@@ -2,7 +2,7 @@
 //! API-sequence fuzzer: ordered `TjHandle` lifecycles rather than one buffer
 //! handed to one entry point.
 //!
-//! P4-141 criterion 3 (#480). None of the other twelve targets in this
+//! P4-141 criterion 3 (#480). None of the other sixteen targets in this
 //! directory touches `TjHandle`, mixes operation kinds on one handle, or
 //! compares against a handle built fresh from the same configuration, so no
 //! defect that needs *two* calls to appear — an operation reading what an

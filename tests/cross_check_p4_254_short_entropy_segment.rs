@@ -284,7 +284,7 @@ fn short_restart_interval_resumes_at_the_next_marker_like_djpeg() {
 }
 
 /// The last restart marker is missing, and data goes on to the end of the
-/// file. C looks for the marker up to there (`next_marker`, jdmarker.c:890-937)
+/// file. C looks for the marker up to there (`next_marker`, jdmarker.c:890-934)
 /// and leaves none of these bytes to the interval that follows, whatever their
 /// number (P4-356). Files of several scans without an EOI never get here
 /// (P4-257).
