@@ -84,7 +84,9 @@ and `git log` between tags.
   refuses a window outside the row instead of clamping it, and narrows
   `output_width`. Four requests that libjpeg-turbo supports are refused:
   `quantize_colors` (P4-96), raw data at another scale (P4-307), and `JCS_YCCK`
-  or `JCS_UNKNOWN` output of a YCCK-coded file (P4-99).
+  or `JCS_UNKNOWN` output of a YCCK-coded file (P4-99). ImageMagick sets
+  `quantize_colors` for `-define jpeg:colors=N`, so that option now ends in an
+  error where the image was read without the reduction before.
 - Not recorded as a security fix when it was released: until capi 0.1.2,
   `tj3Decompress8` wrote a 12-bit JPEG without the scaling factor and with the
   cropping region's rows at their full width, and `tj3Decompress12` ignored
