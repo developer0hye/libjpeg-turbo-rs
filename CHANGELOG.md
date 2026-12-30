@@ -67,8 +67,10 @@ and `git log` between tags.
   the default decompression options the rows equal libjpeg-turbo's, except for
   some colours of dithered `JCS_RGB565` (P4-290). Still different are the
   options that the decode ignores, `dct_method`, `do_fancy_upsampling` and
-  `do_block_smoothing`, and `JCS_YCbCr` output, which returns RGB samples
-  (P4-99). A request that the decoder cannot deliver is refused through
+  `do_block_smoothing`, and two outputs of a YCbCr-coded file that return RGB
+  samples: `JCS_YCbCr`, and `JCS_UNKNOWN` for both colour spaces (P4-99). A
+  libtiff on this library therefore reads wrong colours from a 4:4:4 YCbCr
+  TIFF that another libjpeg wrote. A request that the decoder cannot deliver is refused through
   `error_exit` before a row is written, and each read compares its row with
   the published one. The raw-data reads no longer copy planes larger than the
   header's block counts, and they refuse a lossless frame and a scaled start

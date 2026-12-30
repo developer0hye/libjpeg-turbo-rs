@@ -4230,9 +4230,6 @@ fn jcs_to_pixel_format(cs: c_int) -> Option<PixelFormat> {
 struct RowRequest {
     format: PixelFormat,
     scale: libjpeg_turbo_rs::ScalingFactor,
-    /// The rows are the file's own Y, Cb, Cr samples, and `format` says no more
-    /// than that there are three of them to a pixel.
-    stored_ycbcr: bool,
     /// `dither_mode`, which only `JCS_RGB565` output reads (`jdcolor.c`).
     dither_565: bool,
     width: usize,
@@ -4314,15 +4311,8 @@ fn master_selection(
         return Ok(());
     }
     let format: PixelFormat = requested_format(c, priv_state)?;
-    // The decoder converts these unless it is told not to. It never converts
-    // lossless samples.
-    let stored_ycbcr: bool = c.out_color_space == JCS_UNKNOWN
-        && priv_state.frame_color_space == JCS_YCBCR
-        && !priv_state.is_lossless
-        && c.raw_data_out == 0;
     priv_state.row_request = Some(RowRequest {
         format,
-        stored_ycbcr,
         scale: scaling_factor(c.scale_num, c.scale_denom),
         dither_565: c.dither_mode != JDITHER_NONE,
         width: c.output_width as usize,
@@ -4332,9 +4322,6 @@ fn master_selection(
     // report: the caller's fields stand, as upstream leaves them.
     if c.raw_data_out == 0 {
         publish_row_layout(c, format);
-        if stored_ycbcr {
-            c.out_color_space = JCS_UNKNOWN;
-        }
     }
     Ok(())
 }
@@ -4350,10 +4337,13 @@ fn master_selection(
 ///
 /// `JCS_UNKNOWN` for both `jpeg_color_space` and `out_color_space` asks for
 /// the frame's own components, and libtiff sets both to read every JPEG strip
-/// that is not to be converted. Their number is the frame's, so the format is
-/// the decoder's native one. The decoder can leave YCbCr samples unconverted
-/// ([`RowRequest::stored_ycbcr`]), but not YCCK ones, so a YCCK-coded frame is
-/// refused (P4-99).
+/// that is not to be converted. Their number is the frame's, so the rows are
+/// the decoder's native ones. For a YCbCr-coded frame those are converted
+/// samples where upstream returns the stored ones, as `JCS_YCbCr` is today
+/// (P4-99). They have to stay so until the compressor honours
+/// `jpeg_color_space` (P4-93): it converts what libtiff wants stored as it is,
+/// and only this conversion turns those files back. A YCCK-coded one, whose native rows would be converted too, was
+/// never served four samples a pixel and is refused.
 ///
 /// Served beyond upstream, as before: the RGB family from CMYK and YCCK, and
 /// from lossless grayscale (P4-64).
@@ -4802,9 +4792,6 @@ fn run_decoder_for_start(
 ) -> libjpeg_turbo_rs::Result<libjpeg_turbo_rs::Image> {
     let mut decoder: libjpeg_turbo_rs::Decoder<'_> = libjpeg_turbo_rs::Decoder::new(bytes)?;
     decoder.set_output_format(request.format);
-    if request.stored_ycbcr {
-        decoder.set_output_colorspace(libjpeg_turbo_rs::ColorSpace::YCbCr);
-    }
     decoder.set_scale(request.scale);
     decoder.set_dither_565(request.dither_565);
     // Always enable marker capture when processors are registered — the
