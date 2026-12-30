@@ -119,7 +119,11 @@ pub fn compress_optimized_with_params(params: &CompressParams<'_>) -> Result<Vec
     let padded_w: usize = mcus_x * mcu_w;
     let padded_h: usize = mcus_y * mcu_h;
 
-    // Color convert with MCU-aligned padding (matches C expand_right_edge)
+    // Below the picture C repeats the last line of averages, which here is the
+    // last group of `v` lines (`pre_process_data`, `jcprepct.c`). But as soon as
+    // it smooths one component it repeats the last line of the picture for all
+    // of them (`pre_process_context`), and luma is always smoothed (P4-372).
+    let smooths: bool = smoothing_factor > 0;
     let (y_plane, cb_plane, cr_plane) = convert_to_ycbcr_padded(
         pixels,
         width,
@@ -128,32 +132,25 @@ pub fn compress_optimized_with_params(params: &CompressParams<'_>) -> Result<Vec
         padded_h,
         pixel_format,
         enc_simd.rgb_to_ycbcr_row,
-        v,
+        if smooths { 1 } else { v },
     )?;
 
-    // Apply smoothing to component planes when smoothing_factor > 0.
-    //
-    // C selects `fullsize_smooth_downsample` for every component sampled at
-    // the maximum factors (`jcsample.c:506-513`), which for a single-component
-    // image is the grayscale plane itself — `cjpeg -grayscale -smooth 50`
-    // demonstrably differs from `-smooth 0`. Excluding grayscale here made
-    // `Encoder::smoothing_factor` a silent no-op for it (#327).
-    let y_plane: Vec<u8> = if smoothing_factor > 0 {
-        fullsize_smooth_plane(&y_plane, padded_w, padded_h, smoothing_factor)
-    } else {
-        y_plane
+    // C smooths the components of full size, a gray one (#327) and the chroma
+    // of 4:4:4 included, and chroma that is halved both ways. It leaves other
+    // ratios as they are (`jinit_downsampler`, `jcsample.c`).
+    let smoothed = |plane: Vec<u8>, ratio: (usize, usize)| match ratio {
+        (1, 1) if smooths => fullsize_smooth_plane(&plane, padded_w, padded_h, smoothing_factor),
+        (2, 2) if smooths => {
+            h2v2_smooth_downsample_plane(&plane, padded_w, padded_h, smoothing_factor)
+        }
+        _ => plane,
     };
-    let use_smooth_chroma: bool =
-        smoothing_factor > 0 && !is_grayscale && subsampling == Subsampling::S420;
-    let cb_smooth: Vec<u8>;
-    let cr_smooth: Vec<u8>;
-    if use_smooth_chroma {
-        cb_smooth = h2v2_smooth_downsample_plane(&cb_plane, padded_w, padded_h, smoothing_factor);
-        cr_smooth = h2v2_smooth_downsample_plane(&cr_plane, padded_w, padded_h, smoothing_factor);
+    let y_plane: Vec<u8> = smoothed(y_plane, (1, 1));
+    let [cb_plane, cr_plane]: [Vec<u8>; 2] = if is_grayscale {
+        [cb_plane, cr_plane]
     } else {
-        cb_smooth = Vec::new();
-        cr_smooth = Vec::new();
-    }
+        [smoothed(cb_plane, (h, v)), smoothed(cr_plane, (h, v))]
+    };
 
     // The planes hold whole MCUs, but C codes the luma blocks beyond the
     // picture as dummies (`jccoefct.c`), so the components have its real size.
@@ -163,19 +160,19 @@ pub fn compress_optimized_with_params(params: &CompressParams<'_>) -> Result<Vec
         (h, v),
         (width, height),
     );
-    let planes: [Plane; 3] = if use_smooth_chroma {
+    let (mut chroma_w, mut chroma_h): (usize, usize) = (padded_w, padded_h);
+    if smooths && (h, v) == (2, 2) {
         // The filter has halved the chroma planes already.
+        (chroma_w, chroma_h) = (padded_w / 2, padded_h / 2);
         for component in &mut components[1..] {
             component.step = (1, 1);
         }
-        [
-            Plane::whole(&y_plane, padded_w, padded_h),
-            Plane::whole(&cb_smooth, padded_w / 2, padded_h / 2),
-            Plane::whole(&cr_smooth, padded_w / 2, padded_h / 2),
-        ]
-    } else {
-        [&y_plane, &cb_plane, &cr_plane].map(|samples| Plane::whole(samples, padded_w, padded_h))
-    };
+    }
+    let planes: [Plane; 3] = [
+        Plane::whole(&y_plane, padded_w, padded_h),
+        Plane::whole(&cb_plane, chroma_w, chroma_h),
+        Plane::whole(&cr_plane, chroma_w, chroma_h),
+    ];
     let mut scan: McuScan = McuScan::new(components, mcus_x);
 
     // === Pass 1: FDCT + quantize all blocks, gather symbol frequencies ===

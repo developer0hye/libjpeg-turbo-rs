@@ -81,10 +81,23 @@ and `git log` between tags.
   `cjpeg` does. With `DctMethod::Float` a step of 0 has the same effect now; it
   made arbitrary coefficients before, and a panic in builds with overflow
   checks. Only tables that a caller makes by hand have such steps (P4-349).
-- Files with optimized Huffman tables and a quantization step above 255 declare
-  an extended frame (SOF1), as `cjpeg` writes them and as the other sequential
-  modes already did. They declared a baseline frame (SOF0) before, which has no
-  room for such steps (P4-370).
+- Files with optimized Huffman tables or with input smoothing that have a
+  quantization step above 255 declare an extended frame (SOF1), as `cjpeg`
+  writes them and as the other sequential modes already did. They declared a
+  baseline frame (SOF0) before, which has no room for such steps (P4-370).
+- `Encoder::smoothing_factor` writes the files of `cjpeg -smooth` for YCbCr
+  pictures of every sampling and size. Before, the chroma of 4:4:4 was not
+  smoothed at all. With 4:2:0, 4:4:0, 4:4:1, 4:1:0 (4x2) and 2x4 the lines below
+  the picture that fill the last MCU row were chosen as without smoothing, which
+  gave other chroma there at many heights, for example at 1080 lines. Files
+  without smoothing are the same as before (P4-372).
+- `quality_scaling` takes a quality above 100 for 100, as C's
+  `jpeg_quality_scaling` does. `Encoder` calls it, so such a quality ended in a
+  panic in builds with overflow checks, which debug builds have. The files of
+  other builds are the same as before (P4-373).
+- `Encoder::linear_quality` gives the coarsest tables for every large factor.
+  From 17,747,799 on the products did not fit in 32 bits. That was a panic in
+  builds with overflow checks and arbitrary steps in others (P4-376).
 - `read_coefficients` and the lossless transforms refuse a lossless JPEG with
   `JpegError::Unsupported`, as `jpegtran` refuses it. The error was
   `CorruptData` with the text "missing AC Huffman table 0" before.

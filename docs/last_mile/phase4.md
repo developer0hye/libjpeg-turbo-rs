@@ -20133,7 +20133,7 @@ C's scalar code on every machine. 0.10.2 gave the same.
 `cjpeg` at two qualities. Decoding with the fast inverse DCT is another matter
 (P4-358).
 
-## P4-370. Optimized Files With Quantization Steps Above 255 Declared a Baseline Frame — **CLOSED 2026-12-30**
+## P4-370. Optimized and Smoothed Files With Quantization Steps Above 255 Declared a Baseline Frame — **CLOSED 2026-12-30**
 
 **GitHub:** none. Found on 2026-12-30 in the review of the encoder's vector
 kernels (#603). 0.10.2 has it too.
@@ -20141,12 +20141,128 @@ kernels (#603). 0.10.2 has it too.
 **What it was.** A baseline frame (SOF0) allows quantization tables of 8 bits.
 For a table with a step above 255 `cjpeg` declares an extended sequential frame
 (SOF1, `emit_sof` in `write_frame_header`, `jcmarker.c`), and so did
-`baseline.rs`. `optimized.rs` always wrote SOF0. The two files differ in that one
-byte. `djpeg` reads both without a warning, so the tests with `-strict` did not
-show it.
+`baseline.rs`. `optimized.rs` always wrote SOF0. It codes the files with
+optimized Huffman tables, and also all files with input smoothing, those with
+standard tables too. The two files differ in that one byte. `djpeg` reads both
+without a warning, so the tests with `-strict` did not show it.
 
-**Repair.** Both modes ask `sequential_frame_header`
+**Repair.** Both files ask `sequential_frame_header`
 (`src/encode/marker_writer.rs`), and
 `steps_above_255_give_the_file_of_cjpeg_in_every_mode`
 (`tests/regression_dct_method_parity.rs`) compares whole files with `cjpeg` in
-the sequential, optimized, progressive and arithmetic modes.
+the sequential, optimized, progressive and arithmetic modes, and with input
+smoothing and standard tables.
+
+## P4-372. Smoothed YCbCr Files Were Not Those of `cjpeg -smooth` — **CLOSED 2026-12-31**
+
+**GitHub:** none. Found on 2026-12-31 in the review of the vector kernels for
+the fast forward DCT (#603). 0.10.2 has it too.
+
+**C's rule.** `jinit_downsampler` (`jcsample.c:504-549`) chooses a function for
+each component. One of full size gets `fullsize_smooth_downsample`, one that is
+halved both ways `h2v2_smooth_downsample`, and any other ratio is averaged as
+without smoothing. If one component is smoothed, `need_context_rows` moves all
+of them to `pre_process_context` (`jcprepct.c:220-298`). That function repeats
+the last line of the picture down to the end of the last MCU row, before it
+averages. `pre_process_data` (`jcprepct.c:138-211`), the one without smoothing,
+completes the last group of lines only, and then repeats the last line of
+averages.
+
+**What it was.** `compress_optimized_with_params`
+(`src/encode/pipeline_impl/optimized.rs`), which codes the YCbCr and gray files
+with smoothing, broke the rule twice:
+
+1. It smoothed luma, and chroma with 4:2:0, but not the chroma of 4:4:4.
+2. It repeated the last group of lines for chroma, as `pre_process_data` does.
+   That differs if the group has two lines that are not the same and does not
+   end the MCU row. With 4:2:0, 4:4:0 and 4:1:0 (4x2) these are the even
+   heights that are no multiple of 16.
+
+Of 25,134 random settings with smoothing that both libraries code, 4,660 gave
+another file than libjpeg-turbo 3.2.0 on Apple M2:
+
+| Sampling | Other files | Settings |
+|---|---:|---:|
+| 4:4:4 | 1,625 | 2,466 |
+| 4:4:1 | 833 | 2,552 |
+| 2x4 | 754 | 2,522 |
+| 4:4:0 | 507 | 2,476 |
+| 4:2:0 | 475 | 2,436 |
+| 4:1:0 (4x2) | 466 | 2,439 |
+| 4:2:2, 4:1:1, gray | 0 | 10,243 |
+
+The paths for CMYK, RGB without conversion and `Encoder::sampling_factors`
+follow the rule and were right: of 146,750 random settings of theirs none gave
+another file.
+
+**Repair.** With smoothing, the planes repeat the last line of the picture, and
+chroma is smoothed by its ratio. All 25,134 files are those of C now. So are the
+9,360 smoothed files of `tests/fixtures/encode_pipeline_golden.txt`, of which
+1,344 had pinned the wrong bytes. All 2,856,484 settings without smoothing that
+were compared give the same bytes as before.
+`p4_372_smoothed_ycbcr_files_are_those_of_cjpeg`
+(`tests/regression_smoothing_c_parity.rs`) compares whole files with `cjpeg` for
+eight samplings and eleven sizes. `Encoder` still refuses smoothing for
+progressive and arithmetic files unless `sampling_factors` is set (P4-46,
+P4-84).
+
+## P4-373. A Quality Above 100 Panicked in Builds With Overflow Checks — **CLOSED 2026-12-31**
+
+**GitHub:** none. Found on 2026-12-31 in the review of the vector kernels for
+the fast forward DCT (#603). 0.10.2 has it too.
+
+**What it was.** `jpeg_quality_scaling` (`jcparam.c:131-154`) takes a quality
+below 1 for 1 and one above 100 for 100. `quality_scaling`
+(`src/api/quality.rs`) had the lower limit only and computed `200 - q * 2` in
+`u32`. For 101 to 255 that is a panic in builds with overflow checks. In other
+builds it wrapped. The table code then read the result as a negative number and
+raised every step to 1, which is the table of quality 100.
+
+`Encoder` reaches the function through `quality` and `quality_factor`. The other
+ways to give a quality limit it themselves (`quality_scale_quant_table_ext` in
+`src/encode/tables.rs`, and the C interface) or refuse it (`tj3Set`).
+
+**Repair.** `quality_scaling` limits the quality to 1 to 100. The files of builds
+without overflow checks stay the same: for each of the 256 qualities, each base
+step from 0 to 255 and both limits (255 and 32,767) the old and the new code
+give the same step. In 34,816 files over all 256 qualities, coded in 17 ways,
+no byte differs.
+`p4_373_quality_scaling_above_100_is_that_of_100` and
+`p4_373_quality_above_100_gives_the_file_of_100` (`tests/quality_utils.rs`)
+cover 100, 101 and 255 in twelve ways, five of them against `cjpeg`, which
+accepts such a quality too.
+
+## P4-376. A Large Linear Scale Factor Overflowed — **CLOSED 2026-12-31**
+
+**GitHub:** none. Found on 2026-12-31 during the repair of P4-373. 0.10.2 has it
+too.
+
+**What it was.** `jpeg_add_quant_table` (`jcparam.c`) multiplies a step by the
+scale factor in `long`. `scale_quant_table_linear` (`src/api/quality.rs`)
+multiplied in `i32`. With a step of 255 the product does not fit from a factor of
+8,421,505 on, and with one of 121, the largest of the standard tables, from
+17,747,799 on. That is a panic in builds with overflow checks. In other builds it
+wrapped, and `Encoder::linear_quality(17_747_799)` had a step of 1 where the
+largest one belongs. `quality` never gives a factor above 5,000.
+
+**Repair.** The factor is limited to 3,276,700, which raises a step of 1 to
+32,767 and so gives the tables of every larger factor.
+`every_factor_gives_the_steps_of_a_wide_computation` (`src/api/quality.rs`)
+compares with a computation in 64 bits around every limit.
+
+## P4-377. Without `std` the Float DCT Gives Another File in Rare Cases — **OPEN**
+
+**GitHub:** none. Found on 2026-12-31 in the review of P4-372. 0.10.2 has it too.
+
+`FloatCompat::__mul_add_compat` (`src/common/mod.rs`) is `f32::mul_add` in a
+build with `std`, which rounds once. Without `std` it is `a * b + c`, which
+rounds twice. The float forward DCT (`src/encode/fdct.rs`) uses it. With
+`--no-default-features` 1 of the 33,600 files of
+`tests/encode_pipeline_golden.rs` differs from the golden table,
+`compress|7x5|abgr|422|q100|float`, on Apple M2. The other two transforms use
+integers only. No CI job runs that test without `std`.
+
+**Done when** the test passes with `--no-default-features` and a CI job runs it
+so. `core` has no fused operation, but `f64` holds the product of two `f32`
+exactly, and a sum that is rounded to odd there can be rounded to `f32` without
+a second error.

@@ -107,3 +107,48 @@ fn scans_with_more_codes_than_the_list_holds_are_those_of_jpegtran() {
         assert_jpegtran_writes_the_same(&coefficients, name);
     }
 }
+
+/// The number of bytes between the header of each scan and the next marker.
+fn scan_lengths(file: &[u8]) -> Vec<usize> {
+    let mut lengths: Vec<usize> = Vec::new();
+    let mut at: usize = 2;
+    while file[at..] != [0xFF, 0xD9] {
+        let (marker, length): (u8, [u8; 2]) = (file[at + 1], [file[at + 2], file[at + 3]]);
+        assert!(file[at] == 0xFF && !(0xD0..=0xD7).contains(&marker));
+        at += 2 + usize::from(u16::from_be_bytes(length));
+        if marker == 0xDA {
+            let start: usize = at;
+            while file[at] != 0xFF || file[at + 1] == 0 {
+                at += 1;
+            }
+            lengths.push(at - start);
+        }
+    }
+    lengths
+}
+
+/// A picture of width 0 has no column, and this one has no block either. No file
+/// is read as such a picture, but a caller can make one. C has no writer for it,
+/// and its readers refuse the file.
+#[test]
+fn a_picture_without_columns_gives_a_file_without_data() {
+    let djpeg: Option<PathBuf> = helpers::optional_c_tool("djpeg");
+    let mut coefficients: JpegCoefficients = gray(4);
+    coefficients.width = 0;
+    coefficients.components[0].blocks.clear();
+    for restart_interval in [0, 1] {
+        coefficients.restart_interval = restart_interval;
+        let file: Vec<u8> =
+            write_coefficients_progressive(&coefficients, None).expect("write a file");
+        assert_eq!(scan_lengths(&file), [0; 6]);
+        if let Some(djpeg) = &djpeg {
+            let source: helpers::TempFile = helpers::TempFile::new("no_columns.jpg");
+            source.write_bytes(&file);
+            let result = std::process::Command::new(djpeg)
+                .arg(source.path())
+                .output()
+                .expect("run djpeg");
+            assert!(!result.status.success(), "djpeg reads a width of 0");
+        }
+    }
+}

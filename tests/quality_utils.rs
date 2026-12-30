@@ -1,5 +1,8 @@
+mod helpers;
+
 use libjpeg_turbo_rs::{
-    decompress, quality_scaling, ColorSpace, Encoder, PixelFormat, Subsampling,
+    compress, compress_12bit, compress_raw, decompress, quality_scaling, ColorSpace, Encoder,
+    PixelFormat, ScanlineEncoder, Subsampling,
 };
 
 // ────────────────────────────────────────────────────────────────
@@ -38,6 +41,99 @@ fn quality_scaling_at_0_treated_as_1() {
 #[test]
 fn quality_scaling_at_25_returns_200() {
     assert_eq!(quality_scaling(25), 200);
+}
+
+/// P4-373: C takes every quality above 100 for 100 (`jpeg_quality_scaling`,
+/// `jcparam.c`). `200 - q * 2` wrapped here instead, a panic in builds with
+/// overflow checks.
+#[test]
+fn p4_373_quality_scaling_above_100_is_that_of_100() {
+    for quality in 100..=u8::MAX {
+        assert_eq!(quality_scaling(quality), 0, "quality {quality}");
+    }
+}
+
+/// P4-373: the files are those of `cjpeg` in every mode, and every other way to
+/// give a quality takes 101 and 255 for 100 too.
+#[test]
+fn p4_373_quality_above_100_gives_the_file_of_100() {
+    let (width, height): (usize, usize) = (45, 27);
+    let pixels: Vec<u8> = helpers::generate_gradient(width, height);
+    let encoder =
+        |quality: u8| Encoder::new(&pixels, width, height, PixelFormat::Rgb).quality(quality);
+
+    let plane: &[u8] = &pixels[..width * height];
+    let samples: Vec<i16> = pixels.iter().map(|&v| i16::from(v) * 16).collect();
+    let files = |quality: u8| -> Vec<(&str, libjpeg_turbo_rs::Result<Vec<u8>>)> {
+        let separate = || {
+            encoder(75)
+                .quality_factor(0, quality)
+                .quality_factor(1, quality)
+        };
+        let mut lines = ScanlineEncoder::new(width, height, PixelFormat::Rgb);
+        lines.set_quality(quality);
+        for line in pixels.chunks_exact(width * 3) {
+            lines.write_scanline(line).expect("a line of the picture");
+        }
+        let s444 = Subsampling::S444;
+        vec![
+            ("-baseline", encoder(quality).force_baseline(true).encode()),
+            (
+                "-optimize",
+                encoder(quality).optimize_huffman(true).encode(),
+            ),
+            ("-progressive", encoder(quality).progressive(true).encode()),
+            ("-arithmetic", encoder(quality).arithmetic(true).encode()),
+            (
+                "-rgb",
+                encoder(quality).colorspace(ColorSpace::Rgb).encode(),
+            ),
+            ("quality_factor", separate().encode()),
+            (
+                "sampling_factors",
+                encoder(quality)
+                    .sampling_factors(vec![(3, 1), (1, 1), (1, 1)])
+                    .encode(),
+            ),
+            ("lossless", encoder(quality).lossless(true).encode()),
+            ("ScanlineEncoder", lines.finish()),
+            (
+                "compress",
+                compress(&pixels, width, height, PixelFormat::Rgb, quality, s444),
+            ),
+            (
+                "compress_raw",
+                compress_raw(&[plane], &[width], &[height], width, height, quality, s444),
+            ),
+            (
+                "compress_12bit",
+                compress_12bit(&samples, width, height, 3, quality, s444),
+            ),
+        ]
+    };
+    let expected = files(100);
+    for quality in [101, 255] {
+        for ((form, ours), (_, of_100)) in files(quality).into_iter().zip(&expected) {
+            let name = format!("{form}, quality {quality}");
+            let ours: Vec<u8> = ours.unwrap_or_else(|error| panic!("{name}: {error}"));
+            let of_100: &[u8] = of_100.as_ref().expect("quality 100");
+            helpers::assert_bytes_identical(&ours, of_100, &name);
+        }
+    }
+
+    let cjpeg = require_c_tool!("cjpeg");
+    let ppm: Vec<u8> = helpers::build_ppm(&pixels, width, height);
+    for quality in [100, 101, 255] {
+        let number: String = quality.to_string();
+        for (form, ours) in files(quality) {
+            if form.starts_with('-') {
+                let name = format!("p4_373_{quality}{form}");
+                let args = ["-quality", &number, form];
+                let theirs: Vec<u8> = helpers::encode_with_c_cjpeg(&cjpeg, &ppm, &args, &name);
+                helpers::assert_bytes_identical(&ours.expect("quality 100"), &theirs, &name);
+            }
+        }
+    }
 }
 
 // ────────────────────────────────────────────────────────────────

@@ -522,7 +522,9 @@ impl<const IS_LATER: bool> BitWork for Reading<'_, '_, IS_LATER> {
         };
         let most: usize = (CODES_PER_BLOCK * columns * source.rows).max(FEWEST_CODES);
         let mut left: usize = interval;
-        for row in 0..source.rows {
+        // A picture without columns may have fewer blocks than its rows say.
+        let rows: usize = if columns == 0 { 0 } else { source.rows };
+        for row in 0..rows {
             for block in &source.blocks[row * source.stride..][..columns] {
                 if codes.codes.len() - codes.used < 2 * BLOCK_ROOM {
                     codes.make_room(most, output.as_deref_mut())?;

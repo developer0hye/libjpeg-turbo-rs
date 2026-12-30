@@ -29,6 +29,9 @@
 //! requested DCT method — and an aarch64 run of all 33,600 cases against these
 //! bytes now passes with zero differences.
 //!
+//! 1,344 rows with smoothing (4:4:4, 4:4:1 and 2x4) were made anew on aarch64
+//! for P4-372. They are the bytes of libjpeg-turbo 3.2.0 on that machine.
+//!
 //! So it verifies everywhere, and cross-backend drift is a test failure rather
 //! than an excused difference.
 
