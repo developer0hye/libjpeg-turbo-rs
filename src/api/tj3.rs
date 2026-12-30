@@ -794,6 +794,9 @@ impl TjHandle {
         );
         let mut enc = encoder
             .quality(effective_quality)
+            // Upstream asks for baseline tables (`turbojpeg.c`,
+            // `setCompDefaults`). Below quality 24 that caps the steps at 255.
+            .force_baseline(effective_quality < 24)
             .subsampling(self.subsampling_enum())
             .optimize_huffman(self.optimize != 0)
             .progressive(self.progressive != 0)
