@@ -190,6 +190,9 @@ and `git log` between tags.
   `cinfo->comp_info`, as libjpeg-turbo does (P4-371). They were 0, so libtiff
   could not write a strip of subsampled YCbCr with JPEG compression through this
   library.
+- `compress_raw_12` and `jpeg12_write_raw_data` repeat the last DC value in
+  blocks outside the picture, as libjpeg-turbo does. The files are smaller and
+  decode to the same picture.
 - `jpeg_finish_compress` drops the markers and the ICC profile it has written
   (P4-363). They were written again into every later image of the same
   compressor, unless `jpeg_abort_compress` was called in between, so the
