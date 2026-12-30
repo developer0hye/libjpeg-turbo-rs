@@ -10497,7 +10497,9 @@ reproduces through `jpeg_mem_src` too.
    **The no-SOI half is closed since 2026-12-31 (P4-379):** the code and both
    bytes are stock's. A header that is cut off or damaged raises
    `JERR_BAD_LENGTH` (12) whatever is wrong. Stock says which part it is: 53 or
-   61 for most cuts, 9, 32 or 4 for some.
+   61 for most cuts, 9, 32 or 4 for some. With `require_image` FALSE stock
+   returns `JPEG_HEADER_TABLES_ONLY` for data that ends before its SOF, and the
+   shim raises 12 there too.
 
 4. **Before finish the stdio drain is ahead of stock's reader.** Found
    2026-12-04 while closing gap 1. `jpeg_read_header` drains through the
@@ -20433,7 +20435,8 @@ One function, `process_flags` (`legacy.rs`), now serves `tjCompress2`,
 and `tjSaveImage`, with upstream's two rules for the DCT: decompression uses
 the fast one if `TJFLAG_FASTDCT` is given, compression uses it below quality
 96 unless `TJFLAG_ACCURATEDCT` is given. The bytes of `tjCompress2` change
-with that for most callers, to those of libjpeg-turbo.
+with that for most callers, to those of libjpeg-turbo for RGB pixels (for CMYK
+see P4-382).
 
 The other legacy functions with flags (`tjCompressFromYUV*`,
 `tjDecompressToYUV*`, `tjEncodeYUVPlanes`, `tjDecodeYUVPlanes` and the 1.x
@@ -20767,7 +20770,7 @@ baseline files only refused the file.
 quality 24, where the first step would pass 255.
 `tests/regression_p4_378_turbojpeg_low_quality.rs` compares the files with those
 of `cjpeg -baseline` at 32 qualities in three samplings, sequential and
-progressive. A C program that wrote one picture at each of the 100 qualities in
+progressive. A C program that wrote one RGB picture at each of the 100 qualities in
 seven samplings got the 2,100 files of stock from `tj3Compress8`, sequential and
 progressive, and from `tj3CompressFromYUV8`, which was right before.
 
@@ -20785,15 +20788,23 @@ and the shim reads a file to its EOI or its end before it parses. Stock raises
 EOI behind the data. `djpeg` went on with an object that had no picture, and
 failed at the next call with a message that did not fit.
 
+A file of several scans that ends early has a header, which stock reads. The shim
+looks for all scans of the file at once, found that one was missing, and asked for
+more data here too. A program that gives `jpeg_mem_src` what it has of a
+progressive file, until it knows the size of the picture, had to have all of it.
+
 **Status (2026-12-31): closed.** Data without an SOI raises `JERR_NO_SOI` with
 its first two bytes, as in stock. A suspended source raises it as soon as these
 two have arrived. A header that is cut off or damaged raises `JERR_BAD_LENGTH`
-whatever is wrong with it (P4-164 gap 3).
+whatever is wrong with it (P4-164 gap 3). If not all scans can be found,
+`jpeg_read_header` reads the header up to the first SOS, and the call that decodes
+the scans raises. Stock fills up a scan that is cut off (P4-164 gap 3).
 
 `examples/unreadable_header_oracle.c` gives stock 3.2.0 and this library every
-prefix of a JPEG file and of seven other starts, as a whole and from a source
-that waits for more. Of the 1,378 outcomes 747 are equal, and 627 are errors with
-another code. In the other 4 only the last bytes of the SOS segment are missing;
+prefix of three JPEG files and of seven other starts, from memory, from a stream
+and from a source that waits for more. The files have one scan, three scans and
+progressive ones. Of the 5,562 outcomes 3,030 are equal, and 2,508 are errors with
+another code. In the other 24 only the last bytes of the SOS segment are missing;
 stock takes those of its EOI for them and reads the header.
 `tests/capi_p4_379_unreadable_header.rs` compares the two outputs.
 
@@ -20814,6 +20825,67 @@ the source and destination managers are since P4-335.
 (`tests/capi_library_manager_pointers.rs`, in CI's Miri step) requests two arrays
 of each kind and reads and writes them after `realize_virt_arrays`. Miri refuses
 it on the code before.
+
+## P4-382. TurboJPEG Chooses the Colour Space of a File Differently — **OPEN**
+
+**GitHub:** none. Found on 2026-12-31 in the last check of release 0.10.3. The
+earlier versions do the same.
+
+`setCompDefaults` (`turbojpeg.c`) takes the colour space of the file from
+`TJPARAM_COLORSPACE`. Without it `TJSAMP_GRAY` gives grayscale, `TJPF_CMYK` gives
+YCCK and all other pixels give YCbCr. A lossless file always keeps the colours of
+its pixels. If the pixels cannot be converted to that colour space, the function
+fails with "Unsupported color conversion request". `tj3Compress8` differs in these
+cases of 17 that were tried at quality 90:
+
+| Pixels | Sampling | Asked for | libjpeg-turbo 3.2.0 | This library |
+|---|---|---|---|---|
+| CMYK | 4:4:4, 4:2:0 | nothing | YCCK | CMYK |
+| CMYK | 4:2:0 | `TJCS_YCCK` | YCCK | CMYK |
+| CMYK | gray | `TJCS_YCCK` | YCCK | grayscale |
+| CMYK | gray | nothing | error | grayscale |
+| CMYK | 4:2:0 | `TJCS_YCbCr` | error | CMYK |
+| gray | 4:4:4, 4:2:0 | nothing | error | grayscale |
+| RGB | gray | a lossless file | RGB | grayscale |
+| RGB | gray | `TJCS_RGB` | RGB | grayscale |
+| RGB | 4:2:0 | `TJCS_GRAY` | grayscale | YCbCr |
+| RGB | 4:2:0 | `TJCS_YCCK` | error | YCbCr |
+
+The files are valid. `TJPF_CMYK` with `TJCS_CMYK`, and RGB pixels without
+`TJPARAM_COLORSPACE` or with `TJCS_RGB` at 4:4:4 and 4:2:0, give libjpeg-turbo's
+files.
+
+**Done when** `tj3Compress8`, `tj3Compress12` and `tj3Compress16` give
+libjpeg-turbo's file or its error for every pixel format, sampling and colour
+space.
+
+## P4-383. The Second Image of One Source Is Lost or Is the First One Again — **OPEN**
+
+**GitHub:** none. Found on 2026-12-31 in the last check of release 0.10.3. The
+earlier versions do the same.
+
+`jdatasrc.c` keeps the place where an image ended "for reading a series of images
+from one source". With two JPEG files one behind the other, `jpeg_stdio_src` gives
+both here. `jpeg_mem_src` gives the first one twice, because the shim keeps the
+whole buffer as the source of the next header. From a source manager of the
+application the shim reads to the end and drops what lies behind the first EOI,
+so the next `jpeg_read_header` raises `JERR_NO_SOI`. Up to 0.3.2 it returned
+`JPEG_SUSPENDED` there.
+
+**Done when** a C program that reads two images from each of the three sources
+prints what it prints with stock.
+
+## P4-384. Virtual Arrays of a Transcoding Compressor Are Not Realized — **OPEN**
+
+**GitHub:** none. Found on 2026-12-31 in the last check of release 0.10.3. The
+earlier versions do the same.
+
+`jpeg_write_coefficients` calls `realize_virt_arrays` upstream (`jctrans.c`). The
+shim's does not, so arrays that an application has requested from the compressor
+stay without memory unless it realizes them itself. `access_virt_barray` on an
+array without memory returns NULL, where stock raises `JERR_BAD_VIRTUAL_ACCESS`.
+
+**Done when** both functions do what stock does, with a C program as the oracle.
 
 ## P4-347. RGBX, BGRX, XRGB, XBGR, ARGB and ABGR Input Codes Blocks Outside the Picture Unlike C — **OPEN**
 

@@ -3573,7 +3573,8 @@ fn set_default_decompress_parms(c: &mut JpegDecompressPublic) {
 ///
 /// `JPEG_SUSPENDED` would ask for data that cannot come. All of the datastream
 /// is there: `jpeg_mem_src` hands it over at once, and a file has been read to
-/// its end. Upstream puts an EOI behind such data (`jdatasrc.c`) and fails too.
+/// its end. Upstream puts an EOI behind such data (`jdatasrc.c`) and fails too,
+/// unless the first SOS is there (see [`up_to_first_sos`]).
 /// Of a suspended source only the first two bytes count.
 fn unreadable_header(bytes: &[u8]) -> (c_int, [c_int; 2]) {
     match *bytes {
@@ -3585,6 +3586,13 @@ fn unreadable_header(bytes: &[u8]) -> (c_int, [c_int; 2]) {
         // Upstream has several codes for the other causes.
         _ => (JERR_BAD_LENGTH, [0; 2]),
     }
+}
+
+/// `datastream` up to the end of its first SOS, with an EOI behind it. Upstream's
+/// `jpeg_read_header` reads no further.
+fn up_to_first_sos(datastream: &[u8]) -> Option<Vec<u8>> {
+    let end: usize = find_first_sos(datastream)?;
+    Some([&datastream[..end], &[0xFF, 0xD9]].concat())
 }
 
 /// Peek at the JPEG header to populate `cinfo.image_width` etc. without
@@ -3914,16 +3922,29 @@ pub unsafe extern "C" fn jpeg_read_header(cinfo: *mut c_void, require_image: CBo
             src_bytes
         };
 
-        let mut decoder: libjpeg_turbo_rs::Decoder<'_> = match libjpeg_turbo_rs::Decoder::new(bytes)
-        {
+        let mut header_only: Option<Vec<u8>> = None;
+        let parsed = match libjpeg_turbo_rs::Decoder::new(bytes) {
+            // `Decoder::new` looks for all scans of a file with several, so it
+            // fails if the file is cut off or damaged behind the first SOS. The
+            // calls that read the scans report that (P4-379).
+            Err(e) if !needs_synthetic_eoi => {
+                header_only = up_to_first_sos(src_bytes);
+                match &header_only {
+                    Some(header) => libjpeg_turbo_rs::Decoder::new(header),
+                    None => Err(e),
+                }
+            }
+            parsed => parsed,
+        };
+        let mut decoder: libjpeg_turbo_rs::Decoder<'_> = match parsed {
             Ok(d) => d,
             Err(e) => {
                 priv_state.last_error =
                     CString::new(format!("jpeg_read_header: {e}")).unwrap_or_default();
-                // Raised without the text of `e` and without the copy: a
-                // handler that leaves with `longjmp` drops neither.
-                let (code, [parm0, parm1]) = unreadable_header(bytes);
-                drop((e, parse_holder));
+                // Raised without the text of `e` and without the copies: a
+                // handler that leaves with `longjmp` drops none of them.
+                let (code, [parm0, parm1]) = unreadable_header(src_bytes);
+                drop((e, parse_holder, header_only));
                 invoke_error_exit_parm2(cinfo, code, parm0, parm1);
                 return JPEG_SUSPENDED;
             }

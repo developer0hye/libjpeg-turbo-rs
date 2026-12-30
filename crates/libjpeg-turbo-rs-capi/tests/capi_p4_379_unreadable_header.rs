@@ -3,6 +3,10 @@
 //! It returned `JPEG_SUSPENDED`, which asks the application for more data. A
 //! program that gave it a PNG file, as `djpeg` may, went on with an object
 //! without a picture, and one that waits for more waited forever.
+//!
+//! A file that is cut off behind its first SOS has a header. A program may give
+//! what it has of a file to `jpeg_mem_src` again and again until it knows the
+//! size of the picture.
 #![cfg(unix)]
 
 #[path = "support/cdylib.rs"]
@@ -31,8 +35,10 @@ fn the_outcomes_are_those_of_stock_libjpeg() {
         &cdylib::cdylib_path(),
         &include_dirs,
     );
-    let stock: String = helpers::run_oracle(&stock, &[]);
-    let ours: String = helpers::run_against_shim(&ours, &[]);
+    let files: tempfile::TempDir = tempfile::tempdir().expect("tempdir");
+    let folder: &str = files.path().to_str().expect("a UTF-8 path");
+    let stock: String = helpers::run_oracle(&stock, &[folder, "write"]);
+    let ours: String = helpers::run_against_shim(&ours, &[folder]);
     assert_eq!(stock.lines().count(), ours.lines().count());
     let (mut equal, mut other_code, mut cut_scan_header): (usize, usize, usize) = (0, 0, 0);
     for (stock, ours) in stock.lines().zip(ours.lines()) {
@@ -45,12 +51,14 @@ fn the_outcomes_are_those_of_stock_libjpeg() {
         // Behind a sound start upstream says more exactly what is wrong. If
         // only the last bytes of the SOS segment are missing, it takes those of
         // the EOI that it puts behind the data.
-        let sound_start: bool = case.contains(" jpeg ") || case.contains(" soi");
+        let sound_start: bool = [" soi", " jpeg ", " three-scans ", " progressive "]
+            .iter()
+            .any(|data| case.contains(data));
         assert!(
             sound_start && got == "error 12 0x00 0x00",
             "{case}: stock {expected}, ours {got}"
         );
-        if expected == "returned 1" {
+        if expected.starts_with("returned 1") {
             cut_scan_header += 1;
         } else {
             assert!(expected.starts_with("error "), "{case}: stock {expected}");
@@ -58,6 +66,7 @@ fn the_outcomes_are_those_of_stock_libjpeg() {
         }
     }
     println!("{equal} outcomes as in stock, {other_code} errors with another code");
-    assert_eq!(cut_scan_header, 4, "{ours}");
+    // Four bytes, two sources and three files.
+    assert_eq!(cut_scan_header, 24, "{ours}");
     assert!(equal > other_code, "{ours}");
 }

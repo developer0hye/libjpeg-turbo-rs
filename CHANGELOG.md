@@ -202,14 +202,16 @@ and `git log` between tags.
   They read some only, so the flags of an earlier call on the same
   handle took effect: after a `tjDecompress2` with `TJFLAG_BOTTOMUP`,
   `tjCompress2` wrote the image upside down. **Behaviour change:** the bytes
-  that `tjCompress2` writes change, and equal libjpeg-turbo's now. That holds
-  for `TJFLAG_BOTTOMUP` and `TJFLAG_PROGRESSIVE`, and for every quality below
-  96 unless `TJFLAG_ACCURATEDCT` is given, because TurboJPEG 2.x uses the fast
-  DCT there. `TJFLAG_ACCURATEDCT` selects the one used so far.
+  that `tjCompress2` writes change, and for RGB pixels they equal libjpeg-turbo's
+  now. That holds for `TJFLAG_BOTTOMUP` and `TJFLAG_PROGRESSIVE`, and for every
+  quality below 96 unless `TJFLAG_ACCURATEDCT` is given, because TurboJPEG 2.x
+  uses the fast DCT there. `TJFLAG_ACCURATEDCT` selects the one used so far. CMYK
+  pixels still become another kind of file than with libjpeg-turbo (P4-382).
 - `tj3Compress8` and `tjCompress2` write baseline tables at qualities 1 to 23, as
   libjpeg-turbo does (P4-378). Their quantization steps went above 255, which
   takes 16-bit tables and a file that is not baseline. **Behaviour change:** the
-  files at these qualities change, and equal libjpeg-turbo's.
+  files at these qualities change, and for RGB and gray pixels they equal
+  libjpeg-turbo's.
 - `jpeg_set_defaults` and `jpeg_simple_progression` leave lossless mode, as
   libjpeg-turbo's do (P4-362). A compressor that had written a lossless image
   wrote every later one lossless too.
@@ -229,7 +231,9 @@ and `git log` between tags.
   if it is no JPEG, `JERR_INPUT_EMPTY` if there is no data, and `JERR_BAD_LENGTH`
   if the header is cut off or damaged. It returned `JPEG_SUSPENDED`, which asks
   for more data, unless the data ended with an EOI marker. **Behaviour change:**
-  an application that keeps the default `error_exit` ends there.
+  an application that keeps the default `error_exit` ends there. The function now
+  reads the header of a file of several scans, a progressive one for example, as
+  soon as the first SOS marker is there. That took the whole file before.
 - The pointers that `request_virt_sarray` and `request_virt_barray` return keep
   their permission under Rust's aliasing rules when further arrays are requested
   and when they are realized (P4-380). Miri found it. No other effect is known.

@@ -240,9 +240,14 @@ fn lossy12() -> Vec<u8> {
 }
 
 fn lossy8() -> Vec<u8> {
+    file8(false)
+}
+
+fn file8(progressive: bool) -> Vec<u8> {
     let pixels: Vec<u8> = pattern(3, 255).iter().map(|&s: &u16| s as u8).collect();
     Encoder::new(&pixels, WIDTH, HEIGHT, PixelFormat::Rgb)
         .subsampling(Subsampling::S420)
+        .progressive(progressive)
         .encode()
         .expect("8-bit file")
 }
@@ -335,7 +340,11 @@ fn a_progressive_or_arithmetic_twelve_bit_file_raises() {
     ppm.extend(pattern(3, 4095).iter().flat_map(|s: &u16| s.to_be_bytes()));
     let input: helpers::TempFile = helpers::TempFile::new("p4_300.ppm");
     input.write_bytes(&ppm);
-    for coding in ["-progressive", "-arithmetic"] {
+    // Without its last scans the progressive file is refused for that.
+    for (coding, cut_off_code) in [
+        ("-progressive", JERR_INPUT_EOF),
+        ("-arithmetic", JERR_NOTIMPL),
+    ] {
         let output: std::process::Output = Command::new(&cjpeg)
             .args(["-precision", "12", coding])
             .arg(input.path())
@@ -344,6 +353,21 @@ fn a_progressive_or_arithmetic_twelve_bit_file_raises() {
         assert!(output.status.success(), "cjpeg {coding}: {output:?}");
         assert_refused(coding, &output.stdout, Read::Rows12, JERR_NOTIMPL);
         assert_refused(coding, &output.stdout, Read::Raw12, JERR_NOTIMPL);
+        let cut: Vec<u8> = cut_off(&output.stdout);
+        assert_refused(coding, &cut, Read::Rows12, cut_off_code);
+    }
+}
+
+/// `jpeg_read_header` reads the header of such a file (P4-379). The start
+/// decodes a file of 8 bits, so it says what is missing.
+#[test]
+fn a_cut_off_file_of_several_scans_raises_at_its_start() {
+    let file: Vec<u8> = file8(true);
+    for size in [behind_first_sos(&file), file.len() / 2, file.len() - 2] {
+        let image: Image = Image::new(&file[..size], None, Read::Rows12);
+        // SAFETY: a live decompressor behind its header.
+        let started: c_int = unsafe { jpeg_start_decompress(image.object()) };
+        assert_eq!((started, raised()), (0, vec![JERR_INPUT_EOF]), "{size}");
     }
 }
 
@@ -363,7 +387,7 @@ fn a_refused_file_raises_in_the_raw_data_reads() {
 
 #[test]
 fn a_refused_file_raises_in_the_coefficient_read() {
-    for file in [lossy8(), lossy12()] {
+    for file in [lossy8(), file8(true), lossy12()] {
         assert_refused(
             "cut off",
             &cut_off(&file),
