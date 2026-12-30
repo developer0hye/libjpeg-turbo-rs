@@ -94,7 +94,8 @@ fn scans_with_more_codes_than_the_list_holds_are_those_of_jpegtran() {
                 _ => 64,
             };
             for (at, coefficient) in block.iter_mut().enumerate().take(end).skip(1) {
-                let mixed: usize = ((number * 64 + at) * 0x9E37) >> 7;
+                // 64 bits, because the product does not fit 32.
+                let mixed: u64 = ((number * 64 + at) as u64 * 0x9E37) >> 7;
                 let magnitude: i16 = least + (mixed % 8) as i16 % least;
                 *coefficient = if mixed & 32 == 0 {
                     magnitude
