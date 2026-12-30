@@ -16437,7 +16437,7 @@ upstream publishes 3, and the 8-bit start decodes it as 3-byte RGB). The
 reviews also found that `jpeg_read_header` does not restore the per-image
 request defaults on a reused handle, so a scale or quantization request
 outlives its image
-([P4-299](#p4-299-jpeg_read_header-keeps-the-previous-images-decompression-parameters--open)),
+([P4-299](#p4-299-jpeg_read_header-keeps-the-previous-images-decompression-parameters--closed-2026-12-30)),
 that `jpeg_start_decompress` has no entry state check
 ([P4-298](#p4-298-jpeg_start_decompress-accepts-a-call-in-any-state-where-libjpeg-raises-jerr_bad_state--closed-2026-12-30)),
 that `tjGetErrorStr2(NULL)` returns a pointer the next no-handle error
@@ -18111,7 +18111,7 @@ Acceptance:
    intermediate outputs against a libjpeg buffered-image harness, or
    documents that it does not.
 
-## P4-299. `jpeg_read_header` Keeps the Previous Image's Decompression Parameters — **OPEN**
+## P4-299. `jpeg_read_header` Keeps the Previous Image's Decompression Parameters — **CLOSED 2026-12-30**
 
 **GitHub:** #730.
 
@@ -18132,8 +18132,13 @@ Upstream's `jpeg_read_header` reaches the first SOS through
 only the two colour spaces, so on a reused handle every other request
 outlives the image it was made for: a `scale 1/2` or `quantize_colors`
 asked for once is applied to the next 8-bit image, and refused for the
-next 12-bit one (P4-267) where upstream decodes the default. Not a memory
-hazard since P4-267: the published row follows the request either way.
+next 12-bit one (P4-267) where upstream decodes the default. In capi 0.3.2 and
+earlier it was not a memory hazard for rows sized from `image_width`: the
+8-bit decode ignored the scale. Since
+[P4-353](#p4-353-the-classic-8-bit-decompressor-served-other-rows-than-it-published--closed-2026-12-30)
+the scale is honoured, so it was one from there until this item was closed,
+which no release contains: a 2/1 left by one image doubled the rows of the
+next.
 (Filed as P4-297 at first; renumbered because #729 had already claimed that
 ID.)
 
@@ -18142,6 +18147,23 @@ abort→new source→`jpeg_read_header`, every field `default_decompress_parms`
 sets holds its default, compared field by field with stock libjpeg through
 a C harness, and a decode that then changes nothing matches `djpeg`'s
 default output.
+
+**Status (2026-12-30): closed.** `set_default_decompress_parms` sets the
+sixteen fields and `out_color_space` where upstream does: once per datastream,
+when its first scan has been reached, whether `jpeg_read_header` or the
+application's own `jpeg_consume_input` reads it. A datastream of tables only
+leaves them alone, an option set while the header waits for input is
+overwritten, and one set between the header and the start counts.
+`examples/header_defaults_oracle.c` leaves each option (and all of them)
+behind after an abort before the start, an abort after three rows and a
+finish, reads four second images in four ways, and once after a tables-only
+stream, and decodes them into rows of the default size with guard bytes behind
+them. It is built against stock 3.2.0 and against this library, and the 1,216
+lines are the same
+(`tests/capi_p4_299_header_defaults.rs`). Without the repair 44 of the images
+went past their rows. The options that are not honoured yet for the image they
+are set for (P4-96, P4-99, and the state of buffered-image mode, P4-13) are
+compared by value only.
 
 ## P4-298. `jpeg_start_decompress` Accepts a Call in Any State Where libjpeg Raises `JERR_BAD_STATE` — **CLOSED 2026-12-30**
 

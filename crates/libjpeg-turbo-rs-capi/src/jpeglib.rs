@@ -3527,6 +3527,39 @@ fn detect_tables_only(bytes: &[u8]) -> Option<Vec<u8>> {
     Some(bytes[..i - 2].to_vec())
 }
 
+/// Set every decompression option to its default, for the `jpeg_color_space`
+/// that the header has just given: `default_decompress_parms` (`jdapimin.c`).
+///
+/// Upstream runs it when the first SOS of a datastream has been read, and
+/// nowhere else. Finish and abort leave the options as they are, and so does a
+/// datastream that ends without a scan (tables only). So an option belongs to
+/// one image, and an application that reuses the object may size the rows of
+/// the next one for the defaults. An option that outlived its image made those
+/// rows too short (P4-299).
+fn set_default_decompress_parms(c: &mut JpegDecompressPublic) {
+    c.out_color_space = match c.jpeg_color_space {
+        JCS_YCBCR => JCS_RGB,
+        JCS_YCCK => JCS_CMYK,
+        other => other,
+    };
+    c.scale_num = 1;
+    c.scale_denom = 1;
+    c.output_gamma = 1.0;
+    c.buffered_image = 0;
+    c.raw_data_out = 0;
+    c.dct_method = 0; // JDCT_ISLOW
+    c.do_fancy_upsampling = 1;
+    c.do_block_smoothing = 1;
+    c.quantize_colors = 0;
+    c.dither_mode = 2; // JDITHER_FS
+    c.two_pass_quantize = 1;
+    c.desired_number_of_colors = 256;
+    c.colormap = std::ptr::null_mut();
+    c.enable_1pass_quant = 0;
+    c.enable_external_quant = 0;
+    c.enable_2pass_quant = 0;
+}
+
 /// Peek at the JPEG header to populate `cinfo.image_width` etc. without
 /// triggering a full decode. Uses the Rust-side `Decoder::new` which
 /// only parses markers up to (but not including) entropy-coded data.
@@ -3978,14 +4011,7 @@ pub unsafe extern "C" fn jpeg_read_header(cinfo: *mut c_void, require_image: CBo
             1 | 3 | 4 => colorspace_to_jcs(decoder.jpeg_color_space()),
             _ => JCS_UNKNOWN,
         };
-        // Default out_color_space: matches libjpeg's defaults in jdmaster.
-        c.out_color_space = match c.jpeg_color_space {
-            JCS_GRAYSCALE => JCS_GRAYSCALE,
-            JCS_YCBCR => JCS_RGB,
-            JCS_CMYK => JCS_CMYK,
-            JCS_YCCK => JCS_CMYK,
-            other => other,
-        };
+        set_default_decompress_parms(c);
 
         // Populate `comp_info[]` from FrameHeader components. The storage is
         // owned by `priv_state.comp_info_storage`; we hand out a raw pointer

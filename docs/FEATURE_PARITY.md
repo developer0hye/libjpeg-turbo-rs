@@ -243,7 +243,7 @@
 - [ ] Full classic `jpeg_input_complete()` state/streaming contract — answers upstream's `eoi_reached` (P4-104 closed 2026-08-14); deeper streaming fidelity is P4-26
 
 ### Scanline-Level Decode API
-- [ ] Full classic `jpeg_read_header()` public state/tables contract — entry guard and post-parse state match stock (P4-104 closed 2026-08-14); metadata/tables are P4-99/P4-101; frame geometry matches stock since P4-303 (2026-12-04) except `natural_order`, which stays NULL (P4-310); resetting the decompression parameters on a reused handle is P4-299
+- [ ] Full classic `jpeg_read_header()` public state/tables contract — entry guard and post-parse state match stock (P4-104 closed 2026-08-14); metadata/tables are P4-99/P4-101; frame geometry matches stock since P4-303 (2026-12-04) except `natural_order`, which stays NULL (P4-310); the decompression parameters are set to their defaults since P4-299 (2026-12-30)
 - [ ] Full classic `jpeg_start_decompress()` option/state contract — scales, output colour spaces and call order since P4-353 (2026-12-30); P4-96/P4-99 for the other options (published state closed with P4-104 2026-08-14, except `DSTATE_BUFIMAGE` → P4-13)
 - [ ] Full classic `jpeg_read_scanlines()` option/error contract — rows are exactly the published ones since P4-353 (2026-12-30); P4-96/P4-99/P4-100
 - [x] `jpeg_skip_scanlines()` — Skip rows during decode (`ScanlineDecoder::skip_scanlines()`)

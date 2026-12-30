@@ -409,6 +409,81 @@ pub fn build_classic_oracle(source_stem: &str) -> Option<PathBuf> {
     Some(oracle)
 }
 
+/// Build `examples/<source_stem>.c` against this crate's own cdylib, with the
+/// headers of the stock install that built its counterpart.
+///
+/// The two programs then make the same calls, so a comparison needs no second
+/// copy of the program in Rust. `shim` is the cdylib of the running test's
+/// build (`tests/support/cdylib.rs`). It is linked under libjpeg's name, and
+/// its TurboJPEG functions come with it.
+#[cfg(unix)]
+pub fn build_against_shim(source_stem: &str, shim: &Path, include_dirs: &[PathBuf]) -> PathBuf {
+    let out_dir: PathBuf = std::env::temp_dir().join(format!(
+        "libjpeg_turbo_rs_shim_{}_{source_stem}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&out_dir).expect("create the shim program's build dir");
+    let names: [&str; 2] = if cfg!(target_os = "macos") {
+        ["libjpeg.8.dylib", "libjpeg.dylib"]
+    } else {
+        ["libjpeg.so.8", "libjpeg.so"]
+    };
+    for name in names {
+        let link: PathBuf = out_dir.join(name);
+        // A left-over link of an earlier process with this id names its library.
+        let _ = std::fs::remove_file(&link);
+        std::os::unix::fs::symlink(shim, &link).expect("name the shim libjpeg");
+    }
+    let program: PathBuf = out_dir.join(source_stem);
+    let source: PathBuf = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("examples")
+        .join(format!("{source_stem}.c"));
+    let compiler: String = std::env::var("CC").unwrap_or_else(|_| "cc".to_string());
+    let output = Command::new(&compiler)
+        .arg("-O2")
+        .arg("-o")
+        .arg(&program)
+        .arg(&source)
+        .args(
+            include_dirs
+                .iter()
+                .map(|dir: &PathBuf| format!("-I{}", dir.display())),
+        )
+        .arg(format!("-L{}", out_dir.display()))
+        .arg("-ljpeg")
+        .arg(format!("-Wl,-rpath,{}", out_dir.display()))
+        .output()
+        .unwrap_or_else(|e| panic!("failed to run {compiler}: {e}"));
+    assert!(
+        output.status.success(),
+        "failed to build {source_stem} against {}:\n{}",
+        shim.display(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    program
+}
+
+/// Run a program that [`build_against_shim`] built. The loader is pointed at
+/// its library, whatever the environment of the test run points it at.
+#[cfg(unix)]
+pub fn run_against_shim(program: &Path, args: &[&str]) -> String {
+    let lib_dir: &Path = program.parent().expect("the program's build dir");
+    let output = Command::new(program)
+        .args(args)
+        .env("LD_LIBRARY_PATH", lib_dir)
+        .env("DYLD_LIBRARY_PATH", lib_dir)
+        .output()
+        .unwrap_or_else(|e| panic!("failed to run {}: {e}", program.display()));
+    assert!(
+        output.status.success(),
+        "{} on the shim exited {:?}:\n{}",
+        program.display(),
+        output.status.code(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).expect("the program's stdout is not UTF-8")
+}
+
 /// Run an oracle binary and return its stdout, failing loudly on a non-zero
 /// exit so a broken oracle cannot read as "no differences found".
 pub fn run_oracle(oracle: &Path, args: &[&str]) -> String {

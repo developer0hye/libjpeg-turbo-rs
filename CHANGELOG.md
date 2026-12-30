@@ -107,6 +107,13 @@ and `git log` between tags.
 
 ### Fixed
 
+- `jpeg_read_header` sets every decompression option to its default, as
+  libjpeg-turbo does (P4-299, #730). On a decompressor that is used for more
+  than one image, `scale_num` / `scale_denom`, `quantize_colors`,
+  `raw_data_out`, `buffered_image`, `dct_method` and the other options of the
+  last image stayed in effect for the next. **Behaviour change:** an option
+  has to be set again for each image, between `jpeg_read_header` and
+  `jpeg_start_decompress`, as `libjpeg.txt` says.
 - The raw-data and coefficient readers of the Rust API (`decompress_raw`,
   `Decoder::decode_raw`, `Decoder::into_raw_strips`, `read_coefficients`), and
   with them the YUV decoders, the transforms and `tj3Transform`, refuse a
