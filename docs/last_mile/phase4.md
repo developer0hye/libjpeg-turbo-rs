@@ -2479,6 +2479,11 @@ keeps this item open, none of which changes the size of a row:
 - the colour labels: `out_color_space` is rewritten to `JCS_RGB` for the
   `JCS_EXT_*` layouts, and criterion (5), with notes (a), (c) and (d).
 
+**Noted 2026-12-31:** a progressive file that has an EOI behind its DC scan comes
+out in flat blocks, with samples up to 85 away from stock's, which smooths them.
+`tj3Decompress8` does the same, because `Decoder` smooths only on request
+(`set_block_smoothing`).
+
 ## P4-100. Classic Codec Failures Are Reported as Suspension or Silent Success — **PARTIAL: translator + finish/start entry points landed; batch continues**
 
 **Motivation.** Filed 2026-08-02 after P4-94 showed that a void
@@ -2613,6 +2618,10 @@ conditioning, DRI, scan selectors, `is_baseline`, and pointer lifetime/state
 for SOF0/SOF1/SOF2/SOF3/SOF9/SOF10/SOF11 plus abbreviated streams across
 consume-input and cinfo reuse. Published tables must also feed
 copy-critical-parameters exactly.
+
+**Noted 2026-12-31:** `saw_Adobe_marker`, `Adobe_transform` and
+`input_scan_number` stay 0 after `jpeg_read_header` too. From a source that has
+suspended `input_scan_number` is 1, as in stock.
 
 ## P4-102. Classic Raw-Data Decode Bypasses Public Options and State Contracts — **OPEN**
 
@@ -10498,8 +10507,8 @@ reproduces through `jpeg_mem_src` too.
    bytes are stock's. A header that is cut off or damaged raises
    `JERR_BAD_LENGTH` (12) whatever is wrong. Stock says which part it is: 53 or
    61 for most cuts, 9, 32 or 4 for some. With `require_image` FALSE stock
-   returns `JPEG_HEADER_TABLES_ONLY` for data that ends before its SOF, and the
-   shim raises 12 there too.
+   returns `JPEG_HEADER_TABLES_ONLY` for most data that ends before its SOF, and
+   the shim raises 12 there too.
 
 4. **Before finish the stdio drain is ahead of stock's reader.** Found
    2026-12-04 while closing gap 1. `jpeg_read_header` drains through the
@@ -16738,6 +16747,10 @@ Acceptance: every decode entry point refuses a zero width or height from the
 header, before allocating, with one error variant, as libjpeg does; a test
 cross-checks the refusal against `djpeg` for grayscale and 4:2:0.
 
+**Noted 2026-12-31:** `jpeg_read_header` accepts such a frame as well and returns
+`JPEG_HEADER_OK` with an `image_height` of 0, where stock raises
+`JERR_EMPTY_IMAGE`.
+
 ## P4-270. Lenient Baseline Decodes Ignore the Restart Resync Strategy, and Wiring It In Needs `apply_resync` to Skip Stray Bytes First — **OPEN**
 
 Found 2026-11-10 by the P4-268 review. `decode_baseline_planes` has a
@@ -20823,16 +20836,20 @@ progressive file, until it knows the size of the picture, had to have all of it.
 its first two bytes, as in stock. A suspended source raises it as soon as these
 two have arrived. A header that is cut off or damaged raises `JERR_BAD_LENGTH`
 whatever is wrong with it (P4-164 gap 3). If not all scans can be found,
-`jpeg_read_header` reads the header up to the first SOS, and the call that decodes
-the scans raises. Stock fills up a scan that is cut off (P4-164 gap 3).
+`jpeg_read_header` reads the header up to the first SOS
+(`Decoder::new_header_only`), and the call that decodes the scans raises. Stock
+fills up a scan that is cut off (P4-164 gap 3).
 
 `examples/unreadable_header_oracle.c` gives stock 3.2.0 and this library every
-prefix of three JPEG files and of seven other starts, from memory, from a stream
-and from a source that waits for more. The files have one scan, three scans and
-progressive ones. Of the 5,562 outcomes 3,030 are equal, and 2,508 are errors with
-another code. In the other 24 only the last bytes of the SOS segment are missing;
-stock takes those of its EOI for them and reads the header.
-`tests/capi_p4_379_unreadable_header.rs` compares the two outputs.
+prefix of three JPEG files, of the same files with stray bytes in front of each
+segment of the header, and of seven other starts: from memory, from a stream, one
+byte at a time, and from a source that waits for more. The files have one scan,
+three scans and progressive ones. Two damaged headers of each are read whole, one
+with a second SOI and one with a DQT segment that is longer than the file. Of the
+16,084 outcomes 7,710 are equal, and 8,314 are errors with another code. In the
+other 60 only the last bytes of the SOS segment are missing; stock takes those of
+its EOI for them and reads the header. `tests/capi_p4_379_unreadable_header.rs`
+compares the two outputs.
 
 ## P4-380. The Control Blocks of Virtual Arrays Were Reached Through Their Owning `Box` — **CLOSED 2026-12-31**
 
@@ -20912,6 +20929,100 @@ stay without memory unless it realizes them itself. `access_virt_barray` on an
 array without memory returns NULL, where stock raises `JERR_BAD_VIRTUAL_ACCESS`.
 
 **Done when** both functions do what stock does, with a C program as the oracle.
+
+## P4-385. The EOI of a Thumbnail Ended the Reading of a File — **CLOSED 2026-12-31**
+
+**GitHub:** none. Found 2026-12-31 when the repair of P4-379 was tried with
+pieces of every size.
+
+From a source manager of the application the shim reads until the data ends with
+an EOI. A photograph with an Exif thumbnail has a second EOI in its APP1 segment,
+often as the last two bytes. If a piece ended there, the shim took the file for
+complete, and `jpeg_read_header` raised `JERR_BAD_LENGTH`. For a photograph of
+4,033 bytes that happened with 12 of the 4,033 piece sizes, in capi 0.3.2 too.
+
+**Status (2026-12-31): closed.** An EOI at the end of the data no longer counts if
+it lies in an APPn or COM segment of the header, or at the end of any segment
+there (`header_goes_on`, `jpeglib.rs`). All 4,033 piece sizes give stock's
+picture, and `examples/unreadable_header_oracle.c` has a source that delivers one
+byte at a time. Not covered: a piece that ends with the bytes of an EOI inside a
+DQT, DHT, SOF or SOS segment, or inside a segment between two scans. There the
+data counts as complete, as before. A damaged length puts the end of a file into
+such a segment, and a source that waits for the rest would wait forever.
+
+## P4-386. The Walk Through a Header Began at the SOI for Every Piece and Stopped at Stray Bytes — **CLOSED 2026-12-31**
+
+**GitHub:** none. Found 2026-12-31 by the review of P4-379.
+
+`find_first_sos` (`src/decode/boundary.rs`) looked for the first SOS from the SOI
+on, and gave up at a byte between two segments, which stock and the parser skip.
+The drain of `jpeg_stdio_src`, the header of a suspended source and
+`decompress_from_reader_incremental` called it for each piece that arrived.
+
+1. The time grew with the square of the data. On an M2 `djpeg` with this library
+   took 8.3 s for 8 MB of empty segments, and 45.7 s for 32 MB of zeros, which are
+   no JPEG. Stock takes 0.03 s and 0.003 s. The drain has done so since capi 0.2.0
+   and the Rust reader since 0.8.0.
+2. A file with stray bytes in its header had a header from a suspended source
+   only when all of it was there, and the Rust reader held the whole stream.
+3. The parser took the two bytes behind an RSTn or TEM marker in the header for
+   the length of a segment. These markers have none (`read_markers`,
+   `jdmarker.c`).
+
+**Status (2026-12-31): closed.** All three go on with `scan_next_boundary` from
+where they stopped, and the parser skips RSTn and TEM. `jpeg_read_header` reads no
+further in a stream whose first two bytes are no SOI, as in stock. The Rust reader
+still reads all of it, up to 256 MiB. The two files above take 0.04 s and 0.003 s. The serial timing job of CI compares headers of 512 KiB and
+2 MiB (`tests/regression_issue_357_incremental_reader.rs`, ratio 4.0, before
+15.3). That file also bounds the window for a header with stray bytes, and
+`tests/marker_stray_bytes.rs` compares RSTn and TEM with `djpeg`.
+
+## P4-387. A Sequential File With Two Components in One of Its Scans Is Refused — **OPEN**
+
+**GitHub:** none. Found 2026-12-31 by the review of P4-379. The earlier versions
+do the same.
+
+A sequential Huffman-coded file may hold Y in one scan and Cb and Cr together in a
+second. `Decoder` refuses it with "non-interleaved baseline scan has 2 components,
+expected 1" (`src/decode/pipeline_impl/baseline.rs`), and the classic API raises
+`JERR_BAD_DCT_COEF`. Stock decodes it. Files of one and of three scans are right.
+
+**Done when** both orders, Y then Cb and Cr, and Y and Cb then Cr, decode as with
+`djpeg`, at 4:4:4 and 4:2:0, with and without restart markers.
+
+## P4-388. Components Without a Scan Come Out Green From an Arithmetic-Coded File — **OPEN**
+
+**GitHub:** none. Found 2026-12-31 by the review of P4-379. The earlier versions
+do the same.
+
+If a sequential arithmetic-coded file with one scan per component has its EOI
+behind the first scan, stock decodes the missing components as zero coefficients,
+and the picture is gray. Here their samples stay at 0 instead of 128
+(`decode_arithmetic_multiscan_planes`), and it is green. The Huffman-coded file is
+right.
+
+**Done when** such a file decodes as with `djpeg`.
+
+## P4-389. The Parser Accepts Damaged Headers That Stock Refuses — **OPEN**
+
+**GitHub:** none. Found 2026-12-31 when `jpeg_read_header` was compared with
+stock's on 56,730 damaged files: the deletion of each byte, up to 24 other values
+for it and 18 markers in front of it, in the headers of three pictures of 8x8
+pixels. The earlier versions do the same.
+
+- From memory 629 of them are read although stock refuses them. `MarkerReader`
+  does not compare the length of a DQT, DHT, SOF, SOS or DRI segment with what the
+  segment holds. It accepts every sample precision, skips the reserved markers and
+  JPG, for which stock raises `JERR_UNKNOWN_MARKER` and `JERR_SOF_UNSUPPORTED`, and
+  takes a second SOI for a segment with a length.
+- 460 are refused although stock reads the header. Most of them hold a table
+  selector above 3, which stock notices when it starts to decode. It shows the
+  picture of 15. In 12 an APPn or COM segment has a length of 0 or 1, for which it
+  skips nothing (`skip_variable`, `jdmarker.c`). In three the DC scan of a
+  progressive file names an AC table above 3, which it does not use.
+
+**Done when** such a comparison finds no file whose header only one of the two
+reads.
 
 ## P4-391. Progressive Transforms Write a Sequential File if a Sampling Factor Is 3 — **OPEN**
 

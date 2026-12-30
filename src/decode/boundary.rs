@@ -26,62 +26,25 @@ pub enum MarkerBoundary {
 /// segment), or `None` if no complete SOS is buffered yet — either more bytes
 /// are needed, or the stream hits EOI first (a tables-only abbreviated
 /// datastream, which has no SOS).
+///
+/// For data that arrives in pieces, walk on with [`scan_next_boundary`] from
+/// offset 2 instead. This function starts at the SOI again each time (P4-386).
 pub fn find_first_sos(bytes: &[u8]) -> Option<usize> {
-    if bytes.len() < 2 || bytes[0] != 0xFF || bytes[1] != 0xD8 {
+    if !bytes.starts_with(&[0xFF, 0xD8]) {
         return None; // not a JPEG SOI start
     }
-    let n: usize = bytes.len();
-    let mut p: usize = 2; // index of the next marker's 0xFF, just past the SOI
-    loop {
-        if p + 1 >= n {
-            return None; // need the marker code byte
-        }
-        if bytes[p] != 0xFF {
-            return None; // misaligned — not at a marker
-        }
-        // Collapse any run of fill 0xFF bytes; the code is the first non-FF.
-        let mut code_idx: usize = p + 1;
-        while code_idx < n && bytes[code_idx] == 0xFF {
-            code_idx += 1;
-        }
-        if code_idx >= n {
-            return None;
-        }
-        let marker: u8 = bytes[code_idx];
-        match marker {
-            // Standalone markers (no length): SOI, TEM, RSTn.
-            0xD8 | 0x01 | 0xD0..=0xD7 => {
-                p = code_idx + 1;
-            }
-            // EOI before any SOS → tables-only; no SOS present.
-            0xD9 => return None,
-            // Every other marker (incl. SOS) carries a 2-byte length.
-            _ => {
-                let len_at: usize = code_idx + 1;
-                if len_at + 2 > n {
-                    return None; // length field not yet buffered
-                }
-                let seg_len: usize = ((bytes[len_at] as usize) << 8) | bytes[len_at + 1] as usize;
-                if seg_len < 2 {
-                    return None; // malformed length
-                }
-                let seg_end: usize = len_at + seg_len;
-                if seg_end > n {
-                    return None; // segment payload not fully buffered
-                }
-                if marker == 0xDA {
-                    return Some(seg_end); // entropy data starts here
-                }
-                p = seg_end;
-            }
-        }
+    match scan_next_boundary(bytes, 2) {
+        MarkerBoundary::Sos(offset) => Some(offset),
+        MarkerBoundary::Eoi(_) | MarkerBoundary::NeedMore(_) => None,
     }
 }
 
-/// Scan forward from `from` (inside entropy-coded data) for the next scan
-/// boundary, skipping stuffed `FF 00`, fill `FF FF`, and restart markers
-/// `FF D0..D7`, and skipping any length-bearing inter-scan segments (DHT / DQT
-/// / DRI / APPn that a progressive stream may interleave between scans).
+/// Scan forward from `from` for the next scan boundary. `from` is offset 2, just
+/// past the SOI, for the first SOS, or lies inside entropy-coded data. Skips
+/// what the marker parser skips: bytes that are no marker, stuffed `FF 00`, fill
+/// `FF FF`, the markers without a length (`FF D0..D7` and `FF 01`), and whole
+/// segments (DHT / DQT / DRI / APPn, in the header or between two scans). Goes on
+/// behind a second SOI, which has no length either and which the parser refuses.
 pub fn scan_next_boundary(bytes: &[u8], from: usize) -> MarkerBoundary {
     let n: usize = bytes.len();
     let mut i: usize = from;
@@ -97,7 +60,7 @@ pub fn scan_next_boundary(bytes: &[u8], from: usize) -> MarkerBoundary {
             0x00 => i += 2,        // stuffed FF (literal 0xFF in entropy)
             0xFF => i += 1,        // fill byte; re-examine the next byte
             0xD0..=0xD7 => i += 2, // restart marker, still entropy
-            0x01 => i += 2,        // TEM — parameterless, like RSTn
+            0x01 | 0xD8 => i += 2, // TEM and SOI — parameterless, like RSTn
             0xD9 => return MarkerBoundary::Eoi(i + 2),
             0xDA => {
                 let len_at: usize = i + 2;

@@ -231,9 +231,24 @@ and `git log` between tags.
   if it is no JPEG, `JERR_INPUT_EMPTY` if there is no data, and `JERR_BAD_LENGTH`
   if the header is cut off or damaged. It returned `JPEG_SUSPENDED`, which asks
   for more data, unless the data ended with an EOI marker. **Behaviour change:**
-  an application that keeps the default `error_exit` ends there. The function now
-  reads the header of a file of several scans, a progressive one for example, as
-  soon as the first SOS marker is there. That took the whole file before.
+  an application that keeps the default `error_exit` ends there.
+- `jpeg_read_header` reads the header of a file of several scans, a progressive one
+  for example, as soon as the first SOS segment is there (P4-379). From memory or
+  from a stream it took the whole file before. **Behaviour change:** if scans are
+  missing, the call that decodes them raises `JERR_INPUT_EOF`. libjpeg-turbo
+  shows what it has (P4-164).
+- An application's own source manager may end a piece behind the EOI marker of an
+  Exif thumbnail (P4-385). The library took that marker for the end of the file, and
+  `jpeg_read_header` refused the photograph with `JERR_BAD_LENGTH`. Whether it
+  happened depended on the size of the pieces.
+- A header is walked through once, however many pieces it arrives in (P4-386).
+  `jpeg_stdio_src` and `decompress_from_reader_incremental` began again at the SOI
+  for each piece, so `djpeg` with this library spent 45.7 s on 32 MB of zeros,
+  which are no JPEG. It takes 0.003 s now, and `jpeg_read_header` reads no further
+  in a stream without an SOI, as in libjpeg-turbo. Capi 0.2.0 to 0.3.2 and the core since 0.8.0 are
+  affected. Stray bytes between two segments no longer stop that walk, and the
+  decoder skips RSTn and TEM markers there. It took the bytes behind them for the
+  length of a segment.
 - The lossless transforms write every block of a picture with `trim`
   (`TransformOptions::trim`, `TJXOPT_TRIM`; P4-256, #718). If the chroma was
   subsampled and a side that remains was no multiple of the MCU, they left out the

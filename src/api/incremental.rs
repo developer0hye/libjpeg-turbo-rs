@@ -21,7 +21,7 @@
 //! are specific to this path.
 
 use crate::common::error::{JpegError, Result};
-use crate::decode::boundary;
+use crate::decode::boundary::{scan_next_boundary, MarkerBoundary};
 use crate::decode::pipeline::{Decoder, Image};
 use std::io::Read;
 
@@ -137,9 +137,12 @@ fn decode_incremental<R: Read>(mut reader: R) -> Result<(Image, usize)> {
     // truncated header) falls through to the buffered path so the
     // error VARIANT matches `decompress` on the same bytes exactly
     // (reviewer P2: this used to blanket-report UnexpectedEof).
+    let mut walked: usize = 2; // just past the SOI
     let entropy_start: Option<usize> = loop {
-        if let Some(off) = boundary::find_first_sos(&buf) {
-            break Some(off);
+        match scan_next_boundary(&buf, walked) {
+            MarkerBoundary::Sos(off) => break Some(off),
+            MarkerBoundary::Eoi(_) => break None,
+            MarkerBoundary::NeedMore(resume) => walked = resume,
         }
         if source_done {
             break None;

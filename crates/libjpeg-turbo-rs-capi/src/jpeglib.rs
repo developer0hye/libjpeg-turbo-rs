@@ -894,7 +894,8 @@ struct DecompressPrivate {
     /// Offset into `source` from which `scan_next_boundary` resumes looking for
     /// the next scan / EOI. Starts at the first byte of entropy data (one past
     /// the first SOS header) and advances past each boundary `consume_input`
-    /// reports.
+    /// reports. While the header arrives, the same for the walk to that SOS
+    /// through `bridge_partial`.
     body_scan_cursor: usize,
     /// Mirror of upstream's `cinfo->marker->discarded_bytes`
     /// (`jpegint.h:395`), accumulated by the resync scan-forward so a scan
@@ -2826,15 +2827,16 @@ enum StdioDrainError {
 
 /// Chunked stdio drain (P4-109, #469): `fread` the caller's stream in
 /// 4096-byte chunks — through its stdio buffer, from its current position —
-/// until the marker walk (`find_first_sos` + `scan_next_boundary`, the
-/// P4-13 primitives, which skip APPn/COM segment bodies so an embedded
-/// EXIF-thumbnail EOI cannot end the walk early) reaches the datastream's
-/// EOI. The walk starts from the unconsumed published window, as stock's
-/// parse does ([`take_unconsumed_stdio_input`]). Bytes read past the EOI within the final chunk are retained
-/// in `stdio_remainder` until the datastream's source drops, when
-/// [`retire_window_over_owned_source`] serves them as the window — what
-/// stock keeps in `bytes_in_buffer`. Returns the image bytes, or what was
-/// read if the stream ends without EOI (the lenient truncated-stream path);
+/// until the marker walk (`scan_next_boundary`, which skips APPn/COM segment
+/// bodies so an embedded EXIF-thumbnail EOI cannot end the walk early, and
+/// reads no byte twice, P4-386) reaches the datastream's EOI, that of a
+/// tables-only stream too. The walk starts from the unconsumed published
+/// window, as stock's parse does ([`take_unconsumed_stdio_input`]). Bytes read
+/// past the EOI within the final chunk are retained in `stdio_remainder` until
+/// the datastream's source drops, when [`retire_window_over_owned_source`]
+/// serves them as the window — what stock keeps in `bytes_in_buffer`. Returns
+/// the image bytes, or what was read if the stream has no SOI or ends without
+/// EOI (the lenient truncated-stream path);
 /// a stream that yielded nothing at all and the cap below are the two `Err`
 /// arms.
 ///
@@ -2859,44 +2861,24 @@ fn stdio_drain_to_eoi(priv_state: &mut DecompressPrivate) -> Result<Vec<u8>, Std
     // ABI-level fill served before this header (gap 2). The remainder is
     // whatever the drain read past an EOI that no window holds yet.
     let mut acc: Vec<u8> = take_unconsumed_stdio_input(priv_state);
-    let mut sos_end: Option<usize> = libjpeg_turbo_rs::decode::boundary::find_first_sos(&acc);
-    let mut cursor: usize = sos_end.unwrap_or(0);
+    let mut cursor: usize = 2; // just past the SOI
     loop {
+        if is_no_jpeg(&acc) {
+            return Ok(acc);
+        }
         // Walk as far as the buffered bytes allow.
-        if let Some(start) = sos_end {
-            let _ = start;
-            match libjpeg_turbo_rs::decode::boundary::scan_next_boundary(&acc, cursor) {
-                libjpeg_turbo_rs::decode::boundary::MarkerBoundary::Sos(off) => {
-                    cursor = off;
-                    continue;
-                }
-                libjpeg_turbo_rs::decode::boundary::MarkerBoundary::Eoi(off) => {
-                    // Keep the post-EOI overshoot for the next image.
-                    priv_state.stdio_remainder = acc.split_off(off);
-                    priv_state.stdio_start_of_file = false;
-                    return Ok(acc);
-                }
-                libjpeg_turbo_rs::decode::boundary::MarkerBoundary::NeedMore(resume) => {
-                    cursor = resume;
-                }
-            }
-        } else {
-            sos_end = libjpeg_turbo_rs::decode::boundary::find_first_sos(&acc);
-            if let Some(off) = sos_end {
+        match scan_next_boundary(&acc, cursor) {
+            MarkerBoundary::Sos(off) => {
                 cursor = off;
                 continue;
             }
-            // A tables-only stream (SOI..EOI, no SOS) ends the drain too.
-            if let libjpeg_turbo_rs::decode::boundary::MarkerBoundary::Eoi(off) =
-                libjpeg_turbo_rs::decode::boundary::scan_next_boundary(
-                    &acc,
-                    usize::from(acc.len() >= 2) * 2,
-                )
-            {
+            MarkerBoundary::Eoi(off) => {
+                // Keep the post-EOI overshoot for the next image.
                 priv_state.stdio_remainder = acc.split_off(off);
                 priv_state.stdio_start_of_file = false;
                 return Ok(acc);
             }
+            MarkerBoundary::NeedMore(resume) => cursor = resume,
         }
         // Need more bytes: one fread chunk.
         let old_len: usize = acc.len();
@@ -3116,6 +3098,33 @@ fn unconsumed_stdio_window(priv_state: &DecompressPrivate) -> &[u8] {
     unsafe { std::slice::from_raw_parts(backing.add(at - base), len) }
 }
 
+/// Whether `bytes`, the start of a datastream, are enough to see that it has no
+/// SOI. Upstream reads no more of such a stream either (`first_marker`).
+fn is_no_jpeg(bytes: &[u8]) -> bool {
+    bytes.len() >= 2 && !bytes.starts_with(&[0xFF, 0xD8])
+}
+
+/// Whether the header of a datastream goes on behind `bytes`, its start, though
+/// they end with an EOI. That EOI is then the one of an Exif thumbnail, in an APPn
+/// or COM segment or at its end, not that of the file (P4-385). `walked` is where
+/// the walk stopped the last time.
+///
+/// In another segment the EOI ends the file. The length of that segment is
+/// damaged, and a source that waits for the rest of it would wait forever.
+fn header_goes_on(bytes: &[u8], walked: &mut usize) -> bool {
+    let MarkerBoundary::NeedMore(marker_at) = scan_next_boundary(bytes, *walked) else {
+        return false;
+    };
+    *walked = marker_at;
+    match bytes.get(marker_at + 1..) {
+        // No more bytes complete a segment whose length is below 2.
+        Some(&[0xE0..=0xEF | 0xFE, high, low, ..]) => u16::from_be_bytes([high, low]) >= 2,
+        Some(&[_, ..]) => false,
+        // Nothing behind the last segment.
+        _ => true,
+    }
+}
+
 /// Drain a caller-installed source manager (`cinfo.src`) into a
 /// contiguous owned buffer.
 ///
@@ -3171,6 +3180,8 @@ unsafe fn drain_caller_source_mgr(
     // by `bridge_partial.is_empty()` (no prior partial drain in flight).
     let is_first_call: bool = priv_state.bridge_partial.is_empty();
     if is_first_call {
+        // Just past the SOI.
+        priv_state.body_scan_cursor = 2;
         // SAFETY: `src_ptr` is non-NULL and ABI-shaped; the read of the fn
         // pointer ends before the call, so nothing is borrowed across it.
         let init = unsafe { (*src_ptr).init_source };
@@ -3212,10 +3223,10 @@ unsafe fn drain_caller_source_mgr(
         // libjpeg's contract guarantees a JPEG stream always ends with
         // EOI; once we've captured it, the decoder doesn't need more
         // bytes regardless of what the source manager has buffered.
-        let saw_eoi: bool = accumulator.len() >= 2
-            && accumulator[accumulator.len() - 2] == 0xFF
-            && accumulator[accumulator.len() - 1] == 0xD9;
-        if saw_eoi {
+        if accumulator.ends_with(&[0xFF, 0xD9])
+            && !header_goes_on(&accumulator, &mut priv_state.body_scan_cursor)
+            || is_no_jpeg(&accumulator)
+        {
             return Ok(Some(accumulator));
         }
 
@@ -3574,7 +3585,7 @@ fn set_default_decompress_parms(c: &mut JpegDecompressPublic) {
 /// `JPEG_SUSPENDED` would ask for data that cannot come. All of the datastream
 /// is there: `jpeg_mem_src` hands it over at once, and a file has been read to
 /// its end. Upstream puts an EOI behind such data (`jdatasrc.c`) and fails too,
-/// unless the first SOS is there (see [`up_to_first_sos`]).
+/// unless the first SOS is there.
 /// Of a suspended source only the first two bytes count.
 fn unreadable_header(bytes: &[u8]) -> (c_int, [c_int; 2]) {
     match *bytes {
@@ -3586,13 +3597,6 @@ fn unreadable_header(bytes: &[u8]) -> (c_int, [c_int; 2]) {
         // Upstream has several codes for the other causes.
         _ => (JERR_BAD_LENGTH, [0; 2]),
     }
-}
-
-/// `datastream` up to the end of its first SOS, with an EOI behind it. Upstream's
-/// `jpeg_read_header` reads no further.
-fn up_to_first_sos(datastream: &[u8]) -> Option<Vec<u8>> {
-    let end: usize = find_first_sos(datastream)?;
-    Some([&datastream[..end], &[0xFF, 0xD9]].concat())
 }
 
 /// Peek at the JPEG header to populate `cinfo.image_width` etc. without
@@ -3740,17 +3744,24 @@ pub unsafe extern "C" fn jpeg_read_header(cinfo: *mut c_void, require_image: CBo
                     // fall through to `JPEG_SUSPENDED` (header not yet complete).
                     // Non-suspending sources never return `None` here, so libtiff
                     // / djpeg / `mem_src` keep the original fully-buffered path.
-                    if let Some(sos_end) = find_first_sos(&priv_state.bridge_partial) {
-                        let prefix: Vec<u8> = std::mem::take(&mut priv_state.bridge_partial);
-                        priv_state.source = JpegSource::Owned(prefix);
-                        priv_state.body_incomplete = true;
-                        priv_state.body_scan_cursor = sos_end;
-                        priv_state.eoi_seen = false;
-                        // Upstream sets input_scan_number to 1 once the first SOS
-                        // is reached; mirror that so a buffered-image consumer
-                        // reads a correct scan index (jpeg_consume_input bumps it
-                        // per subsequent SOS).
-                        c.input_scan_number = 1;
+                    match scan_next_boundary(
+                        &priv_state.bridge_partial,
+                        priv_state.body_scan_cursor,
+                    ) {
+                        MarkerBoundary::Sos(sos_end) => {
+                            let prefix: Vec<u8> = std::mem::take(&mut priv_state.bridge_partial);
+                            priv_state.source = JpegSource::Owned(prefix);
+                            priv_state.body_incomplete = true;
+                            priv_state.body_scan_cursor = sos_end;
+                            priv_state.eoi_seen = false;
+                            // Upstream sets input_scan_number to 1 once the first SOS
+                            // is reached; mirror that so a buffered-image consumer
+                            // reads a correct scan index (jpeg_consume_input bumps it
+                            // per subsequent SOS).
+                            c.input_scan_number = 1;
+                        }
+                        MarkerBoundary::NeedMore(resume) => priv_state.body_scan_cursor = resume,
+                        MarkerBoundary::Eoi(_) => {}
                     }
                 }
             }
@@ -3922,18 +3933,12 @@ pub unsafe extern "C" fn jpeg_read_header(cinfo: *mut c_void, require_image: CBo
             src_bytes
         };
 
-        let mut header_only: Option<Vec<u8>> = None;
         let parsed = match libjpeg_turbo_rs::Decoder::new(bytes) {
             // `Decoder::new` looks for all scans of a file with several, so it
-            // fails if the file is cut off or damaged behind the first SOS. The
-            // calls that read the scans report that (P4-379).
-            Err(e) if !needs_synthetic_eoi => {
-                header_only = up_to_first_sos(src_bytes);
-                match &header_only {
-                    Some(header) => libjpeg_turbo_rs::Decoder::new(header),
-                    None => Err(e),
-                }
-            }
+            // fails if the file is cut off or damaged behind the first SOS.
+            // Upstream's `jpeg_read_header` reads no further than that, and the
+            // calls that read the scans report the rest (P4-379).
+            Err(_) => libjpeg_turbo_rs::Decoder::new_header_only(bytes, Default::default()),
             parsed => parsed,
         };
         let mut decoder: libjpeg_turbo_rs::Decoder<'_> = match parsed {
@@ -3944,7 +3949,7 @@ pub unsafe extern "C" fn jpeg_read_header(cinfo: *mut c_void, require_image: CBo
                 // Raised without the text of `e` and without the copies: a
                 // handler that leaves with `longjmp` drops none of them.
                 let (code, [parm0, parm1]) = unreadable_header(src_bytes);
-                drop((e, parse_holder, header_only));
+                drop((e, parse_holder));
                 invoke_error_exit_parm2(cinfo, code, parm0, parm1);
                 return JPEG_SUSPENDED;
             }

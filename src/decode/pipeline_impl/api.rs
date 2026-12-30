@@ -235,8 +235,9 @@ impl<'a> Decoder<'a> {
     ///
     /// Workspace-internal, not supported API: `pub` only so the capi crate's
     /// `tj3Transform` can apply `TJPARAM_MAXPIXELS` before walking any scan
-    /// (P4-227). Hidden from the docs and may change or disappear in any
-    /// release (docs/PUBLIC_API_REVIEW.md, P4-222).
+    /// (P4-227), and so its `jpeg_read_header` can read the header of a file
+    /// that is cut off (P4-379). Hidden from the docs and may change or
+    /// disappear in any release (docs/PUBLIC_API_REVIEW.md, P4-222).
     #[doc(hidden)]
     pub fn new_header_only(data: &'a [u8], limits: DecodeLimits) -> Result<Self> {
         Self::parse(data, limits, true)
@@ -254,6 +255,7 @@ impl<'a> Decoder<'a> {
         Ok(Self {
             metadata,
             raw_data: data,
+            header_only: stop_at_first_sos,
             routines,
             force_scalar,
             output_format: None,
@@ -411,6 +413,7 @@ impl<'a> Decoder<'a> {
         Ok(Self {
             metadata,
             raw_data: body_data,
+            header_only: false,
             routines,
             force_scalar,
             output_format: None,
@@ -853,6 +856,7 @@ impl<'a> Decoder<'a> {
     fn read_saved_markers(&self, config: MarkerSaveConfig) -> Option<Vec<SavedMarker>> {
         let mut reader: MarkerReader<'_> = MarkerReader::new(self.raw_data);
         reader.set_scan_cap(self.limits.max_scans);
+        reader.set_stop_at_first_sos(self.header_only);
         reader.set_marker_save_config(config);
         Some(reader.read_markers().ok()?.saved_markers)
     }
