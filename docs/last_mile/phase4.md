@@ -11832,6 +11832,11 @@ closed on 2026-09-09 (`tests/miri_once_init.rs` races the first initialisation
 and reaches the losing `compare_exchange` arm). That answer is the criterion's product,
 not a defect in it — a raw count could not have named one of them.
 
+**Progress (2026-12-30, progressive scans).** Criterion 3 has lost its
+object: a scan's codes are now found by one loop over bit masks, and the SSE2
+functions that prepared a band of coefficients are gone. No row leaves or joins
+`**none**` with that.
+
 **Progress (2026-12-30, #603).** Six of the root inventory's twenty
 `**none**` rows went with their functions: the three wasm32 kernels that joined
 the forward DCT with something else, `encode_mcu_420_x86_64`,
@@ -11967,6 +11972,11 @@ sub-invariant or a CI leg, not an untested site) and are context.
    (`src/encode/pipeline_impl/progressive.rs`, 6 sites) at the smallest and
    largest legal `(Ss, Se)`, asserted equal to the scalar path. In-range
    output is already byte-exact against `cjpeg`; the bound is not exercised.
+   **Without an object since 2026-12-30**: the four functions are gone. The
+   kernels in their place (`src/simd/{x86_64,aarch64}/magnitudes.rs`) read
+   whole blocks and are given no band, and
+   `kernels_compute_what_the_scalar_form_does` (`src/encode/ac_scan.rs`)
+   compares them with the scalar form.
 4. **The strided IDCT destination writes** gain direct tests that write into
    a canary-padded buffer and assert both the pixels and the untouched
    margins: `sse2_idct_islow_strided` (`src/simd/x86_64/idct.rs`, reached
@@ -20021,22 +20031,32 @@ architecture, with a comparison on the photographs of `tests/fixtures`, or say
 in `docs/FEATURE_PARITY.md` that float decoding is not bit-exact and by how
 much.
 
-## P4-358. `DctMethod::IsFast` Decoding on x86-64 Does Not Wrap Like libjpeg-turbo's SSE2 Kernel — **OPEN**
+## P4-358. `DctMethod::IsFast` Decoding on x86-64 Does Not Wrap Like libjpeg-turbo's SSE2 Kernel — **CLOSED 2026-12-31**
 
 **GitHub:** none. Found by an independent check of #803, which does not change
 it.
 
-**What it is.** `DctMethod::IsFast` runs the scalar transform in 32 bits. C's
+**What it was.** `DctMethod::IsFast` ran the scalar transform in 32 bits. C's
 x86-64 build runs `jsimd_idct_ifast_sse2` in 16 bits, which wraps where a
 block's values are too large for them. One of the 272 pictures of P4-357 has
 such blocks: `real_world/zune_synthetic_progressive_533x800.jpg`. At 1/1,
-740,600 of its 1,279,200 samples differ from `djpeg -dct fast` of
-libjpeg-turbo 3.2.0, by up to 254; at 1/2 it differs too. With
-`JSIMD_FORCENONE=1`, `djpeg` gives our output. On the Apple M2 there is no
-difference. The other 271 pictures have none on either machine.
+740,600 of its 1,279,200 samples differed from `djpeg -dct fast` of
+libjpeg-turbo 3.2.0, by up to 254; at 1/2 it differed too. With
+`JSIMD_FORCENONE=1`, `djpeg` gave our output. On the Apple M2 there was no
+difference. The other 271 pictures had none on either machine.
 
-**Acceptance criteria.** That picture decodes like `djpeg -dct fast` on x86-64
-too, at 1/1 and 1/2, by a 16-bit kernel or by wrapping in the scalar one.
+**Status (2026-12-31): closed.** `src/simd/{x86_64,aarch64}/idct_fast.rs` hold
+the fast inverse DCT in 16-bit words, with the arithmetic of
+`jidctfst-sse2.asm` and `jidctfst-neon.c`, which wrap in different places. The
+scalar form follows `jidctfst.c`: it no longer wraps the sums that go into
+three of the products, and of a sample it keeps 10 bits. It had clamped more
+than those, which this picture does not show.
+`tests/cross_check_fast_idct.rs` compares the picture at 1/1 and 1/2, and
+twelve gray files of 1,024 random blocks with quantization steps up to 65,535,
+with `djpeg -dct fast`, with and without vector code.
+`strided_fast_idct_writes_exactly_its_footprint` holds the kernels, also the
+one for processors without AVX2, against the same arithmetic in single words,
+and `fast_idct_keeps_ten_bits_of_a_sample` the scalar form's 10 bits.
 
 ## P4-359. Scales Other Than 1/4, 1/2 and 1/1 Clamp Samples Where C Wraps Them — **OPEN**
 
@@ -20062,7 +20082,8 @@ with AVX2 (under Rosetta) and on an Apple M2:
 
 The columns give the share of samples that differ, the same on both machines.
 2/8, 4/8 and 8/8 have vector kernels there, and those wrap and saturate like
-C's. Without AVX2 8/8 differs too, on up to 52.9% of the samples (P4-20).
+C's. Without AVX2 8/8 differs too, on up to 52.9% of the samples (P4-20). The
+fast method wraps at 8/8 as C does, with and without vector kernels (P4-358).
 
 **Hypothesis (not checked).** The clamp explains it where the 32-bit sums do not
 wrap. C on a 64-bit system computes in 64 bits, so the first pass may differ as

@@ -1,3 +1,4 @@
+pub(crate) mod ac_scan;
 pub mod arithmetic;
 pub mod color;
 pub mod fdct;

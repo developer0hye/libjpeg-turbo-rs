@@ -46,9 +46,13 @@ fn idct_known_values() {
     assert_ne!(output[0], output[1]);
 }
 
-/// Match the public pre-clamp outputs of v0.10.2, including i16 wraps in
-/// IFAST and the operation order of the float path. The C pixel tests in
-/// cross_check_dct_decode also check both methods after clipping.
+/// Pin the public outputs before clamping. Those of the float method are
+/// v0.10.2's, which depend on the order of its operations. Those of the fast
+/// method are what `jidctfst.c` computes in its 16-bit variables, as a model
+/// written from that file says: up to v0.10.2 the inputs of three products were
+/// wrapped too, which only damaged files show. The C pixel tests in
+/// cross_check_dct_decode and cross_check_fast_idct also check both methods
+/// after clipping.
 #[test]
 fn alternate_idcts_preserve_sparse_and_dense_block_outputs() {
     let mut state = 0x5cc9_23b1u32;
@@ -86,7 +90,7 @@ fn alternate_idcts_preserve_sparse_and_dense_block_outputs() {
             }
         }
     }
-    assert_eq!(hashes, [0xedcc_c26b_eac4_dffb, 0x8bc5_559a_d1f9_9b65]);
+    assert_eq!(hashes, [0x68c5_f99c_ac24_7fed, 0x8bc5_559a_d1f9_9b65]);
 }
 
 /// Subtract the output bias in the same wrapping domain as a release

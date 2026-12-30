@@ -43,8 +43,8 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
 use libjpeg_turbo_rs::{
-    compress, decompress, Decoder, Encoder, Image, JpegError, PixelFormat, ProgressiveDecoder,
-    Subsampling,
+    compress, decompress, read_coefficients, write_coefficients_progressive, Decoder, Encoder,
+    Image, JpegCoefficients, JpegError, PixelFormat, ProgressiveDecoder, Subsampling,
 };
 
 thread_local! {
@@ -345,6 +345,47 @@ fn a_refused_icc_reassembly_leaves_the_decoder_usable() {
         Some(profile.as_slice()),
         "the profile must survive its own refused reassembly"
     );
+}
+
+/// The progressive encoder writes down the codes of a scan before it knows their
+/// Huffman table. If the list of codes cannot grow, it reads the scan twice, as
+/// `cjpeg` does, and the file stays the same. Without a list there is no file.
+#[test]
+fn a_refused_list_of_codes_costs_time_or_the_file() {
+    // 17 x 17 blocks. All scans need less than half of what the list may hold,
+    // but for the last AC scan, which has 26 codes in each block.
+    const BLOCKS: usize = 17 * 17;
+    const LONGEST_LIST: usize = 128 * BLOCKS;
+    let jpeg: Vec<u8> = Encoder::new(&[128; 131 * 133], 131, 133, PixelFormat::Grayscale)
+        .encode()
+        .expect("baseline encode");
+    let mut coefficients: JpegCoefficients = read_coefficients(&jpeg).expect("read it");
+    let blocks: &mut [[i16; 64]] = &mut coefficients.components[0].blocks;
+    assert_eq!(blocks.len(), BLOCKS);
+    for (number, block) in blocks.iter_mut().enumerate() {
+        for at in 0..25 {
+            block[1 + (number + 2 * at) % 62] = if (number + at) % 3 == 0 { -1 } else { 1 };
+        }
+    }
+    let write = || write_coefficients_progressive(&coefficients, None);
+    let reference: Vec<u8> = write().expect("unrefused reference encode");
+
+    let (result, refusals) = with_refusals_of(LONGEST_LIST, write);
+    assert!(result.expect("a list that stays short is enough") == reference);
+    assert!(refusals > 1, "the list must be too short in both passes");
+
+    let (result, refusals) = with_refusals_of(LONGEST_LIST / 2, write);
+    let error: JpegError = result.expect_err("there is no list at all");
+    assert!(
+        matches!(
+            &error,
+            JpegError::AllocationFailed { what, bytes }
+                if *what == "codes of a progressive scan" && *bytes == LONGEST_LIST as u64 / 2
+        ),
+        "want the list refused, got {error:?}"
+    );
+    assert_eq!(refusals, 1, "exactly the first list must be refused");
+    assert!(write().expect("encode after a refused encode") == reference);
 }
 
 /// The contract for the *primary* decode entry point (P4-209, #632).

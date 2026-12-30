@@ -531,23 +531,45 @@ pub(crate) unsafe fn local_put_and_flush(
         let fits: u32 = size as u32 - overshoot;
         *pb = (*pb << fits) | ((code as u64) >> overshoot);
 
-        // Flush 8 bytes with 0xFF byte stuffing
-        let has_ff: u64 =
-            (*pb & 0x8080_8080_8080_8080) & !(*pb).wrapping_add(0x0101_0101_0101_0101);
-        if has_ff == 0 {
-            (*buf).cast::<u64>().write_unaligned((*pb).to_be());
-            *buf = (*buf).add(8);
-        } else {
-            for byte in (*pb).to_be_bytes() {
-                (*buf).write(byte);
-                (*buf).add(1).write(0x00);
-                *buf = (*buf).add(1 + (byte == 0xFF) as usize);
-            }
-        }
+        *buf = write_word(*pb, *buf);
 
         *fb += 64;
         *pb = code as u64;
     }
+}
+
+/// Writes the eight bytes of `word`, a zero behind each 0xFF, and returns where
+/// the next byte goes.
+///
+/// # Safety
+///
+/// `to` must be valid for writes of 16 bytes.
+#[inline(always)]
+pub(crate) unsafe fn write_word(word: u64, to: *mut u8) -> *mut u8 {
+    // SAFETY: the caller vouches for 16 bytes.
+    unsafe {
+        let has_ff: u64 = word & 0x8080_8080_8080_8080 & !word.wrapping_add(0x0101_0101_0101_0101);
+        if has_ff != 0 {
+            return write_word_with_ff(word, to);
+        }
+        to.cast::<u64>().write_unaligned(word.to_be());
+        to.add(8)
+    }
+}
+
+/// [`write_word`] for any word.
+#[cold]
+#[inline(never)]
+unsafe fn write_word_with_ff(word: u64, mut to: *mut u8) -> *mut u8 {
+    for byte in word.to_be_bytes() {
+        // SAFETY: two bytes of the caller's 16 for each of the eight.
+        unsafe {
+            to.write(byte);
+            to.add(1).write(0x00);
+            to = to.add(1 + usize::from(byte == 0xFF));
+        }
+    }
+    to
 }
 
 /// Drain remaining bits from hoisted local variables, padding with 1s.

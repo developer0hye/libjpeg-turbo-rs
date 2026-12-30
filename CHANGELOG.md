@@ -66,6 +66,10 @@ and `git log` between tags.
 - On x86-64 with AVX2, blocks whose coefficients lie in the first row alone
   and are far out of range, as in damaged files, decode to the same samples as
   with libjpeg-turbo's AVX2 code (P4-20, still open for SSE2).
+- `DctMethod::IsFast` decodes blocks whose values do not fit into 16 bits, as
+  in damaged files, to the same samples as `djpeg -dct fast` on the same x86-64
+  or 64-bit Arm processor, with and without vector code (P4-358). For such
+  blocks `decode::idct::idct_ifast_8x8` returns other values than before.
 - Progressive encodes with 4:2:2 or 4:2:0 chroma gave other files on
   WebAssembly with `simd128` than on every other target, because the average of
   two or four chroma samples was not rounded as libjpeg-turbo rounds it. Every
@@ -157,19 +161,34 @@ and `git log` between tags.
   Huffman tables, at most four; those for the two standard pairs are made once
   per process and kept. The method follows ideas from lamelle-jpeg and Bun;
   [`docs/PROVENANCE.md`](docs/PROVENANCE.md) names all sources.
-
+- Decoding with `DctMethod::IsFast` is faster on 64-bit Arm and x86-64, where its
+  inverse DCT now has vector kernels, ports of libjpeg-turbo's with a shorter way
+  for blocks whose coefficients lie in the first four rows and columns. On an
+  Intel i5-10400 the 25 files of the README's decode table take 15 to 84% less
+  time than in 0.10.2 (60% in the geometric mean), with all changes above, built
+  with Rust 1.101.0. The default method, `DctMethod::IsLow`, is more accurate and
+  there not slower: the fast one takes 6% more time in the mean.
 - Encoding is faster on x86-64 with AVX2, and `DctMethod::IsFast` is now fast on
   64-bit Arm too. The forward DCT, the quantizer and the zigzag order have new
   kernels that read blocks straight from the planes, for the accurate, the fast
   and (AVX2 with FMA) the float transform, and all coding modes but the
   progressive ones share one loop over the MCUs. On an Intel i5-10400, 25
   combinations of subsampling, quality, coding mode and transform for six
-  pictures take 5 to 80% less time than in 0.10.2: a 1920x1080 photo at 4:2:0
-  and quality 75 6.7 to 5.8 ms, with optimized Huffman tables 14.3 to 8.6 ms, at
-  4:4:0 24.3 to 7.5 ms, and with `DctMethod::IsFast` 21.8 to 5.6 ms, where
-  libjpeg-turbo 3.2.0 takes 6.7, 17.6, 25.2 and 6.7 ms. Of 832 cases with very
-  narrow or very small pictures 816 take less time than before, by up to 80%,
-  and the others at most 1.4% more. The files are the same (#603).
+  pictures take 5 to 80% less time than in 0.10.2, those of the next entry
+  included: a 1920x1080 photo at 4:2:0 and quality 75 6.7 to 5.8 ms, with
+  optimized Huffman tables 14.3 to 8.7 ms, at 4:4:0 24.2 to 7.6 ms, and with
+  `DctMethod::IsFast` 21.8 to 5.7 ms, where libjpeg-turbo 3.2.0 takes 6.7, 17.7,
+  25.2 and 6.7 ms. Of 832 cases with very narrow or very small pictures 816 take
+  less time than before, by up to 81%, and the others at most 2.9% more. The
+  files are the same (#603).
+- Progressive encoding is faster on every target. An AC scan is now read once,
+  and its codes are kept in a list between counting and writing. On an Intel
+  i5-10400 60 cases, ten settings of six pictures, take 68 to 83% less time than
+  in 0.10.2 and 65 to 80% less than with libjpeg-turbo 3.2.0: a 1920x1080 photo
+  at 4:2:0 and quality 75 52.5 to 11.8 ms, where C takes 44.2 ms. For that photo
+  the encoder needs at most 20.8 MB beside the pixels, 34.9 MB before. The files
+  are the same. The method follows ideas from fastlibjpeg, jpegli and Bun, named
+  in [`docs/PROVENANCE.md`](docs/PROVENANCE.md).
 - With `JSIMD_FORCENONE=1` the encoder transforms its blocks with scalar code in
   every coding mode, as libjpeg-turbo does. The files are the same, the encode
   takes longer (#603, P4-272).

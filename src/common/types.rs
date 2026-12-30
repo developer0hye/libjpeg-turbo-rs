@@ -175,6 +175,9 @@ pub enum DctMethod {
     /// Fast integer DCT with reduced accuracy. Uses 8-bit fixed-point arithmetic
     /// and the AA&N (Arai, Agui, Nakajima) algorithm with only 5 multiplies.
     /// Matches libjpeg-turbo's `JDCT_IFAST`.
+    ///
+    /// On x86-64 with AVX2, [`Self::IsLow`] encodes in about the same time and
+    /// decodes in less, so this method is for the same output as `JDCT_IFAST`.
     IsFast,
     /// Floating-point DCT. Uses f64 arithmetic and the AA&N algorithm.
     /// Matches libjpeg-turbo's `JDCT_FLOAT`.

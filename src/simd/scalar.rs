@@ -40,7 +40,9 @@ pub fn scalar_idct_islow(coeffs: &[i16; 64], quant: &[u16; 64], output: &mut [u8
 pub fn scalar_idct_ifast(coeffs: &[i16; 64], quant: &[u16; 64], output: &mut [u8; 64]) {
     let spatial = idct::idct_ifast_8x8(coeffs, quant);
     for i in 0..64 {
-        output[i] = (spatial[i] as i32 + 128).clamp(0, 255) as u8;
+        // Of a sample 10 bits count, as `RANGE_MASK` in `jdct.h` says.
+        let sample: i16 = spatial[i] << 6 >> 6;
+        output[i] = (sample + 128).clamp(0, 255) as u8;
     }
 }
 
@@ -182,5 +184,32 @@ fn quantize_reciprocal(coeffs: &[i32; 64], quant: &QuantDivisors, output: &mut [
             let product: u32 = (temp.wrapping_add(corr)).wrapping_mul(recip);
             output[zz] = (product >> total_shift as u32) as i16;
         };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `jidctfst.c` looks a sample up with 10 bits in the table that
+    /// `prepare_range_limit_table` (`jdmaster.c`) makes.
+    #[test]
+    fn fast_idct_keeps_ten_bits_of_a_sample() {
+        let mut quant: [u16; 64] = [1; 64];
+        // Makes the DC coefficient the sample.
+        quant[0] = 8;
+        for dc in -1024..=1023i16 {
+            let expected: i16 = match dc & 1023 {
+                index @ 0..=127 => index + 128,
+                128..=511 => 255,
+                512..=895 => 0,
+                index => index - 896,
+            };
+            let mut coeffs: [i16; 64] = [0; 64];
+            coeffs[0] = dc;
+            let mut output: [u8; 64] = [0; 64];
+            scalar_idct_ifast(&coeffs, &quant, &mut output);
+            assert_eq!(output, [expected as u8; 64], "DC {dc}");
+        }
     }
 }
