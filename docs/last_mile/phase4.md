@@ -20318,3 +20318,46 @@ and none into the second. The 45 second images equal stock 3.2.0's. 15
 differed before the repair, all after a finished image
 (`the_markers_of_one_image_are_not_in_the_next` in
 `tests/capi_p4_362_compressor_reuse.rs`).
+
+## P4-364. A Compressor's `comp_info` Had Room for Four Components, Not Ten — **CLOSED 2026-12-30**
+
+Found 2026-12-30 by an independent review that ran ImageMagick on this
+library. `jpeg_set_defaults` of upstream allocates `MAX_COMPONENTS` (10)
+entries for `cinfo->comp_info`, "large enough for maximum component count"
+(`jcparam.c:192-199`), and an application may write to each of them.
+ImageMagick sets the sampling factors of all ten when it writes a JPEG.
+The shim allocated four, 384 bytes instead of 960, because it never encodes
+more components than that (`MAX_COMPS_OWNED`). Entries four to nine lay up to
+576 bytes behind the block, so the writes hit whatever the heap had there.
+
+The constant stood for two things. `MAX_COMPONENTS` is now the size of the
+array, and `MAX_COMPS_IN_SCAN` (4) what an image can have. The array has all
+ten entries, each with defined values (C leaves the spare ones undefined), is
+allocated once for each compressor, and stays where it is until the compressor
+is destroyed, as upstream's in the permanent pool does. With it:
+
+- An array that the application installed before `jpeg_set_defaults` is used
+  (`jcparam.c:195` allocates only if the pointer is NULL, and `libjpeg.txt`
+  lets an application bring its own). The shim replaced it. One that is
+  installed later was ignored; its sampling factors count now.
+- `jpeg_set_colorspace(JCS_UNKNOWN)` takes `num_components` from
+  `input_components`, with identifiers from 0, and refuses fewer than one or
+  more than ten (`jcparam.c:399-406`). It always said three.
+- `jpeg_start_compress` and `jpeg_write_coefficients` raise
+  `JERR_COMPONENT_COUNT` for more than ten components, and for more than four,
+  as upstream does without a scan script (`jcmaster.c:211-213`, `:466-468`).
+  The shim does not read the script (P4-91).
+- `jpeg_copy_critical_parameters` raises the same error for a source of more
+  than ten (`jctrans.c:118-120`). It returned without a word, and had read that
+  many entries of the source's array before.
+
+**Status (2026-12-30): closed.** `tests/capi_p4_364_component_array.rs` runs
+with an allocator that knows the size of each block. It asks for the bytes
+behind the published pointer before anything is written there, so without the
+repair it fails on any heap: "the array has room for 4 entries, jcparam.c
+allocates 10". Then it writes to every entry, before and after
+`jpeg_set_colorspace`, for one image and for a second after a finish and an
+abort, as scanlines and raw data: 60 files equal the ones without the writes.
+`examples/component_array_oracle.c` prints the same 28 lines on stock 3.2.0
+and on this library: files, own arrays with a canary behind them, `JCS_UNKNOWN`
+with 0 to 11 components, and the refusals.

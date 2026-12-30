@@ -97,6 +97,17 @@ and `git log` between tags.
   cropping region's rows at their full width, and `tj3Decompress12` ignored
   the region, so both wrote past a buffer of the documented size. Capi 0.2.0
   refuses such calls (P4-226, P4-197).
+- **Heap overflow in a compressor's component array** (P4-364; every published
+  capi, 0.1.0-0.3.2). `jpeg_set_defaults` allocated `cinfo->comp_info` with
+  room for four components. libjpeg-turbo allocates `MAX_COMPONENTS`, ten, and
+  applications may write to all of them. ImageMagick does so when it writes a
+  JPEG, up to 576 bytes past the array here. The array now has ten entries
+  and stays in place for the life of the compressor. **Behaviour change:**
+  `jpeg_start_compress`, `jpeg_write_coefficients` and
+  `jpeg_copy_critical_parameters` raise `JERR_COMPONENT_COUNT` for more
+  components than they can take, `JCS_UNKNOWN` has as many components as
+  `input_components` says, and a `comp_info` array of the application's own is
+  used, all as in libjpeg-turbo.
 - **A short image file could end the process in the BMP and PNG loaders**
   (P4-355; every published core, 0.1.0-0.10.2, and capi, 0.1.0-0.3.2). The BMP
   loader took its pixel buffer from the header before it compared the size

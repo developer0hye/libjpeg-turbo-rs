@@ -1388,6 +1388,8 @@ const JPEG_MAX_DIMENSION: c_int = 65500;
 /// dimension cap `JERR_IMAGE_TOO_BIG` reports, and for a crop window outside
 /// `output_width` (`jdapistd.c` `jpeg_crop_scanline`).
 const JERR_WIDTH_OVERFLOW: c_int = 72;
+/// "Too many color components: %d, max %d"
+const JERR_COMPONENT_COUNT: c_int = 27;
 #[allow(dead_code)]
 /// "Unsupported marker type 0x%02x"
 const JERR_UNKNOWN_MARKER: c_int = 70;
@@ -6603,12 +6605,22 @@ pub unsafe extern "C" fn jpeg_copy_critical_parameters(srcinfo: *mut c_void, dst
             Some(c) => c,
             None => return,
         };
-        let n: usize = snapshot.num_components.max(0) as usize;
-        if n == 0 || n > MAX_COMPS_OWNED {
+        let n: usize = snapshot.components.len();
+        if n == 0 {
+            // The snapshot read no component, because there are too many.
+            invoke_error_exit_parm2(
+                dstinfo,
+                JERR_COMPONENT_COUNT,
+                snapshot.num_components,
+                MAX_COMPONENTS as c_int,
+            );
             return;
         }
         dst.num_components = snapshot.num_components;
         if !dst.comp_info.is_null() {
+            // SAFETY: `n <= MAX_COMPONENTS`, and `jpeg_set_defaults` has just
+            // allocated that many, unless the application brought its own
+            // array for the components of this image.
             let dst_comps: &mut [JpegComponentInfoPublic] =
                 unsafe { std::slice::from_raw_parts_mut(dst.comp_info, n) };
             for (ci, dst_comp) in dst_comps.iter_mut().enumerate().take(n) {
@@ -6668,6 +6680,7 @@ struct SrcCriticalSnapshot {
     x_density: u16,
     y_density: u16,
     quant_tables: [Option<[u16; DCTSIZE2]>; NUM_QUANT_TBLS],
+    /// Empty if `num_components` is over [`MAX_COMPONENTS`].
     components: Vec<SrcComponentSnapshot>,
 }
 
@@ -6687,8 +6700,14 @@ unsafe fn snapshot_src_for_copy(srcinfo: *mut c_void) -> Option<SrcCriticalSnaps
     if src.comp_info.is_null() {
         return None;
     }
-    let src_comps: &[JpegComponentInfoPublic] =
-        unsafe { std::slice::from_raw_parts(src.comp_info, n) };
+    // `num_components` is the application's to change. Upstream refuses a count
+    // over the array's size before it reads a component (jctrans.c:118-120).
+    let src_comps: &[JpegComponentInfoPublic] = if n > MAX_COMPONENTS {
+        &[]
+    } else {
+        // SAFETY: `jpeg_read_header` allocated `num_components` entries.
+        unsafe { std::slice::from_raw_parts(src.comp_info, n) }
+    };
     let components: Vec<SrcComponentSnapshot> = src_comps
         .iter()
         .map(|c| SrcComponentSnapshot {
@@ -9143,10 +9162,41 @@ const CSTATE_RAW_OK: c_int = 102;
 #[allow(dead_code)]
 const CSTATE_WRCOEFS: c_int = 103;
 
-// MAX_COMPONENTS per libjpeg is 10; we reserve 4 entries (enough for
-// Grayscale / RGB / YCbCr / CMYK / YCCK) because the shim never emits
-// more than 4-component JPEGs.
-const MAX_COMPS_OWNED: usize = 4;
+/// `MAX_COMPONENTS` (`jmorecfg.h`): the entries of a compressor's `comp_info`
+/// array, whatever the colour space (`jcparam.c:192-199`).
+///
+/// It says how much memory an application may write to, not how many components
+/// an image can have here. That is [`MAX_COMPS_IN_SCAN`], see
+/// [`refuse_component_count`]. The array once had room for that many entries,
+/// and applications that write to all ten overran it (P4-364).
+const MAX_COMPONENTS: usize = 10;
+
+/// What an entry of a compressor's component array holds until a colour space
+/// or the application gives it a component. C leaves its bytes undefined.
+const UNUSED_COMPONENT: JpegComponentInfoPublic = JpegComponentInfoPublic {
+    component_id: 0,
+    component_index: 0,
+    h_samp_factor: 0,
+    v_samp_factor: 0,
+    quant_tbl_no: 0,
+    dc_tbl_no: 0,
+    ac_tbl_no: 0,
+    width_in_blocks: 0,
+    height_in_blocks: 0,
+    dct_h_scaled_size: DCTSIZE as c_int,
+    dct_v_scaled_size: DCTSIZE as c_int,
+    downsampled_width: 0,
+    downsampled_height: 0,
+    component_needed: 0,
+    mcu_width: 0,
+    mcu_height: 0,
+    mcu_blocks: 0,
+    mcu_sample_width: 0,
+    last_col_width: 0,
+    last_row_height: 0,
+    quant_table: std::ptr::null_mut(),
+    dct_table: std::ptr::null_mut(),
+};
 
 /// libjpeg's `OUTPUT_BUF_SIZE` (jdatadst.c:41). It is the stdio staging size
 /// *and* the initial allocation `jpeg_mem_dest` makes when the caller supplies
@@ -9205,8 +9255,12 @@ struct CompressPrivate {
     pixels_u16: Vec<u16>,
     /// Data precision this buffer represents (8, 12, or 16).
     precision: u8,
-    /// Component owning storage for `comp_info[]`.
-    comp_info: Vec<JpegComponentInfoCompress>,
+    /// The component array this library allocated, if `cinfo->comp_info` was
+    /// NULL when a colour space needed one. Like upstream's, which is in the
+    /// permanent pool, it stays where it is until the compressor is destroyed.
+    /// Nothing reads the components from here: `cinfo->comp_info` may be an
+    /// array of the application's own.
+    comp_info: Option<PublishedBox<[JpegComponentInfoPublic; MAX_COMPONENTS]>>,
     quality: u8,
     subsampling: libjpeg_turbo_rs::Subsampling,
     /// Lossless predictor (0 = lossy mode).
@@ -9275,7 +9329,7 @@ impl Default for CompressPrivate {
             pixels_u8: Vec::new(),
             pixels_u16: Vec::new(),
             precision: 8,
-            comp_info: Vec::new(),
+            comp_info: None,
             quality: 75,
             subsampling: libjpeg_turbo_rs::Subsampling::S420,
             lossless_predictor: 0,
@@ -10162,14 +10216,22 @@ fn install_dest_mgr(
     c.dest = mgr.cast::<JpegDestinationMgr>();
 }
 
-/// Propagate `comp_info[]` defaults for the current `jpeg_color_space`.
-/// Matches libjpeg `jpeg_set_colorspace` behavior for the subsampling
-/// factors (h/v samp) and table-selector defaults used by cjpeg.
+/// Give the first `num_components` entries of `comp_info[]` the defaults of the
+/// current `jpeg_color_space`, as `jcparam.c`'s `SET_COMP` does. The entries
+/// behind them keep what they hold.
+///
+/// The caller has set `num_components` to at most [`MAX_COMPONENTS`].
 fn apply_colorspace_defaults(c: &mut JpegCompressPublic, priv_state: &mut CompressPrivate) {
-    let n: usize = c.num_components as usize;
-    priv_state.comp_info.clear();
-    priv_state.comp_info.reserve(MAX_COMPS_OWNED);
-    for i in 0..n.min(MAX_COMPS_OWNED) {
+    // Only an array that is not there is allocated (jcparam.c:195). An
+    // application may bring its own before `jpeg_set_defaults`.
+    if c.comp_info.is_null() {
+        c.comp_info = priv_state
+            .comp_info
+            .get_or_insert_with(|| PublishedBox::new([UNUSED_COMPONENT; MAX_COMPONENTS]))
+            .as_ptr()
+            .cast::<JpegComponentInfoPublic>();
+    }
+    for i in 0..c.num_components as usize {
         // ID assignments follow libjpeg: 1..N for YCbCr/CMYK/RGB,
         // 'R','G','B' (= 82,71,66) for explicit JCS_RGB (libjpeg-turbo
         // accepts either, but matches the common `1..N` form here).
@@ -10183,6 +10245,7 @@ fn apply_colorspace_defaults(c: &mut JpegCompressPublic, priv_state: &mut Compre
                 _ => (i + 1) as c_int,
             },
             JCS_CMYK => (i + 1) as c_int,
+            JCS_UNKNOWN => i as c_int,
             _ => (i + 1) as c_int,
         };
         let (h, v): (c_int, c_int) = match (c.jpeg_color_space, i) {
@@ -10196,32 +10259,20 @@ fn apply_colorspace_defaults(c: &mut JpegCompressPublic, priv_state: &mut Compre
             (JCS_YCBCR, _) | (JCS_YCCK, _) => (1, 1, 1),
             _ => (0, 0, 0),
         };
-        priv_state.comp_info.push(JpegComponentInfoPublic {
-            component_id: id,
-            component_index: i as c_int,
-            h_samp_factor: h,
-            v_samp_factor: v,
-            quant_tbl_no: qt,
-            dc_tbl_no: dc,
-            ac_tbl_no: ac,
-            width_in_blocks: 0,
-            height_in_blocks: 0,
-            dct_h_scaled_size: 8,
-            dct_v_scaled_size: 8,
-            downsampled_width: 0,
-            downsampled_height: 0,
-            component_needed: 0,
-            mcu_width: 0,
-            mcu_height: 0,
-            mcu_blocks: 0,
-            mcu_sample_width: 0,
-            last_col_width: 0,
-            last_row_height: 0,
-            quant_table: std::ptr::null_mut(),
-            dct_table: std::ptr::null_mut(),
-        });
+        // SAFETY: `i < num_components <= MAX_COMPONENTS`, which is the length
+        // of the array above. An application's own array has at least
+        // `num_components` entries; upstream writes to the same ones.
+        unsafe {
+            let component: *mut JpegComponentInfoPublic = c.comp_info.add(i);
+            (*component).component_id = id;
+            (*component).component_index = i as c_int;
+            (*component).h_samp_factor = h;
+            (*component).v_samp_factor = v;
+            (*component).quant_tbl_no = qt;
+            (*component).dc_tbl_no = dc;
+            (*component).ac_tbl_no = ac;
+        }
     }
-    c.comp_info = priv_state.comp_info.as_mut_ptr();
 }
 
 /// `jpeg_default_colorspace(cinfo)` — pick the standard JPEG color space
@@ -10282,7 +10333,23 @@ pub unsafe extern "C" fn jpeg_set_colorspace(cinfo: *mut c_void, colorspace: c_i
             None => return,
         };
         c.jpeg_color_space = colorspace;
-        c.num_components = default_num_components_for(colorspace);
+        c.num_components = if colorspace == JCS_UNKNOWN {
+            // Each input component is a component of its own (jcparam.c:399-406).
+            // An application that knows it wrote one component does not expect
+            // to be asked for the planes of three.
+            c.input_components
+        } else {
+            default_num_components_for(colorspace)
+        };
+        if !(1..=MAX_COMPONENTS as c_int).contains(&c.num_components) {
+            invoke_error_exit_parm2(
+                cinfo,
+                JERR_COMPONENT_COUNT,
+                c.num_components,
+                MAX_COMPONENTS as c_int,
+            );
+            return;
+        }
         // JFIF header is only valid for grayscale and YCbCr per spec.
         let jfif_applicable: bool = matches!(colorspace, JCS_GRAYSCALE | JCS_YCBCR);
         c.write_JFIF_header = if jfif_applicable && priv_state.write_jfif {
@@ -10403,19 +10470,52 @@ pub unsafe extern "C" fn jpeg_set_quality(
 // C2-2: jpeg_start_compress / jpeg_write_scanlines / jpeg_finish_compress.
 // ---------------------------------------------------------------------------
 
+/// Raise what upstream raises for `num_components` components, if it is too
+/// many: `initial_setup` refuses more than `comp_info` can hold, and
+/// `select_scan_parameters` more than one scan can, unless the application
+/// brings a scan script, which this port does not read (P4-91).
+///
+/// Returns whether it raised.
+fn refuse_component_count(cinfo: *mut c_void, num_components: c_int) -> bool {
+    let limit: usize = if num_components > MAX_COMPONENTS as c_int {
+        MAX_COMPONENTS
+    } else {
+        MAX_COMPS_IN_SCAN
+    };
+    let refused: bool = num_components > limit as c_int;
+    if refused {
+        invoke_error_exit_parm2(cinfo, JERR_COMPONENT_COUNT, num_components, limit as c_int);
+    }
+    refused
+}
+
+/// The sampling factors of component `index`, or 1x1 if there is no such
+/// component. Both are the application's to write until the image starts.
+fn component_sampling(c: &JpegCompressPublic, index: usize) -> (c_int, c_int) {
+    let components: usize = c.num_components.clamp(0, MAX_COMPONENTS as c_int) as usize;
+    if index >= components || c.comp_info.is_null() {
+        return (1, 1);
+    }
+    // SAFETY: `comp_info` is this library's array of `MAX_COMPONENTS` entries
+    // or the application's own, which has at least `num_components`.
+    unsafe {
+        let component: *const JpegComponentInfoPublic = c.comp_info.add(index);
+        ((*component).h_samp_factor, (*component).v_samp_factor)
+    }
+}
+
 /// Derive the chroma subsampling that applies to the YCbCr luma channel,
 /// consulting `comp_info[0]` since that's what cjpeg-style callers set.
 fn subsampling_from_comp_info(
-    priv_state: &CompressPrivate,
+    c: &JpegCompressPublic,
     num_components: c_int,
 ) -> libjpeg_turbo_rs::Subsampling {
     use libjpeg_turbo_rs::Subsampling;
-    if num_components < 2 || priv_state.comp_info.is_empty() {
+    if num_components < 2 {
         // Grayscale has no meaningful subsampling; S444 is the default.
         return Subsampling::S444;
     }
-    let luma: &JpegComponentInfoCompress = &priv_state.comp_info[0];
-    match (luma.h_samp_factor, luma.v_samp_factor) {
+    match component_sampling(c, 0) {
         (1, 1) => Subsampling::S444,
         (2, 1) => Subsampling::S422,
         (2, 2) => Subsampling::S420,
@@ -10483,13 +10583,10 @@ pub unsafe extern "C" fn jpeg_start_compress(cinfo: *mut c_void, _write_all_tabl
         // max_h/v_samp_factor = max of comp_info[i].h/v_samp_factor.
         let mut max_h: c_int = 1;
         let mut max_v: c_int = 1;
-        for comp in &priv_state.comp_info {
-            if comp.h_samp_factor > max_h {
-                max_h = comp.h_samp_factor;
-            }
-            if comp.v_samp_factor > max_v {
-                max_v = comp.v_samp_factor;
-            }
+        for index in 0..MAX_COMPONENTS {
+            let (h, v): (c_int, c_int) = component_sampling(c, index);
+            max_h = max_h.max(h);
+            max_v = max_v.max(v);
         }
         c.max_h_samp_factor = max_h;
         c.max_v_samp_factor = max_v;
@@ -10537,6 +10634,9 @@ pub unsafe extern "C" fn jpeg_start_compress(cinfo: *mut c_void, _write_all_tabl
         };
         if !precision_ok {
             invoke_error_exit_parm(cinfo, JERR_BAD_PRECISION, c.data_precision);
+            return;
+        }
+        if refuse_component_count(cinfo, c.num_components) {
             return;
         }
         priv_state.pixels_u8.clear();
@@ -10699,8 +10799,7 @@ fn run_encoder_and_flush(
         return Err(ENCODE_FAILED);
     }
     let pf: PixelFormat = input_pixel_format(c);
-    let subsamp: libjpeg_turbo_rs::Subsampling =
-        subsampling_from_comp_info(priv_state, c.num_components);
+    let subsamp: libjpeg_turbo_rs::Subsampling = subsampling_from_comp_info(c, c.num_components);
     priv_state.subsampling = subsamp;
 
     let restart_interval: u16 = c.restart_interval.min(u16::MAX as c_uint) as u16;
@@ -11933,16 +12032,9 @@ pub unsafe extern "C" fn jpeg_write_raw_data(
             priv_state.raw_plane_heights = Vec::with_capacity(num_components);
 
             for comp_idx in 0..num_components {
-                // Per-component sampling factors from comp_info.
-                let (h_samp, v_samp): (usize, usize) = if comp_idx < priv_state.comp_info.len() {
-                    let ci: &JpegComponentInfoCompress = &priv_state.comp_info[comp_idx];
-                    (
-                        ci.h_samp_factor.max(1) as usize,
-                        ci.v_samp_factor.max(1) as usize,
-                    )
-                } else {
-                    (1, 1)
-                };
+                let (h_samp, v_samp): (c_int, c_int) = component_sampling(c, comp_idx);
+                let (h_samp, v_samp): (usize, usize) =
+                    (h_samp.max(1) as usize, v_samp.max(1) as usize);
 
                 // MCU-aligned plane width: ceil(image_width * h_samp / max_hsf),
                 // rounded up to the next multiple of dct_size.
@@ -11963,15 +12055,8 @@ pub unsafe extern "C" fn jpeg_write_raw_data(
         // For each component copy comp_v_samp_factor * dct_size rows from the
         // caller's JSAMPIMAGE data[comp][row_idx] into the plane buffer.
         for comp_idx in 0..num_components {
-            let (v_samp, h_samp): (usize, usize) = if comp_idx < priv_state.comp_info.len() {
-                let ci: &JpegComponentInfoCompress = &priv_state.comp_info[comp_idx];
-                (
-                    ci.v_samp_factor.max(1) as usize,
-                    ci.h_samp_factor.max(1) as usize,
-                )
-            } else {
-                (1, 1)
-            };
+            let (h_samp, v_samp): (c_int, c_int) = component_sampling(c, comp_idx);
+            let (h_samp, v_samp): (usize, usize) = (h_samp.max(1) as usize, v_samp.max(1) as usize);
             let max_hsf: usize = c.max_h_samp_factor.max(1) as usize;
             let rows_this_imcu: usize = v_samp * dct_size;
             let plane_width: usize = priv_state.raw_plane_widths[comp_idx];
@@ -12046,7 +12131,7 @@ fn run_raw_encoder_and_flush(
 
     let num_components: usize = priv_state.raw_plane_buffers.len();
     let subsampling: libjpeg_turbo_rs::Subsampling =
-        subsampling_from_comp_info(priv_state, num_components as c_int);
+        subsampling_from_comp_info(c, num_components as c_int);
 
     // `compress_raw` requires exact logical plane dimensions, not the
     // MCU-aligned buffer dimensions stored in `raw_plane_widths/heights`.
@@ -12190,7 +12275,7 @@ fn run_raw_encoder_12_and_flush(
 
     let num_components: usize = priv_state.raw_plane_buffers_12.len();
     let subsampling: libjpeg_turbo_rs::Subsampling =
-        subsampling_from_comp_info(priv_state, num_components as c_int);
+        subsampling_from_comp_info(c, num_components as c_int);
 
     // Logical (image-content) plane dimensions per the same rules
     // `compress_raw_12` validates: luma at full image size, chroma
@@ -12402,15 +12487,9 @@ pub unsafe extern "C" fn jpeg12_write_raw_data(
             priv_state.raw_plane_heights = Vec::with_capacity(num_components);
 
             for comp_idx in 0..num_components {
-                let (h_samp, v_samp): (usize, usize) = if comp_idx < priv_state.comp_info.len() {
-                    let ci: &JpegComponentInfoCompress = &priv_state.comp_info[comp_idx];
-                    (
-                        ci.h_samp_factor.max(1) as usize,
-                        ci.v_samp_factor.max(1) as usize,
-                    )
-                } else {
-                    (1, 1)
-                };
+                let (h_samp, v_samp): (c_int, c_int) = component_sampling(c, comp_idx);
+                let (h_samp, v_samp): (usize, usize) =
+                    (h_samp.max(1) as usize, v_samp.max(1) as usize);
 
                 let dct_h: usize = c.min_DCT_h_scaled_size.max(8) as usize;
                 let raw_w: usize = (image_width * h_samp).div_ceil(max_hsf).div_ceil(dct_h) * dct_h;
@@ -12429,15 +12508,8 @@ pub unsafe extern "C" fn jpeg12_write_raw_data(
         // Copy `v_samp * dct_size` rows per component from caller's
         // `*mut *mut *mut i16` into the i16 plane buffer.
         for comp_idx in 0..num_components {
-            let (v_samp, h_samp): (usize, usize) = if comp_idx < priv_state.comp_info.len() {
-                let ci: &JpegComponentInfoCompress = &priv_state.comp_info[comp_idx];
-                (
-                    ci.v_samp_factor.max(1) as usize,
-                    ci.h_samp_factor.max(1) as usize,
-                )
-            } else {
-                (1, 1)
-            };
+            let (h_samp, v_samp): (c_int, c_int) = component_sampling(c, comp_idx);
+            let (h_samp, v_samp): (usize, usize) = (h_samp.max(1) as usize, v_samp.max(1) as usize);
             let max_hsf: usize = c.max_h_samp_factor.max(1) as usize;
             let rows_this_imcu: usize = v_samp * dct_size;
             let plane_width: usize = priv_state.raw_plane_widths[comp_idx];
@@ -12653,6 +12725,9 @@ pub unsafe extern "C" fn jpeg_write_coefficients(cinfo: *mut c_void, coef_arrays
                 CString::new("jpeg_write_coefficients: coef_arrays is NULL").unwrap_or_default();
             return;
         }
+        if refuse_component_count(cinfo, c.num_components) {
+            return;
+        }
         priv_state.pending_coef_arrays = coef_arrays as *const c_void;
         priv_state.have_started = true;
         c.global_state = CSTATE_WRCOEFS;
@@ -12686,6 +12761,8 @@ pub unsafe extern "C" fn jpeg_write_coefficients(cinfo: *mut c_void, coef_arrays
 /// component's sampling factor. Matches `jcmaster.c::initial_setup`'s
 /// transcode-only path (the fields transupp's transform helpers
 /// dereference).
+///
+/// The caller has refused more components than `comp_info` can hold.
 fn populate_dst_block_dims_for_transform(c: &mut JpegCompressPublic) {
     if c.comp_info.is_null() || c.num_components <= 0 {
         return;
@@ -12765,7 +12842,14 @@ fn materialize_foreign_coef_arrays(
              call jpeg_copy_critical_parameters before jpeg_write_coefficients"
             .to_string());
     }
+    // `jpeg_write_coefficients` refused this too, but the count is the
+    // application's to change since.
     let n: usize = c.num_components as usize;
+    if n > MAX_COMPS_IN_SCAN {
+        return Err(format!(
+            "jpeg_finish_compress: {n} components, max {MAX_COMPS_IN_SCAN}"
+        ));
+    }
     if c.comp_info.is_null() {
         return Err("jpeg_finish_compress: dst cinfo has NULL comp_info; \
              call jpeg_copy_critical_parameters before jpeg_write_coefficients"

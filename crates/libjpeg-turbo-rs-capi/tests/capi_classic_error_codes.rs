@@ -67,6 +67,13 @@ const EXPECTED: &[(&str, i32, &str)] = &[
         "Buffer passed to JPEG library is too small",
     ),
     ("JERR_CANT_SUSPEND", 25, "Suspension not allowed here"),
+    // Added with P4-364: more components than `comp_info` has entries, or than
+    // a scan can take.
+    (
+        "JERR_COMPONENT_COUNT",
+        27,
+        "Too many color components: %d, max %d",
+    ),
     // Added with P4-267: what `jpeg_start_decompress` raises for a 12/16-bit
     // `out_color_space` the native decode does not deliver, as `jdcolor.c`
     // does for a conversion it does not implement.
