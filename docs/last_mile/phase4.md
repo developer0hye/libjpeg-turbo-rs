@@ -20449,3 +20449,36 @@ times more with the slot left alone, too large and 0, then with a new buffer of
 size 0, and with a block that is too small. Its 56 lines are the same on stock
 3.2.0 and on this library (`tests/capi_p4_366_output_buffer.rs`); the builds of
 all seven published tags abort in it. Two unit tests in `alloc.rs` pin the choice of the size.
+
+## P4-368. The TurboJPEG Functions Before Version 3 Had 64-Bit Sizes on Windows — **CLOSED 2026-12-30**
+
+Found 2026-12-30 by reading, in the review of P4-366. `turbojpeg.h` gives the
+functions before version 3 `unsigned long` for every size: the slot of
+`tjCompress2`, the slots of `tjTransform`, the length of the file for
+`tjDecompress2`, `tjDecompressHeader3` and `tjTransform`, and the results of
+`tjBufSize`, `TJBUFSIZE`, `tjBufSizeYUV`, `tjBufSizeYUV2`, `TJBUFSIZEYUV` and
+`tjPlaneSizeYUV`. That type has 32 bits on 64-bit Windows. `legacy.rs` had
+`usize` for it, "64-bit on modern targets". The classic functions have
+`c_ulong` and were right (`jpeg_mem_src`, `jpeg_mem_dest`).
+
+- Each call of `tjCompress2` set the four bytes behind `*jpegSize` to zero, and
+  `tjTransform` those behind the last entry of `dstSizes`. It also gave every
+  second output's length to the wrong entry.
+- With P4-366 the slot became an input, and the four bytes behind it would have
+  been the upper half of the buffer's size.
+- `tjBufSize` returned a size above 4 GiB, of which the caller kept the lower
+  32 bits. Upstream returns -1 (`turbojpeg.c:982-985`).
+
+The functions have C's type on Windows now (`src/unsigned_long.rs`). On the
+other platforms both have the same width, and the type is still `usize`, so Rust
+code that calls the functions compiles as before. `tjTransform` works on a list
+of its own and copies the lengths back, as upstream does
+(`turbojpeg.c:3130-3152`).
+
+**Status (2026-12-30): closed.** `tests/capi_p4_368_unsigned_long.rs` declares
+the functions as `turbojpeg.h` does. Under Miri for `x86_64-pc-windows-msvc` its
+four tests failed before the repair (a read past the slot in three, a wrong
+return type in one) and pass now. No Windows machine has run it yet; the job
+*Workspace build + targeted tests (windows)* does so from the release on.
+Elsewhere the tests pass before and after. Another difference on that platform,
+the width of `boolean`, is P4-334.

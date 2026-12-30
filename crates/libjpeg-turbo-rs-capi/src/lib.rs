@@ -218,6 +218,7 @@ pub mod mozjpeg_compat;
 pub mod precision;
 pub mod tj3;
 pub mod transform;
+mod unsigned_long;
 pub mod yuv;
 
 // Re-export the `extern "C"` symbols at the crate root for discoverability.

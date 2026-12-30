@@ -1133,6 +1133,10 @@ jobs:
       - name: Allocation budgets (P4-62 sibling re-measure)
         run: cargo test --locked -p libjpeg-turbo-rs --test alloc_budget_small_decode -- --nocapture
         timeout-minutes: 10
+      # Only here does C's `unsigned long` have fewer bits than a pointer.
+      - name: Sizes of the old TurboJPEG functions (P4-368)
+        run: cargo test --locked -p libjpeg-turbo-rs-capi --test capi_p4_368_unsigned_long
+        timeout-minutes: 10
 
   capi-abi-checks:
     # P2-3 / P2-4 / P2-5: per-platform C-ABI structural validation.

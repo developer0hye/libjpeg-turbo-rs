@@ -33,6 +33,11 @@
 //!
 //! Every function that takes `flags` sets and clears the same parameters of
 //! the handle with them, in [`process_flags`].
+//!
+//! The sizes are `unsigned long` in C, `ULong` here (`unsigned_long.rs`).
+
+// Only on Windows are `ULong` and `usize` two types.
+#![allow(clippy::unnecessary_cast)]
 
 use std::ffi::{c_char, c_int, c_void};
 
@@ -44,6 +49,7 @@ use crate::decompress::decompress8_within;
 use crate::header::{tj3DecompressHeader, TjRegion};
 use crate::tj3::{tj3Destroy, tj3GetErrorStr, tj3Init, tj3Set, with_handle, TJERR_FATAL};
 use crate::transform::{tj3Transform, TjTransform};
+use crate::unsigned_long::{self, ULong};
 
 // --- TJINIT values (matching turbojpeg.h `enum TJINIT`) ---
 const TJINIT_COMPRESS: c_int = 0;
@@ -117,9 +123,8 @@ pub unsafe extern "C" fn tjDestroy(handle: *mut c_void) -> c_int {
 /// `tjCompress2(handle, srcBuf, width, pitch, height, pixelFormat,
 ///              jpegBuf, jpegSize, jpegSubsamp, jpegQual, flags)`.
 ///
-/// Matches the 2.x signature: `jpegSize` is a `unsigned long *` — we
-/// accept `*mut usize` (64-bit on modern targets). `flags` set and clear the
-/// handle's parameters as upstream's do ([`process_flags`]).
+/// `flags` set and clear the handle's parameters as upstream's do
+/// ([`process_flags`]).
 /// `TJFLAG_NOREALLOC` among them decides whether a `*jpeg_buf` that is too small
 /// is an error or replaced and freed (P4-145). Below quality 96 the fast DCT is used,
 /// unless `TJFLAG_ACCURATEDCT` is given.
@@ -141,7 +146,7 @@ pub unsafe extern "C" fn tjCompress2(
     height: c_int,
     pixel_format: c_int,
     jpeg_buf: *mut *mut u8,
-    jpeg_size: *mut usize,
+    jpeg_size: *mut ULong,
     jpeg_subsamp: c_int,
     jpeg_qual: c_int,
     flags: c_int,
@@ -195,9 +200,9 @@ pub unsafe extern "C" fn tjCompress2(
         // (`turbojpeg.c:1285-1287`) — the worst case the caller was told to
         // allocate.
         // SAFETY: non-NULL, checked above.
-        let mut size: usize = unsafe { *jpeg_size };
+        let mut size: usize = unsafe { *jpeg_size } as usize;
         if flags & TJFLAG_NOREALLOC != 0 {
-            size = crate::bufsize::tj3JPEGBufSize(width, height, jpeg_subsamp);
+            size = worst_case(width, height, jpeg_subsamp);
         }
         let rc: c_int = unsafe {
             tj3Compress8(
@@ -214,7 +219,7 @@ pub unsafe extern "C" fn tjCompress2(
         // Unconditional, as upstream's `*jpegSize = (unsigned long)size;` is:
         // the legacy slot is an output.
         // SAFETY: non-NULL (checked above) and writable per the contract.
-        unsafe { *jpeg_size = size };
+        unsafe { *jpeg_size = size as ULong };
         rc
     })
 }
@@ -245,7 +250,7 @@ pub unsafe extern "C" fn tjCompress2(
 pub unsafe extern "C" fn tjDecompress2(
     handle: *mut c_void,
     jpeg_buf: *const u8,
-    jpeg_size: usize,
+    jpeg_size: ULong,
     dst_buf: *mut u8,
     width: c_int,
     pitch: c_int,
@@ -254,6 +259,7 @@ pub unsafe extern "C" fn tjDecompress2(
     flags: c_int,
 ) -> c_int {
     crate::unwind_guard!(-1, {
+        let jpeg_size: usize = jpeg_size as usize;
         let choose_factor = |inst: &mut crate::tj3::TjInstance| -> Option<FittingFactor> {
             let (Ok(width), Ok(height)) = (usize::try_from(width), usize::try_from(height)) else {
                 inst.set_error("tjDecompress2(): Invalid argument", TJERR_FATAL);
@@ -372,14 +378,14 @@ fn factor_that_fits(jpeg: &[u8], width: usize, height: usize) -> Result<FittingF
 pub unsafe extern "C" fn tjDecompressHeader3(
     handle: *mut c_void,
     jpeg_buf: *const u8,
-    jpeg_size: usize,
+    jpeg_size: ULong,
     width: *mut c_int,
     height: *mut c_int,
     jpeg_subsamp: *mut c_int,
     jpeg_colorspace: *mut c_int,
 ) -> c_int {
     crate::unwind_guard!(-1, {
-        let rc: c_int = unsafe { tj3DecompressHeader(handle, jpeg_buf, jpeg_size) };
+        let rc: c_int = unsafe { tj3DecompressHeader(handle, jpeg_buf, jpeg_size as usize) };
         if rc != 0 {
             return -1;
         }
@@ -427,8 +433,8 @@ pub unsafe extern "C" fn tjDecompressHeader3(
 /// destinations with `tjTransformBufSize()` may leave them at zero: under
 /// `TJFLAG_NOREALLOC` each slot is filled from the transformed image's
 /// geometry before the call and overwritten with the produced size afterwards
-/// (P4-151), matching `turbojpeg.c:3133-3147`. Without the flag they are
-/// forwarded unchanged, since the reallocating path derives its own capacity.
+/// (P4-151), matching `turbojpeg.c:3133-3147`. Without the flag each says how
+/// large its buffer is.
 ///
 /// The substituted capacity comes from geometry alone — never from metadata —
 /// so it cannot exceed the buffer a `tjTransformBufSize()`-sized allocation
@@ -452,14 +458,15 @@ pub unsafe extern "C" fn tjDecompressHeader3(
 pub unsafe extern "C" fn tjTransform(
     handle: *mut c_void,
     jpeg_buf: *const u8,
-    jpeg_size: usize,
+    jpeg_size: ULong,
     n: c_int,
     dst_bufs: *mut *mut u8,
-    dst_sizes: *mut usize,
+    dst_sizes: *mut ULong,
     transforms: *const TjTransform,
     flags: c_int,
 ) -> c_int {
     crate::unwind_guard!(-1, {
+        let jpeg_size: usize = jpeg_size as usize;
         // Validate before mutating instance state, as in `tjCompress2`.
         if n <= 0 || dst_bufs.is_null() || dst_sizes.is_null() || transforms.is_null() {
             // On the handle, as above.
@@ -502,7 +509,7 @@ pub unsafe extern "C" fn tjTransform(
         //    handle transforming an S444 source would come back reporting S444
         //    and silently compress differently afterwards. `probe` parses the
         //    source header into its own decoder and leaves the instance alone.
-        let prepared: Option<(Vec<usize>, Option<Vec<TjTransform>>)> = if norealloc {
+        let (mut sizes, quirk): (Vec<usize>, Option<Vec<TjTransform>>) = if norealloc {
             // `tj3Transform` validates the source itself, but not before this
             // runs — and `from_raw_parts` requires a non-null pointer even for
             // a zero-length slice, so reaching it first turns a documented -1
@@ -614,49 +621,69 @@ pub unsafe extern "C" fn tjTransform(
                 }));
                 Some(copy)
             };
-            Some((sizes, quirk))
+            (sizes, quirk)
         } else {
-            None
+            let mut sizes: Vec<usize> = Vec::new();
+            if sizes.try_reserve_exact(n as usize).is_err() {
+                // SAFETY: `with_handle` NULL-checks the handle itself.
+                let _ = unsafe {
+                    crate::tj3::with_handle(handle, |inst: &mut crate::tj3::TjInstance| {
+                        inst.set_error(
+                            "tjTransform: Memory allocation failure",
+                            crate::tj3::TJERR_FATAL,
+                        );
+                    })
+                };
+                return -1;
+            }
+            sizes.extend((0..n as usize).map(|index: usize| {
+                // SAFETY: both arrays have `n` entries per the contract. The
+                // size slot of a NULL buffer means nothing and may never have
+                // been written.
+                unsafe {
+                    if (*dst_bufs.add(index)).is_null() {
+                        0
+                    } else {
+                        *dst_sizes.add(index) as usize
+                    }
+                }
+            }));
+            (sizes, None)
         };
 
-        let rc: c_int = match prepared {
-            Some((mut sizes, quirk)) => {
-                // SAFETY: as the direct call below, with a local capacity array
-                // standing in for the caller's output slots and, on a cold
-                // handle, the COPYNONE-forced copy standing in for the
-                // caller's transforms.
-                let rc: c_int = unsafe {
-                    tj3Transform(
-                        handle,
-                        jpeg_buf,
-                        jpeg_size,
-                        n,
-                        dst_bufs,
-                        sizes.as_mut_ptr(),
-                        quirk
-                            .as_ref()
-                            .map_or(transforms, |q: &Vec<TjTransform>| q.as_ptr()),
-                    )
-                };
-                // Upstream copies the produced sizes back unconditionally
-                // (`turbojpeg.c:3151-3152`), so a caller reading `dstSizes`
-                // after a partial failure sees what was written.
-                for (index, size) in sizes.iter().enumerate() {
-                    // SAFETY: `dst_sizes` has `n` entries per the contract.
-                    unsafe { *dst_sizes.add(index) = *size };
-                }
-                rc
-            }
-            // SAFETY: the caller's slots carry their own capacities when the
-            // flag is unset, which is the reallocating path.
-            None => unsafe {
-                tj3Transform(
-                    handle, jpeg_buf, jpeg_size, n, dst_bufs, dst_sizes, transforms,
-                )
-            },
+        // SAFETY: the caller's pointers, passed on, with a capacity array of
+        // `n` entries standing in for the size slots and, on a cold handle, the
+        // COPYNONE-forced copy standing in for the transforms.
+        let rc: c_int = unsafe {
+            tj3Transform(
+                handle,
+                jpeg_buf,
+                jpeg_size,
+                n,
+                dst_bufs,
+                sizes.as_mut_ptr(),
+                quirk
+                    .as_ref()
+                    .map_or(transforms, |q: &Vec<TjTransform>| q.as_ptr()),
+            )
         };
+        // Upstream copies the produced sizes back unconditionally
+        // (`turbojpeg.c:3151-3152`), so a caller reading `dstSizes` after a
+        // partial failure sees what was written.
+        for (index, size) in sizes.iter().enumerate() {
+            // SAFETY: `dst_sizes` has `n` entries per the contract.
+            unsafe { *dst_sizes.add(index) = *size as ULong };
+        }
         rc
     })
+}
+
+/// The size of a buffer that a caller sized with `tjBufSize`, for the calls that
+/// cannot say it. 0 where `tjBufSize` has no answer because `unsigned long`
+/// cannot hold it, as upstream has it then (`turbojpeg.c:982-985`).
+fn worst_case(width: c_int, height: c_int, subsamp: c_int) -> usize {
+    let size: usize = crate::bufsize::tj3JPEGBufSize(width, height, subsamp);
+    unsigned_long::checked(size).map_or(0, |_| size)
 }
 
 /// Geometry-only destination capacities for the legacy NOREALLOC bridge,
@@ -696,7 +723,7 @@ fn legacy_norealloc_capacities(
     sizes.extend(transforms.iter().map(|xform: &TjTransform| {
         let (w, h, subsamp) =
             crate::transform::transformed_specs(width, height, src_subsamp, xform);
-        crate::bufsize::tj3JPEGBufSize(w, h, subsamp)
+        worst_case(w, h, subsamp)
     }));
     Some(sizes)
 }
@@ -883,31 +910,26 @@ fn process_flags(handle: *mut c_void, flags: c_int, operation: Operation) {
 /// `tjBufSize(width, height, jpegSubsamp) -> unsigned long`.
 ///
 /// Mirrors the C wrapper semantics in `turbojpeg.c`: internally delegates
-/// to `tj3JPEGBufSize` and returns `(unsigned long)-1` (usize::MAX) when
-/// the TJ3 helper returns 0 (invalid input or overflow), so callers that
+/// to `tj3JPEGBufSize` and returns `(unsigned long)-1` when the TJ3 helper
+/// returns 0 (invalid input or overflow), so callers that
 /// compare against `(unsigned long)-1` — as `tjunittest.c::overflowTest`
 /// does — see a stable "error" sentinel.
 #[no_mangle]
-pub extern "C" fn tjBufSize(width: c_int, height: c_int, jpeg_subsamp: c_int) -> usize {
-    crate::unwind_guard!(usize::MAX, {
-        let retval: usize = crate::bufsize::tj3JPEGBufSize(width, height, jpeg_subsamp);
-        if retval == 0 {
-            usize::MAX
-        } else {
-            retval
-        }
+pub extern "C" fn tjBufSize(width: c_int, height: c_int, jpeg_subsamp: c_int) -> ULong {
+    crate::unwind_guard!(ULong::MAX, {
+        unsigned_long::or_error(crate::bufsize::tj3JPEGBufSize(width, height, jpeg_subsamp))
     })
 }
 
 /// `TJBUFSIZE(width, height) -> unsigned long` — TurboJPEG 1.0 legacy
 /// upper-bound sizing helper that assumes 4:4:4 and the widest worst
-/// case. Returns `(unsigned long)-1` (usize::MAX) on invalid input, per
-/// the historical contract in `turbojpeg.c`.
+/// case. Returns `(unsigned long)-1` on invalid input, per the historical
+/// contract in `turbojpeg.c`.
 #[no_mangle]
-pub extern "C" fn TJBUFSIZE(width: c_int, height: c_int) -> usize {
-    crate::unwind_guard!(usize::MAX, {
+pub extern "C" fn TJBUFSIZE(width: c_int, height: c_int) -> ULong {
+    crate::unwind_guard!(ULong::MAX, {
         if width < 1 || height < 1 {
-            return usize::MAX;
+            return ULong::MAX;
         }
         // Matches turbojpeg.c: PAD(width, 16) * PAD(height, 16) * 6 + 2048.
         let pad_w: usize = ((width as usize) + 15) & !15;
@@ -916,44 +938,39 @@ pub extern "C" fn TJBUFSIZE(width: c_int, height: c_int) -> usize {
             .checked_mul(pad_h)
             .and_then(|v| v.checked_mul(6))
             .and_then(|v| v.checked_add(2048))
-            .unwrap_or(usize::MAX)
+            .map_or(ULong::MAX, unsigned_long::or_error)
     })
 }
 
 /// `TJBUFSIZEYUV(width, height, subsamp) -> unsigned long` — TurboJPEG
 /// 1.1 legacy helper that delegates to `tjBufSizeYUV`.
 #[no_mangle]
-pub extern "C" fn TJBUFSIZEYUV(width: c_int, height: c_int, subsamp: c_int) -> usize {
-    crate::unwind_guard!(usize::MAX, { tjBufSizeYUV(width, height, subsamp) })
+pub extern "C" fn TJBUFSIZEYUV(width: c_int, height: c_int, subsamp: c_int) -> ULong {
+    crate::unwind_guard!(ULong::MAX, { tjBufSizeYUV(width, height, subsamp) })
 }
 
 /// `tjBufSizeYUV(width, height, subsamp) -> unsigned long` — TurboJPEG
 /// 1.1 legacy wrapper that hard-codes `align = 4`.
 #[no_mangle]
-pub extern "C" fn tjBufSizeYUV(width: c_int, height: c_int, subsamp: c_int) -> usize {
-    crate::unwind_guard!(usize::MAX, { tjBufSizeYUV2(width, 4, height, subsamp) })
+pub extern "C" fn tjBufSizeYUV(width: c_int, height: c_int, subsamp: c_int) -> ULong {
+    crate::unwind_guard!(ULong::MAX, { tjBufSizeYUV2(width, 4, height, subsamp) })
 }
 
 /// `tjBufSizeYUV2(width, align, height, subsamp) -> unsigned long`.
 ///
-/// Delegates to `tj3YUVBufSize` and returns `(unsigned long)-1`
-/// (usize::MAX) on the 0-return error path, matching the C wrapper in
-/// `turbojpeg.c`. `tjunittest.c::overflowTest` relies on this sentinel
-/// when `align` is a non-power-of-two or negative value.
+/// Delegates to `tj3YUVBufSize` and returns `(unsigned long)-1` on the
+/// 0-return error path, matching the C wrapper in `turbojpeg.c`.
+/// `tjunittest.c::overflowTest` relies on this sentinel when `align` is a
+/// non-power-of-two or negative value.
 #[no_mangle]
 pub extern "C" fn tjBufSizeYUV2(
     width: c_int,
     align: c_int,
     height: c_int,
     subsamp: c_int,
-) -> usize {
-    crate::unwind_guard!(usize::MAX, {
-        let retval: usize = crate::bufsize::tj3YUVBufSize(width, align, height, subsamp);
-        if retval == 0 {
-            usize::MAX
-        } else {
-            retval
-        }
+) -> ULong {
+    crate::unwind_guard!(ULong::MAX, {
+        unsigned_long::or_error(crate::bufsize::tj3YUVBufSize(width, align, height, subsamp))
     })
 }
 
@@ -968,15 +985,11 @@ pub extern "C" fn tjPlaneSizeYUV(
     stride: c_int,
     height: c_int,
     subsamp: c_int,
-) -> usize {
-    crate::unwind_guard!(usize::MAX, {
-        let retval: usize =
+) -> ULong {
+    crate::unwind_guard!(ULong::MAX, {
+        let size: usize =
             crate::bufsize::tj3YUVPlaneSize(component_id, width, stride, height, subsamp);
-        if retval == 0 {
-            usize::MAX
-        } else {
-            retval
-        }
+        unsigned_long::or_error(size)
     })
 }
 

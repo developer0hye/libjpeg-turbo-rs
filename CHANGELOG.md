@@ -120,6 +120,15 @@ and `git log` between tags.
   not affected. **Behaviour change:** `*jpegSize` has to be the size of the
   buffer when the call is made, as `turbojpeg.h` says; it was ignored without
   `TJPARAM_NOREALLOC` before.
+- **On 64-bit Windows the TurboJPEG functions before version 3 wrote past the
+  caller's size variables** (P4-368; every published capi, 0.1.0-0.3.2).
+  `unsigned long` has 32 bits there. `tjCompress2` wrote eight bytes to
+  `*jpegSize`, and `tjTransform` eight for each entry of `dstSizes`, so the
+  variable or the memory behind it was set to zero. `tjDecompress2`,
+  `tjDecompressHeader3` and `tjTransform` read a length of 64 bits where a
+  caller passes 32. All sizes of these functions have C's type now, and
+  `tjBufSize` and the other size functions return -1 for a size that 32 bits
+  cannot hold. In Rust, the types of these functions change on Windows only.
 - **A short image file could end the process in the BMP and PNG loaders**
   (P4-355; every published core, 0.1.0-0.10.2, and capi, 0.1.0-0.3.2). The BMP
   loader took its pixel buffer from the header before it compared the size
