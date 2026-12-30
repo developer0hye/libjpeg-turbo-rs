@@ -12770,7 +12770,7 @@ rather than fail an assertion, and that fails the step too.
 Not covered: no 32-bit target other than armv7 runs these suites (i686 and
 32-bit Windows were not built), and the published-version scope is in
 `docs/security/AFFECTED_VERSIONS.md`. Found along the way and filed:
-[P4-321](#p4-321-the-memmgr-unit-tests-cinfomock-is-smaller-than-the-mirror-the-sarray-precision-probe-reads-on-32-bit-targets--open)
+[P4-321](#p4-321-the-memmgr-unit-tests-cinfomock-is-smaller-than-the-mirror-the-sarray-precision-probe-reads-on-32-bit-targets--closed-2026-12-31)
 (#767) and
 [P4-322](#p4-322-jpeg_abort_compress-rewinds-next_scanline-which-stock-leaves-for-jpeg_start_compress--open)
 (#768).
@@ -19440,7 +19440,7 @@ the stale P4-139 state.
    section.
 2. Nothing else in the Stage 0 list is duplicated or older than its section.
 
-## P4-321. The `memmgr` Unit Tests' `CinfoMock` Is Smaller Than the Mirror the `sarray` Precision Probe Reads on 32-Bit Targets — **OPEN**
+## P4-321. The `memmgr` Unit Tests' `CinfoMock` Is Smaller Than the Mirror the `sarray` Precision Probe Reads on 32-Bit Targets — **CLOSED 2026-12-31**
 
 **GitHub:** [#767](https://github.com/developer0hye/libjpeg-turbo-rs/issues/767) — filed 2026-12-05 by the code review of the [P4-196](#p4-196-jpeg_abort--jpeg_destroy-and-the-memory-managers-precision-probe-hardcode-is_decompressor-at-byte-32-which-is-an-lp64-only-offset--closed-2026-12-05) fix (#616), which does not cause it.
 
@@ -19466,6 +19466,11 @@ reaches the library. Found by reading, not reproduced.
    as the mock meets both.
 2. A `const` assertion fails if the mock is smaller or less aligned than
    that mirror again.
+
+**Status (2026-12-31): closed (#767).** Miri reported the read for armv7. The mock
+has the length of `JpegCompressPublic` behind its two pointers and is aligned to
+8 bytes, and a `const` assertion compares it with the mirror. The unit tests pass
+under Miri for i686 and armv7.
 
 ## P4-322. `jpeg_abort_compress` Rewinds `next_scanline`, Which Stock Leaves for `jpeg_start_compress` — **OPEN**
 

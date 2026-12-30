@@ -1397,22 +1397,29 @@ pub unsafe fn destroy_memory_mgr(mgr: *mut JpegMemoryMgr) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::jpeglib::JpegCompressPublic;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    /// Minimal `jpeg_common_struct` mimic: `err` + `mem` + trailing
-    /// padding. The vtable only reads the second pointer slot.
-    #[repr(C)]
+    /// `err` + `mem` + zeros, as long as a compressor. The vtable reads the
+    /// second pointer slot, and `alloc_sarray` the `data_precision`.
+    #[repr(C, align(8))]
     struct CinfoMock {
         err: *mut c_void,
         mem: *mut JpegMemoryMgr,
-        _tail: [usize; 14],
+        _tail: [u8; std::mem::size_of::<JpegCompressPublic>()],
     }
+
+    // On armhf the mirror is longer and more aligned than its pointers (P4-321).
+    const _: () = assert!(
+        std::mem::size_of::<CinfoMock>() >= std::mem::size_of::<JpegCompressPublic>()
+            && std::mem::align_of::<CinfoMock>() >= std::mem::align_of::<JpegCompressPublic>()
+    );
 
     fn with_cinfo<F: FnOnce(&mut CinfoMock)>(f: F) {
         let mut cinfo: CinfoMock = CinfoMock {
             err: std::ptr::null_mut(),
             mem: std::ptr::null_mut(),
-            _tail: [0; 14],
+            _tail: [0; std::mem::size_of::<JpegCompressPublic>()],
         };
         cinfo.mem = create_memory_mgr();
         f(&mut cinfo);
