@@ -10,6 +10,11 @@
 //! `actual_cb_w == 2` and deliberately pins the box-filter fallback
 //! gate instead.
 //!
+//! Progressive files and files with one scan per component take another way:
+//! their component planes are complete before the first row is upsampled. That
+//! driver has its own choice of the neighbouring chroma rows, so it gets its
+//! own matrix, with widths around the 16 and 32 pixels of a vector step.
+//!
 //! Skip rule: missing C tools soft-skip locally, hard-fail in CI.
 
 mod helpers;
@@ -31,6 +36,17 @@ fn test_pixels(width: usize, height: usize) -> Vec<u8> {
     pixels
 }
 
+/// How the file is divided into scans.
+#[derive(Clone, Copy, Debug)]
+enum Scans {
+    /// One baseline scan: decoded and converted by rows of MCUs.
+    Interleaved,
+    /// Whole component planes first.
+    Progressive,
+    /// Whole component planes first.
+    OnePerComponent,
+}
+
 fn run_case(
     cjpeg: &std::path::Path,
     djpeg: &std::path::Path,
@@ -38,8 +54,12 @@ fn run_case(
     h: usize,
     sample: &str,
     quality: &str,
+    scans: Scans,
 ) {
-    let dir = std::env::temp_dir().join(format!("h2v1_stream_{}_{w}x{h}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!(
+        "h2v1_stream_{}_{w}x{h}_{sample}_{quality}_{scans:?}",
+        std::process::id()
+    ));
     std::fs::create_dir_all(&dir).expect("temp dir");
     let ppm_path = dir.join("input.ppm");
     let pixels = test_pixels(w, h);
@@ -49,11 +69,20 @@ fn run_case(
         f.write_all(&pixels).expect("body");
     }
 
-    let cjpeg_out = Command::new(cjpeg)
-        .args(["-sample", sample, "-quality", quality])
-        .arg(&ppm_path)
-        .output()
-        .expect("run cjpeg");
+    let mut command: Command = Command::new(cjpeg);
+    command.args(["-sample", sample, "-quality", quality]);
+    match scans {
+        Scans::Interleaved => {}
+        Scans::Progressive => {
+            command.arg("-progressive");
+        }
+        Scans::OnePerComponent => {
+            let script: std::path::PathBuf = dir.join("scans.txt");
+            std::fs::write(&script, "0;\n1;\n2;\n").expect("write scan script");
+            command.arg("-scans").arg(script);
+        }
+    }
+    let cjpeg_out = command.arg(&ppm_path).output().expect("run cjpeg");
     assert!(
         cjpeg_out.status.success(),
         "cjpeg {w}x{h} {sample}: {}",
@@ -97,20 +126,28 @@ fn run_case(
         .count();
     assert_eq!(
         diff_count, 0,
-        "{w}x{h} {sample} q{quality}: {diff_count} bytes differ from djpeg \
-         — the row-streaming fused path must stay byte-exact (issue #350)"
+        "{w}x{h} {sample} q{quality} {scans:?}: {diff_count} bytes differ from djpeg \
+         — the fused upsample+colour paths must stay byte-exact (issue #350)"
     );
 
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-#[test]
-fn h2v1_and_h1v2_decode_byte_exact_vs_djpeg_across_geometries() {
+/// The two programs of libjpeg-turbo, or `None` where the test may skip.
+fn c_tools() -> Option<(std::path::PathBuf, std::path::PathBuf)> {
     let (Some(cjpeg), Some(djpeg)) = (helpers::cjpeg_path(), helpers::djpeg_path()) else {
         if helpers::is_ci() {
             panic!("cjpeg/djpeg must be installed in CI — the #350 gate cannot skip");
         }
         eprintln!("SKIP: cjpeg/djpeg not found");
+        return None;
+    };
+    Some((cjpeg, djpeg))
+}
+
+#[test]
+fn h2v1_and_h1v2_decode_byte_exact_vs_djpeg_across_geometries() {
+    let Some((cjpeg, djpeg)) = c_tools() else {
         return;
     };
 
@@ -129,7 +166,36 @@ fn h2v1_and_h1v2_decode_byte_exact_vs_djpeg_across_geometries() {
     for &(w, h) in &geometries {
         for sample in ["2x1", "1x2"] {
             for quality in ["85", "97"] {
-                run_case(&cjpeg, &djpeg, w, h, sample, quality);
+                run_case(&cjpeg, &djpeg, w, h, sample, quality, Scans::Interleaved);
+            }
+        }
+    }
+}
+
+#[test]
+fn whole_planes_decode_byte_exact_vs_djpeg_across_geometries() {
+    let Some((cjpeg, djpeg)) = c_tools() else {
+        return;
+    };
+
+    let geometries: [(usize, usize); 12] = [
+        (16, 16),
+        (15, 9),
+        (17, 17),
+        (3, 5),
+        (5, 3),
+        (7, 7),
+        (31, 34),
+        (33, 31),
+        (48, 33),
+        (65, 18),
+        (101, 40),
+        (319, 65),
+    ];
+    for &(w, h) in &geometries {
+        for sample in ["2x2", "2x1", "1x2", "1x1"] {
+            for scans in [Scans::Progressive, Scans::OnePerComponent] {
+                run_case(&cjpeg, &djpeg, w, h, sample, "90", scans);
             }
         }
     }

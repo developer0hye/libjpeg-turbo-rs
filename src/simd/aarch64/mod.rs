@@ -10,21 +10,17 @@ use alloc::{format, vec};
 pub mod color;
 pub mod color_encode;
 // Kept reachable but unreferenced. Making the arch modules crate-private
-// (P4-135 criterion 2, #474) turned `dead_code` into a real signal here: 33
-// NEON items in these three modules are called by neither the library nor any
-// test. 26 of them are in `idct_scaled`, which is independent confirmation of
-// **P4-71** — scaled decode never dispatches to the SIMD reduced-size IDCT on
-// any architecture, so those kernels have never had a caller.
-//
-// Allowed rather than deleted: removing them would discard working kernels
-// that P4-71 exists to start using. The allow is scoped to these three modules
-// so genuine dead code elsewhere in the backend still fails the build.
+// (P4-135 criterion 2, #474) turned `dead_code` into a real signal here: some
+// NEON items in `downsample` and `quantize` are called by neither the library
+// nor any test. The allow is scoped to these two modules so genuine dead code
+// elsewhere in the backend still fails the build.
 #[allow(dead_code)]
 pub mod downsample;
 pub mod fdct;
+#[cfg(target_endian = "little")]
+pub(crate) mod huffman_batch;
 pub mod idct;
-#[allow(dead_code)]
-pub mod idct_scaled;
+pub(crate) mod idct_scaled;
 pub mod merged;
 #[allow(dead_code)]
 pub mod quantize;
@@ -40,6 +36,8 @@ pub fn routines() -> SimdRoutines {
         idct_float: crate::simd::scalar::scalar_idct_float,
         ycbcr_to_rgb_row: color::neon_ycbcr_to_rgb_row,
         fancy_upsample_h2v1: upsample::neon_fancy_upsample_h2v1,
+        half_chroma_row: |_| None,
+        gray_row: |_| None,
     }
 }
 
@@ -736,9 +734,9 @@ mod tests {
     /// memcpy reads up to 16 bytes past the slice end (heap-buffer-overflow
     /// under AddressSanitizer). Test exact width boundaries where this
     /// would trip: 16, 24, 32, 48, 64, 80 pixels (each = exact multiple
-    /// of an LD3 chunk size). The input slice is sized to `width * bpp`
-    /// exactly, with no trailing padding — same shape as the encode
-    /// pipeline's per-row slice.
+    /// of an LD3 chunk size, 16 or 8 pixels at the time). The input slice is
+    /// sized to `width * bpp` exactly, with no trailing padding — same shape
+    /// as the encode pipeline's per-row slice.
     #[test]
     fn neon_rgb_to_ycbcr_no_tail_overread_at_boundary_widths() {
         for width in [16usize, 24, 32, 48, 64, 80, 96, 112, 128] {

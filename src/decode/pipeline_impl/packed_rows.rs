@@ -1,9 +1,9 @@
-use super::{color::fancy_h2v2_row_dispatch, Decoder, RawStreamState};
+use super::{color::HalfChromaRows, Decoder, RawStreamState};
 use crate::api::raw_strips::RawGeometry;
 use crate::common::error::{JpegError, Result};
 use crate::common::layout::checked_span;
 use crate::common::try_alloc::try_zeroed_bytes;
-use crate::common::types::{ColorSpace, DecodeLimits, FrameHeader};
+use crate::common::types::{ColorSpace, DecodeLimits, FrameHeader, PixelFormat};
 use alloc::{string::String, vec::Vec};
 
 /// Decode packed RGB rows without allocating a full decoded image.
@@ -115,14 +115,14 @@ pub fn for_each_rgb_row_with_limits(
 
     let chroma_width: usize = geometry.components[1].width;
     let chroma_row_bytes: usize = checked_span(&[chroma_width, 2], "upsampled chroma row")?;
-    let mut chroma: [Vec<u8>; 2] = [
-        try_zeroed_bytes(chroma_row_bytes, "upsampled chroma row")?,
-        try_zeroed_bytes(chroma_row_bytes, "upsampled chroma row")?,
-    ];
 
     if chroma_width <= 2 {
         // The standard decoder selects box replication for very narrow chroma,
         // which needs no cross-strip vertical neighbor.
+        let mut chroma: [Vec<u8>; 2] = [
+            try_zeroed_bytes(chroma_row_bytes, "upsampled chroma row")?,
+            try_zeroed_bytes(chroma_row_bytes, "upsampled chroma row")?,
+        ];
         for strip in 0..geometry.strip_count {
             decoder.raw_stream_strip(&mut state, &geometry, strip, &mut current)?;
             let rows: usize = geometry
@@ -151,6 +151,12 @@ pub fn for_each_rgb_row_with_limits(
         }
         return Ok(());
     }
+
+    let upsampled_len: usize =
+        HalfChromaRows::upsampled_len(&decoder, PixelFormat::Rgb, chroma_row_bytes)?;
+    let mut upsampled: Vec<u8> = try_zeroed_bytes(upsampled_len, "upsampled chroma row")?;
+    let mut converter: HalfChromaRows<'_> =
+        HalfChromaRows::new(&decoder, PixelFormat::Rgb, chroma_width, &mut upsampled)?;
 
     // Keep at most two iMCU strips. Single-strip images need no lookahead;
     // multi-strip images decode the next strip lazily when the current strip's
@@ -181,7 +187,8 @@ pub fn for_each_rgb_row_with_limits(
                 decoder.raw_stream_strip(&mut state, &geometry, strip + 1, &mut ahead)?;
             }
             let chroma_row: usize = y / 2;
-            for chroma_idx in 0..2 {
+            // The current row of a plane and its vertical neighbor.
+            let filter_rows = |chroma_idx: usize| -> (&[u8], &[u8]) {
                 let stride: usize = geometry.components[chroma_idx + 1].padded_width;
                 let plane: &[u8] = &current[chroma_idx + 1];
                 let current_row: &[u8] =
@@ -201,20 +208,18 @@ pub fn for_each_rgb_row_with_limits(
                 } else {
                     current_row
                 };
-                fancy_h2v2_row_dispatch(
-                    current_row,
-                    neighbor,
-                    &mut chroma[chroma_idx],
-                    chroma_width,
-                );
-            }
+                (current_row, neighbor)
+            };
+            let (cb, cb_neighbor) = filter_rows(0);
+            let (cr, cr_neighbor) = filter_rows(1);
             let luma_start: usize = y * geometry.components[0].padded_width;
-            decoder.ycbcr_to_rgb_row(
+            converter.convert(
+                &decoder,
                 &current[0][luma_start..luma_start + width],
-                &chroma[0],
-                &chroma[1],
+                [cb, cr],
+                Some([cb_neighbor, cr_neighbor]),
                 &mut rgb,
-                width,
+                y,
             );
             emit(&rgb)?;
         }

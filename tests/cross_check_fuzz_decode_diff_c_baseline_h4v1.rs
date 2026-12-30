@@ -16,7 +16,8 @@
 //! *non-SIMD* jidctint.c) and the x86 SSE2/AVX2 ports used i32 4-lane math, so
 //! they kept the un-wrapped `46080` and saturated to white. The fix narrows
 //! the scalar pass-1 workspace to i16 and routes this AC-all-zero shape through
-//! the scalar IDCT in the SSE2/AVX2 cores. See
+//! the scalar IDCT in the SSE2 core (and in the AVX2 core until 2026-12-30, when
+//! that got C's own shortcut). See
 //! `src/decode/idct.rs::idct_8x8` and `src/simd/x86_64/{idct,avx2_idct}.rs`.
 //!
 //! The divergence was x86-SIMD-specific (verified bit-identical between C-x86

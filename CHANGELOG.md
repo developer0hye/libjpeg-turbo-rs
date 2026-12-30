@@ -63,6 +63,9 @@ and `git log` between tags.
 - A scan whose DC Huffman table has a symbol above 15, in lossless files above
   16, is refused with `CorruptData`, as `djpeg` refuses it. Such files decoded
   to garbage before (P4-277).
+- On x86-64 with AVX2, blocks whose coefficients lie in the first row alone
+  and are far out of range, as in damaged files, decode to the same samples as
+  with libjpeg-turbo's AVX2 code (P4-20, still open for SSE2).
 
 ### Changed
 
@@ -92,7 +95,23 @@ and `git log` between tags.
   - decoding with the fast and floating-point IDCT: 15.5 to 12.5 ms and 13.5
     to 11.4 ms (#800);
   - nearest-neighbour upsampling: 4:2:0 to RGB 18.4 to 15.9 ms, 4:2:2 to
-    RGB565 31.5 to 20.9 ms (#801).
+    RGB565 31.5 to 20.9 ms (#801);
+  - decoding at 1/2 and 1/4 size, whose 4x4 and 2x2 transforms now run vector
+    kernels on NEON, SSE2, AVX2 and simd128 (P4-71, #803). For a 1920x1200
+    photo the time at 1/2 fell by 20% and at 1/4 by 19%; on an Intel i5-10400
+    by 18% and 20%;
+  - on 64-bit Arm, encoding RGB, RGBA, BGR and BGRA with one Huffman pass:
+    4:2:0 at quality 75 5.8 to 3.2 ms, 4:4:4 9.2 to 5.0 ms, where
+    libjpeg-turbo 3.2.0 takes 5.1 and 8.3 ms (#804).
+- Decoding on x86-64 with AVX2 is faster: new kernels for the accurate integer
+  IDCT, for YCbCr to every packed 8-bit format, for 4:2:0 and 4:2:2 chroma
+  (upsampled and converted in one pass) and for gray to the same formats. On an
+  Intel i5-10400 the 25 files of the README's decode table take 2.5 to 33.1%
+  less time than with the old kernels when built with Rust 1.101.0, and 2.6 to
+  40.0% less with 1.98.0. The structure of the IDCT and the fused chroma pass
+  follow ideas from
+  [lamelle-jpeg](https://github.com/AzAvalon/lamelle-jpeg) and
+  [Bun](https://github.com/oven-sh/bun/pull/49024).
 
 ## [0.10.2] - 2026-12-11
 

@@ -15,7 +15,9 @@
 //! destination is a heap allocation of *exactly* the documented footprint, so
 //! one byte too many is a heap-buffer-overflow under ASan, and a canary-padded
 //! twin catches the same defect on legs without a sanitizer (and catches a
-//! short-stride write *inside* the footprint, which ASan cannot see).
+//! short-stride write *inside* the footprint, which ASan cannot see). The AVX2
+//! color kernels store with `asm!`, which ASan does not see either: for those
+//! only the canaries catch an overrun.
 //!
 //! Every module in the codebase whose name ends `kernel_bounds_tests` is
 //! selected by the `sanitizers.yml` coverage step; keep the suffix when moving
@@ -23,13 +25,21 @@
 
 #![cfg(all(feature = "simd", any(target_arch = "aarch64", target_arch = "x86_64")))]
 
+#[cfg(target_arch = "x86_64")]
+use crate::common::types::PixelFormat;
+use crate::decode::idct_scaled::{idct_2x2, idct_4x4};
 use crate::simd::scalar;
 use crate::simd::simd_parity_tests::{random_coeffs, random_quant, Mulberry32};
 
-/// Row strides for the strided 8x8 IDCT writes: the contiguous minimum, odd
-/// strides that misalign every row after the first, a power of two, and a
-/// plane-width stride.
-const STRIDES: [usize; 7] = [8, 9, 13, 16, 17, 64, 641];
+/// The signature every strided IDCT kernel shares.
+type StridedIdct = unsafe fn(&[i16; 64], &[u16; 64], *mut u8, usize);
+
+/// Row strides for the strided IDCT writes of `size` rows: the contiguous
+/// minimum, odd strides that misalign every row after the first, a power of
+/// two, and a plane-width stride.
+fn strides(size: usize) -> [usize; 7] {
+    [size, size + 1, 13, 16, 17, 64, 641]
+}
 
 /// Canary bytes. Two of them, because a stray write that happens to store the
 /// canary's own value is invisible against that canary.
@@ -38,17 +48,27 @@ const CANARIES: [u8; 2] = [0xA5, 0x5A];
 /// Bytes of canary in front of and behind the footprint in the padded buffer.
 const MARGIN: usize = 32;
 
-/// The signature every strided 8x8 islow IDCT kernel shares.
-type StridedIdct = unsafe fn(&[i16; 64], &[u16; 64], *mut u8, usize);
+/// Bytes a strided write of `size` rows may touch: the rows start `stride`
+/// apart and the last one ends `size` bytes in, the `7 * stride + 8`,
+/// `3 * stride + 4` or `stride + 2` every kernel documents.
+fn strided_footprint(size: usize, stride: usize) -> usize {
+    (size - 1) * stride + size
+}
 
-/// Bytes a strided 8x8 write may touch: rows 0..7 start `stride` apart and the
-/// last one ends 8 bytes in — the `7 * stride + 8` every kernel documents.
-fn strided_footprint(stride: usize) -> usize {
-    7 * stride + 8
+/// The scalar kernel's `size * size` pixels.
+fn scalar_block(size: usize, coeffs: &[i16; 64], quant: &[u16; 64]) -> Vec<u8> {
+    let mut block: Vec<u8> = vec![0u8; size * size];
+    match size {
+        8 => scalar::scalar_idct_islow(coeffs, quant, block[..].as_mut().try_into().unwrap()),
+        4 => idct_4x4(coeffs, quant, block[..].as_mut().try_into().unwrap()),
+        2 => idct_2x2(coeffs, quant, block[..].as_mut().try_into().unwrap()),
+        _ => unreachable!("no strided kernel writes {size} rows"),
+    }
+    block
 }
 
 /// Run one strided kernel twice — into an allocation of exactly the footprint
-/// and into a canary-padded buffer — and assert the 64 pixels equal the scalar
+/// and into a canary-padded buffer — and assert its pixels equal the scalar
 /// reference while every byte outside them is untouched.
 ///
 /// The exact allocation goes first so that, under ASan, a store past the last
@@ -58,23 +78,23 @@ fn strided_footprint(stride: usize) -> usize {
 fn assert_strided_idct_matches_scalar(
     kernel_name: &str,
     kernel: StridedIdct,
+    size: usize,
     coeffs: &[i16; 64],
     quant: &[u16; 64],
     stride: usize,
     case: &str,
 ) {
-    let mut expected: [u8; 64] = [0u8; 64];
-    scalar::scalar_idct_islow(coeffs, quant, &mut expected);
-    let footprint: usize = strided_footprint(stride);
+    let expected: Vec<u8> = scalar_block(size, coeffs, quant);
+    let footprint: usize = strided_footprint(size, stride);
     // The pixel a footprint offset must hold, or `None` for an inter-row gap.
     let pixel_at = |offset: usize| -> Option<u8> {
-        (offset % stride < 8).then(|| expected[(offset / stride) * 8 + offset % stride])
+        (offset % stride < size).then(|| expected[(offset / stride) * size + offset % stride])
     };
 
     for canary in CANARIES {
         let mut exact: Vec<u8> = vec![canary; footprint];
-        // SAFETY: exactly the documented `7 * stride + 8` writable bytes; the
-        // CPU feature was checked by the caller.
+        // SAFETY: exactly the documented footprint in writable bytes; the CPU
+        // feature was checked by the caller.
         unsafe {
             kernel(coeffs, quant, exact.as_mut_ptr(), stride);
         }
@@ -88,7 +108,7 @@ fn assert_strided_idct_matches_scalar(
 
         let mut padded: Vec<u8> = vec![canary; MARGIN + footprint + MARGIN];
         // SAFETY: the pointer at `MARGIN` has `footprint + MARGIN` writable
-        // bytes behind it, more than the `7 * stride + 8` required.
+        // bytes behind it, more than the footprint required.
         unsafe {
             kernel(coeffs, quant, padded.as_mut_ptr().add(MARGIN), stride);
         }
@@ -107,23 +127,39 @@ fn assert_strided_idct_matches_scalar(
 }
 
 /// Drive one strided kernel across every stride with random blocks, DC-only
-/// blocks (the AVX2 core's pure-DC fill shortcut stores through the stride on
-/// its own code path) and the all-zero block.
-fn sweep_strided_idct(kernel_name: &str, kernel: StridedIdct, seed: u32) {
+/// blocks (coefficients in row 0 alone have a code path of their own in the
+/// AVX2 core) and the all-zero block.
+fn sweep_strided_idct(kernel_name: &str, kernel: StridedIdct, size: usize, seed: u32) {
     let mut rng: Mulberry32 = Mulberry32::new(seed);
-    for stride in STRIDES {
+    for stride in strides(size) {
         for iteration in 0..48 {
             let coeffs: [i16; 64] = random_coeffs(&mut rng);
             let quant: [u16; 64] = random_quant(&mut rng);
             let case: String = format!("random#{iteration}");
-            assert_strided_idct_matches_scalar(kernel_name, kernel, &coeffs, &quant, stride, &case);
+            assert_strided_idct_matches_scalar(
+                kernel_name,
+                kernel,
+                size,
+                &coeffs,
+                &quant,
+                stride,
+                &case,
+            );
         }
         for dc in [-128i16, -37, 0, 1, 64, 127] {
             let mut coeffs: [i16; 64] = [0i16; 64];
             coeffs[0] = dc;
             let quant: [u16; 64] = [8u16; 64];
             let case: String = format!("dc-only {dc}");
-            assert_strided_idct_matches_scalar(kernel_name, kernel, &coeffs, &quant, stride, &case);
+            assert_strided_idct_matches_scalar(
+                kernel_name,
+                kernel,
+                size,
+                &coeffs,
+                &quant,
+                stride,
+                &case,
+            );
         }
     }
 }
@@ -155,6 +191,7 @@ fn strided_islow_idct_writes_exactly_its_footprint() {
         sweep_strided_idct(
             "neon_idct_islow_strided",
             crate::simd::aarch64::idct::neon_idct_islow_strided,
+            8,
             0xB0B0_0001,
         );
     }
@@ -168,12 +205,14 @@ fn strided_islow_idct_writes_exactly_its_footprint() {
         sweep_strided_idct(
             "sse2_idct_islow_strided",
             crate::simd::x86_64::idct::sse2_idct_islow_strided,
+            8,
             0xB0B0_0002,
         );
         if is_x86_feature_detected!("avx2") {
             sweep_strided_idct(
                 "avx2_idct_islow_strided",
                 crate::simd::x86_64::avx2_idct::avx2_idct_islow_strided,
+                8,
                 0xB0B0_0003,
             );
         } else {
@@ -182,78 +221,136 @@ fn strided_islow_idct_writes_exactly_its_footprint() {
     }
 }
 
-/// `simd::idct_islow_8x8_strided`, the safe entry point for strided SIMD
-/// stores, writes the same block as the scalar kernel into a
-/// destination of exactly the footprint, and refuses (returning `false`,
-/// writing nothing) a destination one byte short, a stride below 8, or a
-/// stride whose footprint overflows `usize`, so no safe caller can hand a
-/// strided kernel less than `7 * stride + 8` bytes.
+/// P4-71: the same for the reduced sizes, whose kernels write rows of 4 or 2
+/// bytes from wider registers.
 #[test]
-fn strided_islow_dispatch_checks_the_footprint_before_any_kernel() {
-    let mut rng: Mulberry32 = Mulberry32::new(0xB0B0_0004);
-    let coeffs: [i16; 64] = random_coeffs(&mut rng);
-    let quant: [u16; 64] = random_quant(&mut rng);
-    let mut expected: [u8; 64] = [0u8; 64];
-    scalar::scalar_idct_islow(&coeffs, &quant, &mut expected);
-    for stride in STRIDES {
-        let footprint: usize = strided_footprint(stride);
-        for canary in CANARIES {
-            let mut exact: Vec<u8> = vec![canary; footprint];
-            assert!(
-                crate::simd::idct_islow_8x8_strided(&coeffs, &quant, &mut exact, stride),
-                "stride={stride}: this build has a strided kernel"
+fn strided_reduced_idct_writes_exactly_its_footprint() {
+    #[cfg(target_arch = "aarch64")]
+    {
+        use crate::simd::aarch64::idct_scaled::{neon_idct_2x2_strided, neon_idct_4x4_strided};
+        sweep_strided_idct(
+            "neon_idct_4x4_strided",
+            neon_idct_4x4_strided,
+            4,
+            0xB0B0_0005,
+        );
+        sweep_strided_idct(
+            "neon_idct_2x2_strided",
+            neon_idct_2x2_strided,
+            2,
+            0xB0B0_0006,
+        );
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        use crate::simd::x86_64::idct_scaled::{
+            avx2_idct_4x4_strided, sse2_idct_2x2_strided, sse2_idct_4x4_strided,
+        };
+        sweep_strided_idct(
+            "sse2_idct_4x4_strided",
+            sse2_idct_4x4_strided,
+            4,
+            0xB0B0_0007,
+        );
+        sweep_strided_idct(
+            "sse2_idct_2x2_strided",
+            sse2_idct_2x2_strided,
+            2,
+            0xB0B0_0008,
+        );
+        if is_x86_feature_detected!("avx2") {
+            sweep_strided_idct(
+                "avx2_idct_4x4_strided",
+                avx2_idct_4x4_strided,
+                4,
+                0xB0B0_0009,
             );
-            for (offset, &byte) in exact.iter().enumerate() {
-                let want: u8 = if offset % stride < 8 {
-                    expected[(offset / stride) * 8 + offset % stride]
-                } else {
-                    canary
-                };
-                assert_eq!(
-                    byte, want,
-                    "stride={stride} canary={canary:#04x}: byte {offset}"
-                );
-            }
-
-            let mut short: Vec<u8> = vec![canary; footprint - 1];
-            assert!(!crate::simd::idct_islow_8x8_strided(
-                &coeffs, &quant, &mut short, stride
-            ));
-            assert!(
-                short.iter().all(|&b| b == canary),
-                "stride={stride}: short dst written"
-            );
+        } else {
+            eprintln!("NOTE: no AVX2 on this host; avx2_idct_4x4_strided not exercised");
         }
     }
-    // A stride whose `7 * stride + 8` overflows: unchecked, the span would
-    // wrap to 13 and this 64-byte destination would pass.
-    let mut small: Vec<u8> = vec![0xA5; 64];
-    assert!(!crate::simd::idct_islow_8x8_strided(
-        &coeffs,
-        &quant,
-        &mut small,
-        usize::MAX / 7 + 1
-    ));
-    assert!(
-        small.iter().all(|&b| b == 0xA5),
-        "overflowing stride: dst written"
-    );
-    let mut roomy: Vec<u8> = vec![0xA5; 256];
-    assert!(!crate::simd::idct_islow_8x8_strided(
-        &coeffs, &quant, &mut roomy, 7
-    ));
-    assert!(roomy.iter().all(|&b| b == 0xA5), "stride 7: dst written");
 }
 
-/// Luma widths for the merged H2V2 checks: one full 32-pixel SIMD step, a step
-/// plus the scalar tail, odd widths (the extra right-hand column), and a
-/// width whose last step ends flush with the row.
+/// The signature of the safe entry points for strided SIMD stores.
+type StridedDispatch = fn(&[i16; 64], &[u16; 64], &mut [u8], usize) -> bool;
+
+/// `simd::idct_islow_8x8_strided`, `idct_4x4_strided` and `idct_2x2_strided`,
+/// the safe entry points for strided SIMD stores, write the same block as the
+/// scalar kernel into a destination of exactly the footprint, and refuse
+/// (returning `false`, writing nothing) a destination one byte short, a stride
+/// below the block size, or a stride whose footprint overflows `usize`, so no
+/// safe caller can hand a strided kernel less than its documented footprint.
+#[test]
+fn strided_islow_dispatch_checks_the_footprint_before_any_kernel() {
+    let entry_points: [(usize, StridedDispatch); 3] = [
+        (8, |c, q, d, s| {
+            crate::simd::idct_islow_8x8_strided(c, q, d, s)
+        }),
+        (4, |c, q, d, s| crate::simd::idct_4x4_strided(c, q, d, s)),
+        (2, |c, q, d, s| crate::simd::idct_2x2_strided(c, q, d, s)),
+    ];
+    let mut rng: Mulberry32 = Mulberry32::new(0xB0B0_0004);
+    for (size, idct) in entry_points {
+        let coeffs: [i16; 64] = random_coeffs(&mut rng);
+        let quant: [u16; 64] = random_quant(&mut rng);
+        let expected: Vec<u8> = scalar_block(size, &coeffs, &quant);
+        for stride in strides(size) {
+            let footprint: usize = strided_footprint(size, stride);
+            for canary in CANARIES {
+                let mut exact: Vec<u8> = vec![canary; footprint];
+                assert!(
+                    idct(&coeffs, &quant, &mut exact, stride),
+                    "size={size} stride={stride}: this build has a strided kernel"
+                );
+                for (offset, &byte) in exact.iter().enumerate() {
+                    let want: u8 = if offset % stride < size {
+                        expected[(offset / stride) * size + offset % stride]
+                    } else {
+                        canary
+                    };
+                    assert_eq!(
+                        byte, want,
+                        "size={size} stride={stride} canary={canary:#04x}: byte {offset}"
+                    );
+                }
+
+                let mut short: Vec<u8> = vec![canary; footprint - 1];
+                assert!(!idct(&coeffs, &quant, &mut short, stride));
+                assert!(
+                    short.iter().all(|&b| b == canary),
+                    "size={size} stride={stride}: short dst written"
+                );
+            }
+        }
+        // The smallest stride whose footprint overflows. For size 8 the
+        // unchecked span would wrap to 13 and this 64-byte destination would
+        // pass.
+        let mut small: Vec<u8> = vec![0xA5; 64];
+        let overflowing: usize = (usize::MAX / (size - 1)).saturating_add(1);
+        assert!(!idct(&coeffs, &quant, &mut small, overflowing));
+        assert!(
+            small.iter().all(|&b| b == 0xA5),
+            "size={size}, overflowing stride: dst written"
+        );
+        let mut roomy: Vec<u8> = vec![0xA5; 256];
+        assert!(!idct(&coeffs, &quant, &mut roomy, size - 1));
+        assert!(
+            roomy.iter().all(|&b| b == 0xA5),
+            "size={size}, stride {}: dst written",
+            size - 1
+        );
+    }
+}
+
+/// Luma widths for the merged H2V2 checks: one full 32-pixel SIMD step, widths
+/// whose last step overlaps the one before, odd widths (the extra right-hand
+/// column), and a width whose last step ends flush with the row.
 #[cfg(target_arch = "x86_64")]
 const MERGED_WIDTHS: [usize; 6] = [32, 33, 47, 63, 64, 97];
 
-/// Random rows sized *exactly* for `width`, so at a multiple of 32 (32, 64)
-/// the last SIMD load and store end at the allocation's end; other widths
-/// leave a scalar tail after the last SIMD step.
+/// Random rows sized *exactly* for `width`, so at every even width the last
+/// SIMD load and store end at the allocation's end; an odd width leaves one
+/// pixel to scalar code.
 #[cfg(target_arch = "x86_64")]
 fn merged_h2v2_rows(rng: &mut Mulberry32, width: usize) -> [Vec<u8>; 4] {
     use crate::simd::simd_parity_tests::random_plane_u8;
@@ -296,25 +393,19 @@ fn avx2_merged_h2v2_exact_rows_match_scalar() {
 }
 
 /// P4-191 criterion 5: a second luma row shorter than `width` must not reach
-/// the AVX2 kernel, which reads 32 luma bytes per step from it by raw pointer.
+/// the AVX2 kernel.
 ///
-/// The wrapper used to check `y_row0`, `cb_row`, `cr_row` and `rgb_out0` only.
-/// With `width = 32` and a 16-byte `y_row1`, that sends one full SIMD step
-/// reading 16 bytes past the allocation and leaves no scalar tail to index, so
-/// the unchecked call returns normally — this test fails for want of a panic,
-/// and under ASan the read is a heap-buffer-overflow. (Derived from the kernel's
-/// loop bounds; the x86_64 legs are where it executes, not the aarch64 host
-/// this was written on.) Checked, the call takes the scalar arm, whose
-/// bounds-checked indexing panics: the safe outcome pinned here.
+/// The wrapper cuts all six slices to the lengths that `width` asks for before
+/// it chooses a kernel, so a short one panics on every CPU: the safe outcome
+/// pinned here. Until 2026-10-07 it checked `y_row0`, `cb_row`, `cr_row` and
+/// `rgb_out0` only, and the kernel of that time read `y_row1` by raw pointer:
+/// with `width = 32` and a 16-byte `y_row1`, 16 bytes past the allocation.
 #[cfg(target_arch = "x86_64")]
 #[test]
-#[should_panic(expected = "index out of bounds")]
+#[should_panic(expected = "out of range for slice")]
 fn avx2_merged_h2v2_short_second_luma_row_is_refused() {
     use crate::simd::x86_64::avx2_merged::avx2_merged_h2v2_ycbcr_to_rgb;
 
-    if !is_x86_feature_detected!("avx2") {
-        eprintln!("NOTE: no AVX2 on this host; the panic below proves only the scalar arm");
-    }
     let width: usize = 32;
     let y0: Vec<u8> = vec![120u8; width];
     let y1_short: Vec<u8> = vec![120u8; width / 2];
@@ -326,19 +417,15 @@ fn avx2_merged_h2v2_short_second_luma_row_is_refused() {
 }
 
 /// P4-191 criterion 5, the write side: a second output row shorter than
-/// `width * 3` must not reach the kernel, which stores 96 bytes per step into
-/// it by raw pointer. Unchecked, `width = 32` with a 48-byte `rgb_out1` writes
-/// 48 bytes past the allocation and returns normally — a heap corruption ASan
-/// reports and an unsanitized run may not notice at all.
+/// `width * 3` must not reach the kernel. The one of 2026-10-07 stored into it
+/// by raw pointer: unchecked, `width = 32` with a 48-byte `rgb_out1` wrote 48
+/// bytes past the allocation and returned normally.
 #[cfg(target_arch = "x86_64")]
 #[test]
-#[should_panic(expected = "index out of bounds")]
+#[should_panic(expected = "out of range for slice")]
 fn avx2_merged_h2v2_short_second_output_row_is_refused() {
     use crate::simd::x86_64::avx2_merged::avx2_merged_h2v2_ycbcr_to_rgb;
 
-    if !is_x86_feature_detected!("avx2") {
-        eprintln!("NOTE: no AVX2 on this host; the panic below proves only the scalar arm");
-    }
     let width: usize = 32;
     let y0: Vec<u8> = vec![120u8; width];
     let y1: Vec<u8> = vec![120u8; width];
@@ -347,4 +434,285 @@ fn avx2_merged_h2v2_short_second_output_row_is_refused() {
     let mut rgb0: Vec<u8> = vec![0u8; width * 3];
     let mut rgb1_short: Vec<u8> = vec![0u8; width * 3 / 2];
     avx2_merged_h2v2_ycbcr_to_rgb(&y0, &y1, &cb, &cr, &mut rgb0, &mut rgb1_short, width);
+}
+
+/// Pixel formats whose AVX2 row kernels store the pixels themselves.
+#[cfg(target_arch = "x86_64")]
+const PACKED_FORMATS: [PixelFormat; 10] = [
+    PixelFormat::Rgb,
+    PixelFormat::Bgr,
+    PixelFormat::Rgba,
+    PixelFormat::Bgra,
+    PixelFormat::Rgbx,
+    PixelFormat::Bgrx,
+    PixelFormat::Argb,
+    PixelFormat::Abgr,
+    PixelFormat::Xrgb,
+    PixelFormat::Xbgr,
+];
+
+/// A kernel that writes the pixels of a row, its inputs captured.
+#[cfg(target_arch = "x86_64")]
+type RowKernel<'a> = Box<dyn FnMut(&mut [u8]) + 'a>;
+
+/// The AVX2 kernels that turn a row of samples into pixels.
+#[cfg(target_arch = "x86_64")]
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum RowKind {
+    /// Chroma as wide as luma.
+    Full,
+    /// Chroma of half the width, filtered: 4:2:0 and 4:2:2.
+    HalfH2V2,
+    HalfH2V1,
+    /// Chroma of half the width, repeated; RGB only.
+    MergedH2V1,
+    MergedH2V2,
+    Gray,
+}
+
+/// The samples of a row: every plane is a heap allocation of exactly the size
+/// that the kernel documents.
+#[cfg(target_arch = "x86_64")]
+struct RowInput {
+    luma: Vec<u8>,
+    chroma: [Vec<u8>; 2],
+    /// The second nearest rows of 4:2:0.
+    far: [Vec<u8>; 2],
+    sums: Vec<i16>,
+}
+
+#[cfg(target_arch = "x86_64")]
+impl RowInput {
+    fn new(rng: &mut Mulberry32, kind: RowKind, width: usize) -> Self {
+        use crate::simd::{half_chroma_scratch_len, simd_parity_tests::random_plane_u8};
+        let columns: usize = match kind {
+            RowKind::Full => width,
+            _ => width.div_ceil(2),
+        };
+        // Noise reaches the limits of every channel; the rows of 0 and 255
+        // reach the largest and the smallest sums of the filter.
+        let mut plane = |len: usize| -> Vec<u8> {
+            let mut plane: Vec<u8> = random_plane_u8(rng, len);
+            if rng.next_u32().is_multiple_of(3) {
+                plane.iter_mut().for_each(|v| *v = (*v >> 7) * 255);
+            }
+            plane
+        };
+        Self {
+            luma: plane(width),
+            chroma: [plane(columns), plane(columns)],
+            far: [plane(columns), plane(columns)],
+            // What an earlier row left behind must not matter.
+            sums: vec![0x7A7A; half_chroma_scratch_len(columns)],
+        }
+    }
+
+    /// The row by the scalar code, one format at a time from its RGB pixels.
+    fn expected(&self, kind: RowKind, format: PixelFormat) -> Vec<u8> {
+        use crate::decode::{color, merged_upsample, upsample};
+        let width: usize = self.luma.len();
+        let columns: usize = self.chroma[0].len();
+        let mut rgb: Vec<u8> = vec![0; 3 * width];
+        let mut wide: [Vec<u8>; 2] = [vec![0; 2 * columns], vec![0; 2 * columns]];
+        match kind {
+            RowKind::Gray => {
+                for (pixel, &v) in rgb.chunks_exact_mut(3).zip(&self.luma) {
+                    pixel.fill(v);
+                }
+            }
+            RowKind::MergedH2V1 | RowKind::MergedH2V2 => {
+                merged_upsample::merged_h2v1_ycbcr_to_rgb(
+                    &self.luma,
+                    &self.chroma[0],
+                    &self.chroma[1],
+                    &mut rgb,
+                    width,
+                );
+            }
+            RowKind::Full | RowKind::HalfH2V2 | RowKind::HalfH2V1 => {
+                for ((wide, near), far) in wide.iter_mut().zip(&self.chroma).zip(&self.far) {
+                    match kind {
+                        RowKind::HalfH2V2 => upsample::fancy_h2v2_row(near, far, wide, columns),
+                        RowKind::HalfH2V1 => upsample::fancy_h2v1(near, columns, wide, 2 * columns),
+                        _ => wide[..columns].copy_from_slice(near),
+                    }
+                }
+                color::ycbcr_to_rgb_row(&self.luma, &wide[0], &wide[1], &mut rgb, width);
+            }
+        }
+        let bytes: usize = format.bytes_per_pixel();
+        let mut out: Vec<u8> = vec![255; bytes * width];
+        let offsets: [Option<usize>; 3] = [
+            format.red_offset(),
+            format.green_offset(),
+            format.blue_offset(),
+        ];
+        for (pixel, rgb) in out.chunks_exact_mut(bytes).zip(rgb.chunks_exact(3)) {
+            for (offset, &v) in offsets.iter().zip(rgb) {
+                pixel[offset.expect("a format with colors")] = v;
+            }
+        }
+        out
+    }
+
+    /// The kernel under test, on these samples.
+    fn kernel(&mut self, kind: RowKind, format: PixelFormat) -> RowKernel<'_> {
+        use crate::simd::x86_64::{self, avx2_color, avx2_merged};
+        let routines: crate::simd::SimdRoutines = x86_64::routines();
+        let width: usize = self.luma.len();
+        let (y, sums): (&[u8], &mut [i16]) = (&self.luma, &mut self.sums);
+        let [cb, cr]: [&[u8]; 2] = [&self.chroma[0], &self.chroma[1]];
+        let far: [&[u8]; 2] = [&self.far[0], &self.far[1]];
+        match kind {
+            RowKind::Full => {
+                let convert = match format {
+                    PixelFormat::Rgb => avx2_color::avx2_ycbcr_to_rgb_row,
+                    PixelFormat::Bgr => avx2_color::avx2_ycbcr_to_bgr_row,
+                    PixelFormat::Rgba => avx2_color::avx2_ycbcr_to_rgba_row,
+                    PixelFormat::Bgra => avx2_color::avx2_ycbcr_to_bgra_row,
+                    PixelFormat::Rgbx => avx2_color::avx2_ycbcr_to_rgbx_row,
+                    PixelFormat::Bgrx => avx2_color::avx2_ycbcr_to_bgrx_row,
+                    PixelFormat::Argb => avx2_color::avx2_ycbcr_to_argb_row,
+                    PixelFormat::Abgr => avx2_color::avx2_ycbcr_to_abgr_row,
+                    PixelFormat::Xrgb => avx2_color::avx2_ycbcr_to_xrgb_row,
+                    PixelFormat::Xbgr => avx2_color::avx2_ycbcr_to_xbgr_row,
+                    _ => unreachable!("not a packed format"),
+                };
+                Box::new(move |out| convert(y, cb, cr, out, width))
+            }
+            RowKind::HalfH2V2 | RowKind::HalfH2V1 => {
+                let kernel = (routines.half_chroma_row)(format).expect("a kernel");
+                let far: Option<[&[u8]; 2]> = (kind == RowKind::HalfH2V2).then_some(far);
+                Box::new(move |out| kernel(y, [cb, cr], far, sums, out))
+            }
+            RowKind::MergedH2V1 => Box::new(move |out| {
+                avx2_merged::avx2_merged_h2v1_ycbcr_to_rgb(y, cb, cr, out, width);
+            }),
+            // Both rows of the pair take the same luma, so both come out alike.
+            RowKind::MergedH2V2 => Box::new(move |out| {
+                let mut first: Vec<u8> = vec![0; 3 * width];
+                avx2_merged::avx2_merged_h2v2_ycbcr_to_rgb(y, y, cb, cr, &mut first, out, width);
+                assert_eq!(first, out, "the first row of the pair, width {width}");
+            }),
+            RowKind::Gray => {
+                let kernel = (routines.gray_row)(format).expect("a kernel");
+                Box::new(move |out| kernel(y, out))
+            }
+        }
+    }
+}
+
+/// The kinds of rows with the formats they serve.
+#[cfg(target_arch = "x86_64")]
+fn row_kernels() -> Vec<(RowKind, PixelFormat)> {
+    let mut kernels: Vec<(RowKind, PixelFormat)> = Vec::new();
+    for format in PACKED_FORMATS {
+        for kind in [
+            RowKind::Full,
+            RowKind::HalfH2V2,
+            RowKind::HalfH2V1,
+            RowKind::Gray,
+        ] {
+            kernels.push((kind, format));
+        }
+    }
+    kernels.push((RowKind::MergedH2V1, PixelFormat::Rgb));
+    kernels.push((RowKind::MergedH2V2, PixelFormat::Rgb));
+    kernels
+}
+
+/// Every AVX2 row kernel at every width up to 100 equals the scalar code, with
+/// samples in allocations of exactly the documented size and pixels in one of
+/// exactly the row's size, then between canaries. The canaries matter here:
+/// some stores of these kernels are `asm!`, which ASan does not see.
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn avx2_row_kernels_match_scalar_at_every_width() {
+    if !is_x86_feature_detected!("avx2") {
+        eprintln!("NOTE: no AVX2 on this host; nothing to compare");
+        return;
+    }
+    let mut rng: Mulberry32 = Mulberry32::new(0xB0B0_0011);
+    for (kind, format) in row_kernels() {
+        // The filter has a rule of its own for one and two columns, which the
+        // decoder handles before it asks for a kernel.
+        let least: usize = if matches!(kind, RowKind::HalfH2V2 | RowKind::HalfH2V1) {
+            5
+        } else {
+            1
+        };
+        for width in (least..=100).chain([255, 256, 257]) {
+            let mut input: RowInput = RowInput::new(&mut rng, kind, width);
+            let want: Vec<u8> = input.expected(kind, format);
+            let mut exact: Vec<u8> = vec![0; want.len()];
+            input.kernel(kind, format)(&mut exact);
+            assert_eq!(exact, want, "{kind:?} to {format:?}, width {width}");
+            for canary in CANARIES {
+                let mut padded: Vec<u8> = vec![canary; want.len() + 2 * MARGIN];
+                input.kernel(kind, format)(&mut padded[MARGIN..][..want.len()]);
+                let (front, rest) = padded.split_at(MARGIN);
+                let (row, behind) = rest.split_at(want.len());
+                assert_eq!(row, want, "{kind:?} to {format:?}, width {width}");
+                assert!(
+                    front.iter().chain(behind).all(|&b| b == canary),
+                    "{kind:?} to {format:?}, width {width}: wrote outside of the row"
+                );
+            }
+        }
+    }
+}
+
+/// A safe kernel handed a slice one item too short panics before it writes a
+/// pixel (P4-135), whichever slice it is, luma excepted.
+#[cfg(all(target_arch = "x86_64", panic = "unwind"))]
+#[test]
+fn avx2_row_kernels_refuse_slices_that_are_one_item_short() {
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+    if !is_x86_feature_detected!("avx2") {
+        eprintln!("NOTE: no AVX2 on this host; nothing to refuse");
+        return;
+    }
+    let mut rng: Mulberry32 = Mulberry32::new(0xB0B0_0012);
+    for (kind, format) in row_kernels() {
+        for width in [32usize, 33, 64, 97] {
+            let columns: usize = RowInput::new(&mut rng, kind, width).chroma[0].len();
+            let bytes: usize = format.bytes_per_pixel() * width;
+            // (which slice, how it is cut); luma defines the width of a row in
+            // the kernels that take none, so those cannot see it cut.
+            type Cut = fn(&mut RowInput);
+            let mut cuts: Vec<(&str, Cut)> = Vec::new();
+            if kind != RowKind::Gray {
+                cuts.push(("Cb", |input| _ = input.chroma[0].pop()));
+                cuts.push(("Cr", |input| _ = input.chroma[1].pop()));
+            }
+            if kind == RowKind::HalfH2V2 {
+                cuts.push(("Cb of the other row", |input| _ = input.far[0].pop()));
+                cuts.push(("Cr of the other row", |input| _ = input.far[1].pop()));
+            }
+            if matches!(kind, RowKind::HalfH2V2 | RowKind::HalfH2V1) {
+                cuts.push(("scratch", |input| _ = input.sums.pop()));
+            }
+            let refused = |what: &str, input: &mut RowInput, len: usize| {
+                let mut out: Vec<u8> = vec![0xA5; len];
+                let mut kernel: RowKernel<'_> = input.kernel(kind, format);
+                let result = catch_unwind(AssertUnwindSafe(|| kernel(&mut out)));
+                assert!(
+                    result.is_err(),
+                    "{kind:?} to {format:?}, width {width}: accepted a short {what}"
+                );
+                assert!(
+                    out.iter().all(|&b| b == 0xA5),
+                    "{kind:?} to {format:?}, width {width}: wrote before refusing a short {what}"
+                );
+            };
+            for (what, cut) in cuts {
+                let mut input: RowInput = RowInput::new(&mut rng, kind, width);
+                assert_eq!(input.chroma[0].len(), columns);
+                cut(&mut input);
+                refused(what, &mut input, bytes);
+            }
+            let mut input: RowInput = RowInput::new(&mut rng, kind, width);
+            refused("output", &mut input, bytes - 1);
+        }
+    }
 }

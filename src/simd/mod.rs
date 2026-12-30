@@ -24,6 +24,8 @@
 // `SimdRoutines` for which fields that covers and why the rest are exempt.
 pub(crate) mod scalar;
 
+use crate::common::types::PixelFormat;
+
 #[cfg(test)]
 mod kernel_bounds_tests;
 #[cfg(test)]
@@ -43,7 +45,7 @@ mod simd_neon_encode_tests;
 #[cfg(test)]
 mod simd_neon_scaled_tests;
 #[cfg(test)]
-mod simd_parity_tests;
+pub(crate) mod simd_parity_tests;
 #[cfg(test)]
 mod simd_x86_tests;
 
@@ -128,12 +130,36 @@ fn require_bytes(entry: &str, plane: &str, slice_len: usize, width: usize, bpp: 
     );
 }
 
+/// Converts one row of `y.len()` pixels whose chroma has half as many columns:
+/// libjpeg's triangle filter ("fancy upsampling") and the color conversion in
+/// one pass.
+///
+/// `near` holds the nearest row of Cb and of Cr, `far` the second nearest ones
+/// (4:2:0) or nothing (4:2:2); each row holds at least `y.len().div_ceil(2)`
+/// samples. `sums` is scratch memory of [`half_chroma_scratch_len`] words, and
+/// `out` holds at least the bytes of the row. A kernel of this type checks the
+/// lengths itself and panics if one is too short.
+pub(crate) type HalfChromaRow =
+    fn(y: &[u8], near: [&[u8]; 2], far: Option<[&[u8]; 2]>, sums: &mut [i16], out: &mut [u8]);
+
+/// Words of scratch memory that a [`HalfChromaRow`] needs for `columns`
+/// columns of chroma: both planes, with the columns that a vector of 16
+/// reads before the first and behind the last.
+pub(crate) const fn half_chroma_scratch_len(columns: usize) -> usize {
+    2 * (columns + 18)
+}
+
+/// Repeats each sample of a gray row for every color of a pixel; a fourth byte
+/// becomes 255. `out` holds at least the bytes of `gray.len()` pixels; a kernel
+/// of this type checks that itself and panics if it does not.
+pub(crate) type GrayRow = fn(gray: &[u8], out: &mut [u8]);
+
 /// Function-pointer dispatch table for SIMD-accelerated decode operations.
 ///
 /// # Why some fields are public and others are not
 ///
-/// The kernels behind this table are `target_feature` functions that index on a
-/// `width` argument using unchecked loads and stores. A field is `pub` only
+/// Kernels behind this table are `target_feature` functions, and some index on
+/// a `width` argument using unchecked loads and stores. A field is `pub` only
 /// where the type alone makes that impossible to get wrong (P4-135, #474):
 ///
 /// * `idct_islow` / `idct_ifast` / `idct_float` — **`pub`**. Every parameter is
@@ -143,6 +169,8 @@ fn require_bytes(entry: &str, plane: &str, slice_len: usize, width: usize, bpp: 
 ///   length precondition that the type does not express, so calling them is
 ///   only safe once that precondition is checked. External callers go through
 ///   the identically named methods below, which check it first.
+/// * `half_chroma_row` / `gray_row` — **`pub(crate)`**. They hand out a kernel
+///   that checks its lengths itself; only the decoder needs them.
 pub struct SimdRoutines {
     /// Combined dequant + IDCT (ISLOW) + level-shift + clamp → u8 output.
     /// `coeffs` and `quant` are both in natural (row-major) order.
@@ -168,6 +196,15 @@ pub struct SimdRoutines {
     /// `output` at least `in_width * 2`. Call
     /// [`SimdRoutines::fancy_upsample_h2v1()`] to have that checked.
     pub(crate) fancy_upsample_h2v1: fn(input: &[u8], in_width: usize, output: &mut [u8]),
+
+    /// The kernel that upsamples 4:2:0 or 4:2:2 chroma and converts to a pixel
+    /// format in one pass, where this build and CPU have one. Without it the
+    /// decoder upsamples a row of each plane and converts them afterwards.
+    pub(crate) half_chroma_row: fn(format: PixelFormat) -> Option<HalfChromaRow>,
+
+    /// The kernel that expands gray rows to a pixel format, where this build
+    /// and CPU have one that beats a plain loop.
+    pub(crate) gray_row: fn(format: PixelFormat) -> Option<GrayRow>,
 }
 
 impl SimdRoutines {
@@ -416,6 +453,106 @@ pub(crate) fn idct_islow_8x8_strided(
                 }
             }
         }
+    }
+    #[allow(unreachable_code)]
+    {
+        let _ = (coeffs, quant, dst);
+        false
+    }
+}
+
+/// IDCT one block at half size (4x4) straight into `dst`, rows `stride`
+/// apart, with the build's kernel. Returns `false`, having written nothing,
+/// when there is none, when `stride` is below 4, or when `dst` is shorter than
+/// the block's `3 * stride + 4` bytes; the caller then takes its safe path.
+///
+/// libjpeg has one DCT method for the reduced sizes, so this does not depend
+/// on the decoder's `DctMethod` (`jddctmgr.c`).
+/// Nor does it look at `JSIMD_FORCENONE`, like the 8x8 kernel above.
+#[inline(always)]
+pub(crate) fn idct_4x4_strided(
+    coeffs: &[i16; 64],
+    quant: &[u16; 64],
+    dst: &mut [u8],
+    stride: usize,
+) -> bool {
+    let span: Option<usize> = stride.checked_mul(3).and_then(|bytes| bytes.checked_add(4));
+    if stride < 4 || span.is_none_or(|span| dst.len() < span) {
+        return false;
+    }
+    #[cfg(all(
+        feature = "simd",
+        any(
+            target_arch = "aarch64",
+            target_arch = "x86_64",
+            all(target_arch = "wasm32", target_feature = "simd128")
+        )
+    ))]
+    {
+        let output: *mut u8 = dst.as_mut_ptr();
+        // SAFETY: `dst` holds at least `3 * stride + 4` writable bytes
+        // (checked above), the footprint of every 4x4 kernel. NEON is
+        // mandatory on aarch64 and SSE2 on x86_64; `cpu_has!` detects AVX2;
+        // the wasm32 arm exists only in builds that enable simd128.
+        unsafe {
+            #[cfg(target_arch = "aarch64")]
+            aarch64::idct_scaled::neon_idct_4x4_strided(coeffs, quant, output, stride);
+            #[cfg(target_arch = "x86_64")]
+            if crate::cpu_has!("avx2") {
+                x86_64::idct_scaled::avx2_idct_4x4_strided(coeffs, quant, output, stride);
+            } else {
+                x86_64::idct_scaled::sse2_idct_4x4_strided(coeffs, quant, output, stride);
+            }
+            #[cfg(target_arch = "wasm32")]
+            wasm32::idct_scaled::wasm_idct_4x4_strided(coeffs, quant, output, stride);
+        }
+        return true;
+    }
+    #[allow(unreachable_code)]
+    {
+        let _ = (coeffs, quant, dst);
+        false
+    }
+}
+
+/// IDCT one block at quarter size (2x2) straight into `dst`, rows `stride`
+/// apart, with the build's kernel. Returns `false`, having written nothing,
+/// when there is none, when `stride` is below 2, or when `dst` is shorter than
+/// the block's `stride + 2` bytes; the caller then takes its safe path.
+/// `DctMethod` and `JSIMD_FORCENONE` make no difference here either.
+#[inline(always)]
+pub(crate) fn idct_2x2_strided(
+    coeffs: &[i16; 64],
+    quant: &[u16; 64],
+    dst: &mut [u8],
+    stride: usize,
+) -> bool {
+    if stride < 2 || stride.checked_add(2).is_none_or(|span| dst.len() < span) {
+        return false;
+    }
+    #[cfg(all(
+        feature = "simd",
+        any(
+            target_arch = "aarch64",
+            target_arch = "x86_64",
+            all(target_arch = "wasm32", target_feature = "simd128")
+        )
+    ))]
+    {
+        let output: *mut u8 = dst.as_mut_ptr();
+        // SAFETY: `dst` holds at least `stride + 2` writable bytes (checked
+        // above), the footprint of every 2x2 kernel. NEON is mandatory on
+        // aarch64 and SSE2 on x86_64; the wasm32 arm exists only in builds
+        // that enable simd128.
+        unsafe {
+            #[cfg(target_arch = "aarch64")]
+            aarch64::idct_scaled::neon_idct_2x2_strided(coeffs, quant, output, stride);
+            #[cfg(target_arch = "x86_64")]
+            x86_64::idct_scaled::sse2_idct_2x2_strided(coeffs, quant, output, stride);
+            #[cfg(target_arch = "wasm32")]
+            wasm32::idct_scaled::wasm_idct_2x2_strided(coeffs, quant, output, stride);
+        }
+        return true;
     }
     #[allow(unreachable_code)]
     {

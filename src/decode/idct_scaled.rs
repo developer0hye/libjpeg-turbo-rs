@@ -49,10 +49,9 @@ fn descale(x: i32, n: i32) -> i32 {
 /// C indexes `range_limit[value & RANGE_MASK]` (`jidctred.c:278-289`),
 /// which is *identical* to saturating for every `value` in
 /// `[-512, 511]` — the range legal input can produce — and wraps
-/// beyond it. We saturate instead, matching both the NEON twin in
-/// `simd/aarch64/idct_scaled.rs` (`vqmovun_s16`) and C's own
-/// `jidctred-neon.c`, so the scalar and SIMD backends agree on
-/// corrupt input.
+/// beyond it. We saturate instead, as the vector kernels do in their last
+/// step (`vqmovun_s16`, `packuswb`). Their sums wrap in 16-bit lanes before
+/// that, so the backends can differ on corrupt input.
 #[inline(always)]
 fn level_shift_clamp(val: i32) -> u8 {
     val.saturating_add(CENTERJSAMPLE).clamp(0, 255) as u8

@@ -2,11 +2,21 @@
 //!
 //! Port of libjpeg-turbo's `jidctred-neon.c`. Produces smaller output blocks
 //! from 8x8 DCT coefficients:
-//! - `neon_idct_4x4`: 4x4 output (1/2 scale)
-//! - `neon_idct_2x2`: 2x2 output (1/4 scale)
-//! - `neon_idct_1x1`: 1x1 output (1/8 scale)
+//! - `neon_idct_4x4_strided`: 4x4 output (1/2 scale)
+//! - `neon_idct_2x2_strided`: 2x2 output (1/4 scale)
 //!
-//! Each function combines dequantization, IDCT, level-shift (+128), and clamping.
+//! Each function combines dequantization, IDCT, level-shift (+128), and
+//! clamping, and stores its rows `stride` bytes apart. The arithmetic is C's
+//! for every input: products are taken in 16-bit lanes and the first pass is
+//! narrowed by truncation, so a corrupt block becomes what C's kernel for the
+//! same processor makes of it.
+//!
+//! The scalar kernels in `decode/idct_scaled.rs` give the same samples for
+//! every block an encoder can produce. The first pass multiplies a column by
+//! constants whose Euclidean norm is 32768 / 4096 = 8 (4x4) or 5.66 (2x2), so
+//! no 16-bit lane overflows while the norm of the dequantized block is below
+//! 4095. 8-bit samples give a norm of at most 1024, and rounding to a multiple
+//! of the quantizer at most doubles a coefficient.
 
 use core::arch::aarch64::*;
 
@@ -73,153 +83,86 @@ const IDCT_2X2_CONSTS: Idct2x2Consts = Idct2x2Consts {
     ],
 };
 
-/// NEON-accelerated 4x4 IDCT for 1/2 scale decode.
+/// 4x4 IDCT for 1/2 scale decode, rows `stride` bytes apart.
 ///
-/// Takes 8x8 coefficients (natural row-major order) and quantization table,
-/// producing a 4x4 output block with dequantization, IDCT, level-shift, and clamping.
-pub fn neon_idct_4x4(coeffs: &[i16; 64], quant: &[u16; 64], output: &mut [u8; 16]) {
-    // SAFETY: NEON is mandatory on aarch64 (ARMv8).
-    unsafe {
-        neon_idct_4x4_core(coeffs.as_ptr(), quant.as_ptr() as *const i16, output);
-    }
-}
-
-/// NEON-accelerated 2x2 IDCT for 1/4 scale decode.
-///
-/// Takes 8x8 coefficients and quantization table, producing a 2x2 output block.
-pub fn neon_idct_2x2(coeffs: &[i16; 64], quant: &[u16; 64], output: &mut [u8; 4]) {
-    // SAFETY: NEON is mandatory on aarch64 (ARMv8).
-    unsafe {
-        neon_idct_2x2_core(coeffs.as_ptr(), quant.as_ptr() as *const i16, output);
-    }
-}
-
-/// NEON-accelerated 1x1 IDCT for 1/8 scale decode.
-///
-/// Uses only the DC coefficient to produce a single pixel value.
-pub fn neon_idct_1x1(coeffs: &[i16; 64], quant: &[u16; 64], output: &mut [u8; 1]) {
-    // 1x1 is trivially DC / 8 + 128, clamped. NEON adds no benefit for a single value,
-    // but we implement it for API consistency and to avoid branching in callers.
-    let dc_coeff: i32 = coeffs[0] as i32;
-    let dc_quant: i32 = quant[0] as i32;
-    let dequantized: i32 = dc_coeff * dc_quant;
-    // DESCALE(dequantized, 3) = (dequantized + (1 << 2)) >> 3
-    let descaled: i32 = (dequantized + (1 << 2)) >> 3;
-    let shifted: i32 = descaled + 128;
-    output[0] = shifted.clamp(0, 255) as u8;
-}
-
-/// Core 4x4 IDCT implementation using NEON intrinsics.
-///
-/// Closely follows `jsimd_idct_4x4_neon` from libjpeg-turbo.
+/// Follows `jsimd_idct_4x4_neon` from libjpeg-turbo without its shortcuts for
+/// halves whose AC terms are zero: they give the same samples, and the decoder
+/// has already filled the blocks it knows to be flat.
 ///
 /// # Safety
-/// Requires aarch64 NEON. `cptr`/`qptr` must point to 64-element arrays.
+/// `output` must point to at least `3 * stride + 4` writable bytes. NEON is
+/// mandatory on aarch64.
 #[target_feature(enable = "neon")]
-unsafe fn neon_idct_4x4_core(cptr: *const i16, qptr: *const i16, output: &mut [u8; 16]) {
-    // Load DCT coefficients (rows 0,1,2,3,5,6,7 -- row 4 not needed for 4x4)
-    let row0: int16x8_t = vld1q_s16(cptr);
-    let row1: int16x8_t = vld1q_s16(cptr.add(8));
-    let row2: int16x8_t = vld1q_s16(cptr.add(16));
-    let row3: int16x8_t = vld1q_s16(cptr.add(24));
-    let row5: int16x8_t = vld1q_s16(cptr.add(40));
-    let row6: int16x8_t = vld1q_s16(cptr.add(48));
-    let row7: int16x8_t = vld1q_s16(cptr.add(56));
+#[inline]
+pub(crate) unsafe fn neon_idct_4x4_strided(
+    coeffs: &[i16; 64],
+    quant: &[u16; 64],
+    output: *mut u8,
+    stride: usize,
+) {
+    // Row 4 does not contribute to a 4x4 block.
+    let cptr: *const i16 = coeffs.as_ptr();
+    let qptr: *const i16 = quant.as_ptr() as *const i16;
+    let row0: int16x8_t = vmulq_s16(vld1q_s16(cptr), vld1q_s16(qptr));
+    let row1: int16x8_t = vmulq_s16(vld1q_s16(cptr.add(8)), vld1q_s16(qptr.add(8)));
+    let row2: int16x8_t = vmulq_s16(vld1q_s16(cptr.add(16)), vld1q_s16(qptr.add(16)));
+    let row3: int16x8_t = vmulq_s16(vld1q_s16(cptr.add(24)), vld1q_s16(qptr.add(24)));
+    let row5: int16x8_t = vmulq_s16(vld1q_s16(cptr.add(40)), vld1q_s16(qptr.add(40)));
+    let row6: int16x8_t = vmulq_s16(vld1q_s16(cptr.add(48)), vld1q_s16(qptr.add(48)));
+    let row7: int16x8_t = vmulq_s16(vld1q_s16(cptr.add(56)), vld1q_s16(qptr.add(56)));
 
-    // Load quantization table values
-    let quant_row0: int16x8_t = vld1q_s16(qptr);
-
-    // Dequantize DC coefficients (row 0)
-    let row0: int16x8_t = vmulq_s16(row0, quant_row0);
-
-    // Construct bitmap to test if all AC coefficients are zero
-    let bitmap: int16x8_t = vorrq_s16(
-        vorrq_s16(vorrq_s16(row1, row2), row3),
-        vorrq_s16(vorrq_s16(row5, row6), row7),
-    );
-
-    let left_ac_bitmap: i64 = vgetq_lane_s64(vreinterpretq_s64_s16(bitmap), 0);
-    let right_ac_bitmap: i64 = vgetq_lane_s64(vreinterpretq_s64_s16(bitmap), 1);
-
-    // Load IDCT constants
     let consts0: int16x4_t = vld1_s16(IDCT_4X4_CONSTS.data.as_ptr());
     let consts1: int16x4_t = vld1_s16(IDCT_4X4_CONSTS.data.as_ptr().add(4));
     let consts2: int16x4_t = vld1_s16(IDCT_4X4_CONSTS.data.as_ptr().add(8));
 
-    let (row0, row1, row2, row3) = if left_ac_bitmap == 0 && right_ac_bitmap == 0 {
-        // All AC coefficients zero: just duplicate DC values
-        let dcval: int16x8_t = vshlq_n_s16(row0, PASS1_BITS);
-        (dcval, dcval, dcval, dcval)
-    } else {
-        // Full IDCT computation - load remaining quant rows and dequantize
-        let quant_row1: int16x8_t = vld1q_s16(qptr.add(8));
-        let quant_row2: int16x8_t = vld1q_s16(qptr.add(16));
-        let quant_row3: int16x8_t = vld1q_s16(qptr.add(24));
-        let quant_row5: int16x8_t = vld1q_s16(qptr.add(40));
-        let quant_row6: int16x8_t = vld1q_s16(qptr.add(48));
-        let quant_row7: int16x8_t = vld1q_s16(qptr.add(56));
+    // First pass, even part
+    let tmp0_l: int32x4_t = vshll_n_s16::<{ CONST_BITS + 1 }>(vget_low_s16(row0));
+    let tmp0_h: int32x4_t = vshll_high_n_s16::<{ CONST_BITS + 1 }>(row0);
+    let mut tmp2_l: int32x4_t = vmull_lane_s16::<0>(vget_low_s16(row2), consts0);
+    let mut tmp2_h: int32x4_t = vmull_high_lane_s16::<0>(row2, consts0);
+    tmp2_l = vmlal_lane_s16::<1>(tmp2_l, vget_low_s16(row6), consts0);
+    tmp2_h = vmlal_high_lane_s16::<1>(tmp2_h, row6, consts0);
+    let tmp10_l: int32x4_t = vaddq_s32(tmp0_l, tmp2_l);
+    let tmp10_h: int32x4_t = vaddq_s32(tmp0_h, tmp2_h);
+    let tmp12_l: int32x4_t = vsubq_s32(tmp0_l, tmp2_l);
+    let tmp12_h: int32x4_t = vsubq_s32(tmp0_h, tmp2_h);
 
-        // Even part
-        let tmp0_l: int32x4_t = vshll_n_s16(vget_low_s16(row0), CONST_BITS + 1);
-        let tmp0_h: int32x4_t = vshll_n_s16(vget_high_s16(row0), CONST_BITS + 1);
+    // First pass, odd part
+    let mut tmp0_l: int32x4_t = vmull_lane_s16::<2>(vget_low_s16(row7), consts0);
+    tmp0_l = vmlal_lane_s16::<3>(tmp0_l, vget_low_s16(row5), consts0);
+    tmp0_l = vmlal_lane_s16::<0>(tmp0_l, vget_low_s16(row3), consts1);
+    tmp0_l = vmlal_lane_s16::<1>(tmp0_l, vget_low_s16(row1), consts1);
+    let mut tmp0_h: int32x4_t = vmull_high_lane_s16::<2>(row7, consts0);
+    tmp0_h = vmlal_high_lane_s16::<3>(tmp0_h, row5, consts0);
+    tmp0_h = vmlal_high_lane_s16::<0>(tmp0_h, row3, consts1);
+    tmp0_h = vmlal_high_lane_s16::<1>(tmp0_h, row1, consts1);
+    let mut tmp2_l: int32x4_t = vmull_lane_s16::<2>(vget_low_s16(row7), consts1);
+    tmp2_l = vmlal_lane_s16::<3>(tmp2_l, vget_low_s16(row5), consts1);
+    tmp2_l = vmlal_lane_s16::<0>(tmp2_l, vget_low_s16(row3), consts2);
+    tmp2_l = vmlal_lane_s16::<1>(tmp2_l, vget_low_s16(row1), consts2);
+    let mut tmp2_h: int32x4_t = vmull_high_lane_s16::<2>(row7, consts1);
+    tmp2_h = vmlal_high_lane_s16::<3>(tmp2_h, row5, consts1);
+    tmp2_h = vmlal_high_lane_s16::<0>(tmp2_h, row3, consts2);
+    tmp2_h = vmlal_high_lane_s16::<1>(tmp2_h, row1, consts2);
 
-        let z2: int16x8_t = vmulq_s16(row2, quant_row2);
-        let z3: int16x8_t = vmulq_s16(row6, quant_row6);
-
-        let mut tmp2_l: int32x4_t = vmull_lane_s16(vget_low_s16(z2), consts0, 0);
-        let mut tmp2_h: int32x4_t = vmull_lane_s16(vget_high_s16(z2), consts0, 0);
-        tmp2_l = vmlal_lane_s16(tmp2_l, vget_low_s16(z3), consts0, 1);
-        tmp2_h = vmlal_lane_s16(tmp2_h, vget_high_s16(z3), consts0, 1);
-
-        let tmp10_l: int32x4_t = vaddq_s32(tmp0_l, tmp2_l);
-        let tmp10_h: int32x4_t = vaddq_s32(tmp0_h, tmp2_h);
-        let tmp12_l: int32x4_t = vsubq_s32(tmp0_l, tmp2_l);
-        let tmp12_h: int32x4_t = vsubq_s32(tmp0_h, tmp2_h);
-
-        // Odd part
-        let z1: int16x8_t = vmulq_s16(row7, quant_row7);
-        let z2: int16x8_t = vmulq_s16(row5, quant_row5);
-        let z3: int16x8_t = vmulq_s16(row3, quant_row3);
-        let z4: int16x8_t = vmulq_s16(row1, quant_row1);
-
-        let mut tmp0_l: int32x4_t = vmull_lane_s16(vget_low_s16(z1), consts0, 2);
-        tmp0_l = vmlal_lane_s16(tmp0_l, vget_low_s16(z2), consts0, 3);
-        tmp0_l = vmlal_lane_s16(tmp0_l, vget_low_s16(z3), consts1, 0);
-        tmp0_l = vmlal_lane_s16(tmp0_l, vget_low_s16(z4), consts1, 1);
-        let mut tmp0_h: int32x4_t = vmull_lane_s16(vget_high_s16(z1), consts0, 2);
-        tmp0_h = vmlal_lane_s16(tmp0_h, vget_high_s16(z2), consts0, 3);
-        tmp0_h = vmlal_lane_s16(tmp0_h, vget_high_s16(z3), consts1, 0);
-        tmp0_h = vmlal_lane_s16(tmp0_h, vget_high_s16(z4), consts1, 1);
-
-        let mut tmp2_l: int32x4_t = vmull_lane_s16(vget_low_s16(z1), consts1, 2);
-        tmp2_l = vmlal_lane_s16(tmp2_l, vget_low_s16(z2), consts1, 3);
-        tmp2_l = vmlal_lane_s16(tmp2_l, vget_low_s16(z3), consts2, 0);
-        tmp2_l = vmlal_lane_s16(tmp2_l, vget_low_s16(z4), consts2, 1);
-        let mut tmp2_h: int32x4_t = vmull_lane_s16(vget_high_s16(z1), consts1, 2);
-        tmp2_h = vmlal_lane_s16(tmp2_h, vget_high_s16(z2), consts1, 3);
-        tmp2_h = vmlal_lane_s16(tmp2_h, vget_high_s16(z3), consts2, 0);
-        tmp2_h = vmlal_lane_s16(tmp2_h, vget_high_s16(z4), consts2, 1);
-
-        // Final output stage: descale and narrow to 16-bit
-        // Shift amount: CONST_BITS - PASS1_BITS + 1 = 13 - 2 + 1 = 12
-        let r0: int16x8_t = vcombine_s16(
-            vrshrn_n_s32::<{ 13 - 2 + 1 }>(vaddq_s32(tmp10_l, tmp2_l)),
-            vrshrn_n_s32::<{ 13 - 2 + 1 }>(vaddq_s32(tmp10_h, tmp2_h)),
-        );
-        let r3: int16x8_t = vcombine_s16(
-            vrshrn_n_s32::<{ 13 - 2 + 1 }>(vsubq_s32(tmp10_l, tmp2_l)),
-            vrshrn_n_s32::<{ 13 - 2 + 1 }>(vsubq_s32(tmp10_h, tmp2_h)),
-        );
-        let r1: int16x8_t = vcombine_s16(
-            vrshrn_n_s32::<{ 13 - 2 + 1 }>(vaddq_s32(tmp12_l, tmp0_l)),
-            vrshrn_n_s32::<{ 13 - 2 + 1 }>(vaddq_s32(tmp12_h, tmp0_h)),
-        );
-        let r2: int16x8_t = vcombine_s16(
-            vrshrn_n_s32::<{ 13 - 2 + 1 }>(vsubq_s32(tmp12_l, tmp0_l)),
-            vrshrn_n_s32::<{ 13 - 2 + 1 }>(vsubq_s32(tmp12_h, tmp0_h)),
-        );
-        (r0, r1, r2, r3)
-    };
+    // First pass, descale and narrow to 16 bits
+    const DESCALE_P1: i32 = CONST_BITS - PASS1_BITS + 1;
+    let row0: int16x8_t = vrshrn_high_n_s32::<DESCALE_P1>(
+        vrshrn_n_s32::<DESCALE_P1>(vaddq_s32(tmp10_l, tmp2_l)),
+        vaddq_s32(tmp10_h, tmp2_h),
+    );
+    let row3: int16x8_t = vrshrn_high_n_s32::<DESCALE_P1>(
+        vrshrn_n_s32::<DESCALE_P1>(vsubq_s32(tmp10_l, tmp2_l)),
+        vsubq_s32(tmp10_h, tmp2_h),
+    );
+    let row1: int16x8_t = vrshrn_high_n_s32::<DESCALE_P1>(
+        vrshrn_n_s32::<DESCALE_P1>(vaddq_s32(tmp12_l, tmp0_l)),
+        vaddq_s32(tmp12_h, tmp0_h),
+    );
+    let row2: int16x8_t = vrshrn_high_n_s32::<DESCALE_P1>(
+        vrshrn_n_s32::<DESCALE_P1>(vsubq_s32(tmp12_l, tmp0_l)),
+        vsubq_s32(tmp12_h, tmp0_h),
+    );
 
     // Transpose 8x4 block for second pass
     let row_01: int16x8x2_t = vtrnq_s16(row0, row1);
@@ -287,21 +230,29 @@ unsafe fn neon_idct_4x4_core(cptr: *const i16, qptr: *const i16, output: &mut [u
     );
 
     // Store 4x4 block row by row
-    let out_ptr: *mut u8 = output.as_mut_ptr();
-    vst2_lane_u16::<0>(out_ptr as *mut u16, output_01_23);
-    vst2_lane_u16::<1>(out_ptr.add(4) as *mut u16, output_01_23);
-    vst2_lane_u16::<2>(out_ptr.add(8) as *mut u16, output_01_23);
-    vst2_lane_u16::<3>(out_ptr.add(12) as *mut u16, output_01_23);
+    vst2_lane_u16::<0>(output as *mut u16, output_01_23);
+    vst2_lane_u16::<1>(output.add(stride) as *mut u16, output_01_23);
+    vst2_lane_u16::<2>(output.add(2 * stride) as *mut u16, output_01_23);
+    vst2_lane_u16::<3>(output.add(3 * stride) as *mut u16, output_01_23);
 }
 
-/// Core 2x2 IDCT implementation using NEON intrinsics.
+/// 2x2 IDCT for 1/4 scale decode, rows `stride` bytes apart.
 ///
 /// Closely follows `jsimd_idct_2x2_neon` from libjpeg-turbo.
 ///
 /// # Safety
-/// Requires aarch64 NEON. `cptr`/`qptr` must point to 64-element arrays.
+/// `output` must point to at least `stride + 2` writable bytes. NEON is
+/// mandatory on aarch64.
 #[target_feature(enable = "neon")]
-unsafe fn neon_idct_2x2_core(cptr: *const i16, qptr: *const i16, output: &mut [u8; 4]) {
+#[inline]
+pub(crate) unsafe fn neon_idct_2x2_strided(
+    coeffs: &[i16; 64],
+    quant: &[u16; 64],
+    output: *mut u8,
+    stride: usize,
+) {
+    let cptr: *const i16 = coeffs.as_ptr();
+    let qptr: *const i16 = quant.as_ptr() as *const i16;
     // Load DCT coefficients (rows 0, 1, 3, 5, 7)
     let row0: int16x8_t = vld1q_s16(cptr);
     let row1: int16x8_t = vld1q_s16(cptr.add(8));
@@ -389,8 +340,8 @@ unsafe fn neon_idct_2x2_core(cptr: *const i16, qptr: *const i16, output: &mut [u
     // The output layout from the C code stores as:
     // output[0][0] = lane 0, output[1][0] = lane 1
     // output[0][1] = lane 4, output[1][1] = lane 5
-    output[0] = vget_lane_u8(output_u8, 0);
-    output[2] = vget_lane_u8(output_u8, 1);
-    output[1] = vget_lane_u8(output_u8, 4);
-    output[3] = vget_lane_u8(output_u8, 5);
+    vst1_lane_u8::<0>(output, output_u8);
+    vst1_lane_u8::<4>(output.add(1), output_u8);
+    vst1_lane_u8::<1>(output.add(stride), output_u8);
+    vst1_lane_u8::<5>(output.add(stride + 1), output_u8);
 }

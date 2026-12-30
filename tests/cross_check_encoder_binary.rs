@@ -12,7 +12,7 @@
 
 mod helpers;
 
-use libjpeg_turbo_rs::{compress, decompress_to, PixelFormat, Subsampling};
+use libjpeg_turbo_rs::{compress, decompress_to, Encoder, PixelFormat, Subsampling};
 
 // ===========================================================================
 // Helpers
@@ -103,6 +103,87 @@ fn c_xval_encoder_binary_quality_subsamp() {
             );
 
             assert_encoder_output_matches(&rust_jpeg, &c_jpeg, &label);
+        }
+    }
+}
+
+// ===========================================================================
+// Byte-identical encoder comparison: geometry x subsampling x restarts
+// ===========================================================================
+
+/// Flat areas, slopes, noise and hard edges side by side, so that blocks have
+/// from no to 63 AC coefficients and runs of up to 62 zeros.
+fn textured(width: usize, height: usize) -> Vec<u8> {
+    let mut state: u32 = 0x2545_F491;
+    let mut pixels: Vec<u8> = Vec::with_capacity(width * height * 3);
+    for y in 0..height {
+        for x in 0..width {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let noise: usize = (state >> 24) as usize;
+            let pixel: [usize; 3] = match (x / 11 + y / 9) % 4 {
+                0 => [200, 30, 90],
+                1 => [5 * x, 7 * y, x + y],
+                2 => [noise, noise ^ 0x5A, 255 - noise],
+                _ if (x + y) % 2 == 0 => [255, 255, 0],
+                _ => [0, 0, 255],
+            };
+            pixels.extend(pixel.map(|value| value as u8));
+        }
+    }
+    pixels
+}
+
+/// Every way in which an image can end inside an MCU, for every subsampling,
+/// with restart intervals that end inside a row of MCUs and behind it.
+#[test]
+fn c_xval_encoder_binary_geometry() {
+    let cjpeg = require_c_tool!("cjpeg");
+
+    let subsamplings: [(Subsampling, &str); 8] = [
+        (Subsampling::S444, "1x1"),
+        (Subsampling::S422, "2x1"),
+        (Subsampling::S420, "2x2"),
+        (Subsampling::S440, "1x2"),
+        (Subsampling::S411, "4x1"),
+        (Subsampling::S441, "1x4"),
+        (Subsampling::S410, "4x2"),
+        (Subsampling::S24, "2x4"),
+    ];
+    let sizes: [(usize, usize); 9] = [
+        (1, 1),
+        (8, 8),
+        (9, 7),
+        (16, 16),
+        (17, 15),
+        (24, 40),
+        (33, 31),
+        (41, 57),
+        (200, 23),
+    ];
+
+    for (width, height) in sizes {
+        let pixels: Vec<u8> = textured(width, height);
+        for (subsampling, sample) in subsamplings {
+            for (quality, restart) in [(90u8, 0u16), (100, 1), (40, 5)] {
+                let label: String = format!("{width}x{height}_{sample}_q{quality}_r{restart}");
+                let rust_jpeg: Vec<u8> = Encoder::new(&pixels, width, height, PixelFormat::Rgb)
+                    .quality(quality)
+                    .subsampling(subsampling)
+                    .restart_blocks(restart)
+                    .encode()
+                    .unwrap_or_else(|e| panic!("{label}: Rust encode failed: {e:?}"));
+
+                let (quality, interval): (String, String) =
+                    (quality.to_string(), format!("{restart}B"));
+                let mut args: Vec<&str> =
+                    vec!["-baseline", "-quality", &quality, "-sample", sample];
+                if restart > 0 {
+                    args.extend(["-restart", &interval]);
+                }
+                let c_jpeg: Vec<u8> =
+                    encode_with_c_cjpeg_ppm(&cjpeg, &pixels, width, height, &args, &label);
+                helpers::assert_bytes_identical(&rust_jpeg, &c_jpeg, &label);
+            }
         }
     }
 }
