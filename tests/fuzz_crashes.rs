@@ -23,8 +23,8 @@ use libjpeg_turbo_rs::precision::{
     decompress_12bit, decompress_16bit, decompress_lossless_arbitrary,
 };
 use libjpeg_turbo_rs::{
-    decompress, decompress_lenient, read_coefficients, transform_jpeg_with_options, Decoder,
-    MarkerCopyMode, PixelFormat, ProgressiveDecoder, TransformOp, TransformOptions,
+    decompress, decompress_lenient, read_coefficients, transform_jpeg_with_options, DctMethod,
+    Decoder, MarkerCopyMode, PixelFormat, ProgressiveDecoder, TransformOp, TransformOptions,
 };
 use std::path::PathBuf;
 
@@ -97,6 +97,11 @@ fn drive_decompress(data: &[u8]) {
         6 => decoder.set_output_format(PixelFormat::Grayscale),
         _ => {}
     }
+    decoder.set_dct_method(match data.len() / 7 % 4 {
+        0 => DctMethod::IsFast,
+        1 => DctMethod::Float,
+        _ => DctMethod::IsLow,
+    });
     let _ = decoder.decode_image();
 }
 
@@ -108,8 +113,9 @@ fn fuzz_decompress_crashes_are_panic_safe() {
 #[test]
 fn fuzz_decompress_crashes_are_panic_safe_under_every_option_arm() {
     // The `% 7` keying pins each seed to one arm, so a seed minimized
-    // under "scale 1/2" never exercises Rgb565 and vice versa. Sweep all
-    // arms over all seeds by padding the input length.
+    // under "scale 1/2" never exercises Rgb565 and vice versa. The DCT
+    // method changes with every seventh length. Sweep all arms with all
+    // methods over all seeds by padding the input length.
     //
     // Padding is an arm-selection lever, not a pixel-preserving one: for a
     // seed that ends at EOI the appended bytes are ignored, but many
@@ -120,7 +126,7 @@ fn fuzz_decompress_crashes_are_panic_safe_under_every_option_arm() {
     assert!(!seeds.is_empty(), "no crash-* seeds under fuzz_decompress");
     for seed in seeds {
         let data = std::fs::read(&seed).unwrap_or_else(|e| panic!("read {:?}: {}", seed, e));
-        for pad in 0..7 {
+        for pad in 0..28 {
             let mut padded = data.clone();
             padded.extend(std::iter::repeat_n(0u8, pad));
             drive_decompress(&padded);

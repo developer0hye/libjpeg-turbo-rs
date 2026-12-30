@@ -61,7 +61,7 @@ The table below is the live OPEN set across all filing dates. **P4-13 / P4-14 / 
 table describe earlier milestones. The [sizing inventory](sizing_arithmetic_inventory.tsv)
 tracks the remaining operations after removing chroma scratch tiles. The
 [root unsafe inventory](UNSAFE_INVENTORY.md) includes the SSE2 mask and
-covers 267 sites in 230 rows across 52 files. The C-ABI inventory covers
+covers 281 sites in 240 rows across 54 files. The C-ABI inventory covers
 823 sites in 258 rows.
 
 | ID | Heading | Phase | State | Note |
@@ -227,7 +227,6 @@ covers 267 sites in 230 rows across 52 files. The C-ABI inventory covers
 | P4-348 | [A caller's Huffman table is used without a check](last_mile/phase4.md#p4-348-a-callers-huffman-table-is-used-without-a-check--open) | 4 | OPEN | No issue yet. Fewer symbols than codes, or more than 256 codes, panics; too many codes of a length gives a file with ambiguous codes. C raises `JERR_BAD_HUFF_TABLE`. |
 | P4-350 | [The compiler adds instructions to the x86-64 kernels that still use pack and shuffle intrinsics](last_mile/phase4.md#p4-350-the-compiler-adds-instructions-to-the-x86-64-kernels-that-still-use-pack-and-shuffle-intrinsics--open) | 4 | OPEN | Time only, the output is right. Rust 1.96 to 1.98 leave a clamp in front of every pack, and LLVM rewrites shuffles. The main AVX2 decode kernels are pinned since 2026-12-30; the encoder's, the SSE2 and a few rarely used AVX2 kernels are left. |
 | P4-357 | [Float decoding differs from `djpeg -dct float` in some samples](last_mile/phase4.md#p4-357-float-decoding-differs-from-djpeg--dct-float-in-some-samples--open) | 4 | OPEN | Of 272 pictures, 113 on x86-64 and 35 on the Apple M2 have other samples at 1/1, by at most 2 where counted. Not the default transform. From the check of #803. |
-| P4-358 | [`DctMethod::IsFast` decoding on x86-64 does not wrap like libjpeg-turbo's SSE2 kernel](last_mile/phase4.md#p4-358-dctmethodisfast-decoding-on-x86-64-does-not-wrap-like-libjpeg-turbos-sse2-kernel--open) | 4 | OPEN | One synthetic fixture of 272 pictures, whose blocks exceed 16 bits. From the check of #803. |
 | P4-359 | [Scales other than 1/4, 1/2 and 1/1 clamp samples where C wraps them](last_mile/phase4.md#p4-359-scales-other-than-14-12-and-11-clamp-samples-where-c-wraps-them--open) | 4 | OPEN | Only on blocks far out of range, as in corrupt or hand-made files: up to 64% of the samples differ. The scalar sizes 1, 3, 5 to 7 and 9 to 16 saturate, C looks samples up with `& RANGE_MASK`. |
 | P2-G | [Downstream lab multi-version / multi-distro matrix](last_mile/backlog.md#p2-g-downstream-lab-multi-version--multi-distro-matrix--open) | Backlog | OPEN | The pinned OpenCV 4.6/Ubuntu 24.04 leg is complete; Qt5/Qt6, additional OpenCV/distro versions, immutable scheduled environments, and broader version pairs remain. |
 
