@@ -35,11 +35,10 @@ const MAX_COMPS_IN_SCAN: usize = 4;
 /// Refuse a caller-supplied progressive scan script that C's `validate_script`
 /// (`jcmaster.c:276-436`) would refuse, before any encoding work runs.
 ///
-/// This is the primary guard between `Encoder::scan_script` and the AC kernels
-/// (the kernels' safe wrappers also assert the band):
-/// the band `ss..=se` becomes `band_len = se - ss + 1`, and the x86_64 SSE2
-/// preparation kernels index a `[i16; 64]` block and two `[u16; 64]` outputs
-/// with it unchecked (issue #610). The rules are C's progressive-mode rules —
+/// This is the guard between `Encoder::scan_script` and the scan coders, which
+/// take `ss..=se` to lie within a block. The AC coder makes a bit mask of it,
+/// and kernels before that one read and wrote behind their arrays with a band
+/// that did not (issue #610). The rules are C's progressive-mode rules —
 /// the script this API takes always selects progressive coding, so a first
 /// entry shaped like C's sequential (`Ss = 0, Se = 63`) or lossless
 /// (`Ss != 0, Se = 0`) selector is refused by the same rules rather than

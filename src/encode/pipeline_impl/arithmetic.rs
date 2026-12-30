@@ -463,7 +463,6 @@ fn compress_arithmetic_progressive_inner(
     let comp_layouts: Vec<CompLayout> = if is_grayscale {
         vec![CompLayout {
             blocks_x: mcus_x,
-            blocks_y: mcus_y,
             h_blocks: 1,
             v_blocks: 1,
         }]
@@ -471,19 +470,16 @@ fn compress_arithmetic_progressive_inner(
         vec![
             CompLayout {
                 blocks_x: mcus_x * h_samp,
-                blocks_y: mcus_y * v_samp,
                 h_blocks: h_samp,
                 v_blocks: v_samp,
             },
             CompLayout {
                 blocks_x: mcus_x,
-                blocks_y: mcus_y,
                 h_blocks: 1,
                 v_blocks: 1,
             },
             CompLayout {
                 blocks_x: mcus_x,
-                blocks_y: mcus_y,
                 h_blocks: 1,
                 v_blocks: 1,
             },
