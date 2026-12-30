@@ -111,6 +111,12 @@ const EXPECTED: &[(&str, i32, &str)] = &[
     ("JERR_INPUT_EOF", 44, "Premature end of input file"),
     ("JERR_NOTIMPL", 48, "Requested features are incompatible"),
     ("JERR_NO_IMAGE", 53, "JPEG datastream contains no image"),
+    // Added with P4-379: `jpeg_read_header` on data that is no JPEG.
+    (
+        "JERR_NO_SOI",
+        55,
+        "Not a JPEG file: starts with 0x%02x 0x%02x",
+    ),
     ("JERR_OUT_OF_MEMORY", 56, "Insufficient memory (case %d)"),
     // Added with P4-353: `jpeg_read_coefficients` on a source that was
     // installed behind another file's header. libjpeg meets the SOI marker of

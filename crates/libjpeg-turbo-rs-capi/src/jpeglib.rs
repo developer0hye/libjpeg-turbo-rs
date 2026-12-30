@@ -1304,6 +1304,8 @@ const JERR_BAD_CROP_SPEC: c_int = 5;
 #[allow(dead_code)]
 /// "JPEG datastream contains no image"
 const JERR_NO_IMAGE: c_int = 53;
+/// "Not a JPEG file: starts with 0x%02x 0x%02x"
+const JERR_NO_SOI: c_int = 55;
 #[allow(dead_code)]
 /// "Insufficient memory (case %d)"
 const JERR_OUT_OF_MEMORY: c_int = 56;
@@ -3566,6 +3568,25 @@ fn set_default_decompress_parms(c: &mut JpegDecompressPublic) {
     c.enable_2pass_quant = 0;
 }
 
+/// What `jpeg_read_header` raises for a datastream without a readable header,
+/// with the two parameters of the message (P4-379).
+///
+/// `JPEG_SUSPENDED` would ask for data that cannot come. All of the datastream
+/// is there: `jpeg_mem_src` hands it over at once, and a file has been read to
+/// its end. Upstream puts an EOI behind such data (`jdatasrc.c`) and fails too.
+/// Of a suspended source only the first two bytes count.
+fn unreadable_header(bytes: &[u8]) -> (c_int, [c_int; 2]) {
+    match *bytes {
+        [] => (JERR_INPUT_EMPTY, [0; 2]),
+        [first] => (JERR_NO_SOI, [first.into(), 0xFF]),
+        [first, second, ..] if [first, second] != [0xFF, 0xD8] => {
+            (JERR_NO_SOI, [first.into(), second.into()])
+        }
+        // Upstream has several codes for the other causes.
+        _ => (JERR_BAD_LENGTH, [0; 2]),
+    }
+}
+
 /// Peek at the JPEG header to populate `cinfo.image_width` etc. without
 /// triggering a full decode. Uses the Rust-side `Decoder::new` which
 /// only parses markers up to (but not including) entropy-coded data.
@@ -3580,6 +3601,9 @@ fn set_default_decompress_parms(c: &mut JpegDecompressPublic) {
 ///   * `require_image == FALSE` — return `JPEG_HEADER_TABLES_ONLY` so
 ///     the caller can read the tables and use them on a subsequent
 ///     image-only datastream (the libtiff `JPEGTables` flow).
+///
+/// Data without a readable header is raised (see [`unreadable_header`]), and
+/// `JPEG_SUSPENDED` says that the source is suspended.
 ///
 /// # Safety
 ///
@@ -3726,7 +3750,16 @@ pub unsafe extern "C" fn jpeg_read_header(cinfo: *mut c_void, require_image: CBo
 
         let raw_bytes: &[u8] = match priv_state.source.as_bytes() {
             Some(b) if b.len() >= 2 => b,
-            _ => {
+            whole => {
+                let start: &[u8] = whole.unwrap_or(&priv_state.bridge_partial);
+                let no_jpeg: bool = start.len() >= 2 && !start.starts_with(&[0xFF, 0xD8]);
+                if whole.is_some() || no_jpeg {
+                    let (code, [parm0, parm1]) = unreadable_header(start);
+                    priv_state.last_error =
+                        CString::new("jpeg_read_header: no JPEG data").unwrap_or_default();
+                    invoke_error_exit_parm2(cinfo, code, parm0, parm1);
+                    return JPEG_SUSPENDED;
+                }
                 priv_state.last_error =
                     CString::new("jpeg_read_header: no JPEG source attached").unwrap_or_default();
                 // Mid-header suspension: upstream sits in `DSTATE_INHEADER`
@@ -3887,37 +3920,11 @@ pub unsafe extern "C" fn jpeg_read_header(cinfo: *mut c_void, require_image: CBo
             Err(e) => {
                 priv_state.last_error =
                     CString::new(format!("jpeg_read_header: {e}")).unwrap_or_default();
-                // Distinguish "input is incomplete (need more data)" from
-                // "input is syntactically complete but corrupt." Bytes ending
-                // in EOI (FF D9) are syntactically complete, so a decoder
-                // error means real corruption — invoke the consumer's
-                // `error_exit` per the libjpeg.txt §3 contract so a
-                // setjmp/longjmp handler can recover. Bytes without EOI may
-                // still be truncated, so leave the existing JPEG_SUSPENDED
-                // semantics intact and let the consumer feed more.
-                //
-                // The `bytes.len() >= 4` guard avoids a false positive on
-                // tiny inputs whose entire content happens to look like
-                // `FF D9` — a real JPEG always has SOI (FF D8) before EOI.
-                let appears_complete: bool = bytes.len() >= 4
-                    && bytes[bytes.len() - 2] == 0xFF
-                    && bytes[bytes.len() - 1] == 0xD9;
-                if appears_complete {
-                    // Code 12 maps to JERR_BAD_LENGTH in the upstream v8
-                    // alphabetical enum (jerror.h, with JPEG_LIB_VERSION=80
-                    // excluding JERR_ARITH_NOTIMPL). It's the closest fit
-                    // for the most common decoder rejection cause (bogus
-                    // marker length); other causes still land here with the
-                    // same code, and the consumer's `format_message` looks
-                    // up the description in the message table. Consumers
-                    // that care about the specific cause read
-                    // `priv_state.last_error` (already populated above).
-                    invoke_error_exit(cinfo, JERR_BAD_LENGTH);
-                    // If a custom handler returns instead of longjmping
-                    // (which violates the libjpeg contract), fall through
-                    // to JPEG_SUSPENDED so the caller still sees a
-                    // non-success return.
-                }
+                // Raised without the text of `e` and without the copy: a
+                // handler that leaves with `longjmp` drops neither.
+                let (code, [parm0, parm1]) = unreadable_header(bytes);
+                drop((e, parse_holder));
+                invoke_error_exit_parm2(cinfo, code, parm0, parm1);
                 return JPEG_SUSPENDED;
             }
         };
