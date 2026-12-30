@@ -21024,6 +21024,43 @@ pixels. The earlier versions do the same.
 **Done when** such a comparison finds no file whose header only one of the two
 reads.
 
+## P4-390. What a Call Held When It Ended in `longjmp` Was Lost — **CLOSED 2026-12-31**
+
+**GitHub:** none. Found 2026-12-31 with a program that measures the heap around
+each of the reads of P4-386.
+
+An application's `error_exit` usually leaves with `longjmp`, and so may the
+functions of its source or destination, as those of `jdatadst.c` do when the disk
+is full. No destructor runs then, so whatever the library's functions still hold is
+lost.
+
+1. `jpeg_start_decompress` held a copy of the whole datastream when it raised for
+   a damaged file (since `3ab1f044`, `v0.9.0`; before that it returned `FALSE`).
+   With capi 0.3.2 each attempt to read a photograph that ended after 627 KB cost
+   639 KB, from memory, from a stream and from an application's own source.
+2. `jpeg_read_header` held a copy of the tables when it raised `JERR_NO_IMAGE` for
+   a stream that holds nothing else: 640 bytes for those of a 4:2:0 file. A build of
+   `v0.8.0` does that too.
+3. An application's source that raised at the end of its data lost what had been
+   read before, and a destination that raised lost the finished file. 0.3.2 does
+   both. `jpeg_write_tables` lost the tables in the same way.
+
+**Status (2026-12-31): closed.** The first went away with the repair of P4-353,
+which decodes in a function of its own and raises after that has returned. The
+second frees the tables first. For the third the object owns the data during a
+callback (`bridge_partial`, `flush_file`), so `jpeg_destroy` frees it. If a program
+reads from another source of its own after that without `jpeg_abort_decompress`,
+the new bytes go behind the old ones, and it gets an error in most cases, as with
+stock. 0.3.2 began again.
+`examples/longjmp_leak_oracle.c` reads a sequential and a progressive file, cut off
+at 15 places, without their quantization tables, and those tables alone, from four
+sources and in four ways, and writes files in six codings to destinations with too
+little room. `tests/capi_p4_390_longjmp_leak.rs` requires that the heap does not
+grow. With 0.3.2 it grows in 373 of 624 cases. A wider run of 414,756 reads of
+sound, cut and damaged files, in nine ways, showed no growth either, nor did 62
+kinds of refused or misplaced calls of a compressor. Progress monitors and marker
+processors are never called (P4-111, P4-112), so they cannot leave yet.
+
 ## P4-391. Progressive Transforms Write a Sequential File if a Sampling Factor Is 3 — **OPEN**
 
 **GitHub:** none. Found 2026-12-31 by the review of P4-256. The earlier versions

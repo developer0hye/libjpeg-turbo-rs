@@ -3268,17 +3268,19 @@ unsafe fn drain_caller_source_mgr(
                 // pre-loaded buffer (typical static-source case).
                 None => return Ok(Some(accumulator)),
             };
-        // SAFETY: caller-supplied callback. A FALSE return means
-        // "suspended; come back later". Park the partial accumulator
-        // in `priv_state.bridge_partial` so the next retry resumes
-        // from the same prefix instead of dropping the bytes whose
-        // `next_input_byte` advance the caller's source manager has
-        // already counted as consumed.
+        // Park the partial accumulator in `priv_state.bridge_partial`. A FALSE
+        // return means "suspended; come back later", and the next retry
+        // resumes from the same prefix instead of dropping the bytes whose
+        // `next_input_byte` advance the caller's source manager has already
+        // counted as consumed. The callback may also leave with `longjmp`,
+        // and then the object still owns those bytes (P4-390).
+        priv_state.bridge_partial = accumulator;
+        // SAFETY: caller-supplied callback.
         let ok: CBoolean = unsafe { fill(cinfo_ptr) };
         if ok == 0 {
-            priv_state.bridge_partial = accumulator;
             return Ok(None);
         }
+        accumulator = std::mem::take(&mut priv_state.bridge_partial);
         // SAFETY: re-read after the callback, which is expected to have
         // rewritten these fields.
         if unsafe { (*src_ptr).bytes_in_buffer } == 0 {
@@ -3819,6 +3821,8 @@ pub unsafe extern "C" fn jpeg_read_header(cinfo: *mut c_void, require_image: CBo
             // because the consumer asked for an image and we're delivering
             // the documented error.
             if require_image != 0 {
+                // A handler that leaves with `longjmp` would leak it.
+                drop(prefix);
                 priv_state.last_error = CString::new(
                     "jpeg_read_header: JERR_NO_IMAGE — caller passed require_image=TRUE \
                  but the input is a tables-only abbreviated datastream",
@@ -9383,6 +9387,11 @@ struct CompressPrivate {
     /// are mutually exclusive on a single cinfo (selected by
     /// `data_precision`).
     raw_plane_buffers_12: Vec<Vec<i16>>,
+    /// The finished file while [`flush_file`] hands it to the destination
+    /// manager. If a callback leaves with `longjmp`, it stays until the next file
+    /// or `jpeg_destroy`. `jpeg_abort_compress` does not free it: a callback may
+    /// call that and return.
+    outgoing: Vec<u8>,
 }
 
 impl Default for CompressPrivate {
@@ -9412,6 +9421,7 @@ impl Default for CompressPrivate {
             raw_plane_widths: Vec::new(),
             raw_plane_heights: Vec::new(),
             raw_plane_buffers_12: Vec::new(),
+            outgoing: Vec::new(),
         }
     }
 }
@@ -11128,42 +11138,44 @@ fn run_encoder_and_flush(
         )
     };
 
-    // Encode + marker injection + push live entirely inside this scope
-    // so the encoded `Vec`(s) drop on block exit, before the flush is
-    // judged. A flush failure is raised by `jpeg_finish_compress` after
-    // this helper returns (P4-302), and that `error_exit` may `longjmp`
-    // past Rust destructors, so nothing heap-owning may outlive the
-    // helper. Capture only the boolean status.
-    let push_status: Option<bool> = (|| -> Option<bool> {
-        let encoded: Vec<u8> = match bytes_result {
-            Ok(b) => b,
-            Err(e) => {
-                priv_state.last_error =
-                    CString::new(format!("jpeg_finish_compress: {e}")).unwrap_or_default();
-                return None;
-            }
-        };
-        // Inject application-supplied markers right after SOI. The
-        // no-marker branch *moves* `encoded` into `with_markers`; the
-        // with-marker branch borrows `encoded`, so we explicitly drop
-        // it after the borrow ends.
-        let with_markers: Vec<u8> =
-            if priv_state.pending_markers.is_empty() && priv_state.icc_profile.is_none() {
-                encoded
-            } else {
-                let injected = inject_markers_after_soi(&encoded, priv_state);
-                drop(encoded);
-                injected
-            };
-        let ok = push_bytes_through_dest_mgr(c, priv_state, &with_markers);
-        drop(with_markers);
-        Some(ok)
-    })();
-
-    match push_status {
-        None => Err(ENCODE_FAILED),
-        Some(completed) => finish_dest_flush(priv_state, completed),
+    match bytes_result {
+        Ok(encoded) => {
+            let file: Vec<u8> = with_queued_markers(encoded, priv_state);
+            flush_file(c, priv_state, file)
+        }
+        Err(e) => {
+            priv_state.last_error =
+                CString::new(format!("jpeg_finish_compress: {e}")).unwrap_or_default();
+            Err(ENCODE_FAILED)
+        }
     }
+}
+
+/// The encoded file with the markers that the application wrote, behind the SOI.
+fn with_queued_markers(encoded: Vec<u8>, priv_state: &CompressPrivate) -> Vec<u8> {
+    if priv_state.pending_markers.is_empty() && priv_state.icc_profile.is_none() {
+        encoded
+    } else {
+        inject_markers_after_soi(&encoded, priv_state)
+    }
+}
+
+/// Hands `file` to the destination manager, and returns the failure for the
+/// `extern "C"` entry point to raise through `cinfo->err->error_exit` (P4-302).
+///
+/// The callbacks belong to the application, and they may leave with `longjmp`, as
+/// those of `jdatadst.c` do when the disk is full. No Rust destructor runs then. So
+/// the object owns the file meanwhile, and a caller must not hold anything else
+/// that has to be freed (P4-390).
+fn flush_file(
+    c: &mut JpegCompressPublic,
+    priv_state: &mut CompressPrivate,
+    file: Vec<u8>,
+) -> Result<(), ClassicRaise> {
+    priv_state.outgoing = file;
+    let completed: bool = push_bytes_through_dest_mgr(c, &priv_state.outgoing);
+    priv_state.outgoing = Vec::new();
+    finish_dest_flush(priv_state, completed)
 }
 
 /// Emit `encoded` JPEG bytes by writing into the destination manager's
@@ -11176,13 +11188,9 @@ fn run_encoder_and_flush(
 /// called. Neither value is the whole verdict: a library destination
 /// manager records an I/O or allocation failure in its `pending_error`
 /// and may still return `TRUE` (a failed final write in
-/// `term_destination`) or `FALSE`. So the caller drops any local heap
-/// state and passes *either* result to `finish_dest_flush`, which returns
-/// the recorded failure or `JERR_CANT_SUSPEND`; the `extern "C"` entry
-/// point raises that through `cinfo->err->error_exit` (P4-302). Doing
-/// the `error_exit` here directly would `longjmp` past live Rust `Vec`
-/// allocations on the caller's stack, leaking them — so the contract
-/// is split: this function reports the status, the caller signals it.
+/// `term_destination`) or `FALSE`. So `flush_file` passes *either* result to
+/// `finish_dest_flush`, which returns the recorded failure or
+/// `JERR_CANT_SUSPEND`.
 ///
 /// libjpeg.txt §5.5 defines suspension at the `jpeg_write_scanlines`
 /// boundary: the entropy coder's `empty_output_buffer` FALSE return
@@ -11195,11 +11203,7 @@ fn run_encoder_and_flush(
 /// allowed here") — anything else either silently drops bytes (the
 /// pre-fix defect) or invents a non-upstream resume contract.
 #[must_use = "pass the result, TRUE or FALSE, to `finish_dest_flush` and raise what it returns"]
-fn push_bytes_through_dest_mgr(
-    c: &mut JpegCompressPublic,
-    _priv_state: &mut CompressPrivate,
-    encoded: &[u8],
-) -> bool {
+fn push_bytes_through_dest_mgr(c: &mut JpegCompressPublic, encoded: &[u8]) -> bool {
     if c.dest.is_null() {
         return true;
     }
@@ -11216,10 +11220,7 @@ fn push_bytes_through_dest_mgr(
                 let rc: CBoolean = unsafe { f(c as *mut JpegCompressPublic as *mut c_void) };
                 if rc == 0 {
                     // Consumer signalled suspension. Skip `term_destination`
-                    // and propagate the status to the caller without
-                    // calling `error_exit` here (that would `longjmp`
-                    // past live Rust `Vec` allocations on the caller's
-                    // stack, leaking them).
+                    // and propagate the status to the caller.
                     return false;
                 }
             } else {
@@ -11956,7 +11957,6 @@ pub unsafe extern "C" fn jpeg_write_tables(cinfo: *mut c_void) {
         // (quant tables depend only on quality), so we just filter out DHT
         // when arithmetic is requested.
         let arith: bool = c.arith_code != 0;
-        let tables_bytes: Vec<u8> = build_tables_only_datastream(priv_state.quality, arith);
         // Push through the destination manager exactly like a full encode.
         if c.dest.is_null() {
             return;
@@ -11964,9 +11964,8 @@ pub unsafe extern "C" fn jpeg_write_tables(cinfo: *mut c_void) {
         if let Some(init) = unsafe { (*c.dest).init_destination } {
             unsafe { init(cinfo) };
         }
-        let completed: bool = push_bytes_through_dest_mgr(c, priv_state, &tables_bytes);
-        drop(tables_bytes);
-        if let Err(failure) = finish_dest_flush(priv_state, completed) {
+        let tables: Vec<u8> = build_tables_only_datastream(priv_state.quality, arith);
+        if let Err(failure) = flush_file(c, priv_state, tables) {
             failure.raise(cinfo);
         }
     })
@@ -12419,51 +12418,31 @@ fn run_raw_encoder_and_flush(
 
     let planes: Vec<&[u8]> = compact_planes.iter().map(|v| v.as_slice()).collect();
 
-    // Encode + push live in this scope so all heap-owning locals
-    // (`compact_planes`, `planes`, `encoded`, `with_markers`) are
-    // dropped before the flush is judged; `jpeg_finish_compress` raises
-    // any failure after this helper returns, and that may `longjmp`.
-    let push_status: Option<bool> = (|| -> Option<bool> {
-        let result: Result<Vec<u8>, _> = libjpeg_turbo_rs::compress_raw(
-            &planes,
-            &logical_plane_widths,
-            &logical_plane_heights,
-            image_width,
-            image_height,
-            priv_state.quality,
-            subsampling,
-        );
-
-        let encoded: Vec<u8> = match result {
-            Ok(b) => b,
-            Err(e) => {
-                priv_state.last_error =
-                    CString::new(format!("jpeg_finish_compress (raw): {e}")).unwrap_or_default();
-                return None;
-            }
-        };
-
-        let with_markers: Vec<u8> =
-            if priv_state.pending_markers.is_empty() && priv_state.icc_profile.is_none() {
-                encoded
-            } else {
-                let injected = inject_markers_after_soi(&encoded, priv_state);
-                drop(encoded);
-                injected
-            };
-
-        let ok = push_bytes_through_dest_mgr(c, priv_state, &with_markers);
-        drop(with_markers);
-        Some(ok)
-    })();
+    let result: Result<Vec<u8>, _> = libjpeg_turbo_rs::compress_raw(
+        &planes,
+        &logical_plane_widths,
+        &logical_plane_heights,
+        image_width,
+        image_height,
+        priv_state.quality,
+        subsampling,
+    );
+    // Nothing of this function may be left when the file is handed over.
     drop(planes);
     drop(compact_planes);
     drop(logical_plane_heights);
     drop(logical_plane_widths);
 
-    match push_status {
-        None => Err(ENCODE_FAILED),
-        Some(completed) => finish_dest_flush(priv_state, completed),
+    match result {
+        Ok(encoded) => {
+            let file: Vec<u8> = with_queued_markers(encoded, priv_state);
+            flush_file(c, priv_state, file)
+        }
+        Err(e) => {
+            priv_state.last_error =
+                CString::new(format!("jpeg_finish_compress (raw): {e}")).unwrap_or_default();
+            Err(ENCODE_FAILED)
+        }
     }
 }
 
@@ -12550,51 +12529,31 @@ fn run_raw_encoder_12_and_flush(
 
     let planes: Vec<&[i16]> = compact_planes.iter().map(|v| v.as_slice()).collect();
 
-    // Encode + push live in this scope so all heap-owning locals are
-    // dropped before the flush is judged; `jpeg_finish_compress` raises
-    // any failure after this helper returns, and that may longjmp.
-    let push_status: Option<bool> = (|| -> Option<bool> {
-        let result: Result<Vec<u8>, _> = libjpeg_turbo_rs::raw_data_12::compress_raw_12(
-            &planes,
-            &logical_plane_widths,
-            &logical_plane_heights,
-            image_width,
-            image_height,
-            priv_state.quality,
-            subsampling,
-        );
-
-        let encoded: Vec<u8> = match result {
-            Ok(b) => b,
-            Err(e) => {
-                priv_state.last_error =
-                    CString::new(format!("jpeg_finish_compress (raw 12-bit): {e}"))
-                        .unwrap_or_default();
-                return None;
-            }
-        };
-
-        let with_markers: Vec<u8> =
-            if priv_state.pending_markers.is_empty() && priv_state.icc_profile.is_none() {
-                encoded
-            } else {
-                let injected = inject_markers_after_soi(&encoded, priv_state);
-                drop(encoded);
-                injected
-            };
-
-        let ok = push_bytes_through_dest_mgr(c, priv_state, &with_markers);
-        drop(with_markers);
-        Some(ok)
-    })();
+    let result: Result<Vec<u8>, _> = libjpeg_turbo_rs::raw_data_12::compress_raw_12(
+        &planes,
+        &logical_plane_widths,
+        &logical_plane_heights,
+        image_width,
+        image_height,
+        priv_state.quality,
+        subsampling,
+    );
+    // Nothing of this function may be left when the file is handed over.
     drop(planes);
     drop(compact_planes);
     drop(logical_plane_heights);
     drop(logical_plane_widths);
 
-    match push_status {
-        None => Err(ENCODE_FAILED),
-        Some(completed) => finish_dest_flush(priv_state, completed),
+    match result {
+        Ok(encoded) => {
+            let file: Vec<u8> = with_queued_markers(encoded, priv_state);
+            flush_file(c, priv_state, file)
+        }
+        Err(e) => {
+            priv_state.last_error =
+                CString::new(format!("jpeg_finish_compress (raw 12-bit): {e}")).unwrap_or_default();
+            Err(ENCODE_FAILED)
+        }
     }
 }
 
@@ -13420,53 +13379,36 @@ fn run_coefficient_writer_and_flush(
     // stream. Mirrors the auto-promote in `jpeg_set_defaults` at the
     // top of this file.
     let force_optimize: bool = c.data_precision > 8;
-    // Encode + push live in this scope so all heap-owning locals
-    // (`adjusted`, `encoded`, `with_markers`) are dropped before the flush
-    // is judged; `jpeg_finish_compress` raises any failure after this helper
-    // returns, and that may `longjmp` past Rust destructors.
-    let push_status: Option<bool> = (|| -> Option<bool> {
-        let bytes_result: libjpeg_turbo_rs::Result<Vec<u8>> =
-            if c.progressive_mode != 0 && c.arith_code != 0 {
-                libjpeg_turbo_rs::write_coefficients_progressive_arithmetic(&adjusted, restart_rows)
-            } else if c.progressive_mode != 0 {
-                libjpeg_turbo_rs::write_coefficients_progressive(&adjusted, restart_rows)
-            } else if c.arith_code != 0 {
-                libjpeg_turbo_rs::write_coefficients_arithmetic(&adjusted)
-            } else if c.optimize_coding != 0 || force_optimize {
-                libjpeg_turbo_rs::write_coefficients_optimized(&adjusted)
-            } else {
-                libjpeg_turbo_rs::write_coefficients(&adjusted)
-            };
-        let raw_encoded: Vec<u8> = match bytes_result {
-            Ok(b) => b,
-            Err(e) => {
-                priv_state.last_error =
-                    CString::new(format!("jpeg_finish_compress: {e}")).unwrap_or_default();
-                return None;
-            }
+    let bytes_result: libjpeg_turbo_rs::Result<Vec<u8>> =
+        if c.progressive_mode != 0 && c.arith_code != 0 {
+            libjpeg_turbo_rs::write_coefficients_progressive_arithmetic(&adjusted, restart_rows)
+        } else if c.progressive_mode != 0 {
+            libjpeg_turbo_rs::write_coefficients_progressive(&adjusted, restart_rows)
+        } else if c.arith_code != 0 {
+            libjpeg_turbo_rs::write_coefficients_arithmetic(&adjusted)
+        } else if c.optimize_coding != 0 || force_optimize {
+            libjpeg_turbo_rs::write_coefficients_optimized(&adjusted)
+        } else {
+            libjpeg_turbo_rs::write_coefficients(&adjusted)
         };
+    // Nothing of this function may be left when the file is handed over.
+    drop(adjusted);
+    priv_state.pending_coef_arrays = std::ptr::null();
+
+    match bytes_result {
         // The core writer already emitted the JFIF/Adobe header that
         // `write_file_header` would (see `materialize_foreign_coef_arrays`
         // for how the classification inputs are chosen), so the stream
         // only needs the caller's queued markers spliced in after it.
-        let with_markers: Vec<u8> =
-            if priv_state.pending_markers.is_empty() && priv_state.icc_profile.is_none() {
-                raw_encoded
-            } else {
-                let r = inject_markers_after_soi(&raw_encoded, priv_state);
-                drop(raw_encoded);
-                r
-            };
-        let ok = push_bytes_through_dest_mgr(c, priv_state, &with_markers);
-        drop(with_markers);
-        Some(ok)
-    })();
-    drop(adjusted);
-    priv_state.pending_coef_arrays = std::ptr::null();
-
-    match push_status {
-        None => Err(ENCODE_FAILED),
-        Some(completed) => finish_dest_flush(priv_state, completed),
+        Ok(encoded) => {
+            let file: Vec<u8> = with_queued_markers(encoded, priv_state);
+            flush_file(c, priv_state, file)
+        }
+        Err(e) => {
+            priv_state.last_error =
+                CString::new(format!("jpeg_finish_compress: {e}")).unwrap_or_default();
+            Err(ENCODE_FAILED)
+        }
     }
 }
 

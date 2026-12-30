@@ -249,6 +249,14 @@ and `git log` between tags.
   affected. Stray bytes between two segments no longer stop that walk, and the
   decoder skips RSTn and TEM markers there. It took the bytes behind them for the
   length of a segment.
+- A call that ends in `longjmp` leaves nothing in the heap (P4-390). In capi 0.2.0
+  to 0.3.2 `jpeg_start_decompress` held a copy of the whole datastream when it
+  raised for a damaged file: a photograph that ended after 627 KB cost 639 KB for
+  each attempt. `jpeg_read_header` lost a copy of the tables with `JERR_NO_IMAGE`.
+  If an application's own source or destination raised, what had been read or the
+  finished file was lost. The object owns these bytes now, and `jpeg_destroy` frees
+  them. A program whose source raised has to call `jpeg_abort_decompress` before it
+  reads from another one, as `libjpeg.txt` demands.
 - The lossless transforms write every block of a picture with `trim`
   (`TransformOptions::trim`, `TJXOPT_TRIM`; P4-256, #718). If the chroma was
   subsampled and a side that remains was no multiple of the MCU, they left out the
