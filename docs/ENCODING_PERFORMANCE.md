@@ -2,6 +2,45 @@
 
 Rust libjpeg-turbo-rs vs C libjpeg-turbo encoding performance on x86-64 and aarch64.
 
+## 2026-12-30: progressive scans from a list of codes
+
+An AC scan of a progressive file needs a Huffman table made for it, so the
+encoder has to know its codes before it can write one. Until now it walked over
+the coefficients twice, once to count and once to write. `src/encode/ac_scan.rs`
+walks once: it finds the codes with the help of bit masks (which coefficients
+are not zero, are one, or are negative), counts them and notes them in a list,
+and the scan is written from the list. On x86-64 with BMI2 and POPCNT the loops
+are compiled a second time for those instructions.
+
+The list has room for 32 codes a block. The longest scan of the 24 Kodak photos
+at 4:2:0 has 29 at most at quality 98. A scan with more codes, or one for whose
+list there is no memory, is read twice as before. That takes 14 to 22% more time
+than a longer list would for two photos of 1920x1080 at quality 98 and 100, and
+still 59 to 66% less than 0.10.2.
+
+These are the times with the memory allocator as it comes, where the many pages
+that the old encoder took and gave back count too. Platform and method are those
+of the next section.
+
+| Setting | 0.10.2 (µs) | Now (µs) | C (µs) | Change | Change, all six pictures | Now / C |
+|---|---|---|---|---|---|---|
+| 4:2:0, quality 75, progressive | 52,462 | 11,808 | 44,208 | −77% | −81% to −71% | 0.27× |
+| 4:4:4, quality 90, progressive | 92,324 | 26,275 | 93,311 | −72% | −76% to −72% | 0.28× |
+| 4:2:2, quality 90, progressive | 77,586 | 19,090 | 77,207 | −75% | −79% to −73% | 0.25× |
+| 4:4:0, quality 75, progressive | 65,990 | 15,163 | 68,007 | −77% | −80% to −75% | 0.22× |
+| gray, quality 75, progressive | 38,576 | 9,430 | 37,979 | −76% | −79% to −72% | 0.25× |
+| 4:2:0, quality 95, progressive | 64,332 | 17,764 | 72,424 | −72% | −78% to −72% | 0.25× |
+
+All 60 cases, ten settings of six pictures, take 68 to 83% less time than with
+0.10.2 and 65 to 80% less than with C. With an allocator that keeps its memory,
+as in the next section, the progressive encodes take 63 to 80% less than with
+0.10.2 (60 to 78% with rustc 1.98.0). In a process that makes sequential files
+in between, the photo takes 14.4 ms at 4:2:0, 0.10.2 52.6 and C 44.0 ms.
+
+The highest heap use of an encode of the photo, without its pixels and on an
+Apple M2, fell from 34.9 to 20.8 MB at 4:2:0 and quality 75, and from 41.0 to
+30.1 MB at 4:4:4 and quality 90.
+
 ## 2026-12-30: kernels for rows of blocks on x86-64, one loop for the sequential modes
 
 Every coding mode of 8-bit samples now takes its transform from one place,
@@ -39,40 +78,38 @@ it ran fewer instructions.
 
 | Setting | 0.10.2 (µs) | Now (µs) | C (µs) | Change | Change, all six pictures | Now / C |
 |---|---|---|---|---|---|---|
-| 4:2:0, quality 75 | 6,697 | 5,780 | 6,663 | −14% | −22% to −7% | 0.87× |
-| 4:2:0, quality 90 | 9,064 | 8,091 | 8,887 | −11% | −22% to −6% | 0.91× |
-| 4:2:2, quality 90 | 10,635 | 9,147 | 10,341 | −14% | −28% to −8% | 0.88× |
-| 4:4:4, quality 90 | 13,489 | 11,190 | 13,206 | −17% | −32% to −13% | 0.85× |
-| 4:4:0, quality 75 | 24,264 | 7,526 | 25,191 | −69% | −80% to −65% | 0.30× |
-| 4:4:1, quality 75 | 19,366 | 6,301 | 18,790 | −67% | −79% to −61% | 0.34× |
-| 4:1:1, quality 75 | 17,247 | 7,253 | 14,974 | −58% | −69% to −51% | 0.48× |
-| 4:1:0, quality 75 | 14,312 | 6,716 | 10,996 | −53% | −65% to −46% | 0.61× |
-| 2:4, quality 75 | 15,311 | 5,630 | 12,306 | −63% | −77% to −57% | 0.46× |
-| gray, quality 75 | 4,766 | 4,098 | 4,693 | −14% | −19% to −11% | 0.87× |
-| 4:2:0, quality 75, a restart marker per row | 6,957 | 5,788 | 6,699 | −17% | −27% to −9% | 0.86× |
-| 4:2:0, quality 75, optimized tables | 14,312 | 8,618 | 17,645 | −40% | −46% to −30% | 0.49× |
-| 4:4:4, quality 90, optimized tables | 25,490 | 17,116 | 36,789 | −33% | −48% to −33% | 0.47× |
-| 4:2:0, quality 75, progressive | 44,881 | 42,366 | 42,319 | −6% | −20% to −6% | 1.00× |
-| 4:4:4, quality 90, progressive | 82,519 | 77,245 | 89,352 | −6% | −20% to −5% | 0.86× |
-| 4:2:0, quality 75, arithmetic coding | 73,442 | 53,468 | 57,719 | −27% | −51% to −26% | 0.93× |
-| 4:2:0, quality 75, fast transform | 21,838 | 5,635 | 6,688 | −74% | −75% to −59% | 0.84× |
-| 4:4:4, quality 90, fast transform | 43,309 | 10,855 | 13,267 | −75% | −79% to −68% | 0.82× |
-| 4:2:2, quality 75, fast transform, optimized tables | 42,028 | 9,855 | 20,725 | −77% | −79% to −71% | 0.48× |
-| 4:2:0, quality 75, fast transform, progressive | 57,817 | 42,135 | 42,379 | −27% | −34% to −25% | 0.99× |
-| 4:2:0, quality 75, fast transform, arithmetic coding | 92,094 | 53,303 | 57,615 | −42% | −71% to −40% | 0.93× |
-| 4:2:0, quality 75, float transform | 10,636 | 6,008 | — | −44% | −60% to −36% | — |
-| 4:4:4, quality 90, float transform | 20,853 | 11,635 | — | −44% | −64% to −36% | — |
+| 4:2:0, quality 75 | 6,702 | 5,829 | 6,665 | −13% | −22% to −8% | 0.87× |
+| 4:2:0, quality 90 | 9,059 | 8,155 | 8,900 | −10% | −22% to −5% | 0.92× |
+| 4:2:2, quality 90 | 10,658 | 9,226 | 10,364 | −13% | −28% to −9% | 0.89× |
+| 4:4:4, quality 90 | 13,545 | 11,263 | 13,261 | −17% | −32% to −12% | 0.85× |
+| 4:4:0, quality 75 | 24,228 | 7,584 | 25,238 | −69% | −80% to −65% | 0.30× |
+| 4:4:1, quality 75 | 19,361 | 6,365 | 18,839 | −67% | −79% to −61% | 0.34× |
+| 4:1:1, quality 75 | 17,271 | 7,295 | 15,018 | −58% | −69% to −51% | 0.49× |
+| 4:1:0, quality 75 | 14,326 | 6,764 | 10,998 | −53% | −65% to −46% | 0.62× |
+| 2:4, quality 75 | 15,302 | 5,677 | 12,328 | −63% | −77% to −56% | 0.46× |
+| gray, quality 75 | 4,766 | 4,143 | 4,701 | −13% | −18% to −10% | 0.88× |
+| 4:2:0, quality 75, a restart marker per row | 6,952 | 5,840 | 6,701 | −16% | −26% to −10% | 0.87× |
+| 4:2:0, quality 75, optimized tables | 14,280 | 8,673 | 17,659 | −39% | −46% to −30% | 0.49× |
+| 4:4:4, quality 90, optimized tables | 25,439 | 17,207 | 36,803 | −32% | −48% to −32% | 0.47× |
+| 4:2:0, quality 75, progressive | 44,981 | 11,823 | 42,397 | −74% | −76% to −63% | 0.28× |
+| 4:4:4, quality 90, progressive | 82,407 | 23,498 | 89,376 | −71% | −73% to −69% | 0.26× |
+| 4:2:0, quality 75, arithmetic coding | 73,546 | 53,426 | 57,508 | −27% | −50% to −27% | 0.93× |
+| 4:2:0, quality 75, fast transform | 21,847 | 5,690 | 6,703 | −74% | −75% to −58% | 0.85× |
+| 4:4:4, quality 90, fast transform | 43,308 | 10,931 | 13,241 | −75% | −79% to −67% | 0.83× |
+| 4:2:2, quality 75, fast transform, optimized tables | 41,944 | 9,906 | 20,698 | −76% | −79% to −71% | 0.48× |
+| 4:2:0, quality 75, fast transform, progressive | 57,814 | 11,642 | 42,444 | −80% | −80% to −69% | 0.27× |
+| 4:2:0, quality 75, fast transform, arithmetic coding | 92,078 | 53,276 | 57,397 | −42% | −71% to −41% | 0.93× |
+| 4:2:0, quality 75, float transform | 10,654 | 6,059 | — | −43% | −59% to −36% | — |
+| 4:4:4, quality 90, float transform | 20,926 | 11,702 | — | −44% | −64% to −35% | — |
 
 All 150 cases, 25 settings of six pictures, take 5 to 80% less time than with
-0.10.2, and 2 to 79% less when both are built with rustc 1.98.0. Another 104
+0.10.2, and 11 to 79% less when both are built with rustc 1.98.0. Another 104
 pictures are 1 to 64 pixels wide or no larger than 256x256, in eight settings.
-816 of these 832 cases take less time than with 0.10.2, by up to 80%. Strips of
-6 and 7 pixels in width take up to 1.4% more at 4:4:4, and 6 cases with
-pictures of 16x16 and 24x24 pixels take as long as before.
+816 of these 832 cases take less time than with 0.10.2, by up to 81%. The
+others take up to 2.9% more, which is 3.3 µs or less.
 
-C is faster in 7 of the 138 cases for which it has a time, all of them
-progressive encodes, by up to 5.7%, and in 41 of the 832 with the narrow and
-tiny pictures, those of 12, 14 and 28 pixels in width, by up to 18%.
+C is slower in all 138 cases for which it has a time. It is faster in 36 of the
+832 with the narrow and tiny pictures, by up to 18%.
 
 ## 2026-12-29: many blocks in one Huffman loop
 

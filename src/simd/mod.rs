@@ -85,8 +85,9 @@ pub(crate) trait BitWork {
     fn run(self) -> Self::Output;
 }
 
-/// Does `work`, on x86-64 with BMI1, BMI2 and LZCNT if the processor has them:
-/// their shifts need no fixed register for the count and leave the flags alone.
+/// Does `work`, on x86-64 with BMI1, BMI2, LZCNT and POPCNT if the processor has
+/// them. The shifts among them need no fixed register for the count and leave the
+/// flags alone.
 #[inline(always)]
 pub(crate) fn run_bit_work<W: BitWork>(work: W) -> W::Output {
     #[cfg(all(target_arch = "x86_64", feature = "simd"))]

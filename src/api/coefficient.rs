@@ -1867,6 +1867,7 @@ pub(crate) fn write_coefficients_progressive_scripted(
     restart_rows: Option<u16>,
     script: Option<&[crate::ScanScript]>,
 ) -> Result<Vec<u8>> {
+    use crate::encode::ac_scan::{AcBlocks, AcScan};
     use crate::encode::huff_opt;
     use crate::encode::progressive::{generic_progression, simple_progression};
 
@@ -1964,6 +1965,7 @@ pub(crate) fn write_coefficients_progressive_scripted(
     // `write_scan_header`). `saved_ri` starts at 0 so the first scan emits
     // DRI whenever the image has restart markers.
     let mut saved_ri: u16 = 0;
+    let mut ac_scan: AcScan = AcScan::new();
 
     // Compute the per-scan DRI used for RST emission and stream markers.
     // Row mode follows C `per_scan_setup`: interleaved (multi-component)
@@ -2260,361 +2262,36 @@ pub(crate) fn write_coefficients_progressive_scripted(
             // === AC scan (single component, non-interleaved) ===
             let ci: usize = scan.component_indices[0];
             let comp = &coeffs.components[ci];
-            let wib: usize = data_blocks_x[ci].min(comp.blocks_x);
-            let hib: usize = data_blocks_y[ci].min(comp.blocks_y);
-            let stride: usize = comp.blocks_x;
-            let ss: usize = scan.ss as usize;
-            let se: usize = scan.se as usize;
-            let al: u8 = scan.al;
-            let band_len: usize = se - ss + 1;
+            let source: AcBlocks = AcBlocks {
+                scan,
+                restart_interval: scan_ri,
+                blocks: &comp.blocks,
+                stride: comp.blocks_x,
+                columns: data_blocks_x[ci].min(comp.blocks_x),
+                rows: data_blocks_y[ci].min(comp.blocks_y),
+            };
 
-            if is_first {
-                // --- AC first scan ---
-                // Pass 1: gather AC symbol frequencies.
-                let mut ac_freq = [0u32; 257];
-                ac_freq[256] = 1;
-                let mut eobrun_gather: u32 = 0;
-                let ri: u32 = scan_ri as u32;
-                let mut restarts_to_go: u32 = ri;
-
-                for by in 0..hib {
-                    for bx in 0..wib {
-                        if ri > 0 && restarts_to_go == 0 {
-                            if eobrun_gather > 0 {
-                                let nbits: u8 = (32 - eobrun_gather.leading_zeros()) as u8 - 1;
-                                ac_freq[(nbits as usize) << 4] += 1;
-                                eobrun_gather = 0;
-                            }
-                            restarts_to_go = ri;
-                        }
-                        let block: &[i16; 64] = &comp.blocks[by * stride + bx];
-
-                        let mut zerobits: u64 = 0;
-                        let mut values = [0u16; 64];
-
-                        for i in 0..band_len {
-                            let coeff: i16 = block[ss + i];
-                            if coeff == 0 {
-                                continue;
-                            }
-                            // i32 widen to handle adversarial coeff = i16::MIN:
-                            // |i16::MIN| = 32768 doesn't fit in i16 (the
-                            // branchless abs `(c ^ -1) - -1 = ~c + 1`
-                            // overflowed). Found via fuzz_transform_options
-                            // round-3 (CI run 25215431132) at coefficient.rs:1696.
-                            let coeff: i32 = coeff as i32;
-                            let sign_mask: i32 = coeff >> 31;
-                            let abs_coeff: i32 = (coeff ^ sign_mask) - sign_mask;
-                            let temp: u16 = (abs_coeff >> al) as u16;
-                            if temp == 0 {
-                                continue;
-                            }
-                            // temp = 32768 (coeff = i16::MIN with al = 0) needs
-                            // magnitude category 16, which no DHT symbol can
-                            // express — C's scalar encoder ERREXITs
-                            // (JERR_BAD_DCT_COEF); match it (P4-35).
-                            if temp >= 0x8000 {
-                                return Err(JpegError::CorruptData(
-                                    "DCT coefficient out of range for Huffman coding".to_string(),
-                                ));
-                            }
-                            values[i] = temp;
-                            zerobits |= 1u64 << i;
-                        }
-
-                        if zerobits == 0 {
-                            eobrun_gather += 1;
-                            if eobrun_gather == 0x7FFF {
-                                let nbits: u8 = (32 - eobrun_gather.leading_zeros()) as u8 - 1;
-                                ac_freq[(nbits as usize) << 4] += 1;
-                                eobrun_gather = 0;
-                            }
-                            if ri > 0 {
-                                restarts_to_go -= 1;
-                            }
-                            continue;
-                        }
-
-                        if eobrun_gather > 0 {
-                            let nbits: u8 = (32 - eobrun_gather.leading_zeros()) as u8 - 1;
-                            ac_freq[(nbits as usize) << 4] += 1;
-                            eobrun_gather = 0;
-                        }
-
-                        let mut prev_pos: usize = 0;
-                        let mut bits: u64 = zerobits;
-                        while bits != 0 {
-                            let pos: usize = bits.trailing_zeros() as usize;
-                            bits &= bits - 1;
-                            let mut zero_run: usize = pos - prev_pos;
-                            while zero_run >= 16 {
-                                ac_freq[0xF0] += 1;
-                                zero_run -= 16;
-                            }
-                            let nbits: u8 = 16 - values[pos].leading_zeros() as u8;
-                            let symbol: usize = (zero_run << 4) | (nbits as usize);
-                            ac_freq[symbol] += 1;
-                            prev_pos = pos + 1;
-                        }
-
-                        if prev_pos < band_len {
-                            eobrun_gather += 1;
-                            if eobrun_gather == 0x7FFF {
-                                let nbits: u8 = (32 - eobrun_gather.leading_zeros()) as u8 - 1;
-                                ac_freq[(nbits as usize) << 4] += 1;
-                                eobrun_gather = 0;
-                            }
-                        }
-                        if ri > 0 {
-                            restarts_to_go -= 1;
-                        }
-                    }
-                }
-                if eobrun_gather > 0 {
-                    let nbits: u8 = (32 - eobrun_gather.leading_zeros()) as u8 - 1;
-                    ac_freq[(nbits as usize) << 4] += 1;
-                }
-
-                // Generate optimal table, write DHT + SOS.
-                let (ac_bits, ac_values) = huff_opt::gen_optimal_table(&ac_freq);
-                let table_id: u8 = coding_table_for_component(coeffs, ci) as u8;
-                marker_writer::write_dht(&mut output, 1, table_id, &ac_bits, &ac_values);
-                if scan_ri != saved_ri {
-                    marker_writer::write_dri(&mut output, scan_ri);
-                    saved_ri = scan_ri;
-                }
-                marker_writer::write_sos_progressive(
-                    &mut output,
-                    &scan_comps,
-                    scan.ss,
-                    scan.se,
-                    scan.ah,
-                    scan.al,
-                );
-
-                // Pass 2: encode AC first scan.
-                let ac_table: HuffTable = build_huff_table(&ac_bits, &ac_values);
-                bit_writer.reset();
-                let mut eobrun: u32 = 0;
-                let ri: u32 = scan_ri as u32;
-                let mut restarts_to_go: u32 = ri;
-                let mut next_restart_num: u8 = 0;
-
-                for by in 0..hib {
-                    for bx in 0..wib {
-                        if ri > 0 && restarts_to_go == 0 {
-                            if eobrun > 0 {
-                                encoder_pipeline::emit_eobrun(
-                                    &ac_table,
-                                    &mut bit_writer,
-                                    &mut eobrun,
-                                );
-                            }
-                            bit_writer.flush_restart();
-                            bit_writer.write_restart_marker(next_restart_num);
-                            next_restart_num = (next_restart_num + 1) & 7;
-                            restarts_to_go = ri;
-                        }
-                        let block: &[i16; 64] = &comp.blocks[by * stride + bx];
-                        encoder_pipeline::encode_ac_first_block(
-                            block,
-                            ss,
-                            se,
-                            al,
-                            &ac_table,
-                            &mut bit_writer,
-                            &mut eobrun,
-                        );
-                        if ri > 0 {
-                            restarts_to_go -= 1;
-                        }
-                    }
-                }
-                if eobrun > 0 {
-                    encoder_pipeline::emit_eobrun(&ac_table, &mut bit_writer, &mut eobrun);
-                }
-
-                bit_writer.flush();
-                output.extend_from_slice(bit_writer.data());
-            } else {
-                // --- AC refine scan ---
-                // Pass 1: gather AC refine symbol frequencies.
-                let mut ac_freq = [0u32; 257];
-                ac_freq[256] = 1;
-                let mut eobrun_gather: u32 = 0;
-                let mut be: usize = 0;
-                let ri: u32 = scan_ri as u32;
-                let mut restarts_to_go: u32 = ri;
-
-                for by in 0..hib {
-                    for bx in 0..wib {
-                        if ri > 0 && restarts_to_go == 0 {
-                            if eobrun_gather > 0 {
-                                let nbits: u8 = (32 - eobrun_gather.leading_zeros()) as u8 - 1;
-                                ac_freq[(nbits as usize) << 4] += 1;
-                            }
-                            // Match C `emit_restart` (jcphuff.c:444-446): EOBRUN
-                            // and BE correction buffer are always cleared at an
-                            // RST boundary regardless of whether EOBRUN was
-                            // pending. Keeps `be` accounting robust even if the
-                            // gather/encode invariant `be>0 ⇒ eobrun>0` ever
-                            // loosens.
-                            eobrun_gather = 0;
-                            be = 0;
-                            restarts_to_go = ri;
-                        }
-                        let block: &[i16; 64] = &comp.blocks[by * stride + bx];
-
-                        let mut absvals = [0u16; 64];
-                        let mut eob_pos: usize = 0;
-
-                        for i in 0..band_len {
-                            let coeff: i32 = block[ss + i] as i32;
-                            let sign_mask: i32 = coeff >> 31;
-                            let abs_coeff: i32 = (coeff ^ sign_mask) - sign_mask;
-                            let temp: u16 = (abs_coeff >> al) as u16;
-                            absvals[i] = temp;
-                            if temp == 1 {
-                                eob_pos = i + 1;
-                            }
-                        }
-
-                        let mut r: usize = 0;
-                        let mut br: usize = 0;
-                        let mut idx: usize = 0;
-
-                        while idx < band_len {
-                            let temp: u16 = absvals[idx];
-
-                            if temp == 0 {
-                                r += 1;
-                                idx += 1;
-                                continue;
-                            }
-
-                            while r > 15 && idx < eob_pos {
-                                if eobrun_gather > 0 {
-                                    let nbits: u8 = (32 - eobrun_gather.leading_zeros()) as u8 - 1;
-                                    ac_freq[(nbits as usize) << 4] += 1;
-                                    eobrun_gather = 0;
-                                    be = 0;
-                                }
-                                ac_freq[0xF0] += 1;
-                                r -= 16;
-                                br = 0;
-                            }
-
-                            if temp > 1 {
-                                br += 1;
-                                idx += 1;
-                                continue;
-                            }
-
-                            if eobrun_gather > 0 {
-                                let nbits: u8 = (32 - eobrun_gather.leading_zeros()) as u8 - 1;
-                                ac_freq[(nbits as usize) << 4] += 1;
-                                eobrun_gather = 0;
-                                be = 0;
-                            }
-                            let symbol: usize = (r << 4) | 1;
-                            ac_freq[symbol] += 1;
-                            r = 0;
-                            br = 0;
-                            idx += 1;
-                        }
-
-                        if r > 0 || br > 0 {
-                            eobrun_gather += 1;
-                            be += br;
-                            if eobrun_gather == 0x7FFF
-                                || be > (encoder_pipeline::MAX_CORR_BITS - 64 + 1)
-                            {
-                                let nbits: u8 = (32 - eobrun_gather.leading_zeros()) as u8 - 1;
-                                ac_freq[(nbits as usize) << 4] += 1;
-                                eobrun_gather = 0;
-                                be = 0;
-                            }
-                        }
-                        if ri > 0 {
-                            restarts_to_go -= 1;
-                        }
-                    }
-                }
-                if eobrun_gather > 0 {
-                    let nbits: u8 = (32 - eobrun_gather.leading_zeros()) as u8 - 1;
-                    ac_freq[(nbits as usize) << 4] += 1;
-                }
-
-                // Generate optimal table, write DHT + SOS.
-                let (ac_bits, ac_values) = huff_opt::gen_optimal_table(&ac_freq);
-                let table_id: u8 = coding_table_for_component(coeffs, ci) as u8;
-                marker_writer::write_dht(&mut output, 1, table_id, &ac_bits, &ac_values);
-                if scan_ri != saved_ri {
-                    marker_writer::write_dri(&mut output, scan_ri);
-                    saved_ri = scan_ri;
-                }
-                marker_writer::write_sos_progressive(
-                    &mut output,
-                    &scan_comps,
-                    scan.ss,
-                    scan.se,
-                    scan.ah,
-                    scan.al,
-                );
-
-                // Pass 2: encode AC refine scan.
-                let ac_table: HuffTable = build_huff_table(&ac_bits, &ac_values);
-                bit_writer.reset();
-                let mut eobrun: u32 = 0;
-                let mut corr_buffer: Vec<u8> = Vec::with_capacity(encoder_pipeline::MAX_CORR_BITS);
-                let ri: u32 = scan_ri as u32;
-                let mut restarts_to_go: u32 = ri;
-                let mut next_restart_num: u8 = 0;
-
-                for by in 0..hib {
-                    for bx in 0..wib {
-                        if ri > 0 && restarts_to_go == 0 {
-                            if eobrun > 0 {
-                                encoder_pipeline::emit_eobrun_with_corr(
-                                    &ac_table,
-                                    &mut bit_writer,
-                                    &mut eobrun,
-                                    &mut corr_buffer,
-                                );
-                            }
-                            bit_writer.flush_restart();
-                            bit_writer.write_restart_marker(next_restart_num);
-                            next_restart_num = (next_restart_num + 1) & 7;
-                            restarts_to_go = ri;
-                        }
-                        let block: &[i16; 64] = &comp.blocks[by * stride + bx];
-                        encoder_pipeline::encode_ac_refine_block(
-                            block,
-                            ss,
-                            se,
-                            al,
-                            &ac_table,
-                            &mut bit_writer,
-                            &mut eobrun,
-                            &mut corr_buffer,
-                        );
-                        if ri > 0 {
-                            restarts_to_go -= 1;
-                        }
-                    }
-                }
-                if eobrun > 0 {
-                    encoder_pipeline::emit_eobrun_with_corr(
-                        &ac_table,
-                        &mut bit_writer,
-                        &mut eobrun,
-                        &mut corr_buffer,
-                    );
-                }
-
-                bit_writer.flush();
-                output.extend_from_slice(bit_writer.data());
+            ac_scan.read(&source)?;
+            let (ac_bits, ac_values) = ac_scan.optimal_table();
+            let table_id: u8 = coding_table_for_component(coeffs, ci) as u8;
+            marker_writer::write_dht(&mut output, 1, table_id, &ac_bits, &ac_values);
+            if scan_ri != saved_ri {
+                marker_writer::write_dri(&mut output, scan_ri);
+                saved_ri = scan_ri;
             }
+            marker_writer::write_sos_progressive(
+                &mut output,
+                &scan_comps,
+                scan.ss,
+                scan.se,
+                scan.ah,
+                scan.al,
+            );
+            bit_writer.reset();
+            let table: HuffTable = build_huff_table(&ac_bits, &ac_values);
+            ac_scan.write(&source, &table, &mut bit_writer)?;
+            bit_writer.flush();
+            output.extend_from_slice(bit_writer.data());
         }
     }
 

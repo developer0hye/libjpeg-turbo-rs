@@ -21,6 +21,8 @@ pub mod fdct;
 pub(crate) mod huffman_batch;
 pub mod idct;
 pub(crate) mod idct_scaled;
+#[cfg(target_endian = "little")]
+pub(crate) mod magnitudes;
 pub mod merged;
 #[allow(dead_code)]
 pub mod quantize;

@@ -1,13 +1,17 @@
 //! Compiles work of plain Rust twice: for any x86-64 processor, and for those
-//! with BMI1, BMI2 and LZCNT.
+//! with BMI1, BMI2, LZCNT and POPCNT.
 
 use crate::simd::BitWork;
 
 /// Does `work`, with these instructions if the processor has them.
 #[inline(always)]
 pub(crate) fn run<W: BitWork>(work: W) -> W::Output {
-    if crate::cpu_has!("bmi1") && crate::cpu_has!("bmi2") && crate::cpu_has!("lzcnt") {
-        // SAFETY: the processor has the three features. `run_with_bmi` asks
+    if crate::cpu_has!("bmi1")
+        && crate::cpu_has!("bmi2")
+        && crate::cpu_has!("lzcnt")
+        && crate::cpu_has!("popcnt")
+    {
+        // SAFETY: the processor has the four features. `run_with_bmi` asks
         // nothing else: it is safe code.
         return unsafe { run_with_bmi(work) };
     }
@@ -19,7 +23,7 @@ fn run_plain<W: BitWork>(work: W) -> W::Output {
     work.run()
 }
 
-#[target_feature(enable = "bmi1,bmi2,lzcnt")]
+#[target_feature(enable = "bmi1,bmi2,lzcnt,popcnt")]
 #[inline(never)]
 fn run_with_bmi<W: BitWork>(work: W) -> W::Output {
     work.run()

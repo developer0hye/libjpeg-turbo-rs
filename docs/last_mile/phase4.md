@@ -11832,6 +11832,11 @@ closed on 2026-09-09 (`tests/miri_once_init.rs` races the first initialisation
 and reaches the losing `compare_exchange` arm). That answer is the criterion's product,
 not a defect in it — a raw count could not have named one of them.
 
+**Progress (2026-12-30, progressive scans).** Criterion 3 has lost its
+object: a scan's codes are now found by one loop over bit masks, and the SSE2
+functions that prepared a band of coefficients are gone. No row leaves or joins
+`**none**` with that.
+
 **Progress (2026-12-30, #603).** Six of the root inventory's twenty
 `**none**` rows went with their functions: the three wasm32 kernels that joined
 the forward DCT with something else, `encode_mcu_420_x86_64`,
@@ -11967,6 +11972,11 @@ sub-invariant or a CI leg, not an untested site) and are context.
    (`src/encode/pipeline_impl/progressive.rs`, 6 sites) at the smallest and
    largest legal `(Ss, Se)`, asserted equal to the scalar path. In-range
    output is already byte-exact against `cjpeg`; the bound is not exercised.
+   **Without an object since 2026-12-30**: the four functions are gone. The
+   kernels in their place (`src/simd/{x86_64,aarch64}/magnitudes.rs`) read
+   whole blocks and are given no band, and
+   `kernels_compute_what_the_scalar_form_does` (`src/encode/ac_scan.rs`)
+   compares them with the scalar form.
 4. **The strided IDCT destination writes** gain direct tests that write into
    a canary-padded buffer and assert both the pixels and the untouched
    margins: `sse2_idct_islow_strided` (`src/simd/x86_64/idct.rs`, reached

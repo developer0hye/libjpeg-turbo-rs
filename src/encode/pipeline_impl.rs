@@ -59,7 +59,7 @@ use sampling::{
 
 use baseline::compress_cmyk;
 use progressive::CompLayout;
-use progressive_entropy::{emit_buffered_bits, encode_progressive_dc_scan};
+use progressive_entropy::encode_progressive_dc_scan;
 
 pub use arithmetic::{
     compress_arithmetic, compress_arithmetic_progressive,
@@ -90,8 +90,3 @@ pub(crate) use arithmetic::{
 };
 pub(crate) use custom_sampling::CustomSamplingFrame;
 pub(crate) use progressive::compress_progressive_rgb_direct_scripted;
-
-pub(crate) use progressive_entropy::{
-    emit_eobrun, emit_eobrun_with_corr, encode_ac_first_block, encode_ac_refine_block,
-    MAX_CORR_BITS,
-};
