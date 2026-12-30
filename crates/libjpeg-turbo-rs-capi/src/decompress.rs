@@ -94,6 +94,8 @@ pub(crate) fn has_documented_size(
     entry_point: &str,
     decoded: (usize, usize),
 ) -> bool {
+    #[cfg(test)]
+    let decoded: (usize, usize) = (decoded.0 + tests::SURPLUS_COLUMNS.get(), decoded.1);
     let dimension = |param: TjParam| usize::try_from(inst.inner.get(param)).unwrap_or(0);
     let documented: (usize, usize) = documented_size(
         (dimension(TjParam::Width), dimension(TjParam::Height)),
@@ -505,6 +507,76 @@ mod tests {
             inst.current_error(),
             c"test: the decoded image is 24x17, but the handle asks for 12x9"
         );
+    }
+
+    thread_local! {
+        /// Columns that [`has_documented_size`] sees on top of the decoded ones.
+        pub(super) static SURPLUS_COLUMNS: std::cell::Cell<usize> =
+            const { std::cell::Cell::new(0) };
+    }
+
+    /// Each `tj3Decompress*` asks [`has_documented_size`] before it writes, and
+    /// takes no for an answer. No file is known for which a decoder returns
+    /// another size than the handle asks for, so the check is told of one
+    /// column too many.
+    #[test]
+    fn every_decompressor_asks_before_its_first_write() {
+        use crate::precision::{tj3Decompress12, tj3Decompress16};
+        use crate::tj3::{tj3Destroy, tj3GetErrorStr, tj3Init};
+        use libjpeg_turbo_rs::precision::{compress_12bit, compress_16bit};
+
+        const WIDTH: usize = 24;
+        const HEIGHT: usize = 17;
+        const TJINIT_DECOMPRESS: c_int = 1;
+        const TJPF_GRAY: c_int = 6;
+        const UNTOUCHED: u16 = 0xA5A5;
+        let gray: Vec<u8> = vec![90; WIDTH * HEIGHT];
+        let eight: Vec<u8> =
+            libjpeg_turbo_rs::Encoder::new(&gray, WIDTH, HEIGHT, PixelFormat::Grayscale)
+                .encode()
+                .expect("an 8-bit file");
+        let twelve: Vec<u8> = compress_12bit(
+            &vec![900; WIDTH * HEIGHT],
+            WIDTH,
+            HEIGHT,
+            1,
+            90,
+            libjpeg_turbo_rs::Subsampling::S444,
+        )
+        .expect("a 12-bit file");
+        let sixteen: Vec<u8> = compress_16bit(&vec![900; WIDTH * HEIGHT], WIDTH, HEIGHT, 1, 1, 0)
+            .expect("a 16-bit file");
+        for (precision, jpeg) in [(8, &eight), (12, &twelve), (16, &sixteen)] {
+            let decompress = |surplus: usize| -> (c_int, String, bool) {
+                let mut block: Vec<u16> = vec![UNTOUCHED; WIDTH * HEIGHT];
+                let (file, size): (*const u8, usize) = (jpeg.as_ptr(), jpeg.len());
+                let rows: *mut u16 = block.as_mut_ptr();
+                SURPLUS_COLUMNS.set(surplus);
+                // SAFETY: a live handle and file, and a block for the whole
+                // image at two bytes a sample.
+                let (rc, text): (c_int, String) = unsafe {
+                    let handle: *mut c_void = tj3Init(TJINIT_DECOMPRESS);
+                    let rc: c_int = match precision {
+                        8 => tj3Decompress8(handle, file, size, rows.cast(), 0, TJPF_GRAY),
+                        12 => tj3Decompress12(handle, file, size, rows.cast(), 0, TJPF_GRAY),
+                        _ => tj3Decompress16(handle, file, size, rows, 0, TJPF_GRAY),
+                    };
+                    let text: String = std::ffi::CStr::from_ptr(tj3GetErrorStr(handle))
+                        .to_string_lossy()
+                        .into_owned();
+                    tj3Destroy(handle);
+                    (rc, text)
+                };
+                SURPLUS_COLUMNS.set(0);
+                (rc, text, block.iter().all(|&s: &u16| s == UNTOUCHED))
+            };
+            let (rc, text, untouched): (c_int, String, bool) = decompress(0);
+            assert_eq!((rc, untouched), (0, false), "{precision} bits: {text}");
+            let refusal: String = format!(
+                "tj3Decompress{precision}: the decoded image is 25x17, but the handle asks for 24x17"
+            );
+            assert_eq!(decompress(1), (-1, refusal, true));
+        }
     }
 
     fn gray_src(samples: &[u8]) -> Vec<u8> {

@@ -20030,7 +20030,10 @@ the header is published. The scaled decode is P4-219's criterion 4.
 `has_documented_size` (`decompress.rs` of the C ABI crate) compares the size
 of the decoded image with the handle's region, or with the frame at the
 factor, before the first write of each of the three functions; it reads the
-region through the new `TjHandle::cropping_region`.
+region through the new `TjHandle::cropping_region`. No file makes it say no
+today, so `every_decompressor_asks_before_its_first_write` (a unit test there)
+tells it of one column too many, and fails if one of the three functions does
+not ask, or writes first.
 
 `tests/capi_p4_352_high_precision_scaling.rs` sends nine streams (12-bit gray,
 4:4:4, 4:2:0 and 1x1; lossless at 8, 12 and 16 bits; 8-bit 4:2:0) through the
