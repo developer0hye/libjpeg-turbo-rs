@@ -1030,12 +1030,23 @@ fn every_request_does_what_stock_libjpeg_does_or_is_a_known_difference() {
         ("raw-data output at another scale is refused (P4-307)", 11),
         ("rows of a lossless frame can be skipped", 20),
         ("the stored YCCK samples are refused (P4-99)", 52),
-        (
-            "the stored YCbCr samples are answered with RGB ones (P4-99)",
-            182,
-        ),
     ]);
     assert_eq!(known, expected, "{known:#?}");
+}
+
+/// `JCS_UNKNOWN` for both colour spaces gives the file's own samples, which
+/// for most colour files are not RGB. The start used to rename the output
+/// colour space to `JCS_RGB`, and now leaves it as the caller set it, as stock
+/// does.
+#[test]
+fn stored_ycbcr_samples_are_not_called_rgb() {
+    let jpeg: Vec<u8> = stream("s420");
+    let mut dec: Decompressor = Decompressor::open(&jpeg);
+    dec.cinfo.jpeg_color_space = JCS_UNKNOWN;
+    dec.cinfo.out_color_space = JCS_UNKNOWN;
+    assert!(dec.start());
+    assert_eq!(dec.cinfo.out_color_space, JCS_UNKNOWN);
+    assert_eq!(dec.cinfo.output_components, 3);
 }
 
 /// `JCS_RGB565` is dithered unless the application switches that off, by
@@ -1121,9 +1132,6 @@ fn known_difference(
     }
     if color_space == JCS_YCBCR && (only_ours || (coded_as_ycbcr && other_samples)) {
         return Some("JCS_YCbCr is answered with RGB samples (P4-99)");
-    }
-    if mode == "declared" && coded_as_ycbcr && other_samples {
-        return Some("the stored YCbCr samples are answered with RGB ones (P4-99)");
     }
     if label == "ycck"
         && (mode == "declared" || color_space == JCS_YCCK)

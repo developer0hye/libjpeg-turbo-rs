@@ -62,9 +62,12 @@ and `git log` between tags.
   published size, as `libjpeg.txt` documents it, were overrun. This includes
   every program that reads a grayscale JPEG-compressed TIFF through a libtiff
   using this library as its libjpeg: libtiff asks for `JCS_UNKNOWN`. All
-  sixteen libjpeg scales, `JCS_RGB565` and `JCS_UNKNOWN` are now decoded, and
-  equal libjpeg-turbo's rows, except for some colours of dithered `JCS_RGB565`
-  (P4-290). A request that the decoder cannot deliver is refused through
+  sixteen libjpeg scales, `JCS_RGB565` and `JCS_UNKNOWN` are now decoded. With
+  the default decompression options the rows equal libjpeg-turbo's, except for
+  some colours of dithered `JCS_RGB565` (P4-290). Still different are the
+  options that the decode ignores, `dct_method`, `do_fancy_upsampling` and
+  `do_block_smoothing`, and `JCS_YCbCr` output, which returns RGB samples
+  (P4-99). A request that the decoder cannot deliver is refused through
   `error_exit` before a row is written, and each read compares its row with
   the published one. The raw-data reads no longer copy planes larger than the
   header's block counts, and they refuse a lossless frame and a scaled start
@@ -79,8 +82,9 @@ and `git log` between tags.
   `jpeg_calc_output_dimensions`, the reads and `jpeg_crop_scanline` raise
   `JERR_BAD_STATE` out of order (P4-298, #731); and `jpeg_crop_scanline`
   refuses a window outside the row instead of clamping it, and narrows
-  `output_width`. `quantize_colors` (P4-96), raw data at another scale (P4-307)
-  and the YCCK output (P4-99), which libjpeg-turbo supports, are refused.
+  `output_width`. Four requests that libjpeg-turbo supports are refused:
+  `quantize_colors` (P4-96), raw data at another scale (P4-307), and `JCS_YCCK`
+  or `JCS_UNKNOWN` output of a YCCK-coded file (P4-99).
 - Not recorded as a security fix when it was released: until capi 0.1.2,
   `tj3Decompress8` wrote a 12-bit JPEG without the scaling factor and with the
   cropping region's rows at their full width, and `tj3Decompress12` ignored

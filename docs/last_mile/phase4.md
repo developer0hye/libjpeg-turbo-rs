@@ -20100,9 +20100,14 @@ components, tables only) through 673 requests: 26 fractions, every
 `J_COLOR_SPACE`, cropped, skipped, in one call, in buffered-image mode, from a
 source that suspends every 100 bytes, as raw data, quantized, and with the
 calls out of order. Before the fix 3,473 of the 10,095 wrote past a row and
-1,683 equalled stock 3.2.0. Now none writes past a row and 7,833 equal stock:
-size, window, error, state and every sample. The other 2,262 are the nine
-differences that the test names. None of the 1,683 is among them. These
+1,683 equalled stock 3.2.0. Now none writes past a row and 8,015 equal stock:
+size, window, error, state and every sample. The other 2,080 are the eight
+differences that the test names. None of the 1,683 is among them. (The first
+version answered `JCS_UNKNOWN` for a YCbCr-coded file with RGB samples, in 182
+of these requests; the stored samples are served since the review of
+2026-12-30.) All of them leave `dct_method`, `do_fancy_upsampling` and
+`do_block_smoothing` at their defaults, because the decode still ignores these
+options (P4-99). These
 requests switch the dithering of `JCS_RGB565` off. Another test leaves it on,
 as `jpeg_read_header` does, at five scales: the rows have the same size, and
 only the pixels of gray and RGB-coded files differ from stock's (P4-290).
@@ -20113,8 +20118,9 @@ with guard bytes behind it: the first grayscale strip went 128 bytes past its
 512.
 
 **Not changed.** The remaining differences are open items of their own:
-quantization (P4-96), the DCT, upsampling and smoothing options and the YCbCr
-and YCCK outputs (P4-99), scaled raw data (P4-307, P4-102), the iMCU alignment
+quantization (P4-96), the DCT, upsampling and smoothing options, `JCS_YCbCr`
+output, and the unconverted samples of a YCCK-coded file, as `JCS_YCCK` or as
+`JCS_UNKNOWN` (P4-99), scaled raw data (P4-307, P4-102), the iMCU alignment
 of a crop (P4-103), and dithered RGB565 (P4-290). RGB from CMYK, YCCK and
 lossless grayscale is still served beyond stock (P4-64). Two-component frames
 are refused at the start as before. `jpeg_skip_scanlines` has none of
