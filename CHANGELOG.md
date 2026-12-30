@@ -151,12 +151,21 @@ and `git log` between tags.
   and (AVX2 with FMA) the float transform, and all coding modes but the
   progressive ones share one loop over the MCUs. On an Intel i5-10400, 25
   combinations of subsampling, quality, coding mode and transform for six
-  pictures take 5 to 80% less time than in 0.10.2: a 1920x1080 photo at 4:2:0
-  and quality 75 6.7 to 5.8 ms, with optimized Huffman tables 14.3 to 8.6 ms, at
-  4:4:0 24.3 to 7.5 ms, and with `DctMethod::IsFast` 21.8 to 5.6 ms, where
-  libjpeg-turbo 3.2.0 takes 6.7, 17.6, 25.2 and 6.7 ms. Of 832 cases with very
-  narrow or very small pictures 816 take less time than before, by up to 80%,
-  and the others at most 1.4% more. The files are the same (#603).
+  pictures take 5 to 80% less time than in 0.10.2, those of the next entry
+  included: a 1920x1080 photo at 4:2:0 and quality 75 6.7 to 5.8 ms, with
+  optimized Huffman tables 14.3 to 8.7 ms, at 4:4:0 24.2 to 7.6 ms, and with
+  `DctMethod::IsFast` 21.8 to 5.7 ms, where libjpeg-turbo 3.2.0 takes 6.7, 17.7,
+  25.2 and 6.7 ms. Of 832 cases with very narrow or very small pictures 816 take
+  less time than before, by up to 81%, and the others at most 2.9% more. The
+  files are the same (#603).
+- Progressive encoding is faster on every target. An AC scan is now read once,
+  and its codes are kept in a list between counting and writing. On an Intel
+  i5-10400 60 cases, ten settings of six pictures, take 68 to 83% less time than
+  in 0.10.2 and 65 to 80% less than with libjpeg-turbo 3.2.0: a 1920x1080 photo
+  at 4:2:0 and quality 75 52.5 to 11.8 ms, where C takes 44.2 ms. For that photo
+  the encoder needs at most 20.8 MB beside the pixels, 34.9 MB before. The files
+  are the same. The method follows ideas from fastlibjpeg, jpegli and Bun, named
+  in [`docs/PROVENANCE.md`](docs/PROVENANCE.md).
 - With `JSIMD_FORCENONE=1` the encoder transforms its blocks with scalar code in
   every coding mode, as libjpeg-turbo does. The files are the same, the encode
   takes longer (#603, P4-272).
