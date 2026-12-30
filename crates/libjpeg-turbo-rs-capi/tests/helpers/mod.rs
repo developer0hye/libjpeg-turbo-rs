@@ -16,8 +16,10 @@
 // mean re-annotating on every new consumer.
 #![allow(dead_code)]
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 /// A TurboJPEG development install: `turbojpeg.h` plus a linkable
 /// `libturbojpeg`.
@@ -120,6 +122,37 @@ pub fn oracle_is_required() -> bool {
     std::env::var_os("LIBJPEG_TURBO_PREFIX").is_some()
 }
 
+/// The programs this process has built.
+static BUILT: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
+
+/// The path of the program `source_stem`, built by `build` the first time this
+/// process asks for it.
+///
+/// The tests of one file run on threads of one process, and more than one may
+/// want the same program. When each built it, one replaced the libraries and
+/// the program of the folder while the other linked against them or ran them.
+/// `build` gets the folder, which is empty and nobody else's while it runs, and
+/// the path to build. `kind` names the library the program is for.
+pub fn build_once(kind: &str, source_stem: &str, build: impl FnOnce(&Path, &Path)) -> PathBuf {
+    let out_dir: PathBuf = std::env::temp_dir().join(format!(
+        "libjpeg_turbo_rs_{kind}_{}_{source_stem}",
+        std::process::id()
+    ));
+    let program: PathBuf = out_dir.join(source_stem);
+    // A build that fails panics with the lock held. The set is right all the
+    // same: a program is entered once it is there.
+    let mut built: MutexGuard<'_, BTreeSet<PathBuf>> =
+        BUILT.lock().unwrap_or_else(PoisonError::into_inner);
+    if !built.contains(&program) {
+        // Left by an earlier process with this id.
+        let _ = std::fs::remove_dir_all(&out_dir);
+        std::fs::create_dir_all(&out_dir).expect("create the program's build dir");
+        build(&out_dir, &program);
+        built.insert(program.clone());
+    }
+    program
+}
+
 /// Build `examples/<source_stem>.c` against a real `libturbojpeg`.
 ///
 /// `None` means no TurboJPEG development install was found on a developer
@@ -152,32 +185,26 @@ pub fn build_oracle(source_stem: &str) -> Option<PathBuf> {
         source.display()
     );
 
-    let out_dir: PathBuf = std::env::temp_dir().join(format!(
-        "libjpeg_turbo_rs_oracle_{}_{source_stem}",
-        std::process::id()
-    ));
-    std::fs::create_dir_all(&out_dir).expect("create oracle build dir");
-    let oracle: PathBuf = out_dir.join(source_stem);
-
-    let compiler: String = std::env::var("CC").unwrap_or_else(|_| "cc".to_string());
-    let output = Command::new(&compiler)
-        .arg("-O2")
-        .arg("-o")
-        .arg(&oracle)
-        .arg(&source)
-        .arg(format!("-I{}", install.include_dir.display()))
-        .arg(format!("-L{}", install.lib_dir.display()))
-        .arg("-lturbojpeg")
-        .arg(format!("-Wl,-rpath,{}", install.lib_dir.display()))
-        .output()
-        .unwrap_or_else(|e| panic!("failed to run {compiler}: {e}"));
-    assert!(
-        output.status.success(),
-        "failed to build the {source_stem} C oracle with {compiler} against {}:\n{}",
-        install.include_dir.display(),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    Some(oracle)
+    Some(build_once("tj_oracle", source_stem, |_, oracle| {
+        let compiler: String = std::env::var("CC").unwrap_or_else(|_| "cc".to_string());
+        let output = Command::new(&compiler)
+            .arg("-O2")
+            .arg("-o")
+            .arg(oracle)
+            .arg(&source)
+            .arg(format!("-I{}", install.include_dir.display()))
+            .arg(format!("-L{}", install.lib_dir.display()))
+            .arg("-lturbojpeg")
+            .arg(format!("-Wl,-rpath,{}", install.lib_dir.display()))
+            .output()
+            .unwrap_or_else(|e| panic!("failed to run {compiler}: {e}"));
+        assert!(
+            output.status.success(),
+            "failed to build the {source_stem} C oracle with {compiler} against {}:\n{}",
+            install.include_dir.display(),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }))
 }
 
 /// A stock libjpeg development install: `jpeglib.h` plus a linkable
@@ -370,47 +397,42 @@ pub fn build_classic_oracle(source_stem: &str) -> Option<PathBuf> {
         source.display()
     );
 
-    let out_dir: PathBuf = std::env::temp_dir().join(format!(
-        "libjpeg_turbo_rs_oracle_{}_{source_stem}",
-        std::process::id()
-    ));
-    std::fs::create_dir_all(&out_dir).expect("create oracle build dir");
-    let oracle: PathBuf = out_dir.join(source_stem);
-
-    let compiler: String = std::env::var("CC").unwrap_or_else(|_| "cc".to_string());
-    let output = Command::new(&compiler)
-        .arg("-O2")
-        .arg("-o")
-        .arg(&oracle)
-        .arg(&source)
-        .args(
-            install
-                .include_dirs
-                .iter()
-                .map(|dir| format!("-I{}", dir.display())),
-        )
-        .args(match &install.static_lib {
-            // Absolute path, no `-l` search and no loader involvement.
-            Some(archive) => vec![archive.display().to_string()],
-            None => vec![
-                format!("-L{}", install.lib_dir.display()),
-                "-ljpeg".to_string(),
-                format!("-Wl,-rpath,{}", install.lib_dir.display()),
-            ],
-        })
-        .output()
-        .unwrap_or_else(|e| panic!("failed to run {compiler}: {e}"));
-    assert!(
-        output.status.success(),
-        "failed to build the {source_stem} C oracle with {compiler} against {:?}:\n{}",
-        install.include_dirs,
-        String::from_utf8_lossy(&output.stderr)
-    );
-    Some(oracle)
+    Some(build_once("oracle", source_stem, |_, oracle| {
+        let compiler: String = std::env::var("CC").unwrap_or_else(|_| "cc".to_string());
+        let output = Command::new(&compiler)
+            .arg("-O2")
+            .arg("-o")
+            .arg(oracle)
+            .arg(&source)
+            .args(
+                install
+                    .include_dirs
+                    .iter()
+                    .map(|dir| format!("-I{}", dir.display())),
+            )
+            .args(match &install.static_lib {
+                // Absolute path, no `-l` search and no loader involvement.
+                Some(archive) => vec![archive.display().to_string()],
+                None => vec![
+                    format!("-L{}", install.lib_dir.display()),
+                    "-ljpeg".to_string(),
+                    format!("-Wl,-rpath,{}", install.lib_dir.display()),
+                ],
+            })
+            .output()
+            .unwrap_or_else(|e| panic!("failed to run {compiler}: {e}"));
+        assert!(
+            output.status.success(),
+            "failed to build the {source_stem} C oracle with {compiler} against {:?}:\n{}",
+            install.include_dirs,
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }))
 }
 
 /// Build `examples/<source_stem>.c` against this crate's own cdylib, with the
-/// headers of the stock install that built its counterpart.
+/// headers of the stock install that built its counterpart. A process builds it
+/// once, so all its tests pass the same two.
 ///
 /// The two programs then make the same calls, so a comparison needs no second
 /// copy of the program in Rust. `shim` is the cdylib of the running test's
@@ -418,49 +440,41 @@ pub fn build_classic_oracle(source_stem: &str) -> Option<PathBuf> {
 /// its TurboJPEG functions come with it.
 #[cfg(unix)]
 pub fn build_against_shim(source_stem: &str, shim: &Path, include_dirs: &[PathBuf]) -> PathBuf {
-    let out_dir: PathBuf = std::env::temp_dir().join(format!(
-        "libjpeg_turbo_rs_shim_{}_{source_stem}",
-        std::process::id()
-    ));
-    std::fs::create_dir_all(&out_dir).expect("create the shim program's build dir");
-    let names: [&str; 2] = if cfg!(target_os = "macos") {
-        ["libjpeg.8.dylib", "libjpeg.dylib"]
-    } else {
-        ["libjpeg.so.8", "libjpeg.so"]
-    };
-    for name in names {
-        let link: PathBuf = out_dir.join(name);
-        // A left-over link of an earlier process with this id names its library.
-        let _ = std::fs::remove_file(&link);
-        std::os::unix::fs::symlink(shim, &link).expect("name the shim libjpeg");
-    }
-    let program: PathBuf = out_dir.join(source_stem);
-    let source: PathBuf = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("examples")
-        .join(format!("{source_stem}.c"));
-    let compiler: String = std::env::var("CC").unwrap_or_else(|_| "cc".to_string());
-    let output = Command::new(&compiler)
-        .arg("-O2")
-        .arg("-o")
-        .arg(&program)
-        .arg(&source)
-        .args(
-            include_dirs
-                .iter()
-                .map(|dir: &PathBuf| format!("-I{}", dir.display())),
-        )
-        .arg(format!("-L{}", out_dir.display()))
-        .arg("-ljpeg")
-        .arg(format!("-Wl,-rpath,{}", out_dir.display()))
-        .output()
-        .unwrap_or_else(|e| panic!("failed to run {compiler}: {e}"));
-    assert!(
-        output.status.success(),
-        "failed to build {source_stem} against {}:\n{}",
-        shim.display(),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    program
+    build_once("shim", source_stem, |out_dir, program| {
+        let names: [&str; 2] = if cfg!(target_os = "macos") {
+            ["libjpeg.8.dylib", "libjpeg.dylib"]
+        } else {
+            ["libjpeg.so.8", "libjpeg.so"]
+        };
+        for name in names {
+            std::os::unix::fs::symlink(shim, out_dir.join(name)).expect("name the shim libjpeg");
+        }
+        let source: PathBuf = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("examples")
+            .join(format!("{source_stem}.c"));
+        let compiler: String = std::env::var("CC").unwrap_or_else(|_| "cc".to_string());
+        let output = Command::new(&compiler)
+            .arg("-O2")
+            .arg("-o")
+            .arg(program)
+            .arg(&source)
+            .args(
+                include_dirs
+                    .iter()
+                    .map(|dir: &PathBuf| format!("-I{}", dir.display())),
+            )
+            .arg(format!("-L{}", out_dir.display()))
+            .arg("-ljpeg")
+            .arg(format!("-Wl,-rpath,{}", out_dir.display()))
+            .output()
+            .unwrap_or_else(|e| panic!("failed to run {compiler}: {e}"));
+        assert!(
+            output.status.success(),
+            "failed to build {source_stem} against {}:\n{}",
+            shim.display(),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    })
 }
 
 /// Run a program that [`build_against_shim`] built. The loader is pointed at
