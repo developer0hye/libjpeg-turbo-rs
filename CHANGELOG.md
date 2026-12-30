@@ -131,6 +131,20 @@ and `git log` between tags.
   caller passes 32. All sizes of these functions have C's type now, and
   `tjBufSize` and the other size functions return -1 for a size that 32 bits
   cannot hold. In Rust, the types of these functions change on Windows only.
+- **A failed compression could look successful and hand out memory that the
+  process had freed** (P4-374; capi 0.1.1-0.3.2). The functions of the classic
+  API caught a panic and returned. A function without a return value reports
+  nothing that way, and 0 says that the source or destination is suspended. Raw
+  data (`raw_data_in`) with sampling factors that the encoder does not have,
+  for example 3x1, made `jpeg_finish_compress` panic, and what the application
+  got as its file were the 4,096 bytes that `jpeg_mem_dest` had allocated, with
+  their old contents. capi 0.1.0 has no such guard and aborted. Factors outside
+  1 to 4 were accepted as well, and with a negative one the library read row
+  pointers that the application had not set. A caught panic now raises
+  `error_exit`, and a compressor refuses the factors that libjpeg-turbo
+  refuses, with its codes. **Behaviour change:** raw data in a layout that
+  libjpeg-turbo writes and this library does not (P4-95) raises `JERR_NOTIMPL`
+  in `jpeg_start_compress`.
 - **A short image file could end the process in the BMP and PNG loaders**
   (P4-355; every published core, 0.1.0-0.10.2, and capi, 0.1.0-0.3.2). The BMP
   loader took its pixel buffer from the header before it compared the size
@@ -190,6 +204,14 @@ and `git log` between tags.
   `cinfo->comp_info`, as libjpeg-turbo does (P4-371). They were 0, so libtiff
   could not write a strip of subsampled YCbCr with JPEG compression through this
   library.
+- The classic API writes 4:1:0 (4x2) and 2x4 as it is asked to (P4-92). They
+  became 4:4:4. Other layouts than TurboJPEG's eight still become one of these.
+- The sampling factors of a raw image are those that it started with. What an
+  application wrote to `cinfo->comp_info` before `jpeg_finish_compress` changed
+  the file (P4-374).
+- Lossless mode turns off raw data, smoothing and subsampling, as
+  libjpeg-turbo's does, and `jpeg_write_raw_data` raises `JERR_NOTIMPL` in it
+  (P4-374).
 - `compress_raw_12` and `jpeg12_write_raw_data` repeat the last DC value in
   blocks outside the picture, as libjpeg-turbo does. The files are smaller and
   decode to the same picture.

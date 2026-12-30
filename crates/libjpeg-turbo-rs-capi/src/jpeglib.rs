@@ -120,7 +120,9 @@ const NUM_QUANT_TBLS: usize = 4;
 const NUM_HUFF_TBLS: usize = 4;
 const NUM_ARITH_TBLS: usize = 16;
 const MAX_COMPS_IN_SCAN: usize = 4;
+const C_MAX_BLOCKS_IN_MCU: c_int = 10;
 const D_MAX_BLOCKS_IN_MCU: usize = 10;
+const MAX_SAMP_FACTOR: c_int = 4;
 
 /// `JQUANT_TBL` from `jpeglib.h`. 64 `UINT16` quant values + a
 /// `boolean sent_table` flag. Total size: 132 bytes on most targets.
@@ -1264,6 +1266,13 @@ const JERR_BAD_PRECISION: c_int = 16;
 #[allow(dead_code)]
 /// "Improper call to JPEG library in state %d"
 const JERR_BAD_STATE: c_int = 21;
+
+/// "Sampling factors too large for interleaved scan" (`jcmaster.c`).
+const JERR_BAD_MCU_SIZE: c_int = 14;
+/// "Bogus sampling factors" (`jcmaster.c`).
+const JERR_BAD_SAMPLING: c_int = 19;
+/// "Fractional sampling not implemented yet" (`jcsample.c`).
+const JERR_FRACT_SAMPLE_NOTIMPL: c_int = 39;
 
 /// `jerror.h`: "Wrong JPEG library version: library is %d, caller expects %d".
 /// `ERREXIT2`, so parm0 is the *library's* version and parm1 the caller's.
@@ -2665,7 +2674,7 @@ pub unsafe extern "C" fn jpeg_mem_src(
     buf: *const u8,
     size: std::os::raw::c_ulong,
 ) {
-    crate::unwind_guard!((), {
+    crate::unwind_guard!(raise cinfo, (), {
         let c: &mut JpegDecompressPublic = match unsafe { cinfo_mut(cinfo) } {
             Some(c) => c,
             None => return,
@@ -2754,7 +2763,7 @@ pub unsafe extern "C" fn jpeg_mem_src(
 /// source instead would strand a stale `FILE *` for the next parse.
 #[no_mangle]
 pub unsafe extern "C" fn jpeg_stdio_src(cinfo: *mut c_void, infile: *mut c_void) {
-    crate::unwind_guard!((), {
+    crate::unwind_guard!(raise cinfo, (), {
         let c: &mut JpegDecompressPublic = match unsafe { cinfo_mut(cinfo) } {
             Some(c) => c,
             None => return,
@@ -3599,7 +3608,7 @@ fn set_default_decompress_parms(c: &mut JpegDecompressPublic) {
 /// error value rather than dereferenced.
 #[no_mangle]
 pub unsafe extern "C" fn jpeg_read_header(cinfo: *mut c_void, require_image: CBoolean) -> c_int {
-    crate::unwind_guard!(JPEG_SUSPENDED, {
+    crate::unwind_guard!(raise cinfo, JPEG_SUSPENDED, {
         let c: &mut JpegDecompressPublic = match unsafe { cinfo_mut(cinfo) } {
             Some(c) => c,
             None => return JPEG_SUSPENDED,
@@ -4442,7 +4451,7 @@ fn started_decompress_state(c: &JpegDecompressPublic) -> c_int {
 /// error value rather than dereferenced.
 #[no_mangle]
 pub unsafe extern "C" fn jpeg_start_decompress(cinfo: *mut c_void) -> CBoolean {
-    crate::unwind_guard!(0, {
+    crate::unwind_guard!(raise cinfo, 0, {
         let c: &mut JpegDecompressPublic = match unsafe { cinfo_mut(cinfo) } {
             Some(c) => c,
             None => return 0,
@@ -4976,7 +4985,7 @@ pub unsafe extern "C" fn jpeg_read_scanlines(
     scanlines: *mut *mut u8,
     max_lines: JDimension,
 ) -> JDimension {
-    crate::unwind_guard!(0, {
+    crate::unwind_guard!(raise cinfo, 0, {
         let c: &mut JpegDecompressPublic = match unsafe { cinfo_mut(cinfo) } {
             Some(c) => c,
             None => return 0,
@@ -5105,7 +5114,7 @@ fn published_row_bytes(c: &JpegDecompressPublic, format: PixelFormat) -> usize {
 /// error value rather than dereferenced.
 #[no_mangle]
 pub unsafe extern "C" fn jpeg_calc_output_dimensions(cinfo: *mut c_void) {
-    crate::unwind_guard!((), {
+    crate::unwind_guard!(raise cinfo, (), {
         let c: &mut JpegDecompressPublic = match unsafe { cinfo_mut(cinfo) } {
             Some(c) => c,
             None => return,
@@ -5503,7 +5512,7 @@ fn release_decompress_image_pool(cinfo: *mut c_void, mem_ptr: *mut c_void) {
 /// error value rather than dereferenced.
 #[no_mangle]
 pub unsafe extern "C" fn jpeg_finish_decompress(cinfo: *mut c_void) -> CBoolean {
-    crate::unwind_guard!(0, {
+    crate::unwind_guard!(raise cinfo, 0, {
         let c: &mut JpegDecompressPublic = match unsafe { cinfo_mut(cinfo) } {
             Some(c) => c,
             None => return 0,
@@ -5903,7 +5912,7 @@ pub unsafe extern "C" fn jpeg_skip_scanlines(
     cinfo: *mut c_void,
     num_lines: JDimension,
 ) -> JDimension {
-    crate::unwind_guard!(0, {
+    crate::unwind_guard!(raise cinfo, 0, {
         let c: &mut JpegDecompressPublic = match unsafe { cinfo_mut(cinfo) } {
             Some(c) => c,
             None => return 0,
@@ -5958,7 +5967,7 @@ pub unsafe extern "C" fn jpeg_crop_scanline(
     xoffset: *mut JDimension,
     width: *mut JDimension,
 ) {
-    crate::unwind_guard!((), {
+    crate::unwind_guard!(raise cinfo, (), {
         // SAFETY: caller-supplied pointers, read only when neither is NULL.
         // Read before `cinfo` is borrowed, so the read cannot invalidate that
         // borrow if a caller points one of them into its own decompressor.
@@ -6014,7 +6023,7 @@ pub unsafe extern "C" fn jpeg_save_markers(
     marker_code: c_int,
     length_limit: c_uint,
 ) {
-    crate::unwind_guard!((), {
+    crate::unwind_guard!(raise cinfo, (), {
         let c: &mut JpegDecompressPublic = match unsafe { cinfo_mut(cinfo) } {
             Some(c) => c,
             None => return,
@@ -6075,7 +6084,7 @@ pub unsafe extern "C" fn jpeg_set_marker_processor(
     marker_code: c_int,
     routine: Option<MarkerParserFn>,
 ) {
-    crate::unwind_guard!((), {
+    crate::unwind_guard!(raise cinfo, (), {
         let c: &mut JpegDecompressPublic = match unsafe { cinfo_mut(cinfo) } {
             Some(c) => c,
             None => return,
@@ -6121,7 +6130,7 @@ pub unsafe extern "C" fn jpeg_read_icc_profile(
     icc_data_ptr: *mut *mut u8,
     icc_data_len: *mut c_uint,
 ) -> CBoolean {
-    crate::unwind_guard!(0, {
+    crate::unwind_guard!(raise cinfo, 0, {
         let c: &mut JpegDecompressPublic = match unsafe { cinfo_mut(cinfo) } {
             Some(c) => c,
             None => return 0,
@@ -6201,7 +6210,7 @@ pub unsafe extern "C" fn jpeg_read_icc_profile(
 /// error value rather than dereferenced.
 #[no_mangle]
 pub unsafe extern "C" fn jpeg_read_coefficients(cinfo: *mut c_void) -> *mut c_void {
-    crate::unwind_guard!(std::ptr::null_mut(), {
+    crate::unwind_guard!(raise cinfo, std::ptr::null_mut(), {
         let c: &mut JpegDecompressPublic = match unsafe { cinfo_mut(cinfo) } {
             Some(c) => c,
             None => return std::ptr::null_mut(),
@@ -6536,7 +6545,7 @@ pub unsafe extern "C" fn jpeg_read_coefficients(cinfo: *mut c_void) -> *mut c_vo
 /// error value rather than dereferenced.
 #[no_mangle]
 pub unsafe extern "C" fn jpeg_copy_critical_parameters(srcinfo: *mut c_void, dstinfo: *mut c_void) {
-    crate::unwind_guard!((), {
+    crate::unwind_guard!(raise dstinfo, (), {
         if srcinfo.is_null() || dstinfo.is_null() {
             return;
         }
@@ -6803,7 +6812,7 @@ unsafe fn snapshot_src_for_copy(srcinfo: *mut c_void) -> Option<SrcCriticalSnaps
 /// error value rather than dereferenced.
 #[no_mangle]
 pub unsafe extern "C" fn jpeg_core_output_dimensions(cinfo: *mut c_void) {
-    crate::unwind_guard!((), {
+    crate::unwind_guard!(raise cinfo, (), {
         let c: &mut JpegDecompressPublic = match unsafe { cinfo_mut(cinfo) } {
             Some(c) => c,
             None => return,
@@ -6934,7 +6943,7 @@ pub unsafe extern "C" fn jpeg12_read_scanlines(
     scanlines: *mut *mut i16,
     max_lines: JDimension,
 ) -> JDimension {
-    crate::unwind_guard!(0, {
+    crate::unwind_guard!(raise cinfo, 0, {
         let c: &mut JpegDecompressPublic = match unsafe { cinfo_mut(cinfo) } {
             Some(c) => c,
             None => return 0,
@@ -7137,7 +7146,7 @@ pub unsafe extern "C" fn jpeg12_skip_scanlines(
     cinfo: *mut c_void,
     num_lines: JDimension,
 ) -> JDimension {
-    crate::unwind_guard!(0, {
+    crate::unwind_guard!(raise cinfo, 0, {
         let c: &mut JpegDecompressPublic = match unsafe { cinfo_mut(cinfo) } {
             Some(c) => c,
             None => return 0,
@@ -7188,7 +7197,7 @@ pub unsafe extern "C" fn jpeg12_crop_scanline(
     xoffset: *mut JDimension,
     width: *mut JDimension,
 ) {
-    crate::unwind_guard!((), {
+    crate::unwind_guard!(raise cinfo, (), {
         // SAFETY: caller-supplied pointers, read only when neither is NULL.
         // Read before `cinfo` is borrowed, so the read cannot invalidate that
         // borrow if a caller points one of them into its own decompressor.
@@ -7313,7 +7322,7 @@ pub unsafe extern "C" fn jpeg16_read_scanlines(
     scanlines: *mut *mut u16,
     max_lines: JDimension,
 ) -> JDimension {
-    crate::unwind_guard!(0, {
+    crate::unwind_guard!(raise cinfo, 0, {
         let c: &mut JpegDecompressPublic = match unsafe { cinfo_mut(cinfo) } {
             Some(c) => c,
             None => return 0,
@@ -7601,7 +7610,7 @@ pub unsafe extern "C" fn jpeg_read_raw_data(
     data: *mut *mut *mut u8,
     max_lines: JDimension,
 ) -> JDimension {
-    crate::unwind_guard!(0, {
+    crate::unwind_guard!(raise cinfo, 0, {
         let c: &mut JpegDecompressPublic = match unsafe { cinfo_mut(cinfo) } {
             Some(c) => c,
             None => return 0,
@@ -7831,7 +7840,7 @@ pub unsafe extern "C" fn jpeg12_read_raw_data(
     data: *mut *mut *mut i16,
     max_lines: JDimension,
 ) -> JDimension {
-    crate::unwind_guard!(0, {
+    crate::unwind_guard!(raise cinfo, 0, {
         let c: &mut JpegDecompressPublic = match unsafe { cinfo_mut(cinfo) } {
             Some(c) => c,
             None => return 0,
@@ -8120,7 +8129,7 @@ fn promote_to_scanning_after_eoi(c: &mut JpegDecompressPublic) {
 /// error value rather than dereferenced.
 #[no_mangle]
 pub unsafe extern "C" fn jpeg_consume_input(cinfo: *mut c_void) -> c_int {
-    crate::unwind_guard!(JPEG_SUSPENDED, {
+    crate::unwind_guard!(raise cinfo, JPEG_SUSPENDED, {
         let c: &mut JpegDecompressPublic = match unsafe { cinfo_mut(cinfo) } {
             Some(c) => c,
             None => return JPEG_SUSPENDED,
@@ -8345,7 +8354,7 @@ pub unsafe extern "C" fn jpeg_consume_input(cinfo: *mut c_void) -> c_int {
 /// error value rather than dereferenced.
 #[no_mangle]
 pub unsafe extern "C" fn jpeg_input_complete(cinfo: *mut c_void) -> CBoolean {
-    crate::unwind_guard!(0, {
+    crate::unwind_guard!(raise cinfo, 0, {
         let c: &mut JpegDecompressPublic = match unsafe { cinfo_mut(cinfo) } {
             Some(c) => c,
             None => return 0,
@@ -8408,7 +8417,7 @@ pub unsafe extern "C" fn jpeg_input_complete(cinfo: *mut c_void) -> CBoolean {
 /// error value rather than dereferenced.
 #[no_mangle]
 pub unsafe extern "C" fn jpeg_has_multiple_scans(cinfo: *mut c_void) -> CBoolean {
-    crate::unwind_guard!(0, {
+    crate::unwind_guard!(raise cinfo, 0, {
         let priv_ptr: *mut c_void = decompress_private_raw(cinfo);
         if let Some(p) = unsafe { priv_from_ptr(priv_ptr) } {
             if p.has_multiple_scans {
@@ -8443,7 +8452,7 @@ pub unsafe extern "C" fn jpeg_has_multiple_scans(cinfo: *mut c_void) -> CBoolean
 /// error value rather than dereferenced.
 #[no_mangle]
 pub unsafe extern "C" fn jpeg_start_output(cinfo: *mut c_void, scan_number: c_int) -> CBoolean {
-    crate::unwind_guard!(0, {
+    crate::unwind_guard!(raise cinfo, 0, {
         let c: &mut JpegDecompressPublic = match unsafe { cinfo_mut(cinfo) } {
             Some(c) => c,
             None => return 0,
@@ -8489,7 +8498,7 @@ pub unsafe extern "C" fn jpeg_start_output(cinfo: *mut c_void, scan_number: c_in
 /// error value rather than dereferenced.
 #[no_mangle]
 pub unsafe extern "C" fn jpeg_finish_output(cinfo: *mut c_void) -> CBoolean {
-    crate::unwind_guard!(0, {
+    crate::unwind_guard!(raise cinfo, 0, {
         let c: &mut JpegDecompressPublic = match unsafe { cinfo_mut(cinfo) } {
             Some(c) => c,
             None => return 0,
@@ -9641,7 +9650,7 @@ fn calc_compress_jpeg_dimensions(c: &mut JpegCompressPublic, lossless: bool) {
 /// error value rather than dereferenced.
 #[no_mangle]
 pub unsafe extern "C" fn jpeg_calc_jpeg_dimensions(cinfo: *mut c_void) {
-    crate::unwind_guard!((), {
+    crate::unwind_guard!(raise cinfo, (), {
         let c: &mut JpegCompressPublic = match unsafe { cinfo_compress_mut(cinfo) } {
             Some(c) => c,
             None => return,
@@ -10062,7 +10071,7 @@ fn dest_mgr_is_reusable(
 /// [Retained pointers](crate#pointer-contract).
 #[no_mangle]
 pub unsafe extern "C" fn jpeg_stdio_dest(cinfo: *mut c_void, outfile: *mut c_void) {
-    crate::unwind_guard!((), {
+    crate::unwind_guard!(raise cinfo, (), {
         let c: &mut JpegCompressPublic = match unsafe { cinfo_compress_mut(cinfo) } {
             Some(c) => c,
             None => return,
@@ -10114,7 +10123,7 @@ pub unsafe extern "C" fn jpeg_mem_dest(
     outbuffer: *mut *mut u8,
     outsize: *mut std::os::raw::c_ulong,
 ) {
-    crate::unwind_guard!((), {
+    crate::unwind_guard!(raise cinfo, (), {
         let c: &mut JpegCompressPublic = match unsafe { cinfo_compress_mut(cinfo) } {
             Some(c) => c,
             None => return,
@@ -10307,7 +10316,7 @@ fn apply_colorspace_defaults(c: &mut JpegCompressPublic, priv_state: &mut Compre
 /// error value rather than dereferenced.
 #[no_mangle]
 pub unsafe extern "C" fn jpeg_default_colorspace(cinfo: *mut c_void) {
-    crate::unwind_guard!((), {
+    crate::unwind_guard!(raise cinfo, (), {
         let c: &mut JpegCompressPublic = match unsafe { cinfo_compress_mut(cinfo) } {
             Some(c) => c,
             None => return,
@@ -10341,7 +10350,7 @@ pub unsafe extern "C" fn jpeg_default_colorspace(cinfo: *mut c_void) {
 /// error value rather than dereferenced.
 #[no_mangle]
 pub unsafe extern "C" fn jpeg_set_colorspace(cinfo: *mut c_void, colorspace: c_int) {
-    crate::unwind_guard!((), {
+    crate::unwind_guard!(raise cinfo, (), {
         let c: &mut JpegCompressPublic = match unsafe { cinfo_compress_mut(cinfo) } {
             Some(c) => c,
             None => return,
@@ -10396,7 +10405,7 @@ pub unsafe extern "C" fn jpeg_set_colorspace(cinfo: *mut c_void, colorspace: c_i
 /// error value rather than dereferenced.
 #[no_mangle]
 pub unsafe extern "C" fn jpeg_set_defaults(cinfo: *mut c_void) {
-    crate::unwind_guard!((), {
+    crate::unwind_guard!(raise cinfo, (), {
         let c: &mut JpegCompressPublic = match unsafe { cinfo_compress_mut(cinfo) } {
             Some(c) => c,
             None => return,
@@ -10465,7 +10474,7 @@ pub unsafe extern "C" fn jpeg_set_quality(
     quality: c_int,
     _force_baseline: CBoolean,
 ) {
-    crate::unwind_guard!((), {
+    crate::unwind_guard!(raise cinfo, (), {
         let c: &mut JpegCompressPublic = match unsafe { cinfo_compress_mut(cinfo) } {
             Some(c) => c,
             None => return,
@@ -10523,6 +10532,19 @@ fn component_sampling(c: &JpegCompressPublic, index: usize) -> (c_int, c_int) {
     }
 }
 
+/// Give every component the factors 1x1, as upstream does for lossless mode.
+fn reset_sampling(c: &mut JpegCompressPublic) {
+    if c.comp_info.is_null() {
+        return;
+    }
+    for index in 0..c.num_components.clamp(0, MAX_COMPONENTS as c_int) as usize {
+        // SAFETY: as in `component_sampling`.
+        let component: &mut JpegComponentInfoPublic = unsafe { &mut *c.comp_info.add(index) };
+        component.h_samp_factor = 1;
+        component.v_samp_factor = 1;
+    }
+}
+
 /// Fill the fields that `jcmaster.c`'s `initial_setup` derives from the size of
 /// the image and the sampling factors: the largest factors, the sizes of each
 /// component, and the number of iMCU rows. An application may read them after
@@ -10569,26 +10591,83 @@ fn publish_component_sizes(
     }
 }
 
+/// What upstream raises for the sampling factors at the start of an image, if
+/// it refuses them: `initial_setup` takes 1 to 4, the downsampler, which only
+/// `rows` of pixels go through, whole ratios, and an interleaved scan has at
+/// most ten blocks in an MCU. An application that brings a scan script may
+/// avoid that scan, and this port does not read the script (P4-91).
+///
+/// The caller has refused more components than `comp_info` can hold.
+fn refused_sampling(c: &JpegCompressPublic, rows: bool) -> Option<ClassicRaise> {
+    let factors: [(c_int, c_int); MAX_COMPONENTS] =
+        std::array::from_fn(|index: usize| component_sampling(c, index));
+    let valid = |factor: c_int| (1..=MAX_SAMP_FACTOR).contains(&factor);
+    let max_h: c_int = factors.iter().map(|&(h, _)| h).max().unwrap_or(1);
+    let max_v: c_int = factors.iter().map(|&(_, v)| v).max().unwrap_or(1);
+    let blocks = || -> c_int {
+        let components: usize = c.num_components.max(0) as usize;
+        factors.iter().take(components).map(|&(h, v)| h * v).sum()
+    };
+    let code: c_int = if !factors.iter().all(|&(h, v)| valid(h) && valid(v)) {
+        JERR_BAD_SAMPLING
+    } else if rows
+        && factors
+            .iter()
+            .any(|&(h, v)| max_h % h != 0 || max_v % v != 0)
+    {
+        JERR_FRACT_SAMPLE_NOTIMPL
+    } else if c.num_components > 1 && c.scan_info.is_null() && blocks() > C_MAX_BLOCKS_IN_MCU {
+        JERR_BAD_MCU_SIZE
+    } else {
+        return None;
+    };
+    Some(ClassicRaise { code, parm: None })
+}
+
+/// The subsampling with these factors of the first component and 1x1 for the
+/// others, if the encoder has it.
+fn standard_subsampling(luma: (c_int, c_int)) -> Option<libjpeg_turbo_rs::Subsampling> {
+    use libjpeg_turbo_rs::Subsampling;
+    match luma {
+        (1, 1) => Some(Subsampling::S444),
+        (2, 1) => Some(Subsampling::S422),
+        (2, 2) => Some(Subsampling::S420),
+        (1, 2) => Some(Subsampling::S440),
+        (4, 1) => Some(Subsampling::S411),
+        (1, 4) => Some(Subsampling::S441),
+        (4, 2) => Some(Subsampling::S410),
+        (2, 4) => Some(Subsampling::S24),
+        _ => None,
+    }
+}
+
+/// The subsampling of planes that the application brings, if the encoder can
+/// write them: one component, or three of which only the first may have other
+/// factors than 1x1. The planes have the size that the factors give them, so
+/// no other subsampling can stand in.
+fn raw_data_subsampling(c: &JpegCompressPublic) -> Option<libjpeg_turbo_rs::Subsampling> {
+    match c.num_components {
+        1 => Some(libjpeg_turbo_rs::Subsampling::S444),
+        3 if (1..3).all(|index: usize| component_sampling(c, index) == (1, 1)) => {
+            standard_subsampling(component_sampling(c, 0))
+        }
+        _ => None,
+    }
+}
+
 /// Derive the chroma subsampling that applies to the YCbCr luma channel,
-/// consulting `comp_info[0]` since that's what cjpeg-style callers set.
+/// consulting `comp_info[0]` since that's what cjpeg-style callers set. Rows of
+/// pixels can be encoded with any subsampling, so factors that the encoder does
+/// not have become 4:4:4 (P4-92).
 fn subsampling_from_comp_info(
     c: &JpegCompressPublic,
     num_components: c_int,
 ) -> libjpeg_turbo_rs::Subsampling {
-    use libjpeg_turbo_rs::Subsampling;
     if num_components < 2 {
         // Grayscale has no meaningful subsampling; S444 is the default.
-        return Subsampling::S444;
+        return libjpeg_turbo_rs::Subsampling::S444;
     }
-    match component_sampling(c, 0) {
-        (1, 1) => Subsampling::S444,
-        (2, 1) => Subsampling::S422,
-        (2, 2) => Subsampling::S420,
-        (1, 2) => Subsampling::S440,
-        (4, 1) => Subsampling::S411,
-        (1, 4) => Subsampling::S441,
-        _ => Subsampling::S444,
-    }
+    standard_subsampling(component_sampling(c, 0)).unwrap_or(libjpeg_turbo_rs::Subsampling::S444)
 }
 
 /// Resolve the input `PixelFormat` matching the caller's `in_color_space`
@@ -10624,7 +10703,7 @@ fn input_pixel_format(c: &JpegCompressPublic) -> PixelFormat {
 /// error value rather than dereferenced.
 #[no_mangle]
 pub unsafe extern "C" fn jpeg_start_compress(cinfo: *mut c_void, _write_all_tables: CBoolean) {
-    crate::unwind_guard!((), {
+    crate::unwind_guard!(raise cinfo, (), {
         let c: &mut JpegCompressPublic = match unsafe { cinfo_compress_mut(cinfo) } {
             Some(c) => c,
             None => return,
@@ -10634,16 +10713,17 @@ pub unsafe extern "C" fn jpeg_start_compress(cinfo: *mut c_void, _write_all_tabl
             Some(p) => p,
             None => return,
         };
-        // When raw_data_in is set, the state machine uses CSTATE_RAW_OK
-        // instead of CSTATE_SCANNING so jpeg_write_raw_data knows it is legal.
-        c.global_state = if c.raw_data_in != 0 {
-            CSTATE_RAW_OK
-        } else {
-            CSTATE_SCANNING
-        };
+        let lossless: bool = priv_state.lossless_predictor != 0;
+        if lossless {
+            // jcmaster.c:752-762 turns these off, so the factors that
+            // `jpeg_set_defaults` chose for a lossy image are no error.
+            c.raw_data_in = 0;
+            c.smoothing_factor = 0;
+            reset_sampling(c);
+        }
         c.next_scanline = 0;
 
-        calc_compress_jpeg_dimensions(c, priv_state.lossless_predictor != 0);
+        calc_compress_jpeg_dimensions(c, lossless);
 
         let input_components: usize = c.input_components.max(1) as usize;
         let width: usize = c.image_width as usize;
@@ -10675,7 +10755,6 @@ pub unsafe extern "C" fn jpeg_start_compress(cinfo: *mut c_void, _write_all_tabl
         // Until P4-154 (#538) the field was never read on the scanline path:
         // precision 9/12/16 all produced byte-identical 8-bit output with no
         // error.
-        let lossless: bool = priv_state.lossless_predictor != 0;
         let precision_ok: bool = if lossless {
             (2..=16).contains(&c.data_precision)
         } else {
@@ -10687,6 +10766,27 @@ pub unsafe extern "C" fn jpeg_start_compress(cinfo: *mut c_void, _write_all_tabl
         }
         if refuse_component_count(cinfo, c.num_components) {
             return;
+        }
+        if let Some(refusal) = refused_sampling(c, c.raw_data_in == 0) {
+            refusal.raise(cinfo);
+            return;
+        }
+        if c.raw_data_in != 0 {
+            // Upstream writes raw data with every valid set of factors. This
+            // encoder does not (P4-95), and says so before it takes a row.
+            let Some(subsampling) = raw_data_subsampling(c) else {
+                record_classic_error(
+                    &mut priv_state.last_error,
+                    "jpeg_start_compress: raw data with these sampling factors",
+                    JERR_NOTIMPL,
+                    None,
+                )
+                .raise(cinfo);
+                return;
+            };
+            // What the application writes to `comp_info` from here on belongs
+            // to its next image.
+            priv_state.subsampling = subsampling;
         }
         publish_component_sizes(c, (c.image_width, c.image_height), c.min_DCT_v_scaled_size);
         priv_state.pixels_u8.clear();
@@ -10722,6 +10822,14 @@ pub unsafe extern "C" fn jpeg_start_compress(cinfo: *mut c_void, _write_all_tabl
         priv_state.raw_plane_heights.clear();
         priv_state.have_started = true;
         priv_state.tables_only = false;
+        // When raw_data_in is set, the state machine uses CSTATE_RAW_OK
+        // instead of CSTATE_SCANNING so jpeg_write_raw_data knows it is legal.
+        // As in upstream only an image that nothing above refused gets there.
+        c.global_state = if c.raw_data_in != 0 {
+            CSTATE_RAW_OK
+        } else {
+            CSTATE_SCANNING
+        };
 
         // Kick the destination manager via `init_destination` if installed so
         // the first write_scanline has a live staging buffer waiting.
@@ -10754,7 +10862,7 @@ pub unsafe extern "C" fn jpeg_write_scanlines(
     scanlines: *mut *mut u8,
     num_lines: JDimension,
 ) -> JDimension {
-    crate::unwind_guard!(0, {
+    crate::unwind_guard!(raise cinfo, 0, {
         let c: &mut JpegCompressPublic = match unsafe { cinfo_compress_mut(cinfo) } {
             Some(c) => c,
             None => return 0,
@@ -10835,6 +10943,18 @@ const ENCODE_FAILED: ClassicRaise = ClassicRaise {
     code: JERR_BAD_DCT_COEF,
     parm: None,
 };
+
+/// Leave through `error_exit` after a panic that [`crate::unwind_guard!`]
+/// caught, with the code for a codec that failed.
+///
+/// # Safety
+///
+/// `cinfo` must be NULL or satisfy the crate-level
+/// [pointer contract](crate#pointer-contract).
+#[doc(hidden)]
+pub unsafe fn raise_caught_panic(cinfo: *mut c_void) {
+    ENCODE_FAILED.raise(cinfo);
+}
 
 /// Actually invoke the Rust encoder over the accumulated pixels. On
 /// success, push the resulting bytes through the installed destination
@@ -11287,7 +11407,7 @@ fn write_marker_segment(out: &mut Vec<u8>, marker_code: c_int, data: &[u8]) {
 /// error value rather than dereferenced.
 #[no_mangle]
 pub unsafe extern "C" fn jpeg_finish_compress(cinfo: *mut c_void) {
-    crate::unwind_guard!((), {
+    crate::unwind_guard!(raise cinfo, (), {
         let c: &mut JpegCompressPublic = match unsafe { cinfo_compress_mut(cinfo) } {
             Some(c) => c,
             None => return,
@@ -11436,7 +11556,7 @@ pub unsafe extern "C" fn jpeg_add_quant_table(
     scale_factor: c_int,
     _force_baseline: CBoolean,
 ) {
-    crate::unwind_guard!((), {
+    crate::unwind_guard!(raise cinfo, (), {
         let c: &mut JpegCompressPublic = match unsafe { cinfo_compress_mut(cinfo) } {
             Some(c) => c,
             None => return,
@@ -11486,7 +11606,7 @@ pub unsafe extern "C" fn jpeg_add_quant_table(
 /// error value rather than dereferenced.
 #[no_mangle]
 pub unsafe extern "C" fn jpeg_default_qtables(cinfo: *mut c_void, force_baseline: CBoolean) {
-    crate::unwind_guard!((), {
+    crate::unwind_guard!(raise cinfo, (), {
         let quality: c_int = {
             let c: &JpegCompressPublic = match unsafe { cinfo_compress_mut(cinfo) } {
                 Some(c) => c,
@@ -11516,7 +11636,7 @@ pub unsafe extern "C" fn jpeg_default_qtables(cinfo: *mut c_void, force_baseline
 /// error value rather than dereferenced.
 #[no_mangle]
 pub unsafe extern "C" fn jpeg_simple_progression(cinfo: *mut c_void) {
-    crate::unwind_guard!((), {
+    crate::unwind_guard!(raise cinfo, (), {
         let c: &mut JpegCompressPublic = match unsafe { cinfo_compress_mut(cinfo) } {
             Some(c) => c,
             None => return,
@@ -11557,7 +11677,7 @@ pub unsafe extern "C" fn jpeg_enable_lossless(
     predictor_selection_value: c_int,
     point_transform: c_int,
 ) {
-    crate::unwind_guard!((), {
+    crate::unwind_guard!(raise cinfo, (), {
         let c: &mut JpegCompressPublic = match unsafe { cinfo_compress_mut(cinfo) } {
             Some(c) => c,
             None => return,
@@ -11589,7 +11709,7 @@ pub unsafe extern "C" fn jpeg_enable_lossless(
 /// error value rather than dereferenced.
 #[no_mangle]
 pub unsafe extern "C" fn jpeg_suppress_tables(cinfo: *mut c_void, suppress: CBoolean) {
-    crate::unwind_guard!((), {
+    crate::unwind_guard!(raise cinfo, (), {
         let c: &mut JpegCompressPublic = match unsafe { cinfo_compress_mut(cinfo) } {
             Some(c) => c,
             None => return,
@@ -11628,7 +11748,7 @@ pub unsafe extern "C" fn jpeg_write_marker(
     dataptr: *const u8,
     datalen: std::os::raw::c_uint,
 ) {
-    crate::unwind_guard!((), {
+    crate::unwind_guard!(raise cinfo, (), {
         let c: &mut JpegCompressPublic = match unsafe { cinfo_compress_mut(cinfo) } {
             Some(c) => c,
             None => return,
@@ -11668,7 +11788,7 @@ pub unsafe extern "C" fn jpeg_write_m_header(
     marker: c_int,
     datalen: std::os::raw::c_uint,
 ) {
-    crate::unwind_guard!((), {
+    crate::unwind_guard!(raise cinfo, (), {
         let c: &mut JpegCompressPublic = match unsafe { cinfo_compress_mut(cinfo) } {
             Some(c) => c,
             None => return,
@@ -11698,7 +11818,7 @@ pub unsafe extern "C" fn jpeg_write_m_header(
 /// error value rather than dereferenced.
 #[no_mangle]
 pub unsafe extern "C" fn jpeg_write_m_byte(cinfo: *mut c_void, val: c_int) {
-    crate::unwind_guard!((), {
+    crate::unwind_guard!(raise cinfo, (), {
         let c: &mut JpegCompressPublic = match unsafe { cinfo_compress_mut(cinfo) } {
             Some(c) => c,
             None => return,
@@ -11732,7 +11852,7 @@ pub unsafe extern "C" fn jpeg_write_icc_profile(
     icc_data_ptr: *const u8,
     icc_data_len: std::os::raw::c_uint,
 ) {
-    crate::unwind_guard!((), {
+    crate::unwind_guard!(raise cinfo, (), {
         let c: &mut JpegCompressPublic = match unsafe { cinfo_compress_mut(cinfo) } {
             Some(c) => c,
             None => return,
@@ -11770,7 +11890,7 @@ pub unsafe extern "C" fn jpeg_write_icc_profile(
 /// error value rather than dereferenced.
 #[no_mangle]
 pub unsafe extern "C" fn jpeg_write_tables(cinfo: *mut c_void) {
-    crate::unwind_guard!((), {
+    crate::unwind_guard!(raise cinfo, (), {
         let c: &mut JpegCompressPublic = match unsafe { cinfo_compress_mut(cinfo) } {
             Some(c) => c,
             None => return,
@@ -11944,7 +12064,7 @@ pub unsafe extern "C" fn jpeg12_write_scanlines(
     scanlines: *mut *mut u16,
     num_lines: JDimension,
 ) -> JDimension {
-    crate::unwind_guard!(0, {
+    crate::unwind_guard!(raise cinfo, 0, {
         write_scanlines_highprec(cinfo, scanlines, num_lines, /*precision=*/ 12)
     })
 }
@@ -11965,7 +12085,7 @@ pub unsafe extern "C" fn jpeg16_write_scanlines(
     scanlines: *mut *mut u16,
     num_lines: JDimension,
 ) -> JDimension {
-    crate::unwind_guard!(0, {
+    crate::unwind_guard!(raise cinfo, 0, {
         write_scanlines_highprec(cinfo, scanlines, num_lines, /*precision=*/ 16)
     })
 }
@@ -12015,7 +12135,7 @@ pub unsafe extern "C" fn jpeg_write_raw_data(
     data: *mut *mut *mut u8,
     num_lines: JDimension,
 ) -> JDimension {
-    crate::unwind_guard!(0, {
+    crate::unwind_guard!(raise cinfo, 0, {
         let c: &mut JpegCompressPublic = match unsafe { cinfo_compress_mut(cinfo) } {
             Some(c) => c,
             None => return 0,
@@ -12035,6 +12155,11 @@ pub unsafe extern "C" fn jpeg_write_raw_data(
             // P4-100: the message already named this code; it never reached
             // `error_exit`, so a C consumer saw only a FALSE/0 return.
             invoke_error_exit(cinfo, JERR_BAD_PRECISION);
+            return 0;
+        }
+        if priv_state.lossless_predictor != 0 {
+            // jcapistd.c:162. Lossless mode has no subsampled data.
+            invoke_error_exit(cinfo, JERR_NOTIMPL);
             return 0;
         }
 
@@ -12180,8 +12305,7 @@ fn run_raw_encoder_and_flush(
     }
 
     let num_components: usize = priv_state.raw_plane_buffers.len();
-    let subsampling: libjpeg_turbo_rs::Subsampling =
-        subsampling_from_comp_info(c, num_components as c_int);
+    let subsampling: libjpeg_turbo_rs::Subsampling = priv_state.subsampling;
 
     // `compress_raw` requires exact logical plane dimensions, not the
     // MCU-aligned buffer dimensions stored in `raw_plane_widths/heights`.
@@ -12324,8 +12448,7 @@ fn run_raw_encoder_12_and_flush(
     }
 
     let num_components: usize = priv_state.raw_plane_buffers_12.len();
-    let subsampling: libjpeg_turbo_rs::Subsampling =
-        subsampling_from_comp_info(c, num_components as c_int);
+    let subsampling: libjpeg_turbo_rs::Subsampling = priv_state.subsampling;
 
     // Logical (image-content) plane dimensions per the same rules
     // `compress_raw_12` validates: luma at full image size, chroma
@@ -12465,7 +12588,7 @@ pub unsafe extern "C" fn jpeg12_write_raw_data(
     data: *mut *mut *mut i16,
     num_lines: JDimension,
 ) -> JDimension {
-    crate::unwind_guard!(0, {
+    crate::unwind_guard!(raise cinfo, 0, {
         let c: &mut JpegCompressPublic = match unsafe { cinfo_compress_mut(cinfo) } {
             Some(c) => c,
             None => return 0,
@@ -12488,6 +12611,11 @@ pub unsafe extern "C" fn jpeg12_write_raw_data(
             // P4-100: the message already named this code; it never reached
             // `error_exit`, so a C consumer saw only a FALSE/0 return.
             invoke_error_exit(cinfo, JERR_BAD_PRECISION);
+            return 0;
+        }
+        if priv_state.lossless_predictor != 0 {
+            // jcapistd.c:162. Lossless mode has no subsampled data.
+            invoke_error_exit(cinfo, JERR_NOTIMPL);
             return 0;
         }
 
@@ -12646,7 +12774,7 @@ pub unsafe extern "C" fn jpeg_set_linear_quality(
     scale_factor: c_int,
     force_baseline: CBoolean,
 ) {
-    crate::unwind_guard!((), {
+    crate::unwind_guard!(raise cinfo, (), {
         // Standard luminance and chrominance quant tables, in zig-zag order
         // (matches `references/libjpeg-turbo/src/jcparam.c`'s
         // `std_luminance_quant_tbl[]` and `std_chrominance_quant_tbl[]`,
@@ -12761,7 +12889,7 @@ fn write_scanlines_highprec(
 /// source alive across the matching `jpeg_finish_compress`.
 #[no_mangle]
 pub unsafe extern "C" fn jpeg_write_coefficients(cinfo: *mut c_void, coef_arrays: *mut c_void) {
-    crate::unwind_guard!((), {
+    crate::unwind_guard!(raise cinfo, (), {
         let c: &mut JpegCompressPublic = match unsafe { cinfo_compress_mut(cinfo) } {
             Some(c) => c,
             None => return,
@@ -12776,6 +12904,10 @@ pub unsafe extern "C" fn jpeg_write_coefficients(cinfo: *mut c_void, coef_arrays
             return;
         }
         if refuse_component_count(cinfo, c.num_components) {
+            return;
+        }
+        if let Some(refusal) = refused_sampling(c, false) {
+            refusal.raise(cinfo);
             return;
         }
         priv_state.pending_coef_arrays = coef_arrays as *const c_void;
@@ -13696,7 +13828,7 @@ unsafe fn resync_to_restart_impl(cinfo: *mut c_void, desired: c_int) -> CBoolean
 /// `cinfo->err`, so all three must be valid for the duration of the call.
 #[no_mangle]
 pub unsafe extern "C" fn jpeg_resync_to_restart(cinfo: *mut c_void, desired: c_int) -> CBoolean {
-    crate::unwind_guard!(0, {
+    crate::unwind_guard!(raise cinfo, 0, {
         // SAFETY: the caller's obligation, restated above.
         unsafe { resync_to_restart_impl(cinfo, desired) }
     })

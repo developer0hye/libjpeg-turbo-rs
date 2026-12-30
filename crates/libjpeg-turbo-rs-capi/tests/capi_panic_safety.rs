@@ -10,6 +10,7 @@
 //! these tests would no longer fire the panic branch — they would
 //! still pass because the happy path is checked.
 
+use libjpeg_turbo_rs_capi::jpeglib::{jpeg_std_error, JpegErrorMgr};
 use libjpeg_turbo_rs_capi::unwind_guard;
 use std::os::raw::{c_int, c_void};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -55,6 +56,27 @@ extern "C" fn panic_safety_unit_sentinel(should_panic: c_int) {
             panic!("deliberate panic from panic_safety_unit_sentinel");
         }
     })
+}
+
+/// Test-only entry point in the shape of the classic interface, which reports
+/// failures through `error_exit` only.
+#[no_mangle]
+extern "C" fn panic_safety_raising(cinfo: *mut c_void, should_panic: c_int) -> c_int {
+    unwind_guard!(raise cinfo, 0, {
+        if should_panic != 0 {
+            panic!("deliberate panic from panic_safety_raising");
+        }
+        42
+    })
+}
+
+/// Counts its calls in `num_warnings`, a field that the shim leaves alone here.
+unsafe extern "C" fn counting_error_exit(cinfo: *mut c_void) {
+    // SAFETY: `err` is the first field of every classic object.
+    unsafe {
+        let err: *mut JpegErrorMgr = (cinfo as *const *mut JpegErrorMgr).read();
+        (*err).num_warnings += 1;
+    }
 }
 
 /// Silence the default `print_to_stderr` panic hook so the deliberate
@@ -121,4 +143,26 @@ fn unit_sentinel_panic_is_swallowed() {
     panic_safety_unit_sentinel(1); // panics — caught, process survives
     let after: usize = UNIT_PANICS_CAUGHT.load(Ordering::SeqCst);
     assert_eq!(after, before + 1, "panic body did not execute exactly once");
+}
+
+/// Without the raise a function that returns nothing would look successful, and
+/// 0 would say that the source or destination is suspended (P4-374).
+#[test]
+fn raising_guard_calls_error_exit_after_a_panic() {
+    install_quiet_panic_hook();
+    // SAFETY: a zeroed C struct that `jpeg_std_error` fills in, and an object
+    // of which the guard reads nothing but the pointer to it.
+    unsafe {
+        let mut err: JpegErrorMgr = std::mem::zeroed();
+        jpeg_std_error(&mut err);
+        err.error_exit = Some(counting_error_exit);
+        let mut object: [*mut JpegErrorMgr; 1] = [&raw mut err];
+        let cinfo: *mut c_void = object.as_mut_ptr().cast();
+        assert_eq!(panic_safety_raising(cinfo, 0), 42);
+        assert_eq!((*object[0]).num_warnings, 0);
+        assert_eq!(panic_safety_raising(cinfo, 1), 0);
+        assert_eq!((*object[0]).num_warnings, 1);
+        assert_eq!((*object[0]).msg_code, 6, "JERR_BAD_DCT_COEF");
+    }
+    assert_eq!(panic_safety_raising(std::ptr::null_mut(), 1), 0);
 }

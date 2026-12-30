@@ -163,6 +163,16 @@ pub use libjpeg_turbo_rs as inner;
 //         crate::unwind_guard!((), { ... })
 //     }
 //
+// The functions of the classic interface report a failure through
+// `cinfo->err->error_exit` and in no other way: one without a return value
+// would look successful, and 0 or FALSE says that the source is suspended.
+// They raise after the panic (P4-374). Those that create, abort or destroy the
+// object do not, because `error_exit` may call them.
+//
+//     pub unsafe extern "C" fn jpeg_baz(cinfo: *mut c_void) {
+//         crate::unwind_guard!(raise cinfo, (), { ... })
+//     }
+//
 // We do NOT set `[profile.release] panic = "abort"`: profile-`panic`
 // can only be customised at workspace root in stable Cargo, and the
 // main Rust crate (`libjpeg_turbo_rs`) keeps the default unwind
@@ -176,27 +186,41 @@ pub use libjpeg_turbo_rs as inner;
 #[macro_export]
 #[doc(hidden)]
 macro_rules! unwind_guard {
-    ($sentinel:expr, $body:block) => {{
+    (raise $cinfo:expr, $sentinel:expr, $body:block) => {{
         match ::std::panic::catch_unwind(::std::panic::AssertUnwindSafe(|| $body)) {
             Ok(__value) => __value,
             Err(__payload) => {
-                let __msg: ::std::string::String =
-                    if let Some(s) = __payload.downcast_ref::<&'static str>() {
-                        (*s).to_string()
-                    } else if let Some(s) = __payload.downcast_ref::<::std::string::String>() {
-                        s.clone()
-                    } else {
-                        ::std::string::String::from("<non-string panic payload>")
-                    };
-                eprintln!(
-                    "libjpeg-turbo-rs-capi: panic caught at FFI boundary in `{}`: {}",
-                    ::std::module_path!(),
-                    __msg
-                );
+                $crate::report_caught_panic(::std::module_path!(), __payload);
+                // SAFETY: `cinfo` is the object of a classic entry point, which
+                // its pointer contract covers for the whole call.
+                unsafe { $crate::jpeglib::raise_caught_panic($cinfo) };
                 $sentinel
             }
         }
     }};
+    ($sentinel:expr, $body:block) => {{
+        match ::std::panic::catch_unwind(::std::panic::AssertUnwindSafe(|| $body)) {
+            Ok(__value) => __value,
+            Err(__payload) => {
+                $crate::report_caught_panic(::std::module_path!(), __payload);
+                $sentinel
+            }
+        }
+    }};
+}
+
+/// Prints what a panic said that [`unwind_guard!`] caught, and drops it.
+#[doc(hidden)]
+#[cold]
+pub fn report_caught_panic(module: &str, payload: Box<dyn std::any::Any + Send>) {
+    let message: &str = if let Some(text) = payload.downcast_ref::<&'static str>() {
+        text
+    } else if let Some(text) = payload.downcast_ref::<String>() {
+        text
+    } else {
+        "<non-string panic payload>"
+    };
+    eprintln!("libjpeg-turbo-rs-capi: panic caught at FFI boundary in `{module}`: {message}");
 }
 
 pub mod alloc;

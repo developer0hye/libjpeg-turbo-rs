@@ -42,6 +42,20 @@ const EXPECTED: &[(&str, i32, &str)] = &[
         13,
         "Wrong JPEG library version: library is %d, caller expects %d",
     ),
+    // Added with P4-374: the sampling factors that upstream refuses at the
+    // start of an image, and those of an interleaved scan with more than ten
+    // blocks in an MCU.
+    ("JERR_BAD_SAMPLING", 19, "Bogus sampling factors"),
+    (
+        "JERR_FRACT_SAMPLE_NOTIMPL",
+        39,
+        "Fractional sampling not implemented yet",
+    ),
+    (
+        "JERR_BAD_MCU_SIZE",
+        14,
+        "Sampling factors too large for interleaved scan",
+    ),
     // Added with P4-194: what `alloc_sarray` / `alloc_barray` raise for a
     // pool id other than `JPOOL_PERMANENT` / `JPOOL_IMAGE`
     // (`jmemmgr.c:294-295`), defined in `memmgr.rs`.

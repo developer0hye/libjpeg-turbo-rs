@@ -2052,6 +2052,12 @@ struct harness to cross-validate SOF sampling factors, DRI/RST structure, and
 stock-`djpeg` pixels for all eight standard layouts plus at least two valid
 non-standard layouts, including RGB-direct sampling.
 
+**Status (2026-12-31): open.** 4x2 and 2x4 are written, and factors that
+upstream refuses are refused with its codes (P4-374). The files of all eight
+standard layouts equal stock's in `examples/sampling_factors_oracle.c`. Of the
+layouts that upstream accepts from rows of pixels, 26 of that program's cases
+still get another one of the eight.
+
 ## P4-93. Classic Scanline Compression Ignores Requested JPEG Colorspace — **OPEN**
 
 **Motivation.** Filed 2026-08-02 during the same public-field audit.
@@ -2123,6 +2129,10 @@ harnesses for 8/12-bit precision, all supported sampling layouts, entropy
 modes, custom tables/scripts, and both restart controls using marker/SOF/SOS/
 DRI/DAC inventories plus stock-decoded samples. Default quality-only round
 trips do not close this item.
+
+**Status (2026-12-31): open.** Layouts that the raw encoders do not have made
+`jpeg_finish_compress` panic. They are refused at the start now, with
+`JERR_NOTIMPL` (P4-374).
 
 ## P4-96. Classic Decompression Color Quantization and Colormap Switching Are Not Wired — **OPEN**
 
@@ -2501,6 +2511,9 @@ reported" from "failed silently".
 for the `extern "C"` entry point to raise. `error_reported` is gone: the
 `run_*_and_flush` helpers return their failure as
 `Result<(), ClassicRaise>`, and `jpeg_finish_compress` raises it once.
+
+*Since 2026-12-31 (P4-374):* a panic that `unwind_guard!` catches in a function
+of the classic API raises as well. Until then it returned like a success.
 
 `tests/capi_classic_error_codes.rs` asks the C compiler for every `JERR_*` the
 shim defines — value *and* message text — and fails if the shim adds one the
@@ -20508,3 +20521,75 @@ in all fields that `initial_setup` does, for both functions.
 images of one compressor, two of them transcoded, and the lines equal those of
 stock 3.2.0 (`tests/capi_p4_364_component_array.rs`).
 `examples/libtiff_integration` writes a YCbCr 4:2:0 TIFF and reads it as RGB.
+
+## P4-374. A Caught Panic Looked Like Success, and Raw Data in Other Layouts Caused One — **CLOSED 2026-12-31**
+
+Found 2026-12-30 when the files of a compressor were compared with C for all
+sampling factors. The entry points of the C ABI catch a panic (P4-4) and return
+the value that stands for failure. The classic API has none. It reports a
+failure through `error_exit`, many of its functions return nothing, and 0 or
+`FALSE` says that the source or destination is suspended. So after a caught
+panic `jpeg_finish_compress` looked as if it had written a file.
+
+Raw data caused one. The shim gathers the planes by the factors in `comp_info`,
+and then chose among six subsamplings by those of the first component alone,
+with 4:4:4 for all others (P4-92). For 3x1 the planes do not have the size that
+4:4:4 has, and a slice panicked. `jpeg_mem_dest` had allocated 4,096 bytes, and
+these came back as the file with whatever the process had left in them.
+
+`examples/sampling_factors_oracle.c` asks for all 64 combinations of factors
+from 1 to 4 for the first component and 1 or 2 for the others. On builds of
+`v0.8.0`, `v0.9.0` and `v0.10.2`, 40 of them came back without a file with 8
+bits, and 40 with 12. Stock writes 16 of these and refuses 24. The build of
+`v0.6.1` has no guard and aborts. Factors outside 1 to 4 were accepted as well.
+The program sets no row pointers for a negative one, and crashed, because the
+shim read at least eight.
+
+**Status (2026-12-31): closed.**
+
+- `unwind_guard!(raise cinfo, …)` leaves through `error_exit` with
+  `JERR_BAD_DCT_COEF`, the code of a codec that failed. The functions of the
+  classic API use it, except those that create, abort or destroy the object,
+  because `error_exit` may call them.
+- `jpeg_start_compress` and `jpeg_write_coefficients` refuse the factors that
+  `jcmaster.c` and `jcsample.c` refuse, with upstream's codes.
+- `jpeg_start_compress` refuses raw data that the encoder cannot write, with
+  `JERR_NOTIMPL`. It can write one component, or three in one of TurboJPEG's
+  eight layouts. Upstream writes the others too (P4-95).
+- The factors of a raw image are those at its start, as in upstream.
+- Lossless mode turns off raw data, smoothing and subsampling
+  (`jcmaster.c:752-762`), and `jpeg_write_raw_data` raises `JERR_NOTIMPL` in it
+  (`jcapistd.c:162`).
+- The 12-bit raw encoder repeats the last DC value in blocks outside the
+  picture, as `jccoefct.c` does and as the encoder for pixels did
+  (`raw12_planes_give_the_file_of_the_pixels`, `tests/raw_data_12bit.rs`).
+
+`tests/capi_p4_374_sampling_factors.rs` compares 274 images with stock 3.2.0.
+189 are equal, in every byte or in the error. In the other 85 stock writes a
+file. The shim raises `JERR_NOTIMPL` in 57 of them (P4-95), and writes other
+factors in 28 (P4-92), 2 of which are single components, where factors have no
+meaning.
+
+## P4-375. The Classic Compressor Accepts Its Functions in Every State — **OPEN**
+
+Found 2026-12-31 while P4-374 was repaired. libjpeg-turbo raises
+`JERR_BAD_STATE` when a function of the compressor is called out of order
+(`jcparam.c`, `jcapimin.c:307`, `jcapistd.c:46`, `jctrans.c:48`). The shim has
+that check in `jpeg_finish_compress` and in the raw-data writers only.
+
+A C program called twenty functions of the compressor in each of eight states,
+with stock 3.2.0 and with this library, and compared the error and the state
+after the call. 71 of 160 calls agree. In most of the others stock raises
+`JERR_BAD_STATE` and the shim goes on: `jpeg_set_defaults` and the other
+setters, `jpeg_start_compress`, `jpeg_write_tables`, `jpeg_write_coefficients`
+and `jpeg_copy_critical_parameters` after the start of an image, and the marker
+writers at any time (P4-105). `jpeg_write_scanlines` without a started image
+raises `JERR_BAD_DCT_COEF`, through a panic that the guard catches. An image
+without components starts, where stock raises `JERR_EMPTY_IMAGE`. No call
+crashed.
+
+A program that works with stock does not notice. One that calls these functions
+out of order gets a file here and an error there.
+
+**Fix scope:** the gates of the functions named above, `JERR_EMPTY_IMAGE`, and
+the program as a permanent oracle over all states.
