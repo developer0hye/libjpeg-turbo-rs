@@ -154,7 +154,7 @@ fn num_components_from_tjpf(tjpf: c_int) -> Option<usize> {
 /// error value rather than dereferenced.
 ///
 /// A non-null `*jpeg_buf` is **freed by this function only when
-/// `TJPARAM_NOREALLOC` is unset** — see
+/// `TJPARAM_NOREALLOC` is unset and the output does not fit** — see
 /// [Ownership transfer](crate#pointer-contract). With the flag set the output
 /// is written in place, your pointer comes back unchanged, and `*jpeg_size` is
 /// an *input* carrying the buffer's capacity: output that does not fit is an
@@ -330,7 +330,15 @@ pub unsafe extern "C" fn tj3Compress12(
             // SAFETY: both out-pointers were validated non-NULL above; the caller's
             // contract covers the buffer's validity and non-aliasing with `jpeg`,
             // which this function owns.
-            match unsafe { deliver_compressed_output(&jpeg, jpeg_buf, jpeg_size, norealloc) } {
+            match unsafe {
+                deliver_compressed_output(
+                    &jpeg,
+                    jpeg_buf,
+                    jpeg_size,
+                    norealloc,
+                    &mut inst.last_output,
+                )
+            } {
                 OutputDelivery::Delivered => {}
                 OutputDelivery::BufferTooSmall { needed, capacity } => {
                     inst.set_error(
@@ -494,7 +502,7 @@ pub unsafe extern "C" fn tj3Decompress12(
 /// error value rather than dereferenced.
 ///
 /// A non-null `*jpeg_buf` is **freed by this function only when
-/// `TJPARAM_NOREALLOC` is unset** — see
+/// `TJPARAM_NOREALLOC` is unset and the output does not fit** — see
 /// [Ownership transfer](crate#pointer-contract). With the flag set the output
 /// is written in place, your pointer comes back unchanged, and `*jpeg_size` is
 /// an *input* carrying the buffer's capacity: output that does not fit is an
@@ -708,7 +716,15 @@ pub unsafe extern "C" fn tj3Compress16(
             // SAFETY: both out-pointers were validated non-NULL above; the caller's
             // contract covers the buffer's validity and non-aliasing with `jpeg`,
             // which this function owns.
-            match unsafe { deliver_compressed_output(&jpeg, jpeg_buf, jpeg_size, norealloc) } {
+            match unsafe {
+                deliver_compressed_output(
+                    &jpeg,
+                    jpeg_buf,
+                    jpeg_size,
+                    norealloc,
+                    &mut inst.last_output,
+                )
+            } {
                 OutputDelivery::Delivered => {}
                 OutputDelivery::BufferTooSmall { needed, capacity } => {
                     inst.set_error(

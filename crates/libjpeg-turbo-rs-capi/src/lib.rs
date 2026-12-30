@@ -82,20 +82,22 @@
 //!   `*jpeg_buf`; on `tj3Transform` it is each `*dst_bufs[i]` (its `jpeg_buf`
 //!   is the const *source* and is never freed).
 //!
-//!   **`TJPARAM_NOREALLOC` decides which happens**, on all six, as upstream
-//!   TurboJPEG does (P4-145, closed 2026-08-12):
+//!   **`TJPARAM_NOREALLOC` and the size of the buffer decide which happens**, on
+//!   all six, as upstream TurboJPEG does (P4-145, P4-366):
 //!
 //!   - **Set, with a non-null slot** — the library writes *in place* and
 //!     returns your pointer unchanged. `*jpeg_size` is an **input** carrying
 //!     the buffer's capacity; output that does not fit is an error, not a
 //!     resize. Nothing is freed, so the buffer may be a stack array, a `Vec`,
 //!     or anything else you own.
-//!   - **Not set** — the library allocates a replacement, stores it, and
-//!     `free()`s the previous pointee. A non-null slot must therefore have come
-//!     from `tj3Alloc` (or plain `malloc`); a stack array or a `Vec`'s buffer
-//!     satisfies every validity, size and alignment rule above and is *still*
-//!     undefined behaviour to hand over, because it is freed with the wrong
-//!     allocator.
+//!   - **Not set** — the library writes *in place* as well if the output fits
+//!     into the `*jpeg_size` bytes that the slot has. If it does not fit, it
+//!     allocates a replacement, stores it, and `free()`s the previous pointee.
+//!     Unless a non-null slot has the worst-case size (`tj3JPEGBufSize`), it
+//!     must therefore have come from `tj3Alloc` (or plain `malloc`); a stack
+//!     array or a `Vec`'s buffer satisfies every validity, size and alignment
+//!     rule above and is *still* undefined behaviour to hand over, because it
+//!     would be freed with the wrong allocator.
 //! - **Aliasing.** For the duration of a call, no other live reference may
 //!   alias the pointed-to memory. Source and destination buffers must not
 //!   overlap unless a function documents otherwise.

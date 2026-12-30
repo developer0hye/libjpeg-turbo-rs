@@ -20395,3 +20395,38 @@ read is P4-26, and the buffer of a TurboJPEG output is P4-366.
 measures the blocks with the allocator of the test process before it reads
 behind the used part, and fails for the first two without their repair. The
 unit test in `src/message_table.rs` counts the entries of the table.
+
+## P4-366. TurboJPEG Outputs Freed a Caller's Buffer That Was Large Enough — **CLOSED 2026-12-30**
+
+Found 2026-12-30 with P4-365. `turbojpeg.h` gives a caller three ways to bring a
+buffer for a JPEG. The third is a buffer of `tj3JPEGBufSize` bytes, which
+"should ensure that the buffer never has to be re-allocated". Upstream writes
+into the caller's buffer and replaces it only when it is full
+(`jpeg_mem_dest_tj` and `empty_mem_output_buffer` in `jdatadst-tj.c`). The shim
+did that under `TJPARAM_NOREALLOC` alone. Without it, every output got a new
+block, and the caller's was freed. A program that went on with its own copy of
+the pointer read freed memory and freed it twice, and one whose buffer was not
+from `malloc` was stopped in `free`. `turbojpeg.h` also says to check the
+pointer after each call; a program that does, with a buffer from `tj3Alloc`,
+was served right.
+
+`deliver_compressed_output` (`alloc.rs`), which all six functions share, writes
+in place now if the output fits. The size is what the caller's slot says, and
+for the buffer of the handle's last output what the handle remembers, so a loop
+that leaves the slot alone, or sets it to 0, works as with upstream. Another
+buffer whose slot says 0 is neither written nor freed (`jdatadst-tj.c:198-201`).
+
+One choice is deliberate. A caller may free the last output and get a smaller
+block at the same address. So a slot that holds another number than the length
+of the last file counts here if it says less. The price is that a caller who
+uses the last buffer again with a smaller number in the slot gets a new block if
+the output is longer than that. Only
+a new block that is as long as the last file, at the address of a buffer that
+was larger than that file, is still taken for the old one.
+
+**Status (2026-12-30): closed.** `examples/output_buffer_oracle.c` calls the
+eight functions with a buffer that is large enough and not from `malloc`, three
+times more with the slot left alone, too large and 0, then with a new buffer of
+size 0, and with a block that is too small. Its 56 lines are the same on stock 3.2.0 and on this library
+(`tests/capi_p4_366_output_buffer.rs`); the builds of all seven published tags
+abort in it. Two unit tests in `alloc.rs` pin the choice of the size.

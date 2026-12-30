@@ -120,8 +120,8 @@ pub unsafe extern "C" fn tjDestroy(handle: *mut c_void) -> c_int {
 /// Matches the 2.x signature: `jpegSize` is a `unsigned long *` — we
 /// accept `*mut usize` (64-bit on modern targets). `flags` set and clear the
 /// handle's parameters as upstream's do ([`process_flags`]).
-/// `TJFLAG_NOREALLOC` among them decides whether `*jpeg_buf` is written in
-/// place or replaced and freed (P4-145). Below quality 96 the fast DCT is used,
+/// `TJFLAG_NOREALLOC` among them decides whether a `*jpeg_buf` that is too small
+/// is an error or replaced and freed (P4-145). Below quality 96 the fast DCT is used,
 /// unless `TJFLAG_ACCURATEDCT` is given.
 ///
 /// # Safety
@@ -420,7 +420,7 @@ pub unsafe extern "C" fn tjDecompressHeader3(
 /// `flags` set and clear the handle's parameters as upstream's do
 /// ([`process_flags`]). Two of them matter to the transform itself:
 /// `TJFLAG_PROGRESSIVE` asks for progressive output, and `TJFLAG_NOREALLOC`
-/// decides whether each `dst_bufs[i]` is written in place or replaced and
+/// decides whether a `dst_bufs[i]` that is too small is an error or replaced and
 /// freed (P4-145).
 ///
 /// `dst_sizes` are **outputs**, as in upstream. A caller that sized its
@@ -473,7 +473,7 @@ pub unsafe extern "C" fn tjTransform(
             return -1;
         }
 
-        // As in `tjCompress2`: the destination slots are freed only when the
+        // As in `tjCompress2`: a destination slot is freed only when the
         // parameter is unset, so the legacy flag has to reach it.
         process_flags(handle, flags, Operation::Compress);
         let norealloc: bool = flags & TJFLAG_NOREALLOC != 0;

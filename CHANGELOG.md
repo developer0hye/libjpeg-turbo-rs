@@ -108,6 +108,15 @@ and `git log` between tags.
   components than they can take, `JCS_UNKNOWN` has as many components as
   `input_components` says, and a `comp_info` array of the application's own is
   used, all as in libjpeg-turbo.
+- **The compressing TurboJPEG functions freed a caller's buffer that was large
+  enough** (P4-366; `tj3Compress12`, `tj3Compress16`, `tj3CompressFromYUV8`,
+  `tj3CompressFromYUVPlanes8` and `tj3Transform` / `tjTransform` in every
+  published capi, 0.1.0-0.3.2, `tj3Compress8` / `tjCompress2` since 0.2.0).
+  Without `TJPARAM_NOREALLOC` each output replaced the buffer, so a program that
+  kept its own pointer to a buffer of `tj3JPEGBufSize` bytes used freed memory.
+  An output that fits is now written into the buffer, as in libjpeg-turbo. A
+  program that checks `*jpegBuf` after each call, as `turbojpeg.h` asks for, was
+  not affected.
 - **A short image file could end the process in the BMP and PNG loaders**
   (P4-355; every published core, 0.1.0-0.10.2, and capi, 0.1.0-0.3.2). The BMP
   loader took its pixel buffer from the header before it compared the size
