@@ -114,6 +114,15 @@ and `git log` between tags.
   last image stayed in effect for the next. **Behaviour change:** an option
   has to be set again for each image, between `jpeg_read_header` and
   `jpeg_start_decompress`, as `libjpeg.txt` says.
+- Sequential files that leave out Huffman tables, as Motion-JPEG frames do,
+  decode with the standard tables whatever is asked of their markers (P4-360).
+  `Decoder::save_markers` and `Decoder::set_marker_processor` lost those
+  tables, and so `tj3Decompress8` and `tjDecompress2` failed with "missing DC
+  Huffman table" unless `TJPARAM_SAVEMARKERS` was 0. `read_coefficients`, the
+  lossless transforms and `tj3Transform` never supplied them, and
+  `Decoder::new_with_tables` did not for a slot that neither datastream
+  defines. A second marker processor no longer drops the segments of the
+  first.
 - The raw-data and coefficient readers of the Rust API (`decompress_raw`,
   `Decoder::decode_raw`, `Decoder::into_raw_strips`, `read_coefficients`), and
   with them the YUV decoders, the transforms and `tj3Transform`, refuse a

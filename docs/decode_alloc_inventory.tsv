@@ -32,7 +32,7 @@
 # Columns: path	count	classification	justification	source line (trimmed)
 src/decode/entropy.rs	1	component-count	one plan entry per SOS component (<= 4, read_sos)	let mut plan = Vec::with_capacity(scan.components.len());
 src/decode/marker.rs	2	component-count	SOF and SOS component lists; read_sof and read_sos each reject num_components outside 1..=MAX_COMPONENTS just above	let mut components = Vec::with_capacity(num_components);
-src/decode/pipeline_impl/api.rs	1	fixed-size	a one-element marker list	reader.set_marker_save_config(MarkerSaveConfig::Specific(vec![marker_type]));
+src/decode/pipeline_impl/api.rs	1	fixed-size	a one-element marker list	let config: MarkerSaveConfig = MarkerSaveConfig::Specific(vec![marker_type]);
 src/decode/pipeline_impl/api.rs	1	infallible-public-signature	Image::apply_orientation_value returns Self; the copy is the size of self.data, which the caller already holds	let mut out: Vec<u8> = vec![0u8; self.data.len()];
 src/decode/pipeline_impl/color.rs	1	component-count	required_components is 1 or 3 (decode_grayscale_override match)	let mut full_planes: Vec<Cow<'_, [u8]>> = Vec::with_capacity(required_components);
 src/decode/pipeline_impl/color.rs	1	component-count	required_components is 1 or 3 (decode_grayscale_override match)	let mut strides: Vec<usize> = Vec::with_capacity(required_components);

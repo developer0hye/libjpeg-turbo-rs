@@ -1760,3 +1760,92 @@ fn the_coefficient_arrays_hold_the_blocks_of_the_header() {
     }
     assert_eq!(served(&first), (true, None));
 }
+
+/// The file without its DHT segments, and without each one of them.
+fn without_huffman_tables(jpeg: &[u8]) -> Vec<Vec<u8>> {
+    let without = |missing: Option<usize>| -> (usize, Vec<u8>) {
+        let (mut kept, mut at, mut tables): (Vec<u8>, usize, usize) = (vec![0xFF, 0xD8], 2, 0);
+        while jpeg[at + 1] != 0xDA {
+            let end: usize = at + 2 + usize::from(u16::from_be_bytes([jpeg[at + 2], jpeg[at + 3]]));
+            let is_table: bool = jpeg[at + 1] == 0xC4;
+            if !is_table || missing.is_some_and(|missing: usize| missing != tables) {
+                kept.extend_from_slice(&jpeg[at..end]);
+            }
+            tables += usize::from(is_table);
+            at = end;
+        }
+        kept.extend_from_slice(&jpeg[at..]);
+        (tables, kept)
+    };
+    let (tables, none) = without(None);
+    assert!(tables >= 2, "one DHT segment to a table");
+    std::iter::once(none)
+        .chain((0..tables).map(|table: usize| without(Some(table)).1))
+        .collect()
+}
+
+/// P4-360: `jinit_huff_decoder` gives every empty slot the standard table, so
+/// a sequential file may leave its Huffman tables out, as Motion-JPEG frames
+/// do. The start asks the decoder for the file's markers, and that lost the
+/// tables: the first version of P4-353 refused such a file, which every
+/// release had served.
+#[test]
+fn a_file_without_huffman_tables_is_served_like_the_whole_one() {
+    let request = |mode: &'static str, num: u32, denom: u32| Request {
+        mode,
+        color_space: -1,
+        num,
+        denom,
+    };
+    let requests: [Request; 7] = [
+        request("rows", 1, 1),
+        request("rows", 1, 2),
+        request("all", 1, 1),
+        request("skip", 1, 1),
+        request("buffered", 1, 1),
+        request("slow", 1, 1),
+        request("slowbuf", 1, 1),
+    ];
+    let mut files: Vec<Stream> = Vec::new();
+    let mut expected: Vec<String> = Vec::new();
+    for label in ["gray", "s444", "s422", "s420", "rgb", "cmyk"] {
+        let whole: Vec<u8> = stream(label);
+        for jpeg in without_huffman_tables(&whole) {
+            files.push(Stream { label, jpeg });
+            expected.extend(requests.map(|request: Request| {
+                let (whole, _): (String, Vec<String>) = decompress(&whole, request);
+                assert!(served(&whole).is_some(), "{label} {}", request.text());
+                whole
+            }));
+        }
+    }
+    let ours: Vec<String> = files
+        .iter()
+        .flat_map(|file: &Stream| {
+            requests.map(|request: Request| decompress(&file.jpeg, request).0)
+        })
+        .collect();
+    assert_eq!(ours, expected);
+    for file in &files {
+        let mut dec: Decompressor = Decompressor::open(&file.jpeg);
+        // SAFETY: a decompressor whose header has been read, and a live source.
+        let arrays: *mut c_void = unsafe { jpeg_read_coefficients(dec.ptr()) };
+        assert!(!arrays.is_null(), "{}: no coefficients", file.label);
+        assert_eq!(raised(), None, "{}: no coefficients", file.label);
+        // The helper below has planes for three components.
+        if file.label.starts_with('s') {
+            let mut dec: Decompressor = Decompressor::open(&file.jpeg);
+            dec.cinfo.raw_data_out = 1;
+            assert!(dec.start(), "{}: {:?}", file.label, raised());
+            let (lines, error, _) = first_raw_read(&mut dec);
+            assert!(lines > 0 && error.is_none(), "{}: {error:?}", file.label);
+        }
+    }
+
+    // Stock's answers, file by file: its oracle names a file by the label.
+    for (file, expected) in files.iter().zip(expected.chunks(requests.len())) {
+        if let Some(stock) = stock_answers(std::slice::from_ref(file), &requests) {
+            assert_eq!(stock, expected, "{}", file.label);
+        }
+    }
+}

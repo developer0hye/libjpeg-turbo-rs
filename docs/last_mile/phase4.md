@@ -20164,3 +20164,44 @@ input, after it, after the input is complete, after the first read), with both
 kinds of source and with and without buffered-image mode: 552,160 combinations
 of one change for 40 files, 3,078,768 of two in a row for 14 of them. Nothing
 was written past a row or a plane. Before P4-353, 43,699 of the 552,160 were.
+
+## P4-360. Asking for a File's Markers Lost Its Standard Huffman Tables — **CLOSED 2026-12-30**
+
+Found 2026-12-30 by an independent review of the P4-353 change. A sequential
+file may leave its Huffman tables out, as Motion-JPEG frames do:
+`jinit_huff_decoder` gives every empty slot the table of Annex K
+(`std_huff_tables`, `jdhuff.c:823`). `Decoder::new` does the same, after it
+has parsed the file. `Decoder::save_markers` walks the file a second time for
+its APP and COM segments, and replaced all that the decoder knew with the
+result, so the added tables were gone and the decode ended with "missing DC
+Huffman table 0". The rows of the classic API came from such a decoder only
+since P4-353; before, a failure fell back to a plain decode, and no release
+refuses these files there. `tj3Decompress8`, which saves the markers unless
+`TJPARAM_SAVEMARKERS` is 0, and `tjDecompress2` refused them in every release
+since `save_markers` was wired to that parameter (0.6.0). Files without one
+table only failed alike.
+
+The second walk now contributes the segments and nothing else. The other
+places of the class:
+
+- `Decoder::set_marker_processor` replaced the state in the same way, and with
+  it the segments that an earlier processor or `save_markers` had asked for.
+  It adds its own to them now.
+- Tables given to `Decoder::new_with_tables` were lost by both calls, and a
+  slot that neither datastream defines stayed empty.
+- `read_coefficients`, and with it `transform_jpeg_with_options`,
+  `tj3Transform` and `jpeg_read_coefficients`, never supplied the standard
+  tables. `jdtrans.c` starts the same entropy decoder as a decode to pixels.
+- Progressive frames get no standard tables (`jinit_phuff_decoder`), nor do
+  12-bit ones here (as before).
+
+**Status (2026-12-30): closed.** Files in five samplings, without any DHT
+segment and without each single one, give the pixels, planes, coefficients and
+transforms of the whole file: through the Rust API with every
+`MarkerSaveConfig` and a marker processor, equal to stock `djpeg` and
+`jpegtran` (`tests/regression_p4_360_missing_huffman_tables.rs`); through
+`tj3Decompress8`, `tjDecompress2`, `tj3DecompressToYUV8` and `tj3Transform`
+(`capi_p4_360_missing_huffman_tables.rs`); and through the classic reads, in
+one call, skipped, scaled, in buffered-image mode and from a suspending
+source, equal to stock libjpeg (`capi_p4_353_classic_scaled_rows.rs`). Without
+the repair all of these tests fail.

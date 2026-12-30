@@ -291,7 +291,7 @@ impl<'a> Decoder<'a> {
     /// built once behind the hand-rolled `OnceBox` that replaced `OnceLock`
     /// for `no_std` in #356) and shared by `Arc` clone — filling
     /// a slot is a refcount bump, not a 4 KB table build (issue #351).
-    pub(super) fn fill_default_huffman_tables(metadata: &mut JpegMetadata) {
+    pub(crate) fn fill_default_huffman_tables(metadata: &mut JpegMetadata) {
         use crate::common::huffman_table::std_huffman_tables;
 
         // libjpeg-turbo only auto-fills standard tables for the
@@ -404,6 +404,8 @@ impl<'a> Decoder<'a> {
             metadata.arith_dc_params = tables.arith_dc_params;
             metadata.arith_ac_params = tables.arith_ac_params;
         }
+        // A slot that neither datastream defines, as in `parse`.
+        Self::fill_default_huffman_tables(&mut metadata);
 
         let (routines, force_scalar) = decode_routines();
         Ok(Self {
@@ -836,11 +838,23 @@ impl<'a> Decoder<'a> {
     ///
     /// This re-parses the JPEG header with the new configuration.
     pub fn save_markers(&mut self, config: MarkerSaveConfig) {
-        let mut reader: MarkerReader<'_> = MarkerReader::new(self.raw_data);
-        reader.set_marker_save_config(config);
-        if let Ok(metadata) = reader.read_markers() {
-            self.metadata = metadata;
+        if let Some(saved_markers) = self.read_saved_markers(config) {
+            self.metadata.saved_markers = saved_markers;
         }
+    }
+
+    /// Walk the file again for the APP and COM segments that `config` names.
+    ///
+    /// The segments are all that the second walk may contribute. The rest of
+    /// `self.metadata` is no longer what the parser returned: `new` has filled
+    /// empty Huffman slots with the standard tables, and `new_with_tables` has
+    /// put the caller's in. Replacing it lost them, so a file that leaves its
+    /// tables out was refused as soon as its markers were asked for (P4-360).
+    fn read_saved_markers(&self, config: MarkerSaveConfig) -> Option<Vec<SavedMarker>> {
+        let mut reader: MarkerReader<'_> = MarkerReader::new(self.raw_data);
+        reader.set_scan_cap(self.limits.max_scans);
+        reader.set_marker_save_config(config);
+        Some(reader.read_markers().ok()?.saved_markers)
     }
 
     /// Saved APP/COM markers from the source JPEG, populated by the most
@@ -1045,10 +1059,12 @@ impl<'a> Decoder<'a> {
             .iter()
             .any(|m| m.code == marker_type);
         if !has_marker {
-            let mut reader: MarkerReader<'_> = MarkerReader::new(self.raw_data);
-            reader.set_marker_save_config(MarkerSaveConfig::Specific(vec![marker_type]));
-            if let Ok(metadata) = reader.read_markers() {
-                self.metadata = metadata;
+            let config: MarkerSaveConfig = MarkerSaveConfig::Specific(vec![marker_type]);
+            if let Some(found) = self.read_saved_markers(config) {
+                let saved: &mut Vec<SavedMarker> = &mut self.metadata.saved_markers;
+                if saved.try_reserve(found.len()).is_ok() {
+                    saved.extend(found);
+                }
             }
         }
         self.marker_processors
