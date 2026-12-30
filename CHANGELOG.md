@@ -108,7 +108,9 @@ and `git log` between tags.
   `jpeg_copy_critical_parameters` raise `JERR_COMPONENT_COUNT` for more
   components than they can take, `JCS_UNKNOWN` has as many components as
   `input_components` says, and a `comp_info` array of the application's own is
-  used, all as in libjpeg-turbo.
+  used, all as in libjpeg-turbo. One case differs: a scan script lets
+  libjpeg-turbo write five to ten components of `JCS_UNKNOWN`. This library does
+  not read scan scripts yet and refuses them (P4-91).
 - **The compressing TurboJPEG functions freed a caller's buffer that was large
   enough** (P4-366; `tj3Compress12`, `tj3Compress16`, `tj3CompressFromYUV8`,
   `tj3CompressFromYUVPlanes8` and `tj3Transform` / `tjTransform` in every
@@ -145,6 +147,18 @@ and `git log` between tags.
   refuses, with its codes. **Behaviour change:** raw data in a layout that
   libjpeg-turbo writes and this library does not (P4-95) raises `JERR_NOTIMPL`
   in `jpeg_start_compress`.
+- **A file that a classic read cannot decode crashed the application or kept it
+  busy without end** (P4-311, #748, and P4-300, #733; every published capi,
+  0.1.0-0.3.2). Where libjpeg-turbo calls `error_exit`, the read returned the
+  value that stands for a suspended source. `jpeg_read_coefficients` returned
+  NULL, so `jpegtran -rotate 90` crashed on a file that names an undefined
+  Huffman table, that has damaged codes, or that has several sequential scans.
+  `jpeg12_read_scanlines`, `jpeg16_read_scanlines`, `jpeg_read_raw_data` and
+  `jpeg12_read_raw_data` returned 0, so `djpeg` never came to an end with a
+  12-bit file that is progressive or arithmetic-coded, nor with a 10-bit
+  lossless one. They raise the error now. libjpeg-turbo decodes the files with
+  several scans, the progressive and arithmetic-coded ones and the lossless
+  ones; these reads still do not (P4-159, P4-300).
 - **A short image file could end the process in the BMP and PNG loaders**
   (P4-355; every published core, 0.1.0-0.10.2, and capi, 0.1.0-0.3.2). The BMP
   loader took its pixel buffer from the header before it compared the size
@@ -191,8 +205,11 @@ and `git log` between tags.
   that `tjCompress2` writes change, and equal libjpeg-turbo's now. That holds
   for `TJFLAG_BOTTOMUP` and `TJFLAG_PROGRESSIVE`, and for every quality below
   96 unless `TJFLAG_ACCURATEDCT` is given, because TurboJPEG 2.x uses the fast
-  DCT there. This library has no vector code for that forward DCT yet;
-  `TJFLAG_ACCURATEDCT` selects the one used so far.
+  DCT there. `TJFLAG_ACCURATEDCT` selects the one used so far.
+- `tj3Compress8` and `tjCompress2` write baseline tables at qualities 1 to 23, as
+  libjpeg-turbo does (P4-378). Their quantization steps went above 255, which
+  takes 16-bit tables and a file that is not baseline. **Behaviour change:** the
+  files at these qualities change, and equal libjpeg-turbo's.
 - `jpeg_set_defaults` and `jpeg_simple_progression` leave lossless mode, as
   libjpeg-turbo's do (P4-362). A compressor that had written a lossless image
   wrote every later one lossless too.
@@ -204,8 +221,19 @@ and `git log` between tags.
   `cinfo->comp_info`, as libjpeg-turbo does (P4-371). They were 0, so libtiff
   could not write a strip of subsampled YCbCr with JPEG compression through this
   library.
-- The classic API writes 4:1:0 (4x2) and 2x4 as it is asked to (P4-92). They
-  became 4:4:4. Other layouts than TurboJPEG's eight still become one of these.
+- The classic API writes three components in 4:1:0 (4x2) and 2x4 as it is asked
+  to (P4-92). They became 4:4:4. Other layouts than TurboJPEG's eight still
+  become one of these.
+- `jpeg_read_header` raises `error_exit` for data without a readable JPEG
+  header, as libjpeg-turbo does (P4-379): `JERR_NO_SOI` with the first two bytes
+  if it is no JPEG, `JERR_INPUT_EMPTY` if there is no data, and `JERR_BAD_LENGTH`
+  if the header is cut off or damaged. It returned `JPEG_SUSPENDED`, which asks
+  for more data, unless the data ended with an EOI marker. **Behaviour change:**
+  an application that keeps the default `error_exit` ends there.
+- The default `error_exit` prints the message through `output_message` and ends
+  the program with exit status 1, as libjpeg-turbo's does (P4-160). It printed
+  the number of the error and called `abort`, so what the program had buffered
+  for its output was lost.
 - The sampling factors of a raw image are those that it started with. What an
   application wrote to `cinfo->comp_info` before `jpeg_finish_compress` changed
   the file (P4-374).

@@ -2515,6 +2515,14 @@ for the `extern "C"` entry point to raise. `error_reported` is gone: the
 *Since 2026-12-31 (P4-374):* a panic that `unwind_guard!` catches in a function
 of the classic API raises as well. Until then it returned like a success.
 
+*Since 2026-12-31 (P4-300, P4-311, P4-379):* `jpeg_read_header`,
+`jpeg_read_coefficients`, the 12- and 16-bit scanline reads, both raw-data reads
+and the allocation in `jpeg_read_icc_profile` raise their failures, so in a read
+0, `FALSE` and NULL stand for a suspended source. What is left: a NULL `data`
+pointer and a handle without private state return 0, and in buffered-image mode
+the scanline reads return 0 until `jpeg_consume_input` has read the source
+(P4-13).
+
 `tests/capi_classic_error_codes.rs` asks the C compiler for every `JERR_*` the
 shim defines — value *and* message text — and fails if the shim adds one the
 table does not cover. That is worth its own test: `jerror.h`'s enum is
@@ -10243,7 +10251,11 @@ stream returns coefficient arrays whose dump matches stock's byte-for-byte
 (the P4-34 dump-comparison harness shape), pinned by a test using the
 committed fixture; a red-check shows the test fails on today's NULL.
 
-## P4-160. Default `error_exit` Presents as `abort()` + Raw `msg_code`, Not Stock's Rendered Message + `exit` — **OPEN**
+**Since 2026-12-31 (P4-311)** the call raises `error_exit` instead of returning
+NULL, so `jpegtran` no longer crashes on such a file. It still cannot transform
+it.
+
+## P4-160. Default `error_exit` Presents as `abort()` + Raw `msg_code`, Not Stock's Rendered Message + `exit` — **CLOSED 2026-12-31**
 
 **Motivation.** Found by the P4-14 adversarial review (2026-08-13), running
 real stock `djpeg` against our dylib via `DYLD_LIBRARY_PATH`. On any fatal
@@ -10265,6 +10277,19 @@ after `jpeg_destroy`, matching `jerror.c`; verified end-to-end with stock
 `djpeg` on a truncated file (message text and exit status compared against
 stock's dylib), with the abort-on-unwind safety rationale for the current
 behaviour either preserved behind it or explicitly retired.
+
+**Status (2026-12-31): closed.** The handler calls the `output_message` that is
+installed, and then `exit(EXIT_FAILURE)`. An application that replaces only the
+output gets the message. There is no `jpeg_destroy`: upstream calls it to have
+temporary files deleted, and this port makes none. `exit` unwinds nothing, so
+the reason for `abort` does not hold, and it writes out what the program has
+buffered. `tests/capi_p4_160_default_error_exit.rs` runs
+`examples/default_error_exit_oracle.c` on stock 3.2.0 and on this library, and
+compares the output and the exit status for nine errors. Homebrew's `djpeg` on
+this library prints stock's message and ends with status 1 for a PNG file, and
+for a file that is cut off in the header it says "Bogus marker length" as stock
+does, without stock's warning before it. A file that is cut off in the scan it
+refuses, where stock warns and writes the picture (P4-164 gap 3).
 
 ## P4-161. CMYK Progressive With 2×2 Luma Panics in Color Conversion, Then Surfaces as Silent Zero-Size Success — **PARTIAL**
 
@@ -10439,6 +10464,10 @@ reproduces through `jpeg_mem_src` too.
    decode path (P4-100's theme), recorded here because the measurements
    came from this path's probes. Issue #753 (filed 2026-12-04; not
    re-measured then).
+   **The no-SOI half is closed since 2026-12-31 (P4-379):** the code and both
+   bytes are stock's. A header that is cut off or damaged raises
+   `JERR_BAD_LENGTH` (12) whatever is wrong. Stock says which part it is: 53 or
+   61 for most cuts, 9, 32 or 4 for some.
 
 4. **Before finish the stdio drain is ahead of stock's reader.** Found
    2026-12-04 while closing gap 1. `jpeg_read_header` drains through the
@@ -16362,7 +16391,7 @@ they read as EOF.
    caught it. Lossless output is no longer scaled, as upstream hardwires.
    One exception to "start refuses what the reads cannot deliver": a
    lossless frame below 16 bits starts, but no read can decode it yet, and
-   the read returns 0 without `error_exit`, as on `main`
+   the read returned 0 without `error_exit` until 2026-12-31, as on `main`
    ([P4-300](#p4-300-classic-1216-bit-scanline-reads-cannot-decode-a-lossless-frame-below-16-bits-and-return-0-without-error_exit--open), #733).
 2. `jpeg12_read_scanlines` and `jpeg16_read_scanlines` run upstream's read
    guards in its order: data of the other precision is
@@ -18287,6 +18316,18 @@ does at 16 bits. Suggested fix: decode lossless frames through
 `high_precision_decode_delivers`, keyed on `data_precision == 16` today) to
 every lossless frame.
 
+**Progress (2026-12-31): acceptance (2) is met.** `jpeg12_read_scanlines`,
+`jpeg16_read_scanlines`, `jpeg_read_raw_data` and `jpeg12_read_raw_data` raise
+`error_exit` when the decode fails, and `jpeg12_read_raw_data` waits for an
+arriving source as the 8-bit read does
+(`tests/capi_p4_300_refused_reads.rs`). The silent 0 was in every published
+capi. With the libraries of `v0.6.1`, `v0.8.0`, `v0.9.0` and `v0.10.2`,
+Homebrew's `djpeg` had not ended after five seconds with 12-bit files of
+`cjpeg -progressive` and `cjpeg -arithmetic` and with a 10-bit lossless one.
+Stock writes the picture from all three, so decoding them here stays open: (1),
+(3), (4), and the 12-bit files with several scans or arithmetic coding, which
+the crate refuses (P4-223).
+
 ## P4-301. `tjGetErrorStr2(NULL)` / `tj3GetErrorStr(NULL)` Return a Pointer Into a Process-Global String the Next No-Handle Error Frees — **CLOSED 2026-12-05**
 
 **GitHub:** #734.
@@ -18631,8 +18672,8 @@ and downsampled sizes
 ([P4-307](#p4-307-a-scaled-jpeg_calc_output_dimensions-publishes-unscaled-dct-and-downsampled-sizes--open),
 #744), `natural_order` stays NULL
 ([P4-310](#p4-310-natural_order-stays-null-on-the-decompress-and-compress-structs--open),
-#747), and other native coefficient-read failures still return NULL to
-`jpegtran`
+#747), and other native coefficient-read failures returned NULL to
+`jpegtran` until 2026-12-31
 ([P4-311](#p4-311-jpeg_read_coefficients-returns-null-without-error_exit-when-the-native-read-fails-so-jpegtran-dereferences-null--open),
 #748).
 
@@ -18935,6 +18976,18 @@ read); see `docs/security/AFFECTED_VERSIONS.md`.
    SOF.
 3. [P4-159](#p4-159-jpeg_read_coefficients-returns-null-on-multi-scan-sequential-streams--open)'s
    multi-scan-sequential NULL is fixed or raises instead of returning NULL.
+
+**Progress (2026-12-31): the crash is gone.** Every failure raises, so
+criterion 3 is met. Homebrew's `jpegtran -rotate 90` ends with a message and
+status 1 where it crashed with the libraries of `v0.6.1`, `v0.8.0`, `v0.9.0` and
+`v0.10.2`: for the undefined table, for damaged codes and for a file with
+several sequential scans. A scan that is cut off crashed it from `v0.9.0` on.
+`tests/capi_p4_300_refused_reads.rs` holds the reads. Open: for the undefined
+table stock says `JERR_NO_HUFF_TABLE` (52) and the shim `JERR_BAD_DCT_COEF` (6),
+and a SOF segment that is one byte too short is read as if it were right, where
+stock raises `JERR_BAD_LENGTH`. Files with damaged or cut scans stock transforms
+with a warning (P4-164 gap 3), and those with several scans without one
+(P4-159).
 
 ## P4-312. 12-bit Classic Decode Refuses a Caller-Declared Null Conversion That capi 0.3.0 Served — **OPEN**
 
@@ -20278,8 +20331,7 @@ One function, `process_flags` (`legacy.rs`), now serves `tjCompress2`,
 and `tjSaveImage`, with upstream's two rules for the DCT: decompression uses
 the fast one if `TJFLAG_FASTDCT` is given, compression uses it below quality
 96 unless `TJFLAG_ACCURATEDCT` is given. The bytes of `tjCompress2` change
-with that for most callers, to those of libjpeg-turbo. The crate has no
-vector code for the fast forward DCT.
+with that for most callers, to those of libjpeg-turbo.
 
 The other legacy functions with flags (`tjCompressFromYUV*`,
 `tjDecompressToYUV*`, `tjEncodeYUVPlanes`, `tjDecodeYUVPlanes` and the 1.x
@@ -20564,11 +20616,11 @@ shim read at least eight.
   picture, as `jccoefct.c` does and as the encoder for pixels did
   (`raw12_planes_give_the_file_of_the_pixels`, `tests/raw_data_12bit.rs`).
 
-`tests/capi_p4_374_sampling_factors.rs` compares 274 images with stock 3.2.0.
-189 are equal, in every byte or in the error. In the other 85 stock writes a
+`tests/capi_p4_374_sampling_factors.rs` compares 276 images with stock 3.2.0.
+189 are equal, in every byte or in the error. In the other 87 stock writes a
 file. The shim raises `JERR_NOTIMPL` in 57 of them (P4-95), and writes other
-factors in 28 (P4-92), 2 of which are single components, where factors have no
-meaning.
+factors in 30 (P4-92). Of these, 2 are single components, where factors have no
+meaning, and 2 have four components and a scan script (P4-91).
 
 ## P4-375. The Classic Compressor Accepts Its Functions in Every State — **OPEN**
 
@@ -20588,8 +20640,57 @@ raises `JERR_BAD_DCT_COEF`, through a panic that the guard catches. An image
 without components starts, where stock raises `JERR_EMPTY_IMAGE`. No call
 crashed.
 
+The start does not look at the size of the picture either (`jcmaster.c`,
+`initial_setup`). A picture without rows, columns or input components ends in
+`JERR_BAD_DCT_COEF`, where stock raises `JERR_EMPTY_IMAGE`. One of 65,501 to
+65,535 rows or columns is written, where stock raises `JERR_IMAGE_TOO_BIG` with
+its limit of 65,500.
+
 A program that works with stock does not notice. One that calls these functions
 out of order gets a file here and an error there.
 
-**Fix scope:** the gates of the functions named above, `JERR_EMPTY_IMAGE`, and
-the program as a permanent oracle over all states.
+**Fix scope:** the gates of the functions named above, the two errors for the
+size, and the program as a permanent oracle over all states.
+
+## P4-378. TurboJPEG Wrote Quantization Steps Above 255 Below Quality 24 — **PARTIAL: 8 bits fixed 2026-12-31; `tj3Compress12` open**
+
+Found 2026-12-31 when files of all qualities were compared with stock 3.2.0.
+`setCompDefaults` (`turbojpeg.c`) calls `jpeg_set_quality` with
+`force_baseline`, which caps the steps of the tables at 255. This library did
+not. At qualities 1 to 23 `tj3Compress8` and `tjCompress2` wrote 16-bit tables
+and SOF1, so the pixels differed from libjpeg-turbo's, and a decoder that reads
+baseline files only refused the file.
+
+**Status (2026-12-31).** The 8-bit functions ask for baseline tables below
+quality 24, where the first step would pass 255.
+`tests/regression_p4_378_turbojpeg_low_quality.rs` compares the files with those
+of `cjpeg -baseline` at 32 qualities in three samplings, sequential and
+progressive. A C program that wrote one picture at each of the 100 qualities in
+seven samplings got the 2,100 files of stock from `tj3Compress8`, sequential and
+progressive, and from `tj3CompressFromYUV8`, which was right before.
+
+**Open:** `tj3Compress12`. It writes steps above 255 at the same 23 qualities, in
+138 of 600 colour files. Its grayscale files differ at every quality for another
+reason: they have three components.
+
+## P4-379. `jpeg_read_header` Asked for More Data Where There Was No JPEG — **CLOSED 2026-12-31**
+
+Found 2026-12-31 by the comparison program of P4-160. When it could not read the
+header, `jpeg_read_header` returned `JPEG_SUSPENDED`, unless the data ended with
+an EOI marker. But no more data can come: `jpeg_mem_src` hands over all of it,
+and the shim reads a file to its EOI or its end before it parses. Stock raises
+`error_exit`, for a header that is cut off as well, because its sources put an
+EOI behind the data. `djpeg` went on with an object that had no picture, and
+failed at the next call with a message that did not fit.
+
+**Status (2026-12-31): closed.** Data without an SOI raises `JERR_NO_SOI` with
+its first two bytes, as in stock. A suspended source raises it as soon as these
+two have arrived. A header that is cut off or damaged raises `JERR_BAD_LENGTH`
+whatever is wrong with it (P4-164 gap 3).
+
+`examples/unreadable_header_oracle.c` gives stock 3.2.0 and this library every
+prefix of a JPEG file and of seven other starts, as a whole and from a source
+that waits for more. Of the 1,378 outcomes 747 are equal, and 627 are errors with
+another code. In the other 4 only the last bytes of the SOS segment are missing;
+stock takes those of its EOI for them and reads the header.
+`tests/capi_p4_379_unreadable_header.rs` compares the two outputs.
