@@ -70,6 +70,9 @@ and `git log` between tags.
   an extended frame (SOF1), as `cjpeg` writes them and as the other sequential
   modes already did. They declared a baseline frame (SOF0) before, which has no
   room for such steps (P4-370).
+- `read_coefficients` and the lossless transforms refuse a lossless JPEG with
+  `JpegError::Unsupported`, as `jpegtran` refuses it. The error was
+  `CorruptData` with the text "missing AC Huffman table 0" before.
 
 ### Changed
 

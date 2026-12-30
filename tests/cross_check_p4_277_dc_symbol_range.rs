@@ -255,3 +255,42 @@ fn dc_tables_that_are_not_read_are_not_checked() {
     }
     assert_eq!(seen, [1, 1]);
 }
+
+/// C has no coefficients to read in a lossless file (jdtrans.c:51-52). The
+/// refusal says so, whatever symbols and tables the file has.
+#[test]
+fn lossless_files_have_no_coefficients_as_in_jpegtran() {
+    let jpegtran: PathBuf = require_c_tool!("jpegtran");
+    let tool: PathBuf = require_c_tool!("cjpeg");
+    let picture: PathBuf = require_c_testimage!("testorig.ppm");
+
+    let plain: Vec<u8> = cjpeg(&tool, &picture, &["-lossless", "1"]);
+    let with_symbol_16: Vec<u8> = with_dc_symbol(&plain, 16);
+    // An AC table 0 whose only code, of one bit, ends a block.
+    let mut with_ac_table: Vec<u8> = plain.clone();
+    let mut table: Vec<u8> = vec![0xFF, 0xC4, 0, 20, 0x10, 1];
+    table.extend([0; 16]);
+    with_ac_table.splice(2..2, table);
+
+    for (what, file) in [
+        ("as written", &plain),
+        ("with the DC symbol 16", &with_symbol_16),
+        ("with an AC table", &with_ac_table),
+    ] {
+        libjpeg_turbo_rs::decompress(file).unwrap_or_else(|error| panic!("{what}: {error}"));
+
+        let input = TempFile::new("p4_277_lossless.jpg");
+        input.write_bytes(file);
+        let c: Output = Command::new(&jpegtran)
+            .arg(input.path())
+            .output()
+            .expect("run jpegtran");
+        assert!(!c.status.success(), "jpegtran, {what}");
+
+        let refusal = "unsupported feature: a lossless JPEG has no DCT coefficients";
+        let coefficients = libjpeg_turbo_rs::read_coefficients(file).map(drop);
+        assert_eq!(coefficients.unwrap_err().to_string(), refusal, "{what}");
+        let turned = libjpeg_turbo_rs::transform(file, libjpeg_turbo_rs::TransformOp::Rot90);
+        assert_eq!(turned.unwrap_err().to_string(), refusal, "{what}");
+    }
+}
