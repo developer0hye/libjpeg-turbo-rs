@@ -692,6 +692,87 @@ mod tests {
         }
     }
 
+    /// A narrow gray picture is decoded several strips at a time, by the reader
+    /// of strips one by one. Whatever the file is, both give the same.
+    #[test]
+    fn several_gray_strips_decode_as_one_by_one() {
+        let mut random = Random(12);
+        let [count, widest, highest, states]: [usize; 4] = if cfg!(miri) {
+            [1, 8, 40, 2]
+        } else {
+            [400, 140, 700, 4]
+        };
+        let mut alike: [usize; 2] = [0; 2];
+        for i in 0..count {
+            let (width, height) = (1 + random.below(widest), 1 + random.below(highest));
+            let (h, v) = [(1, 1), (1, 1), (2, 2), (1, 2)][random.below(4)];
+            let pixels: Vec<u8> = picture(&mut random, width, height, 1);
+            let mut jpeg: Vec<u8> = Encoder::new(&pixels, width, height, PixelFormat::Grayscale)
+                .quality([20, 75, 90, 100][random.below(4)])
+                .sampling_factors(vec![(h, v)])
+                .optimize_huffman(random.one_in(2))
+                .restart_blocks([0, 0, 0, 1, 5, 40][random.below(6)])
+                .encode()
+                .unwrap();
+            let begin: usize = segments(&jpeg).last().unwrap().1.end;
+            for damages in 0..states {
+                let how: &str = if damages > 0 {
+                    damage(&mut random, &mut jpeg, begin)
+                } else {
+                    "sound"
+                };
+                for is_lenient in [false, true] {
+                    let decoder = || -> Result<Decoder<'_>> {
+                        let mut decoder: Decoder<'_> = Decoder::new(&jpeg)?;
+                        decoder.set_lenient(is_lenient);
+                        Ok(decoder)
+                    };
+                    let mut rows: Vec<u8> = Vec::new();
+                    let read = decoder()
+                        .and_then(Decoder::into_raw_strips)
+                        .and_then(|reader| {
+                            reader.for_each_strip(|strip| {
+                                strip.planes().for_each(|plane| {
+                                    plane.rows().for_each(|row| rows.extend(row));
+                                });
+                                Ok(())
+                            })
+                        });
+                    for format in [PixelFormat::Grayscale, PixelFormat::Rgb] {
+                        let what: String = format!(
+                            "{i}: {width}x{height} {h}x{v}, {how}, {format:?}, lenient: {is_lenient}"
+                        );
+                        let image = decoder().and_then(|mut decoder| {
+                            decoder.set_output_format(format);
+                            decoder.decode_image()
+                        });
+                        match (image, &read) {
+                            (Ok(image), Ok(warnings)) => {
+                                let step: usize = format.bytes_per_pixel();
+                                let is_same: bool = image.data.len() == step * rows.len()
+                                    && image
+                                        .data
+                                        .chunks_exact(step)
+                                        .zip(&rows)
+                                        .all(|(pixel, gray)| pixel.iter().all(|c| c == gray));
+                                assert!(is_same, "{what}: other samples");
+                                assert_eq!(&image.warnings, warnings, "{what}");
+                                alike[usize::from(damages > 0)] += 1;
+                            }
+                            (image, _) => {
+                                let found: String = format!("{:?}", image.err());
+                                assert_eq!(found, format!("{:?}", read.as_ref().err()), "{what}");
+                                assert!(damages > 0, "{what}: {found}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let least: usize = if cfg!(miri) { 1 } else { 1000 };
+        assert!(alike.iter().all(|&count| count >= least), "{alike:?}");
+    }
+
     /// Whole decodes of sound and damaged files with every setting that chooses
     /// another way through the row loops: pixels, planes, warnings and errors are
     /// those of the decoder of single symbols.

@@ -30,6 +30,7 @@ use crate::decode::entropy::{self, McuComponentPlan, McuDecoder};
 use crate::decode::huffman::{check_dc_tables, DcOnlyTable};
 use crate::decode::marker::ScanInfo;
 use alloc::{format, string::String, vec::Vec};
+use core::ops::Range;
 
 /// The two single-scan layouts the strip loop decodes directly.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -129,15 +130,25 @@ const EMPTY_COMP_GEOMETRY: RawComponentGeometry = RawComponentGeometry {
 };
 
 /// Verify that a component's strip geometry matches `mcus_x` and that its
-/// destination slice holds `padded_width * rows_per_strip` bytes.
-fn comp_strip_matches(comp: &RawComponentGeometry, mcus_x: usize, dst_len: usize) -> bool {
+/// destination slice holds `strips` times `padded_width * rows_per_strip`
+/// bytes.
+fn comp_strips_match(
+    comp: &RawComponentGeometry,
+    mcus_x: usize,
+    strips: usize,
+    dst_len: usize,
+) -> bool {
     Some(comp.rows_per_strip) == comp.vertical_sampling.checked_mul(8)
         && comp
             .horizontal_sampling
             .checked_mul(8)
             .and_then(|row| row.checked_mul(mcus_x))
             == Some(comp.padded_width)
-        && comp.padded_width.checked_mul(comp.rows_per_strip) == Some(dst_len)
+        && comp
+            .padded_width
+            .checked_mul(comp.rows_per_strip)
+            .and_then(|strip| strip.checked_mul(strips))
+            == Some(dst_len)
 }
 
 impl<'a> Decoder<'a> {
@@ -533,7 +544,7 @@ impl<'a> Decoder<'a> {
             && components
                 .iter()
                 .zip(scratch.iter())
-                .all(|(c, buf)| comp_strip_matches(c, state.mcus_x, buf.len()))
+                .all(|(c, buf)| comp_strips_match(c, state.mcus_x, 1, buf.len()))
             && match state.layout {
                 StreamLayout::SingleComponent {
                     encoded_blocks_x, ..
@@ -568,7 +579,7 @@ impl<'a> Decoder<'a> {
             } => self.raw_stream_single_component_row(
                 state,
                 &components[0],
-                strip,
+                strip..strip + 1,
                 &mut scratch[0],
                 tables,
                 encoded_blocks_x,
@@ -577,16 +588,16 @@ impl<'a> Decoder<'a> {
         }
     }
 
-    /// Decode one strip of a single-component scan directly into a caller
-    /// destination slice (`padded_width * rows_per_strip`) using scan tables
-    /// resolved once per scan, avoiding both an intermediate strip allocation
-    /// and a strip-to-output copy on aligned grayscale images.
+    /// Decode `strips` of a single-component scan directly into a caller
+    /// destination slice (`padded_width * rows_per_strip` for each of them)
+    /// using scan tables resolved once per scan, avoiding both an intermediate
+    /// strip allocation and a strip-to-output copy on aligned grayscale images.
     pub(super) fn raw_stream_single_component_into_with_tables(
         &self,
         state: &mut RawStreamState<'a>,
         comp: &RawComponentGeometry,
         tables: &ResolvedStripTables<'_>,
-        strip: usize,
+        strips: Range<usize>,
         dst: &mut [u8],
     ) -> Result<()> {
         let StreamLayout::SingleComponent {
@@ -598,10 +609,11 @@ impl<'a> Decoder<'a> {
                 "raw_stream_single_component_into_with_tables requires a single-component scan",
             )));
         };
-        let is_geometry_consistent: bool = comp_strip_matches(comp, state.mcus_x, dst.len())
-            && encoded_blocks_x
-                .checked_mul(8)
-                .is_some_and(|w| w <= comp.padded_width);
+        let is_geometry_consistent: bool =
+            comp_strips_match(comp, state.mcus_x, strips.len(), dst.len())
+                && encoded_blocks_x
+                    .checked_mul(8)
+                    .is_some_and(|w| w <= comp.padded_width);
         if !is_geometry_consistent {
             return Err(JpegError::Unsupported(String::from(
                 "raw strip destination does not match the frame geometry",
@@ -610,7 +622,7 @@ impl<'a> Decoder<'a> {
         self.raw_stream_single_component_row(
             state,
             comp,
-            strip,
+            strips,
             dst,
             tables,
             encoded_blocks_x,
@@ -797,14 +809,14 @@ impl<'a> Decoder<'a> {
         result
     }
 
-    /// The block rows of iMCU row `strip` of a single-component scan, as
+    /// The block rows of iMCU rows `strips` of a single-component scan, as
     /// `decode_non_interleaved_baseline_planes` walks them.
     #[allow(clippy::too_many_arguments)]
     fn raw_stream_single_component_row(
         &self,
         state: &mut RawStreamState<'a>,
         comp: &RawComponentGeometry,
-        strip: usize,
+        strips: Range<usize>,
         scratch: &mut [u8],
         tables: &ResolvedStripTables<'_>,
         encoded_blocks_x: usize,
@@ -838,8 +850,8 @@ impl<'a> Decoder<'a> {
 
         let mut decode_rows = || -> Result<()> {
             let mut coeffs: [i16; 64] = [0i16; 64];
-            for v in 0..comp.vertical_sampling {
-                let by: usize = strip * comp.vertical_sampling + v;
+            for v in 0..strips.len() * comp.vertical_sampling {
+                let by: usize = strips.start * comp.vertical_sampling + v;
                 if by >= encoded_blocks_y {
                     // Past the last encoded block row (MCU padding): the 128
                     // `decode_raw` pre-fills. An earlier strip left its samples

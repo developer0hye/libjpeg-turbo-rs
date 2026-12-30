@@ -27,6 +27,11 @@ use crate::common::try_alloc::{
 use crate::common::types::{ColorSpace, FrameHeader, PixelFormat};
 use alloc::vec::Vec;
 
+/// Bytes of a gray picture's samples that are decoded at a time, at least, if
+/// there is memory for them. Starting a strip costs more than the few blocks of
+/// a narrow one.
+const LEAST_GRAY_PLANE: usize = 4096;
+
 /// Which per-strip upsample + color-convert strategy a 3-component YCbCr
 /// baseline stream uses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -360,48 +365,51 @@ impl<'a> Decoder<'a> {
             let pad_off: Option<usize> = pad_alpha_offset(out_format);
 
             if out_format == PixelFormat::Grayscale && x_off == 0 && stride == out_width {
-                // Direct-into-output fast path: every full strip decodes
+                // Direct-into-output fast path: the full strips decode
                 // straight into `data` with zero strip allocation and zero
                 // copy; only a partial bottom strip needs a scratch buffer.
-                let mut tail_scratch: Vec<u8> = Vec::new();
-                for strip in 0..layout.strip_count {
-                    let y_start: usize = strip * rows_per_strip;
-                    if y_start + rows_per_strip <= out_height {
-                        let dst_start: usize = y_start * out_width;
-                        self.raw_stream_single_component_into_with_tables(
-                            &mut state,
-                            comp,
-                            &tables,
-                            strip,
-                            &mut data[dst_start..dst_start + strip_bytes],
-                        )?;
-                    } else {
-                        if tail_scratch.is_empty() {
-                            tail_scratch = try_filled_vec(strip_bytes, 128u8, "raw strip")?;
-                        }
-                        self.raw_stream_single_component_into_with_tables(
-                            &mut state,
-                            comp,
-                            &tables,
-                            strip,
-                            &mut tail_scratch,
-                        )?;
-                        let active_rows: usize = out_height - y_start;
-                        let dst_start: usize = y_start * out_width;
-                        let copy_len: usize = active_rows * out_width;
-                        data[dst_start..dst_start + copy_len]
-                            .copy_from_slice(&tail_scratch[..copy_len]);
-                    }
+                let full: usize = out_height / rows_per_strip;
+                let (whole, tail) = data.split_at_mut(full * strip_bytes);
+                self.raw_stream_single_component_into_with_tables(
+                    &mut state,
+                    comp,
+                    &tables,
+                    0..full,
+                    whole,
+                )?;
+                if !tail.is_empty() {
+                    let mut scratch: Vec<u8> = try_filled_vec(strip_bytes, 128u8, "raw strip")?;
+                    self.raw_stream_single_component_into_with_tables(
+                        &mut state,
+                        comp,
+                        &tables,
+                        full..full + 1,
+                        &mut scratch,
+                    )?;
+                    tail.copy_from_slice(&scratch[..tail.len()]);
                 }
             } else {
-                let mut plane: Vec<u8> = try_filled_vec(strip_bytes, 128u8, "raw strip")?;
-                for strip in 0..layout.strip_count {
+                let mut at_once: usize = LEAST_GRAY_PLANE
+                    .div_ceil(strip_bytes)
+                    .min(layout.strip_count)
+                    .max(1);
+                let mut plane: Vec<u8> = try_filled_vec(at_once * strip_bytes, 128u8, "raw strip")
+                    .or_else(|_| {
+                        at_once = 1;
+                        try_filled_vec(strip_bytes, 128u8, "raw strip")
+                    })?;
+                for strip in (0..layout.strip_count).step_by(at_once) {
+                    let end: usize = (strip + at_once).min(layout.strip_count);
                     self.raw_stream_single_component_into_with_tables(
-                        &mut state, comp, &tables, strip, &mut plane,
+                        &mut state,
+                        comp,
+                        &tables,
+                        strip..end,
+                        &mut plane[..(end - strip) * strip_bytes],
                     )?;
                     let y_start: usize = strip * rows_per_strip;
                     let active_rows: usize = if y_start < out_height {
-                        rows_per_strip.min(out_height - y_start)
+                        ((end - strip) * rows_per_strip).min(out_height - y_start)
                     } else {
                         0
                     };
@@ -413,12 +421,18 @@ impl<'a> Decoder<'a> {
                                 .copy_from_slice(&plane[src_start..src_start + out_width]);
                         }
                     } else {
-                        for r in 0..active_rows {
+                        // Rows without padding between them are one long row,
+                        // unless the row's number is needed for dithering.
+                        let is_one_row: bool = x_off == 0
+                            && stride == out_width
+                            && !(out_format == PixelFormat::Rgb565 && self.dither_565);
+                        let rows_at_once: usize = if is_one_row { active_rows.max(1) } else { 1 };
+                        for r in (0..active_rows).step_by(rows_at_once) {
                             let out_y: usize = y_start + r;
                             let row: &[u8] =
-                                &plane[r * stride + x_off..r * stride + x_off + out_width];
+                                &plane[r * stride + x_off..][..rows_at_once * out_width];
                             let out_row: &mut [u8] =
-                                &mut data[out_y * row_bytes..(out_y + 1) * row_bytes];
+                                &mut data[out_y * row_bytes..][..rows_at_once * row_bytes];
                             self.expand_gray_row(out_format, pad_off, row, out_row, out_y);
                         }
                     }

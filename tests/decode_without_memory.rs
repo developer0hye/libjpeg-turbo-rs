@@ -1,7 +1,7 @@
 //! A gray picture decodes straight into the caller's buffer: that takes no
-//! memory at all. The decoder asks for tables that make it faster, and when the
-//! allocator refuses them it has to go on without them. An allocation that
-//! cannot fail would end the process instead.
+//! memory at all, or one strip if the rows have padding. The decoder asks for
+//! memory that makes it faster, and when the allocator refuses it has to go on
+//! without. An allocation that cannot fail would end the process instead.
 //!
 //! The tables of the standard Huffman codes are made once in a process. This
 //! file holds one test, so that they are not there yet when it begins.
@@ -117,6 +117,7 @@ fn a_gray_picture_decodes_when_memory_is_refused() {
             .expect("encode")
     };
     let (own, standard) = (encode(256, 256, true), encode(256, 256, false));
+    let narrow: Vec<u8> = encode(1, 512, false);
     let [tables, body]: [Vec<u8>; 2] = split(&own);
     let Ok(HeaderResult::TablesOnly(tables)) = read_header(&tables) else {
         panic!("not a stream of tables");
@@ -131,6 +132,8 @@ fn a_gray_picture_decodes_when_memory_is_refused() {
     let with_standard = decode("standard tables", 0, || {
         Decoder::new(&standard).expect("header")
     });
+    // A strip has 64 bytes; the decoder would like to have many at a time.
+    let in_strips = decode("one strip", 64, || Decoder::new(&narrow).expect("header"));
 
     // The tables of the runs, which only 64-bit targets use
     if cfg!(target_pointer_width = "64") {
@@ -138,11 +141,13 @@ fn a_gray_picture_decodes_when_memory_is_refused() {
             assert!(refusals > 0, "no memory was asked for");
         }
     }
+    assert_eq!(in_strips.1, 1);
     assert!(apart.0 == with_own.0);
     let djpeg = require_c_tool!("djpeg");
     for (what, jpeg, samples) in [
         ("own_tables", &own, with_own.0),
         ("standard_tables", &standard, with_standard.0),
+        ("one_strip", &narrow, in_strips.0),
     ] {
         let (_, _, expected) = helpers::decode_gray_with_c_djpeg(&djpeg, jpeg, what);
         assert!(samples == expected, "{what}: not as djpeg decodes it");
