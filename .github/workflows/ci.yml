@@ -426,8 +426,8 @@ jobs:
       # bytes either way, so only Miri sees it. Under Miri, which cannot call
       # `fopen`, the stdio tests pass a placeholder `FILE *` that neither
       # install nor destroy touches.
-      # Lossless throughout, so its six Miri tests interpret here (x86_64)
-      # and on aarch64; the seventh, the `djpeg` cross-check, spawns a process
+      # Lossless throughout, so its seven Miri tests interpret here (x86_64)
+      # and on aarch64; the eighth, the `djpeg` cross-check, spawns a process
       # and is ignored under Miri.
       #
       # Its own `env`/`timeout-minutes`: a step's settings belong to the step

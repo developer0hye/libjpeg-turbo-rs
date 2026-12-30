@@ -230,6 +230,9 @@ and `git log` between tags.
   if the header is cut off or damaged. It returned `JPEG_SUSPENDED`, which asks
   for more data, unless the data ended with an EOI marker. **Behaviour change:**
   an application that keeps the default `error_exit` ends there.
+- The pointers that `request_virt_sarray` and `request_virt_barray` return keep
+  their permission under Rust's aliasing rules when further arrays are requested
+  and when they are realized (P4-380). Miri found it. No other effect is known.
 - The default `error_exit` prints the message through `output_message` and ends
   the program with exit status 1, as libjpeg-turbo's does (P4-160). It printed
   the number of the error and called `abort`, so what the program had buffered

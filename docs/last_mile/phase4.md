@@ -20694,3 +20694,21 @@ that waits for more. Of the 1,378 outcomes 747 are equal, and 627 are errors wit
 another code. In the other 4 only the last bytes of the SOS segment are missing;
 stock takes those of its EOI for them and reads the header.
 `tests/capi_p4_379_unreadable_header.rs` compares the two outputs.
+
+## P4-380. The Control Blocks of Virtual Arrays Were Reached Through Their Owning `Box` — **CLOSED 2026-12-31**
+
+Found 2026-12-31 by a run of `tests/capi_p4_300_refused_reads.rs` under Miri,
+which had not seen `jpeg_read_coefficients` before. `request_virt_sarray` and
+`request_virt_barray` gave C a pointer into a `Box`, moved the `Box` into the
+list of the pool, and reached the block through it again in
+`realize_virt_arrays`. Under Rust's aliasing rules both take the permission of
+C's pointer away, so the next `access_virt_barray`, by the library or by the
+application, is undefined behaviour. It is P4-335 once more, and as there the
+compiled code read the right bytes: no effect on a result is known.
+
+**Status (2026-12-31): closed.** The pool holds the blocks as `PublishedBox`, as
+the source and destination managers are since P4-335.
+`virtual_array_pointers_held_across_requests_and_realize`
+(`tests/capi_library_manager_pointers.rs`, in CI's Miri step) requests two arrays
+of each kind and reads and writes them after `realize_virt_arrays`. Miri refuses
+it on the code before.

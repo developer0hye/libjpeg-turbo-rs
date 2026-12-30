@@ -75,7 +75,7 @@ struct ArrivingSource {
 unsafe extern "C" fn nothing(_cinfo: *mut c_void) {}
 
 unsafe extern "C" fn fill_with_what_has_arrived(cinfo: *mut c_void) -> c_int {
-    // SAFETY: `src` is the `ArrivingSource` that `Image::arriving` installed.
+    // SAFETY: `src` is the `ArrivingSource` that `Image::new` installed.
     unsafe {
         let source: *mut ArrivingSource = (*cinfo.cast::<JpegDecompressPublic>())
             .src
@@ -113,11 +113,13 @@ enum Read {
     Coefficients,
 }
 
-/// A decompressor behind its header, with everything it points at.
+/// A decompressor behind its header, with everything it points at. These come
+/// from `Box::into_raw`: the library keeps pointers to them, which would end
+/// with a move of the box.
 struct Image {
-    cinfo: Box<JpegDecompressPublic>,
-    _errors: Box<JpegErrorMgr>,
-    source: Box<ArrivingSource>,
+    cinfo: *mut JpegDecompressPublic,
+    errors: *mut JpegErrorMgr,
+    source: *mut ArrivingSource,
 }
 
 impl Image {
@@ -125,57 +127,58 @@ impl Image {
     /// through `jpeg_mem_src`, which is never suspended.
     fn new(file: &[u8], arrived: Option<usize>, read: Read) -> Self {
         // SAFETY: plain C structures, for which all bytes zero is a value, and
-        // the documented calls in their order. The boxes do not move.
+        // the documented calls in their order.
         unsafe {
-            let mut errors: Box<JpegErrorMgr> = Box::new(std::mem::zeroed());
-            let mut cinfo: Box<JpegDecompressPublic> = Box::new(std::mem::zeroed());
-            let mut source: Box<ArrivingSource> = Box::new(ArrivingSource {
+            let mut source: ArrivingSource = ArrivingSource {
                 manager: std::mem::zeroed(),
                 data: file.to_vec(),
                 served: 0,
                 arrived: arrived.unwrap_or(file.len()),
-            });
-            cinfo.err = jpeg_std_error(&mut *errors);
-            errors.error_exit = Some(noting_error_exit);
-            let object: *mut c_void = addr_of_mut!(*cinfo).cast();
+            };
+            source.manager.init_source = Some(nothing);
+            source.manager.fill_input_buffer = Some(fill_with_what_has_arrived);
+            source.manager.skip_input_data = Some(skip_what_has_arrived);
+            source.manager.term_source = Some(nothing);
+            let image: Image = Image {
+                cinfo: Box::into_raw(Box::new(std::mem::zeroed())),
+                errors: Box::into_raw(Box::new(std::mem::zeroed())),
+                source: Box::into_raw(Box::new(source)),
+            };
+            let (cinfo, object): (*mut JpegDecompressPublic, *mut c_void) =
+                (image.cinfo, image.object());
+            (*cinfo).err = jpeg_std_error(image.errors);
+            (*image.errors).error_exit = Some(noting_error_exit);
             jpeg_CreateDecompress(object, 80, std::mem::size_of::<JpegDecompressPublic>());
             if arrived.is_some() {
-                source.manager.init_source = Some(nothing);
-                source.manager.fill_input_buffer = Some(fill_with_what_has_arrived);
-                source.manager.skip_input_data = Some(skip_what_has_arrived);
-                source.manager.term_source = Some(nothing);
-                (*object.cast::<JpegDecompressPublic>()).src = addr_of_mut!(*source).cast();
+                (*cinfo).src = image.source.cast();
             } else {
-                jpeg_mem_src(object, source.data.as_ptr(), source.data.len() as c_ulong);
+                image.read_from_memory();
             }
-            let mut image: Image = Image {
-                cinfo,
-                _errors: errors,
-                source,
-            };
-            assert_eq!(jpeg_read_header(image.object(), 1), JPEG_HEADER_OK);
-            image.cinfo.raw_data_out = c_int::from(matches!(read, Read::Raw8 | Read::Raw12));
+            assert_eq!(jpeg_read_header(object, 1), JPEG_HEADER_OK);
+            (*cinfo).raw_data_out = c_int::from(matches!(read, Read::Raw8 | Read::Raw12));
             // The reads of an arriving image come before its end only here.
-            image.cinfo.buffered_image = c_int::from(arrived.is_some());
+            (*cinfo).buffered_image = c_int::from(arrived.is_some());
             image
         }
     }
 
     /// The application gives another file instead of the one it started.
     fn replace_source(&mut self, file: &[u8]) {
-        self.source.data = file.to_vec();
-        // SAFETY: `source` keeps the bytes as long as the decompressor.
+        // SAFETY: `self` owns the source, and no reference to it is alive.
+        unsafe { (*self.source).data = file.to_vec() };
+        self.read_from_memory();
+    }
+
+    fn read_from_memory(&self) {
+        // SAFETY: the source keeps the bytes as long as the decompressor.
         unsafe {
-            jpeg_mem_src(
-                self.object(),
-                self.source.data.as_ptr(),
-                self.source.data.len() as c_ulong,
-            );
+            let data: &Vec<u8> = &*addr_of_mut!((*self.source).data);
+            jpeg_mem_src(self.object(), data.as_ptr(), data.len() as c_ulong);
         }
     }
 
-    fn object(&mut self) -> *mut c_void {
-        addr_of_mut!(*self.cinfo).cast()
+    fn object(&self) -> *mut c_void {
+        self.cinfo.cast()
     }
 
     fn start(&mut self, read: Read) {
@@ -216,7 +219,12 @@ impl Image {
 impl Drop for Image {
     fn drop(&mut self) {
         // SAFETY: made in `new` and destroyed once.
-        unsafe { jpeg_destroy_decompress(self.object()) };
+        unsafe {
+            jpeg_destroy_decompress(self.object());
+            drop(Box::from_raw(self.cinfo));
+            drop(Box::from_raw(self.errors));
+            drop(Box::from_raw(self.source));
+        }
     }
 }
 
@@ -285,7 +293,9 @@ fn assert_read_is_refused(label: &str, image: &mut Image, read: Read, code: c_in
         row.iter().all(|&sample: &u16| sample == UNTOUCHED),
         "{label}, {read:?}: a refused read writes no sample"
     );
-    assert_eq!(image.cinfo.output_scanline, 0, "{label}, {read:?}");
+    // SAFETY: a live decompressor.
+    let scanline: u32 = unsafe { (*image.cinfo).output_scanline };
+    assert_eq!(scanline, 0, "{label}, {read:?}");
 }
 
 #[test]
@@ -382,7 +392,8 @@ fn a_suspended_source_raises_nothing() {
             assert_eq!((given, raised()), (0, vec![]), "{read:?}, {arrived} bytes");
             assert!(row.iter().all(|&sample: &u16| sample == UNTOUCHED));
 
-            image.source.arrived = file.len();
+            // SAFETY: the source of a live decompressor, between two calls.
+            unsafe { (*image.source).arrived = file.len() };
             if read != Read::Coefficients {
                 // SAFETY: a live decompressor of a buffered image.
                 while unsafe { jpeg_consume_input(image.object()) } != JPEG_REACHED_EOI {}

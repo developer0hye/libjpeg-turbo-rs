@@ -683,12 +683,12 @@ const MARKER_PADDING: usize = 64;
 /// needs either.
 ///
 /// [`as_ptr`]: PublishedBox::as_ptr
-struct PublishedBox<T> {
+pub(crate) struct PublishedBox<T> {
     value: std::ptr::NonNull<T>,
 }
 
 impl<T> PublishedBox<T> {
-    fn new(value: T) -> Self {
+    pub(crate) fn new(value: T) -> Self {
         Self {
             value: std::ptr::NonNull::from(Box::leak(Box::new(value))),
         }
@@ -696,7 +696,7 @@ impl<T> PublishedBox<T> {
 
     /// The value's address, the same for its whole life: what the library
     /// publishes, and the only path it uses to the value.
-    fn as_ptr(&self) -> *mut T {
+    pub(crate) fn as_ptr(&self) -> *mut T {
         self.value.as_ptr()
     }
 }

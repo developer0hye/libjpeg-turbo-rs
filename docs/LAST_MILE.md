@@ -62,7 +62,7 @@ table describe earlier milestones. The [sizing inventory](sizing_arithmetic_inve
 tracks the remaining operations after removing chroma scratch tiles. The
 [root unsafe inventory](UNSAFE_INVENTORY.md) includes the SSE2 mask and
 covers 268 sites in 211 rows across 41 files. The C-ABI inventory covers
-838 sites in 268 rows.
+842 sites in 269 rows.
 
 | ID | Heading | Phase | State | Note |
 | --- | --- | --- | --- | --- |
