@@ -243,8 +243,8 @@ fn a_c_program_gets_the_files_and_errors_of_stock_libjpeg() {
     );
     let stock: String = helpers::run_oracle(&stock, &[]);
     let ours: String = helpers::run_against_shim(&ours, &[]);
-    assert_eq!(stock.lines().count(), 274, "{stock}");
-    assert_eq!(ours.lines().count(), 274, "{ours}");
+    assert_eq!(stock.lines().count(), 276, "{stock}");
+    assert_eq!(ours.lines().count(), 276, "{ours}");
     let (mut equal, mut gaps): (usize, usize) = (0, 0);
     for (stock, ours) in stock.lines().zip(ours.lines()) {
         let ((image, expected), (same_image, got)) = (split(stock), split(ours));

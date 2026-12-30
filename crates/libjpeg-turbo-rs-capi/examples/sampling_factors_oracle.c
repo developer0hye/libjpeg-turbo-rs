@@ -150,9 +150,9 @@ static void compress(j_compress_ptr cinfo, const struct image *image)
   static const J_COLOR_SPACE spaces[5] = {
     JCS_UNKNOWN, JCS_GRAYSCALE, JCS_UNKNOWN, JCS_YCbCr, JCS_CMYK
   };
-  static const jpeg_scan_info scans[3] = {
+  static const jpeg_scan_info scans[4] = {
     { 1, { 0 }, 0, 63, 0, 0 }, { 1, { 1 }, 0, 63, 0, 0 },
-    { 1, { 2 }, 0, 63, 0, 0 }
+    { 1, { 2 }, 0, 63, 0, 0 }, { 1, { 3 }, 0, 63, 0, 0 }
   };
   int i;
 
@@ -175,7 +175,7 @@ static void compress(j_compress_ptr cinfo, const struct image *image)
   }
   if (image->twist == SCAN_FOR_EACH_COMPONENT) {
     cinfo->scan_info = scans;
-    cinfo->num_scans = 3;
+    cinfo->num_scans = image->components;
   }
   set_factors(cinfo, image);
   jpeg_start_compress(cinfo, TRUE);
@@ -272,6 +272,10 @@ int main(void)
     { RAW, 3, { { 1, 1 }, { 1, 1 }, { 1, 1 } }, LOSSLESS },
     { RAW, 3, { { 2, 2 }, { 1, 1 }, { 1, 1 } }, OTHER_FACTORS_BEFORE_FINISH },
     { ROWS, 3, { { 4, 4 }, { 1, 1 }, { 1, 1 } }, SCAN_FOR_EACH_COMPONENT },
+    { ROWS, 4, { { 4, 2 }, { 1, 1 }, { 1, 1 }, { 1, 1 } },
+      SCAN_FOR_EACH_COMPONENT },
+    { ROWS, 4, { { 2, 4 }, { 1, 1 }, { 1, 1 }, { 1, 1 } },
+      SCAN_FOR_EACH_COMPONENT },
     { COEFFICIENTS, 3, { { 2, 2 }, { 1, 1 }, { 1, 1 } }, NOTHING }
   };
   struct image image;

@@ -209,10 +209,13 @@ macro_rules! unwind_guard {
     }};
 }
 
-/// Prints what a panic said that [`unwind_guard!`] caught, and drops it.
+/// Prints what a panic said that [`unwind_guard!`] caught, and drops it. A
+/// program may have closed its error stream, and `eprintln!` would panic then,
+/// outside the guard.
 #[doc(hidden)]
 #[cold]
 pub fn report_caught_panic(module: &str, payload: Box<dyn std::any::Any + Send>) {
+    use std::io::Write as _;
     let message: &str = if let Some(text) = payload.downcast_ref::<&'static str>() {
         text
     } else if let Some(text) = payload.downcast_ref::<String>() {
@@ -220,7 +223,10 @@ pub fn report_caught_panic(module: &str, payload: Box<dyn std::any::Any + Send>)
     } else {
         "<non-string panic payload>"
     };
-    eprintln!("libjpeg-turbo-rs-capi: panic caught at FFI boundary in `{module}`: {message}");
+    let _ = writeln!(
+        std::io::stderr(),
+        "libjpeg-turbo-rs-capi: panic caught at FFI boundary in `{module}`: {message}"
+    );
 }
 
 pub mod alloc;

@@ -10668,7 +10668,9 @@ fn raw_data_subsampling(c: &JpegCompressPublic) -> Option<libjpeg_turbo_rs::Subs
 /// Derive the chroma subsampling that applies to the YCbCr luma channel,
 /// consulting `comp_info[0]` since that's what cjpeg-style callers set. Rows of
 /// pixels can be encoded with any subsampling, so factors that the encoder does
-/// not have become 4:4:4 (P4-92).
+/// not have become 4:4:4 (P4-92). With four components those are 4x2 and 2x4
+/// too: an MCU would have eleven blocks. The start lets them pass only for a
+/// scan script, which this port does not read (P4-91).
 fn subsampling_from_comp_info(
     c: &JpegCompressPublic,
     num_components: c_int,
@@ -10677,7 +10679,11 @@ fn subsampling_from_comp_info(
         // Grayscale has no meaningful subsampling; S444 is the default.
         return libjpeg_turbo_rs::Subsampling::S444;
     }
-    standard_subsampling(component_sampling(c, 0)).unwrap_or(libjpeg_turbo_rs::Subsampling::S444)
+    use libjpeg_turbo_rs::Subsampling;
+    match standard_subsampling(component_sampling(c, 0)) {
+        Some(Subsampling::S410 | Subsampling::S24) if num_components > 3 => Subsampling::S444,
+        subsampling => subsampling.unwrap_or(Subsampling::S444),
+    }
 }
 
 /// Resolve the input `PixelFormat` matching the caller's `in_color_space`

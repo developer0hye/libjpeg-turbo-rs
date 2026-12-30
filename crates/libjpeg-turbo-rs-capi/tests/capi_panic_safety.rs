@@ -166,3 +166,27 @@ fn raising_guard_calls_error_exit_after_a_panic() {
     }
     assert_eq!(panic_safety_raising(std::ptr::null_mut(), 1), 0);
 }
+
+/// A program may have closed its error stream. The message is lost then, and
+/// the guard returns the sentinel all the same.
+#[test]
+fn a_panic_is_caught_when_its_message_cannot_be_printed() {
+    const CHILD: &str = "LIBJPEG_TURBO_RS_PANIC_SAFETY_CHILD";
+    const SENTINEL_CAME_BACK: i32 = 7;
+    if std::env::var_os(CHILD).is_some() {
+        assert_eq!(panic_safety_int_sentinel(1), -1);
+        std::process::exit(SENTINEL_CAME_BACK);
+    }
+    let (reader, nobody_reads) = std::io::pipe().expect("a pipe");
+    drop(reader);
+    let test: &str = "a_panic_is_caught_when_its_message_cannot_be_printed";
+    let status: std::process::ExitStatus =
+        std::process::Command::new(std::env::current_exe().expect("this test program"))
+            .args(["--exact", test, "--nocapture"])
+            .env(CHILD, "1")
+            .stdout(std::process::Stdio::null())
+            .stderr(nobody_reads)
+            .status()
+            .expect("run this test program again");
+    assert_eq!(status.code(), Some(SENTINEL_CAME_BACK), "{status}");
+}
