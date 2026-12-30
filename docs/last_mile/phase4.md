@@ -20244,6 +20244,9 @@ Found 2026-12-30 by an independent review of the P4-351 change. In the
 TurboJPEG 2.x API the `flags` argument is the whole state: `processFlags`
 (`turbojpeg.c:539-566`) sets the parameter of every flag that is given and
 clears that of every flag that is not, in all functions that take flags.
+`TJFLAG_LIMITSCANS` is the exception: it sets `TJPARAM_SCANLIMIT` to 500, and
+its absence leaves the parameter alone (`turbojpeg.c:565`). The same holds
+here.
 P4-351 gave `tjDecompress2` that rule, and it leaves the parameters on the
 handle, as upstream's does. `tjCompress2` and `tjTransform` still read
 `TJFLAG_NOREALLOC` alone, and `tjEncodeYUV3` three of the flags. So after a
@@ -20325,7 +20328,8 @@ Found 2026-12-30 by an independent review that ran ImageMagick on this
 library. `jpeg_set_defaults` of upstream allocates `MAX_COMPONENTS` (10)
 entries for `cinfo->comp_info`, "large enough for maximum component count"
 (`jcparam.c:192-199`), and an application may write to each of them.
-ImageMagick sets the sampling factors of all ten when it writes a JPEG.
+ImageMagick sets the sampling factors of all ten when it writes a JPEG, and so
+does libjpeg-turbo's own `cjpeg` for `-sample` (`rdswitch.c:406-426`).
 The shim allocated four, 384 bytes instead of 960, because it never encodes
 more components than that (`MAX_COMPS_OWNED`). Entries four to nine lay up to
 576 bytes behind the block, so the writes hit whatever the heap had there.
@@ -20360,7 +20364,9 @@ allocates 10". Then it writes to every entry, before and after
 abort, as scanlines and raw data: 60 files equal the ones without the writes.
 `examples/component_array_oracle.c` prints the same 28 lines on stock 3.2.0
 and on this library: files, own arrays with a canary behind them, `JCS_UNKNOWN`
-with 0 to 11 components, and the refusals.
+with 0 to 11 components, and the refusals. The stock `cjpeg -sample 2x2` wrote
+another image than stock through the build of `v0.10.2` in 40 of 40 runs, with
+no error, and writes the same file as stock in 40 of 40 through this one.
 
 ## P4-365. Three More Blocks That a C Program Reaches Were Smaller Than Upstream's — **CLOSED 2026-12-30**
 

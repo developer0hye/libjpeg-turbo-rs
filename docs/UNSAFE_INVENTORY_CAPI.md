@@ -307,9 +307,9 @@ three things.
 ## `crates/libjpeg-turbo-rs-capi/src/jpeglib.rs` — 525 sites
 
 > **The whole classic surface, and what no sanitizer sees.** This is the largest
-> file in the crate — 14.1k lines, 519 sites, 154 rows — and it is the one a
+> file in the crate — 14.7k lines, 525 sites, 156 rows — and it is the one a
 > stock libjpeg program actually links against. Two facts about its coverage
-> belong here rather than repeated on 154 rows:
+> belong here rather than repeated on 156 rows:
 >
 > 1. **One sanitizer step drives this file's entry points, through one test.** `sanitizers.yml`
 >    runs `cargo test --workspace --lib` under ASan and again under

@@ -101,8 +101,9 @@ and `git log` between tags.
   capi, 0.1.0-0.3.2). `jpeg_set_defaults` allocated `cinfo->comp_info` with
   room for four components. libjpeg-turbo allocates `MAX_COMPONENTS`, ten, and
   applications may write to all of them. ImageMagick does so when it writes a
-  JPEG, up to 576 bytes past the array here. The array now has ten entries
-  and stays in place for the life of the compressor. **Behaviour change:**
+  JPEG, and `cjpeg` for `-sample`, up to 576 bytes past the array here. The
+  process aborted, or the file had another image in it. The array now has ten
+  entries and stays in place for the life of the compressor. **Behaviour change:**
   `jpeg_start_compress`, `jpeg_write_coefficients` and
   `jpeg_copy_critical_parameters` raise `JERR_COMPONENT_COUNT` for more
   components than they can take, `JCS_UNKNOWN` has as many components as
@@ -156,7 +157,8 @@ and `git log` between tags.
   first.
 - `tjCompress2`, `tjTransform`, `tjEncodeYUV3` and `tjLoadImage` honour all
   their flags, and clear the parameters of the flags that are not given
-  (P4-361). They read some only, so the flags of an earlier call on the same
+  (P4-361; `TJFLAG_LIMITSCANS` only ever sets its limit, as in libjpeg-turbo).
+  They read some only, so the flags of an earlier call on the same
   handle took effect: after a `tjDecompress2` with `TJFLAG_BOTTOMUP`,
   `tjCompress2` wrote the image upside down. **Behaviour change:** the bytes
   that `tjCompress2` writes change, and equal libjpeg-turbo's now. That holds
