@@ -12100,7 +12100,7 @@ sub-invariant or a CI leg, not an untested site) and are context.
    **Without an object since 2026-12-30**: the four functions are gone. The
    kernels in their place (`src/simd/{x86_64,aarch64}/magnitudes.rs`) read
    whole blocks and are given no band, and
-   `kernels_compute_what_the_scalar_form_does` (`src/encode/ac_scan.rs`)
+   `the_kernel_computes_what_the_scalar_form_does` (`src/encode/ac_scan.rs`)
    compares them with the scalar form.
 4. **The strided IDCT destination writes** gain direct tests that write into
    a canary-padded buffer and assert both the pixels and the untouched
@@ -14326,6 +14326,11 @@ and initial output storage fallibly. If optional compaction of a low-entropy
 JPEG fails, the original buffer is returned. The allocator-injection suite
 covers these requests. Writer growth and other encode allocations still need
 work, so the project-wide item remains open.
+
+**Update 2026-12-31.** The list of codes of a progressive AC scan
+(`src/encode/ac_scan.rs`) is reserved fallibly, and a scan whose list gets no
+memory is read twice. The list of the places where its restart intervals begin,
+eight bytes for each, still grows without a check.
 
 ## P4-214. No Benchmark Measures a Default-Profile Downstream Consumer — **CLOSED 2026-10-07**
 
@@ -20044,7 +20049,7 @@ strides. `grayscale_nonunit_sampling_uses_the_block_raster` covers 1×2,
 2×1, 2×2, 1×4 and 4×1 with and without restart markers. All 20 decodes
 match `djpeg` at 16×16 and 19×33.
 
-## P4-346. A Failed npm Publish Keeps a Release From Getting Its GitHub Release and Native Bundles — **OPEN**
+## P4-346. A Failed npm Publish Keeps a Release From Getting Its GitHub Release and Native Bundles — **PARTIAL**
 
 **GitHub:** none; first recorded in #713, checked again 2026-12-29.
 
@@ -20067,6 +20072,11 @@ run.
    say so.
 2. A failure of the npm step no longer skips `github-release`: the release and
    the bundles are published and the run still ends red.
+
+**Status (2026-12-30): partial.** Criterion 2: `github-release` still needs the
+three crates and the bundles to succeed, and it now runs after `publish-wasm`
+has ended, whether that job succeeded or failed. The first tag with the change
+is v0.10.3. Criterion 1 is open: the npm token has to be renewed.
 
 ## P4-354. `tj3Transform` Freed a Destination Buffer Twice When Two Transforms Named It — **CLOSED 2026-12-29**
 
@@ -21511,3 +21521,26 @@ integers only. No CI job runs that test without `std`.
 so. `core` has no fused operation, but `f64` holds the product of two `f32`
 exactly, and a sum that is rounded to odd there can be rounded to `f32` without
 a second error.
+
+## P4-381. Very Narrow Pictures Decode Slower Than in 0.10.2 — **OPEN**
+
+**GitHub:** none. Found on 2026-12-31 in the timing of release 0.10.3.
+
+Measured on an Intel i5-10400 with strips 4,000 lines high at quality 85, full
+size, against 0.10.2:
+
+- native code with AVX2, Rust 1.101.0: 4:4:0 of 1 to 7 pixels takes 3.6 to 8.2%
+  more time and gray of 1 to 4 pixels 1.8 to 4.0% more. The other 59 of 70 strips
+  of 1 to 28 pixels take less, or at most 0.5% more;
+- WebAssembly under wasmtime 43.0.1: gray strips of 2, 14, 20 and 28 pixels take
+  8.7 to 27.2% more, and 4:4:0, 4:2:0 and 4:4:4 strips of 4 to 28 pixels between
+  13.5% less and 14.2% more.
+
+Pictures of ordinary shape are not affected: 60 WebAssembly decodes of 30 pictures
+from 16x16 to 1920x1200 all take less time than with 0.10.2. The likely cause is a
+fixed cost for each row of MCUs, which shows where a row holds one to four blocks:
+the decode now works through one row at a time (P4-218) and reads the scan in runs
+(#808). It has not been examined.
+
+**Done when** no strip takes more than 1% longer than with 0.10.2 in either form,
+and the speed gate for releases contains strips.

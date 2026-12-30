@@ -8,6 +8,33 @@ and `git log` between tags.
 
 ## [Unreleased]
 
+## [0.10.3] - 2026-12-31
+
+A release for speed and safety. On an Intel i5-10400 `libjpeg-turbo-rs` 0.10.3
+decodes the sequential files of the README's table in 43 to 66% less time than
+0.10.2, and it encodes in 7 to 80% less. Pixels and files are the same but for
+the fixes below.
+
+`libjpeg-turbo-rs-capi` 0.3.3 fixes heap overflows, a double free and uses of
+freed memory that C programs reach with documented calls in every earlier
+version, 0.1.0 to 0.3.2. A JPEG file alone could crash `jpegtran` or keep
+`djpeg` busy without end, and since 0.2.0 each cut-off file cost a program that
+goes on after the error as much memory as the file is long. Programs that load
+it as `libturbojpeg` or `libjpeg` should update. `libjpeg-turbo-rs` 0.10.3 fixes
+an abort of the process on short BMP and PNG files. The image adapter (0.3.1)
+and the npm package (0.3.2) use the new core, and their own API is unchanged. So
+is the layout of the C structs.
+
+Photographs that an earlier version rotated or flipped with the `trim` option can
+lack their last blocks (P4-256). `djpeg -strict` refuses such a file. It has to be
+made again from its original.
+
+Changes in what a call does are marked **Behaviour change** in each entry. Two
+reach many C programs: `jpeg_read_header` sets the decompression options back
+to their defaults for each image, and `tjCompress2` uses the fast DCT below
+quality 96 unless `TJFLAG_ACCURATEDCT` is given. For RGB pixels it writes the
+bytes that libjpeg-turbo writes.
+
 ### Security
 
 - **Double free in `tj3Transform` / `tjTransform` when two transforms name one
@@ -65,15 +92,17 @@ and `git log` between tags.
   using this library as its libjpeg: libtiff asks for `JCS_UNKNOWN`. All
   sixteen libjpeg scales, `JCS_RGB565` and `JCS_UNKNOWN` are now decoded. With
   the default decompression options the rows equal libjpeg-turbo's, except for
-  some colours of dithered `JCS_RGB565` (P4-290) and the chroma at the edges
-  of a cropped window (P4-103). Still different are the
-  options that the decode ignores, `dct_method`, `do_fancy_upsampling` and
-  `do_block_smoothing`, and two outputs of a YCbCr-coded file that return RGB
-  samples: `JCS_YCbCr`, and `JCS_UNKNOWN` for both colour spaces (P4-99). A
-  libtiff on this library therefore reads wrong colours from a 4:4:4 YCbCr
-  TIFF that another libjpeg wrote. A request that the decoder cannot deliver is refused through
-  `error_exit` before a row is written, and each read compares its row with
-  the published one. The raw-data reads no longer copy planes larger than the
+  some colours of dithered `JCS_RGB565` (P4-290), the chroma at the edges of a
+  cropped window (P4-103), and progressive files whose low-frequency
+  coefficients are incomplete, which libjpeg-turbo smooths (P4-99). Still
+  different are the options that the decode ignores, `dct_method`,
+  `do_fancy_upsampling` and `do_block_smoothing`, and two outputs of a
+  YCbCr-coded file that return RGB samples: `JCS_YCbCr`, and `JCS_UNKNOWN` for
+  both colour spaces (P4-99). A libtiff on this library therefore reads wrong
+  colours from a 4:4:4 YCbCr TIFF that another libjpeg wrote. A request that the
+  decoder cannot deliver is refused through `error_exit` before a row is written,
+  and each read compares its row with the published one. The raw-data reads no
+  longer copy planes larger than the
   header's block counts, and they refuse a lossless frame and a scaled start
   even if `raw_data_out` was switched on later. A start for raw data leaves no
   rows to read, in buffered-image mode either. `jpeg_read_coefficients` raises
@@ -159,6 +188,24 @@ and `git log` between tags.
   lossless one. They raise the error now. libjpeg-turbo decodes the files with
   several scans, the progressive and arithmetic-coded ones and the lossless
   ones; these reads still do not (P4-159, P4-300).
+- **Each damaged file could cost a C program as much memory as the file is long**
+  (P4-390; capi 0.2.0-0.3.2). An application's `error_exit` usually leaves with
+  `longjmp`, and `jpeg_start_decompress` held a copy of the datastream when it
+  raised. A photograph that ended after 627 KB cost 639 KB for each attempt.
+  `jpeg_read_header` lost a copy of the tables with `JERR_NO_IMAGE`. If an
+  application's own source or destination raised, what had been read or the finished
+  file was lost. The object owns these bytes now, and `jpeg_destroy` frees them. A
+  program whose source raised has to call `jpeg_abort_decompress` before it reads
+  from another one, as `libjpeg.txt` demands.
+- **Data without an SOS marker cost time that grows with the square of its length**
+  (P4-386; capi 0.2.0-0.3.2 with `jpeg_stdio_src`, core 0.8.0-0.10.2 with
+  `decompress_from_reader_incremental`). Both began again at the SOI for each piece
+  that arrived, so `djpeg` with this library spent 45.7 s on 32 MB of zeros, which
+  are no JPEG. It takes 0.003 s now. A header is walked through once, and
+  `jpeg_read_header` reads no further in a stream without an SOI, as in
+  libjpeg-turbo. Stray bytes between two segments no longer stop that walk, and the
+  decoder skips RSTn and TEM markers there. It took the bytes behind them for the
+  length of a segment.
 - **A short image file could end the process in the BMP and PNG loaders**
   (P4-355; every published core, 0.1.0-0.10.2, and capi, 0.1.0-0.3.2). The BMP
   loader took its pixel buffer from the header before it compared the size
@@ -190,12 +237,12 @@ and `git log` between tags.
 - Sequential files that leave out Huffman tables, as Motion-JPEG frames do,
   decode with the standard tables whatever is asked of their markers (P4-360).
   `Decoder::save_markers` and `Decoder::set_marker_processor` lost those
-  tables, and so `tj3Decompress8` and `tjDecompress2` failed with "missing DC
-  Huffman table" unless `TJPARAM_SAVEMARKERS` was 0. `read_coefficients`, the
-  lossless transforms and `tj3Transform` never supplied them, and
-  `Decoder::new_with_tables` did not for a slot that neither datastream
-  defines. A second marker processor no longer drops the segments of the
-  first.
+  tables, and so `tj3Decompress8`, `tjDecompress2` and
+  `tj3::TjHandle::decompress` failed with "missing DC Huffman table" unless
+  `TJPARAM_SAVEMARKERS` was 0. `read_coefficients`, the lossless transforms and
+  `tj3Transform` never supplied them, and `Decoder::new_with_tables` did not for
+  a slot that neither datastream defines. A second marker processor no longer
+  drops the segments of the first.
 - `tjCompress2`, `tjTransform`, `tjEncodeYUV3` and `tjLoadImage` honour all
   their flags, and clear the parameters of the flags that are not given
   (P4-361; `TJFLAG_LIMITSCANS` only ever sets its limit, as in libjpeg-turbo).
@@ -207,11 +254,11 @@ and `git log` between tags.
   quality below 96 unless `TJFLAG_ACCURATEDCT` is given, because TurboJPEG 2.x
   uses the fast DCT there. `TJFLAG_ACCURATEDCT` selects the one used so far. CMYK
   pixels still become another kind of file than with libjpeg-turbo (P4-382).
-- `tj3Compress8` and `tjCompress2` write baseline tables at qualities 1 to 23, as
-  libjpeg-turbo does (P4-378). Their quantization steps went above 255, which
-  takes 16-bit tables and a file that is not baseline. **Behaviour change:** the
-  files at these qualities change, and for RGB and gray pixels they equal
-  libjpeg-turbo's.
+- `tj3Compress8`, `tjCompress2` and `tj3::TjHandle::compress` write baseline
+  tables at qualities 1 to 23, as libjpeg-turbo does (P4-378). Their quantization
+  steps went above 255, which takes 16-bit tables and a file that is not baseline.
+  **Behaviour change:** the files at these qualities change, and for RGB and gray
+  pixels they equal libjpeg-turbo's.
 - `jpeg_set_defaults` and `jpeg_simple_progression` leave lossless mode, as
   libjpeg-turbo's do (P4-362). A compressor that had written a lossless image
   wrote every later one lossless too.
@@ -241,31 +288,15 @@ and `git log` between tags.
   Exif thumbnail (P4-385). The library took that marker for the end of the file, and
   `jpeg_read_header` refused the photograph with `JERR_BAD_LENGTH`. Whether it
   happened depended on the size of the pieces.
-- A header is walked through once, however many pieces it arrives in (P4-386).
-  `jpeg_stdio_src` and `decompress_from_reader_incremental` began again at the SOI
-  for each piece, so `djpeg` with this library spent 45.7 s on 32 MB of zeros,
-  which are no JPEG. It takes 0.003 s now, and `jpeg_read_header` reads no further
-  in a stream without an SOI, as in libjpeg-turbo. Capi 0.2.0 to 0.3.2 and the core since 0.8.0 are
-  affected. Stray bytes between two segments no longer stop that walk, and the
-  decoder skips RSTn and TEM markers there. It took the bytes behind them for the
-  length of a segment.
-- A call that ends in `longjmp` leaves nothing in the heap (P4-390). In capi 0.2.0
-  to 0.3.2 `jpeg_start_decompress` held a copy of the whole datastream when it
-  raised for a damaged file: a photograph that ended after 627 KB cost 639 KB for
-  each attempt. `jpeg_read_header` lost a copy of the tables with `JERR_NO_IMAGE`.
-  If an application's own source or destination raised, what had been read or the
-  finished file was lost. The object owns these bytes now, and `jpeg_destroy` frees
-  them. A program whose source raised has to call `jpeg_abort_decompress` before it
-  reads from another one, as `libjpeg.txt` demands.
 - The lossless transforms write every block of a picture with `trim`
   (`TransformOptions::trim`, `TJXOPT_TRIM`; P4-256, #718). If the chroma was
   subsampled and a side that remains was no multiple of the MCU, they left out the
   blocks that fill up the last MCU. Such a file ends too early: `djpeg` warns of a
-  "premature end of data segment" and makes up the end of the picture. Builds of
-  0.6.1, 0.8.0, 0.9.0 and 0.10.2 write such files. **Behaviour change:**
-  `progressive` takes effect together with `trim`. The files equal those of
-  `jpegtran -trim`, but for a sampling factor of 3: with it a transform still writes
-  a sequential file (P4-391).
+  "premature end of data segment" and makes up the end of the picture, and
+  `djpeg -strict` refuses it. Builds of 0.6.1, 0.8.0, 0.9.0 and 0.10.2 write such
+  files. **Behaviour change:** `progressive` takes effect together with `trim`. The
+  files equal those of `jpegtran -trim`, but for a sampling factor of 3: with it a
+  transform still writes a sequential file (P4-391).
 - The pointers that `request_virt_sarray` and `request_virt_barray` return keep
   their permission under Rust's aliasing rules when further arrays are requested
   and when they are realized (P4-380). Miri found it. No other effect is known.
@@ -316,6 +347,12 @@ and `git log` between tags.
   libjpeg-turbo refuses it, and its raw samples still decode (P4-294, still
   open for the other entry points). The offset of a scaled horizontal crop no
   longer overflows beyond column 65535.
+- Cropped decodes of CMYK and YCCK JPEGs return the window that was asked for,
+  as libjpeg-turbo does (#795). Since at least 0.6.1 they took the rows of the
+  window but began each row at the left edge of the picture. That concerned
+  `Decoder::set_crop` and `set_crop_region`, `decompress_cropped`,
+  `StreamingDecoder::crop_scanline`, and `tj3SetCroppingRegion` with
+  `tj3Decompress8`, wherever the window did not start at column 0.
 - `compress_lossless_arithmetic` (SOF11) coded a wrong difference where its
   running sum left the 16-bit range, so the round trip of a 640x480 RGB photo
   changed 583,778 channel values. The encoder now codes each difference
@@ -353,6 +390,9 @@ and `git log` between tags.
 - On x86-64 with AVX2, blocks whose coefficients lie in the first row alone
   and are far out of range, as in damaged files, decode to the same samples as
   with libjpeg-turbo's AVX2 code (P4-20, still open for SSE2).
+- At 1/2 and 1/4 size, blocks far out of range decode to the same samples as
+  with libjpeg-turbo's vector code (P4-71, #803). Only damaged files have such
+  blocks.
 - `DctMethod::IsFast` decodes blocks whose values do not fit into 16 bits, as
   in damaged files, to the same samples as `djpeg -dct fast` on the same x86-64
   or 64-bit Arm processor, with and without vector code (P4-358). For such
@@ -373,18 +413,22 @@ and `git log` between tags.
   writes them and as the other sequential modes already did. They declared a
   baseline frame (SOF0) before, which has no room for such steps (P4-370).
 - `Encoder::smoothing_factor` writes the files of `cjpeg -smooth` for YCbCr
-  pictures of every sampling and size. Before, the chroma of 4:4:4 was not
-  smoothed at all. With 4:2:0, 4:4:0, 4:4:1, 4:1:0 (4x2) and 2x4 the lines below
-  the picture that fill the last MCU row were chosen as without smoothing, which
-  gave other chroma there at many heights, for example at 1080 lines. Files
+  pictures of every sampling and size. On x86-64 that holds for the default DCT;
+  C's vector code for `-dct float` rounds in its own way there, and that for
+  `-dct fast` overflows in rare blocks (P4-369). Before, the chroma of 4:4:4 was
+  not smoothed at all. With 4:2:0, 4:4:0, 4:4:1, 4:1:0 (4x2) and 2x4 the lines
+  below the picture that fill the last MCU row were chosen as without smoothing,
+  which gave other chroma there at many heights, for example at 1080 lines. Files
   without smoothing are the same as before (P4-372).
 - `quality_scaling` takes a quality above 100 for 100, as C's
   `jpeg_quality_scaling` does. `Encoder` calls it, so such a quality ended in a
   panic in builds with overflow checks, which debug builds have. The files of
   other builds are the same as before (P4-373).
 - `Encoder::linear_quality` gives the coarsest tables for every large factor.
-  From 17,747,799 on the products did not fit in 32 bits. That was a panic in
-  builds with overflow checks and arbitrary steps in others (P4-376).
+  From 17,747,799 on the products of the standard tables did not fit in 32 bits,
+  and in `scale_quant_table_linear` with a step of 255 from 8,421,505 on. That
+  was a panic in builds with overflow checks and arbitrary steps in others
+  (P4-376).
 - `read_coefficients` and the lossless transforms refuse a lossless JPEG with
   `JpegError::Unsupported`, as `jpegtran` refuses it. The error was
   `CorruptData` with the text "missing AC Huffman table 0" before.
@@ -447,14 +491,22 @@ and `git log` between tags.
   1.101.0. A decode uses 5.5 KB more working memory, and 21 KB for each pair of
   Huffman tables, at most four; those for the two standard pairs are made once
   per process and kept. The method follows ideas from lamelle-jpeg and Bun;
-  [`docs/PROVENANCE.md`](docs/PROVENANCE.md) names all sources.
+  [`docs/PROVENANCE.md`](docs/PROVENANCE.md) names all sources. Of the
+  pictures measured, only very narrow ones of thousands of lines take longer than
+  in 0.10.2: by up to 8.2% at 4:4:0 and 1 to 7 pixels, by up to 4.0% in gray and
+  1 to 4 pixels, and as WebAssembly by up to 27.2% in strips of 2 to 28 pixels
+  (P4-381).
 - Decoding with `DctMethod::IsFast` is faster on 64-bit Arm and x86-64, where its
   inverse DCT now has vector kernels, ports of libjpeg-turbo's with a shorter way
   for blocks whose coefficients lie in the first four rows and columns. On an
   Intel i5-10400 the 25 files of the README's decode table take 15 to 84% less
   time than in 0.10.2 (60% in the geometric mean), with all changes above, built
   with Rust 1.101.0. The default method, `DctMethod::IsLow`, is more accurate and
-  there not slower: the fast one takes 6% more time in the mean.
+  there not slower: the fast one takes 6% more time in the mean. `tjDecompress2`
+  honours `TJFLAG_FASTDCT` now, which it ignored before, and a 1920x1080 photo
+  takes 6.5 ms with it instead of 13.2. Of the pictures measured, only strips of
+  thousands of lines take longer with the fast method than with the accurate one
+  of 0.10.2, by up to 15.2%: gray ones of 1 to 20 pixels and 4:4:0 ones of 1 to 7.
 - Encoding is faster on x86-64 with AVX2, and `DctMethod::IsFast` is now fast on
   64-bit Arm too. The forward DCT, the quantizer and the zigzag order have new
   kernels that read blocks straight from the planes, for the accurate, the fast
@@ -470,9 +522,10 @@ and `git log` between tags.
   files are the same (#603).
 - Progressive encoding is faster on every target. An AC scan is now read once,
   and its codes are kept in a list between counting and writing. On an Intel
-  i5-10400 60 cases, ten settings of six pictures, take 68 to 83% less time than
-  in 0.10.2 and 65 to 80% less than with libjpeg-turbo 3.2.0: a 1920x1080 photo
-  at 4:2:0 and quality 75 52.5 to 11.8 ms, where C takes 44.2 ms. For that photo
+  i5-10400 60 cases, ten settings of six pictures, take 68.0 to 82.7% less time
+  than in 0.10.2 and 64.8 to 80.4% less than with libjpeg-turbo 3.2.0: a
+  1920x1080 photo at 4:2:0 and quality 75 52.5 to 11.8 ms, where C takes 44.2 ms.
+  For that photo
   the encoder needs at most 20.8 MB beside the pixels, 34.9 MB before. The files
   are the same. The method follows ideas from fastlibjpeg, jpegli and Bun, named
   in [`docs/PROVENANCE.md`](docs/PROVENANCE.md).
@@ -1790,7 +1843,8 @@ First release with the full T1 (Rust crate) + T2 (TurboJPEG 3 cdylib)
 djpeg/cjpeg/jpegtran parity, Pillow/libtiff integration, panic guards
 on all C entry points.
 
-[Unreleased]: https://github.com/developer0hye/libjpeg-turbo-rs/compare/v0.10.2...HEAD
+[Unreleased]: https://github.com/developer0hye/libjpeg-turbo-rs/compare/v0.10.3...HEAD
+[0.10.3]: https://github.com/developer0hye/libjpeg-turbo-rs/compare/v0.10.2...v0.10.3
 [0.10.2]: https://github.com/developer0hye/libjpeg-turbo-rs/compare/v0.10.1...v0.10.2
 [0.10.1]: https://github.com/developer0hye/libjpeg-turbo-rs/compare/v0.10.0...v0.10.1
 [0.10.0]: https://github.com/developer0hye/libjpeg-turbo-rs/compare/v0.9.0...v0.10.0

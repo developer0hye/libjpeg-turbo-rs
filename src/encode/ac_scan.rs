@@ -6,7 +6,7 @@
 //! codes both times. Here the first walk writes them down, and the second one
 //! only looks each of them up in the table. The idea is from fastlibjpeg,
 //! jpegli and Bun (`docs/PROVENANCE.md`). Only a scan with very many codes is
-//! read twice, so that the list never takes more memory than the coefficients.
+//! read twice, so that the codes never take more memory than the coefficients.
 
 use crate::common::error::{JpegError, Result};
 use crate::encode::huff_opt::gen_optimal_table;
