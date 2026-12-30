@@ -1060,16 +1060,13 @@ unsafe fn priv_from_ptr<'a>(priv_ptr: *mut c_void) -> Option<&'a mut DecompressP
 // `jpeg_std_error` — subtask FFI A1-11 #2.
 // ---------------------------------------------------------------------------
 
-/// Default `error_exit` callback. libjpeg's contract says this function
-/// must not return; we implement that via `std::process::abort`. Apps
-/// that want graceful error handling override the callback with a
-/// `longjmp`-style jump.
+/// Default `error_exit` callback, that of `jerror.c`: it prints the message and
+/// ends the program with `EXIT_FAILURE` (P4-160). An application that goes on
+/// after an error installs its own, which leaves with `longjmp` as a rule.
+///
+/// Upstream destroys the object before it leaves, to have temporary files
+/// deleted. This port makes none, and the process gives its memory back.
 unsafe extern "C" fn default_error_exit(cinfo: *mut c_void) {
-    // Emit to stderr then abort. Upstream libjpeg prints the formatted
-    // message; we surface the msg_code + parm to aid debugging.
-    let mut code: c_int = -1;
-    let mut parm0: c_int = 0;
-    let mut parm1: c_int = 0;
     // Read `err` through the `jpeg_common_fields` prefix rather than a full
     // mirror reference. This handler is what `jpeg_Create*`'s ABI guards reach
     // when the caller declared a *smaller* struct — the case those guards
@@ -1077,33 +1074,19 @@ unsafe extern "C" fn default_error_exit(cinfo: *mut c_void) {
     // undefined on exactly the path being made safe. It would also be the
     // wrong mirror half the time: the compressor shares this handler.
     if !cinfo.is_null() {
-        // SAFETY: `err` is the first field of every jpeg object, so it is
+        // SAFETY: `err` is the first field of every JPEG object, so it is
         // inside whatever the caller allocated, whichever ABI it compiled
-        // against.
-        let err_ptr: *mut JpegErrorMgr = unsafe { (cinfo as *const *mut JpegErrorMgr).read() };
-        if !err_ptr.is_null() {
-            // SAFETY: `err` points at a caller-owned `jpeg_error_mgr`; only
-            // raw reads, since this may run while the shim still holds
-            // pointers into the same object.
-            unsafe {
-                code = std::ptr::addr_of!((*err_ptr).msg_code).read();
-                let parm: *const u8 = std::ptr::addr_of!((*err_ptr).msg_parm) as *const u8;
-                let width: usize = std::mem::size_of::<c_int>();
-                let mut bytes: [u8; std::mem::size_of::<c_int>()] = Default::default();
-                std::ptr::copy_nonoverlapping(parm, bytes.as_mut_ptr(), width);
-                parm0 = c_int::from_ne_bytes(bytes);
-                std::ptr::copy_nonoverlapping(parm.add(width), bytes.as_mut_ptr(), width);
-                parm1 = c_int::from_ne_bytes(bytes);
+        // against. The hook may write to its manager, so only raw reads.
+        unsafe {
+            let err: *mut JpegErrorMgr = (cinfo as *const *mut JpegErrorMgr).read();
+            if !err.is_null() {
+                if let Some(output_message) = std::ptr::addr_of!((*err).output_message).read() {
+                    output_message(cinfo);
+                }
             }
         }
     }
-    // Both parameters: the ABI guards are `ERREXIT2`, and reporting only the
-    // first turns "library is 80, caller expects 70" into a bare 80.
-    eprintln!(
-        "libjpeg-turbo-rs: fatal JPEG error (msg_code={}, parm0={}, parm1={})",
-        code, parm0, parm1
-    );
-    std::process::abort();
+    std::process::exit(1);
 }
 
 unsafe extern "C" fn default_emit_message(cinfo: *mut c_void, msg_level: c_int) {
