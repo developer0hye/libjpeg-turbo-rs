@@ -140,6 +140,9 @@ and `git log` between tags.
   96 unless `TJFLAG_ACCURATEDCT` is given, because TurboJPEG 2.x uses the fast
   DCT there. This library has no vector code for that forward DCT yet;
   `TJFLAG_ACCURATEDCT` selects the one used so far.
+- `jpeg_set_defaults` and `jpeg_simple_progression` leave lossless mode, as
+  libjpeg-turbo's do (P4-362). A compressor that had written a lossless image
+  wrote every later one lossless too.
 - The raw-data and coefficient readers of the Rust API (`decompress_raw`,
   `Decoder::decode_raw`, `Decoder::into_raw_strips`, `read_coefficients`), and
   with them the YUV decoders, the transforms and `tj3Transform`, refuse a

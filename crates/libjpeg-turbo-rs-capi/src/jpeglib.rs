@@ -10328,6 +10328,12 @@ pub unsafe extern "C" fn jpeg_set_defaults(cinfo: *mut c_void) {
             Some(c) => c,
             None => return,
         };
+        // Back to lossy compression, before the colorspace is chosen
+        // (jcparam.c:224). The compressor may have written a lossless image.
+        if let Some(priv_state) = unsafe { priv_compress_from_ptr(c.master) } {
+            priv_state.lossless_predictor = 0;
+            priv_state.lossless_point_transform = 0;
+        }
         // JPEG_LIB_VERSION >= 70: 1:1 scaling by default.
         c.scale_num = 1;
         c.scale_denom = 1;
@@ -11376,6 +11382,19 @@ pub unsafe extern "C" fn jpeg_simple_progression(cinfo: *mut c_void) {
             None => return,
         };
         c.progressive_mode = 1;
+        // A progressive image is lossy. Upstream leaves lossless mode here,
+        // and chooses the colorspace again if it does (jcparam.c:488-491).
+        let was_lossless: bool = match unsafe { priv_compress_from_ptr(c.master) } {
+            Some(priv_state) => {
+                priv_state.lossless_point_transform = 0;
+                std::mem::take(&mut priv_state.lossless_predictor) != 0
+            }
+            None => false,
+        };
+        if was_lossless {
+            // SAFETY: the caller's `cinfo`; `c` is not used after this.
+            unsafe { jpeg_default_colorspace(cinfo) };
+        }
     })
 }
 

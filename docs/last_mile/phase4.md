@@ -20254,3 +20254,25 @@ A line holds the results, a digest of the output and all seven parameters.
 Before the repair 241 lines differed, and the review's sequence
 (`a_decompression_does_not_turn_the_next_file_upside_down`) failed
 (`tests/capi_p4_361_legacy_flags.rs`).
+
+## P4-362. A Compressor Stayed Lossless After `jpeg_set_defaults` — **CLOSED 2026-12-30**
+
+Found 2026-12-30 by going through what one image leaves for the next on the
+same `jpeg_compress_struct`. Upstream keeps the lossless mode in
+`cinfo->master`. `jpeg_set_defaults` clears it (`jcparam.c:224`), and
+`jpeg_simple_progression` clears it and chooses the colorspace again
+(`jcparam.c:488-491`). The shim keeps the mode in its private state, where only
+`jpeg_enable_lossless` wrote. After one lossless image, every later one of that
+compressor was lossless, whatever it asked for.
+
+Both functions leave the mode now. The checks of `jpeg_enable_lossless`
+itself are P4-107.
+
+**Status (2026-12-30): closed.** `examples/compressor_reuse_oracle.c` writes
+two images with one compressor: the first with one of 22 settings or none, as
+scanlines, raw data or coefficients, and finished, aborted or reset with
+`jpeg_abort`; the second after a new `jpeg_set_defaults` and, for the settings
+that the shim serves, without one. The 219 second images equal stock 3.2.0's.
+18 of them differed before the repair, and 6 or 3 differ if only one of the
+two functions has it (`tests/capi_p4_362_compressor_reuse.rs`). A second image
+that is started with `write_all_tables` false is P4-87.
