@@ -783,7 +783,7 @@ mod tests {
                 // The reader stands in front of the rest.
                 assert_eq!(
                     reader.read_bits(8),
-                    rest.first().copied().unwrap_or(0).into()
+                    u16::from(rest.first().copied().unwrap_or(0))
                 );
             }
         }

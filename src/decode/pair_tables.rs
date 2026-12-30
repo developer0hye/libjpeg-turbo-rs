@@ -14,7 +14,7 @@
 //! coefficient in the entry: stb_image and zune-jpeg
 //! (<https://github.com/etemesi254/zune-image>). The code is this library's own.
 
-use crate::common::huffman_table::{std_huffman_tables, HuffmanTable, OnceBox};
+use crate::common::huffman_table::{made_std_huffman_tables, HuffmanTable, OnceBox};
 use crate::common::quant_table::ZIGZAG_ORDER;
 use alloc::vec::Vec;
 
@@ -496,7 +496,7 @@ impl PairTables {
     /// [`HuffmanTable::build`] accepts but no encoder makes: more codes of a
     /// length than there are, or too many long ones.
     pub(crate) fn add_to(all: &mut Vec<Self>, dc: &HuffmanTable, ac: &HuffmanTable) -> bool {
-        if all.try_reserve(1).is_err() {
+        if all.try_reserve_exact(1).is_err() {
             return false;
         }
         all.push(Self::EMPTY);
@@ -527,31 +527,40 @@ impl PairTables {
 
     /// The tables of the process, if `dc` and `ac` are the two of Annex K for
     /// luminance or the two for chrominance, which most files use. `None` also
-    /// if there was no memory for them when they were first asked for.
+    /// if they are not made yet and there is no memory for them.
     pub(crate) fn of_annex_k(dc: &HuffmanTable, ac: &HuffmanTable) -> Option<&'static Self> {
-        static PAIRS: [OnceBox<Vec<PairTables>>; 2] = [OnceBox::new(), OnceBox::new()];
-        let [dc_luma, dc_chroma, ac_luma, ac_chroma] = std_huffman_tables();
+        static PAIRS: [OnceBox<[PairTables; 1]>; 2] = [OnceBox::new(), OnceBox::new()];
+        // Before they are made, no table is one of them.
+        let [dc_luma, dc_chroma, ac_luma, ac_chroma] = made_std_huffman_tables()?;
         let is =
             |pair: [&HuffmanTable; 2]| core::ptr::eq(dc, pair[0]) && core::ptr::eq(ac, pair[1]);
-        let pair: &OnceBox<Vec<PairTables>> = if is([dc_luma, ac_luma]) {
+        let pair: &OnceBox<[PairTables; 1]> = if is([dc_luma, ac_luma]) {
             &PAIRS[0]
         } else if is([dc_chroma, ac_chroma]) {
             &PAIRS[1]
         } else {
             return None;
         };
-        let made = || {
-            let mut tables: Vec<Self> = Vec::new();
-            Self::add_to(&mut tables, dc, ac);
-            tables
+        let [tables] = match pair.get() {
+            Some(made) => made,
+            None => {
+                // A `Vec` can be refused memory, a `Box` cannot. One that is full
+                // becomes a box without another allocation.
+                let mut tables: Vec<Self> = Vec::new();
+                if !Self::add_to(&mut tables, dc, ac) {
+                    return None;
+                }
+                pair.publish(tables.into_boxed_slice().try_into().ok()?)
+            }
         };
-        pair.get_or_init(made).first()
+        Some(tables)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::common::huffman_table::std_huffman_tables;
     use crate::decode::random_scan_tests::{Code, Random};
 
     /// What some bits of a scan mean for a block.

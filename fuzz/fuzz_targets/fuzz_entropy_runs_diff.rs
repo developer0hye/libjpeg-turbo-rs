@@ -12,8 +12,16 @@
 //! coefficients show best, and once more with an option taken from its length.
 
 use libfuzzer_sys::fuzz_target;
+#[cfg(fuzzing)]
 use libjpeg_turbo_rs::fuzzing::without_entropy_runs;
 use libjpeg_turbo_rs::{Decoder, PixelFormat, ScalingFactor};
+
+/// `cargo fuzz` sets `cfg(fuzzing)`. Without it, as in an editor, this file can
+/// be checked but not run: the library cannot switch the runs off then.
+#[cfg(not(fuzzing))]
+fn without_entropy_runs<T>(_: impl FnOnce() -> T) -> T {
+    panic!("build this target with `cargo fuzz`, which sets `cfg(fuzzing)`")
+}
 
 // See fuzz_decompress_lenient.rs for the rationale behind this cap.
 const MAX_FUZZ_PIXELS: u64 = 1_048_576;

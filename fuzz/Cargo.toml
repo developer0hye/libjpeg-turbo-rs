@@ -26,6 +26,10 @@ members = ["."]
 [profile.release]
 debug = 1
 
+# `cargo fuzz` sets `cfg(fuzzing)`.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(fuzzing)'] }
+
 [[bin]]
 name = "fuzz_decompress"
 path = "fuzz_targets/fuzz_decompress.rs"

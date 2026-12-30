@@ -303,14 +303,26 @@ impl<T: 'static> OnceBox<T> {
     }
 
     pub(crate) fn get_or_init(&self, init: impl FnOnce() -> T) -> &'static T {
-        use core::sync::atomic::Ordering;
-        let existing = self.ptr.load(Ordering::Acquire);
-        if !existing.is_null() {
-            // SAFETY: non-null implies a previous Release publish of a
-            // leaked Box; the pointee outlives the process.
-            return unsafe { &*existing };
+        match self.get() {
+            Some(value) => value,
+            None => self.publish(Box::new(init())),
         }
-        let boxed: *mut T = alloc::boxed::Box::into_raw(alloc::boxed::Box::new(init()));
+    }
+
+    /// The value, if there is one yet.
+    pub(crate) fn get(&self) -> Option<&'static T> {
+        let existing = self.ptr.load(core::sync::atomic::Ordering::Acquire);
+        // SAFETY: non-null implies a previous Release publish of a
+        // leaked Box; the pointee outlives the process.
+        unsafe { existing.as_ref() }
+    }
+
+    /// Publishes `value`, unless another thread was faster, and returns what
+    /// is published. The caller allocates: a decode has to go on without the
+    /// value when there is no memory for it.
+    pub(crate) fn publish(&self, value: Box<T>) -> &'static T {
+        use core::sync::atomic::Ordering;
+        let boxed: *mut T = Box::into_raw(value);
         match self.ptr.compare_exchange(
             core::ptr::null_mut(),
             boxed,
@@ -324,8 +336,8 @@ impl<T: 'static> OnceBox<T> {
                 // Another thread won: reclaim ours, use theirs.
                 // SAFETY: `boxed` came from Box::into_raw above and was
                 // never published, so we hold the only reference.
-                drop(unsafe { alloc::boxed::Box::from_raw(boxed) });
-                // SAFETY: as in the fast path above.
+                drop(unsafe { Box::from_raw(boxed) });
+                // SAFETY: as in `get`.
                 unsafe { &*winner }
             }
         }
@@ -349,7 +361,6 @@ const ANNEX_K: [(&[u8; 17], &[u8]); 4] = [
 /// luminance, `[3]` AC chrominance — mirroring libjpeg-turbo's
 /// `std_huff_tables()` slot assignment (DC/AC slots 0 and 1).
 pub fn std_huffman_tables() -> &'static [Arc<HuffmanTable>; 4] {
-    static STD_TABLES: OnceBox<[Arc<HuffmanTable>; 4]> = OnceBox::new();
     STD_TABLES.get_or_init(|| {
         // The Annex K constants are compile-time valid; `build` cannot fail.
         ANNEX_K.map(|(bits, values)| {
@@ -357,6 +368,14 @@ pub fn std_huffman_tables() -> &'static [Arc<HuffmanTable>; 4] {
         })
     })
 }
+
+/// [`std_huffman_tables`], if something has asked for them before. Unlike the
+/// first call of that function, this one never allocates.
+pub(crate) fn made_std_huffman_tables() -> Option<&'static [Arc<HuffmanTable>; 4]> {
+    STD_TABLES.get()
+}
+
+static STD_TABLES: OnceBox<[Arc<HuffmanTable>; 4]> = OnceBox::new();
 
 #[cfg(test)]
 mod tests_for_segment {

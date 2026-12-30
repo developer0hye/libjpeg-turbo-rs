@@ -424,7 +424,7 @@ mod tests {
             let (found, mcus) = with_runs_from(1, decode);
             let what = format!("{width} pixels, {format:?}, {sampling:?}: {mcus} MCUs");
             assert_eq!(none, 0, "{what}");
-            assert_eq!(mcus == 0, is_narrow, "{what}");
+            assert_eq!(mcus == 0, is_narrow || !IS_USED, "{what}");
             assert!(found == by_loops, "{what}");
         }
     }
@@ -446,7 +446,8 @@ mod tests {
         let decode = || Decoder::new(&jpeg).unwrap().decode_image().unwrap().data;
         let (by_loops, _) = with_runs_from(usize::MAX, decode);
         let (found, mcus) = with_runs_from(LEAST_BYTES[1], decode);
-        assert_eq!(mcus, 16, "only those of the last scan");
+        let of_the_last_scan: usize = if IS_USED { 16 } else { 0 };
+        assert_eq!(mcus, of_the_last_scan);
         assert!(found == by_loops);
     }
 
@@ -476,7 +477,7 @@ mod tests {
         assert!(jpeg.len() > 190 * width * height / 64);
         let decode = || Decoder::new(&jpeg).unwrap().decode_image().unwrap().data;
         let (_, mcus) = with_runs_from(0, decode);
-        assert_eq!(mcus, width * height / 64);
+        assert_eq!(mcus, if IS_USED { width * height / 64 } else { 0 });
     }
 
     /// Components share the tables of one pair, but only of the same pair.
@@ -753,7 +754,11 @@ mod tests {
             }
         }
         // The comparison would mean nothing without MCUs from runs.
-        let least: usize = if cfg!(miri) { 1 } else { 100_000 };
+        let least: usize = match (IS_USED, cfg!(miri)) {
+            (false, _) => 0,
+            (true, true) => 1,
+            (true, false) => 100_000,
+        };
         assert!(from_runs.iter().all(|&mcus| mcus >= least), "{from_runs:?}");
     }
 }
