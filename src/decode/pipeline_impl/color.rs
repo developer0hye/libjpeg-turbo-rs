@@ -1,11 +1,12 @@
 use super::{Decoder, Image};
 use crate::common::error::{DecodeWarning, JpegError, Result};
 use crate::common::try_alloc::{
-    try_clone_opt, try_clone_opt_string, try_clone_saved_markers, try_reserved_vec,
+    try_clone_opt, try_clone_opt_string, try_clone_saved_markers, try_filled_vec, try_reserved_vec,
     try_zeroed_bytes,
 };
 use crate::common::types::{ColorSpace, DctMethod, FrameHeader, PixelFormat};
 use crate::decode::{idct_extended, idct_scaled};
+use crate::simd::{half_chroma_scratch_len, HalfChromaRow};
 use alloc::{borrow::Cow, format, string::String, vec::Vec};
 
 /// Pack the merged kernels' RGB rows in little-endian RGB565. Keeping
@@ -186,6 +187,83 @@ pub(super) fn fancy_h2v2_row_dispatch(
 
     #[allow(unreachable_code)]
     crate::decode::upsample::fancy_h2v2_row(cur, neighbor, output, in_width);
+}
+
+/// Converts rows whose chroma has half the columns of luma (4:2:0 and 4:2:2),
+/// with fancy upsampling: in one pass where there is a kernel for that, else by
+/// upsampling a row of each plane first.
+pub(super) struct HalfChromaRows<'s> {
+    format: PixelFormat,
+    kernel: Option<HalfChromaRow>,
+    /// The kernel's scratch memory; empty without one.
+    sums: Vec<i16>,
+    /// A row of each plane as wide as luma; empty with a kernel.
+    cb: &'s mut [u8],
+    cr: &'s mut [u8],
+}
+
+impl<'s> HalfChromaRows<'s> {
+    /// The bytes of `upsampled` that `new` asks for: two rows of `full_width`
+    /// samples, or none where a kernel does without them.
+    ///
+    /// The caller owns them, so that a decode that needs other rows as well
+    /// allocates once.
+    pub(super) fn upsampled_len(
+        decoder: &Decoder<'_>,
+        format: PixelFormat,
+        full_width: usize,
+    ) -> Result<usize> {
+        match (decoder.routines.half_chroma_row)(format) {
+            Some(_) => Ok(0),
+            None => crate::common::layout::checked_span(&[full_width, 2], "upsample row scratch"),
+        }
+    }
+
+    /// For rows of `columns` chroma samples.
+    pub(super) fn new(
+        decoder: &Decoder<'_>,
+        format: PixelFormat,
+        columns: usize,
+        upsampled: &'s mut [u8],
+    ) -> Result<Self> {
+        let kernel: Option<HalfChromaRow> = (decoder.routines.half_chroma_row)(format);
+        let words: usize = kernel.map_or(0, |_| half_chroma_scratch_len(columns));
+        let (cb, cr): (&mut [u8], &mut [u8]) = upsampled.split_at_mut(upsampled.len() / 2);
+        Ok(Self {
+            format,
+            kernel,
+            sums: try_filled_vec(words, 0i16, "upsample row scratch")?,
+            cb,
+            cr,
+        })
+    }
+
+    /// Converts row `row_index` of the output, which has `y.len()` pixels.
+    /// `near` and `far` are the nearest and the second nearest rows of Cb and
+    /// Cr; 4:2:2 has no second nearest row.
+    #[inline]
+    pub(super) fn convert(
+        &mut self,
+        decoder: &Decoder<'_>,
+        y: &[u8],
+        near: [&[u8]; 2],
+        far: Option<[&[u8]; 2]>,
+        out: &mut [u8],
+        row_index: usize,
+    ) {
+        if let Some(kernel) = self.kernel {
+            return kernel(y, near, far, &mut self.sums, out);
+        }
+        let columns: usize = near[0].len();
+        if let Some(far) = far {
+            fancy_h2v2_row_dispatch(near[0], far[0], self.cb, columns);
+            fancy_h2v2_row_dispatch(near[1], far[1], self.cr, columns);
+        } else {
+            decoder.fancy_upsample_h2v1(near[0], columns, self.cb);
+            decoder.fancy_upsample_h2v1(near[1], columns, self.cr);
+        }
+        decoder.color_convert_row(self.format, y, self.cb, self.cr, out, y.len(), row_index);
+    }
 }
 
 /// Run `fancy_h2v2_row_dispatch` (NEON, AVX2, SSE2, or scalar) on each row of a strided plane.
@@ -1062,8 +1140,9 @@ impl<'a> Decoder<'a> {
     /// path so the rounding behaviour cannot silently diverge.
     #[inline(always)]
     pub(super) fn fancy_h1v2_row(cur: &[u8], adj: &[u8], out: &mut [u8], width: usize, bias: u16) {
-        for i in 0..width {
-            out[i] = ((3 * cur[i] as u16 + adj[i] as u16 + bias) >> 2) as u8;
+        let columns = cur[..width].iter().zip(&adj[..width]);
+        for (out, (&cur, &adj)) in out[..width].iter_mut().zip(columns) {
+            *out = ((3 * u16::from(cur) + u16::from(adj) + bias) >> 2) as u8;
         }
     }
 
@@ -1934,6 +2013,116 @@ mod fancy_h2v2_row_dispatch_tests {
                 fancy_h2v2_row_dispatch(&cur, &neighbor, &mut actual, width);
                 assert_eq!(actual, expected, "width {width}");
             }
+        }
+    }
+}
+
+/// Whole decodes with the routines of this CPU against decodes with the scalar
+/// ones: the same pixels for every sampling, format, size and crop.
+///
+/// This holds the rows that upsample and convert in one pass, and their
+/// drivers, to upsampling first and converting then. It is no reference of its
+/// own for a single kernel: the scalar routines still use this CPU's inverse
+/// DCT, 4:2:0 chroma filter and conversion to formats other than RGB.
+/// `simd::kernel_bounds_tests` compares each row kernel with scalar code, and
+/// `tests/baseline_strip_parity.rs` compares whole images with djpeg.
+///
+/// Miri builds without the `simd` feature and has nothing to compare.
+#[cfg(test)]
+#[cfg(feature = "simd")]
+mod row_kernel_tests {
+    use crate::common::types::{PixelFormat, Subsampling};
+    use crate::simd::simd_parity_tests::Mulberry32;
+    use crate::{Decoder, Encoder};
+
+    const FORMATS: [PixelFormat; 12] = [
+        PixelFormat::Rgb,
+        PixelFormat::Bgr,
+        PixelFormat::Rgba,
+        PixelFormat::Bgra,
+        PixelFormat::Rgbx,
+        PixelFormat::Bgrx,
+        PixelFormat::Argb,
+        PixelFormat::Abgr,
+        PixelFormat::Xrgb,
+        PixelFormat::Xbgr,
+        PixelFormat::Rgb565,
+        PixelFormat::Grayscale,
+    ];
+
+    #[test]
+    fn decodes_equal_those_with_the_scalar_routines() {
+        let mut rng: Mulberry32 = Mulberry32::new(0xDEC0_0001);
+        let mut below = |n: u32| -> usize { (rng.next_u32() % n) as usize };
+        for case in 0..1200 {
+            let sampling: Subsampling = [
+                Subsampling::S420,
+                Subsampling::S422,
+                Subsampling::S440,
+                Subsampling::S444,
+            ][below(4)];
+            let is_gray: bool = below(6) == 0;
+            let (width, height) = (
+                1 + below(if case % 8 == 0 { 300 } else { 80 }),
+                1 + below(40),
+            );
+            // Slopes with noise: neighbouring samples differ, so a shifted or a
+            // repeated column shows, and the colors leave 0..=255 on both sides.
+            let (slope_x, slope_y, noise) = (below(9), below(9), 1 + below(120));
+            let channels: usize = if is_gray { 1 } else { 3 };
+            let mut pixels: Vec<u8> = Vec::with_capacity(channels * width * height);
+            for y in 0..height {
+                for x in 0..width {
+                    for channel in 0..channels {
+                        let v: usize = x * slope_x * (channel + 1) + y * slope_y;
+                        pixels.push((v + below(noise as u32)) as u8);
+                    }
+                }
+            }
+            let input: PixelFormat = if is_gray {
+                PixelFormat::Grayscale
+            } else {
+                PixelFormat::Rgb
+            };
+            let is_progressive: bool = below(4) == 0;
+            let jpeg: Vec<u8> = Encoder::new(&pixels, width, height, input)
+                .quality([60, 85, 95, 100][below(4)])
+                .subsampling(sampling)
+                .progressive(is_progressive)
+                .encode()
+                .expect("encode");
+            let format: PixelFormat = FORMATS[below(12)];
+            let crop: Option<(usize, usize, usize, usize)> = (below(3) == 0).then(|| {
+                let (x, y) = (below(width as u32), below(height as u32));
+                (
+                    x,
+                    y,
+                    1 + below((width - x) as u32),
+                    1 + below((height - y) as u32),
+                )
+            });
+            let is_fast: bool = below(4) == 0;
+            let decode = |is_scalar: bool| -> (usize, usize, Vec<u8>) {
+                let mut decoder: Decoder<'_> = Decoder::new(&jpeg).expect("header");
+                if is_scalar {
+                    decoder.routines = crate::simd::scalar::routines();
+                    decoder.force_scalar = true;
+                }
+                decoder.set_output_format(format);
+                decoder.set_fast_upsample(is_fast);
+                if let Some((x, y, w, h)) = crop {
+                    decoder.set_crop_region(x, y, w, h);
+                }
+                let image = decoder.decode_image().expect("decode");
+                (image.width, image.height, image.data)
+            };
+            let (want, got) = (decode(true), decode(false));
+            let first: Option<usize> = want.2.iter().zip(&got.2).position(|(a, b)| a != b);
+            assert!(
+                want == got,
+                "case {case}: {width}x{height} {sampling:?} to {format:?}, gray {is_gray}, \
+                 progressive {is_progressive}, fast {is_fast}, crop {crop:?}: byte {first:?} differs"
+            );
         }
     }
 }

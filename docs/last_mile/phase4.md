@@ -635,6 +635,8 @@ P3-3's closure (2026-05-06; corrected 2026-05-10) explicitly scoped the allowlis
 
 **P4-31 corpus evidence (2026-07-13).** The newly exercised tracked seed `24fd23785278a9577686f501e17ee8164f8b977b` is accepted by `djpeg -strict` and exposes this family on a valid 144x16 arithmetic-progressive grayscale stream: Rust and C coefficient buffers and quantization tables match exactly, but decoded pixels differ with and without block smoothing. The observed maximum is backend-specific: 34 on AArch64 NEON and 255 with scalar dispatch, while the x86 AVX2 path can already match C. Four blocks contain rows-1–7-non-zero dequantized values above the i16 range (maximum absolute dequantized coefficient 92280, with zigzag coefficients aligned to natural-order quantization entries). `tests/sof10_decode.rs::tracked_arithmetic_progressive_gray_is_pinned_to_p4_20` isolates and pins the scalar result, and the corpus runner records the native backend result rather than misattributing it to arithmetic entropy decode. This evidence broadens the implementation audit beyond the original x86-SSE2-only hypothesis to the scalar/pass-2 and AArch64 paths.
 
+**The AVX2 half is settled (2026-12-30).** The text above calls AVX2 "already correct", which was true only of its full path. For blocks with rows 1–7 zero it fell back to the scalar transform, or to a fill for a lone DC, and there it left C as the paragraph on the pass-2 row path says: of 4 million drawn blocks of eight kinds, 55,073 differed from the `jsimd_idct_islow_avx2` of an x86-64 libjpeg-turbo 3.2.0, 54,215 of them of the kind with coefficients in row 0 alone. The AVX2 transform has been rewritten (`src/simd/x86_64/avx2_idct_sums.rs`): it handles the blocks for which no 16-bit sum can wrap, and leaves the others to the port of `jidctint-avx2.asm`, which now takes C's shortcut for rows 1–7 zero as well (`psllw`, then the full pass 2 with its saturating pack). None of the 4 million blocks differs any more. `blocks_transform_as_in_c` and `blocks_at_the_limit_transform_as_in_c` hold it to a scalar model of the assembler code. Still open: the SSE2 full path, the scalar pass-2 row store, and the scalar and AArch64 behaviour on the P4-31 seed.
+
 ## P4-21. Decoder Rejects Non-Standard Sampling Where a Chroma Component Out-Samples Luma — **OPEN**
 
 **Motivation.** A local 10,000-iteration `fuzz_decode_diff_c` smoke sweep found a 15×9 baseline fixture with sampling factors `Y=h1v1, Cb=h1v1, Cr=h3v1` (artifact `acc_x86_5327.jpg`). `djpeg` decodes it to a 15×9 RGB raster; our decoder rejects it with `CorruptData("chroma upsample factor zero: cb=1x1 cr=0x1")`. Because djpeg accepts and Rust rejects, the differential fuzzer's `(Some, Rejected)` arm would panic "drop-in regression" — a latent (rare) Fuzz Smoke failure.
@@ -11865,8 +11867,8 @@ twins for legs without a sanitizer:
 
 `.github/workflows/sanitizers.yml`'s `asan` and `ubsan` jobs already ran every
 lib unit test; they now also fail on a runner without AVX2 (where these tests
-compare fallbacks) and re-run `-- kernel_bounds_tests`, requiring the six (seven since 2026-11-11)
-x86_64 tests to pass. `tests/sanitizer_coverage_gate.rs` holds that step's
+compare fallbacks) and re-run `-- kernel_bounds_tests`, requiring the six (seven since 2026-11-11, nine
+since 2026-12-30) x86_64 tests to pass. `tests/sanitizer_coverage_gate.rs` holds that step's
 count to the modules' `#[test]`s and rejects, each driven over a mutation of
 the real workflow: a dropped `pull_request` trigger or an added `paths`
 filter; a job's `RUSTFLAGS` dropped or overridden at step level; a filter,
@@ -11905,7 +11907,7 @@ sub-invariant or a CI leg, not an untested site) and are context.
    `encode_ac_sparse_lsb` (`src/encode/huffman_encode.rs`, 2 sites,
    `#[allow(dead_code)]`), `encode_mcu_420_half_chroma`
    (`src/encode/pipeline_impl/mcu.rs`, 4 sites, `pub(super)`, never
-   called) and `transpose_8x8_i16` (`src/simd/x86_64/avx2_idct.rs:481`, 1
+   called) and `transpose_8x8_i16` (`src/simd/x86_64/avx2_idct.rs:450`, 1
    site, `#[allow(dead_code)]`, carrying `#[target_feature(enable = "avx2")]`
    over SSE2-only intrinsics). Verified by `grep -rn <name> src/ crates/
    tests/ benches/ examples/`, which finds only the definition. Unreachable
@@ -11950,6 +11952,8 @@ sub-invariant or a CI leg, not an untested site) and are context.
    only, never produces.
    **Delivered 2026-10-07**, with the wrapper fixed rather than the gap only
    exercised: `avx2_merged_h2v2_short_second_{luma,output}_row_is_refused`.
+   Since 2026-12-30 there is no `avx2_merged_h2v2_inner`: the wrapper cuts all
+   six slices to length and calls `convert_rows`, which is safe code.
 6. **Four C-ABI entry points have no test at all** and are executed by no
    leg: `tj3LoadImage12`, `tj3LoadImage16`, `tj3SaveImage12` and
    `tj3SaveImage16` (`crates/libjpeg-turbo-rs-capi/src/imageio.rs`). Each
@@ -17006,8 +17010,8 @@ which did.
 **Dedicated machine (decisive).** Intel Core i5-10400 (Comet Lake, AVX2),
 Ubuntu 24.04, `rustc` 1.100.0, 1-minute load under 0.10 at the start and no
 login during either batch. Turbo was on and the governor `powersave` (no
-root on that machine to change either, so not the fixed-clock setup
-of `README.md`'s i5-10400 decoding table); the pinned core read 4.0 to 4.3 GHz before and
+root on that machine to change either, so not the fixed-clock setup of the
+i5-10400 decoding table that `README.md` had until 2026-12-30); the pinned core read 4.0 to 4.3 GHz before and
 after every process but the first. The `experiments/downstream` consumer was built
 once from `v0.9.0` (`47ff06c`, "before") and once from `a5fe11a` ("after"),
 and the two binaries were run alternately, one fresh process per
@@ -19828,6 +19832,53 @@ that a caller makes by hand have such steps.
 **Acceptance criteria.** All paths write C's file for these steps, or refuse
 them, and a test covers 8,192 and one of its multiples on every backend.
 
+## P4-350. The Compiler Adds Instructions to the x86-64 Kernels That Still Use Pack and Shuffle Intrinsics — **OPEN**
+
+**GitHub:** none; found on 2026-12-29 while the AVX2 decode kernels were
+rewritten.
+
+**What it is.** The machine code of the x86-64 kernels is not what their
+source says, and how far it is off depends on the Rust version:
+
+- Rust 1.96.0, 1.97.0 and 1.98.0 define `_mm_packs_epi32`,
+  `_mm_packus_epi16` and their 256-bit forms as a clamp, a narrowing and a
+  shuffle, and leave the clamp (`pmaxs*` and `pmins*`) in front of the pack
+  instruction, which saturates anyway. 1.95.0 and older ones do not. 1.99.0
+  to 1.101.0 do not either, but for 8 clamps that 1.100.0 and 1.101.0 leave in
+  `sse2_idct_islow_core`.
+- In every version that was read (1.87.0 to 1.101.0) LLVM takes chains of
+  unpacks, packs, blends and permutes apart and builds them anew, at times
+  from more shuffles. Intel cores before Ice Lake run one shuffle per cycle.
+
+The output is right; only time is lost. On an i5-10400 `main` at 8d020857
+decodes baseline 4:2:0 photos of 320x240 and more in 3 to 7% less time when it
+is built with 1.101.0 instead of 1.98.0, all differences between the two
+compilers together.
+
+The AVX2 kernels for colour conversion, upsampling to colours, merged
+upsampling, gray rows and the inverse DCT of ordinary blocks are out of it
+since 2026-12-30: their packs and shuffles are functions of one `asm!`
+instruction each (`src/simd/x86_64/ymm.rs`).
+
+**What is left**, needless clamps with 1.98.0 by function: 24 in
+`idct_as_in_c`, the inverse DCT of damaged and other rare blocks, 24 in each
+forward DCT (`avx2_fdct_islow`, `avx2_extract_fdct_quantize`,
+`avx2_downsample_h2v1_fdct_quantize`, `avx2_downsample_h2v2_fdct_quantize`),
+12 in each colour conversion of the encoder
+(`avx2_color_encode.rs`), 16 to 24 in `sse2_idct_islow_core`, 6 in
+`sse2_ycbcr_to_rgb_row`, 2 in each SSE2 upsampling kernel. The AVX2
+upsampling rows, which RGB565 output still uses, and
+`avx2_downsample_h2v2_plane` have no clamps but use the same intrinsics. Not
+looked at: the narrowing intrinsics of WebAssembly and NEON.
+
+**Acceptance criteria.**
+
+1. For each kernel above, the time with and without pinned instructions on
+   an Intel core older than Ice Lake, with the oldest and the newest
+   supported Rust version; the faster form stays. SSE2 kernels need the
+   non-VEX forms of the instructions.
+2. A note in `experiments/` for what was tried and dropped.
+
 ## P4-357. Float Decoding Differs From `djpeg -dct float` in Some Samples — **OPEN**
 
 **GitHub:** none. Found by an independent check of #803, which does not change
@@ -19881,3 +19932,37 @@ difference. The other 271 pictures have none on either machine.
 
 **Acceptance criteria.** That picture decodes like `djpeg -dct fast` on x86-64
 too, at 1/1 and 1/2, by a 16-bit kernel or by wrapping in the scalar one.
+
+## P4-359. Scales Other Than 1/4, 1/2 and 1/1 Clamp Samples Where C Wraps Them — **OPEN**
+
+**GitHub:** none. Known from comments in the code, measured on 2026-12-30 with
+the AVX2 kernels.
+
+**What it is.** `level_shift_clamp` (`src/decode/idct_extended.rs`,
+`src/decode/idct_scaled.rs`) limits a sample to 0 to 255. `jidctint.c` and
+`jidctred.c` look it up in `range_limit[value & RANGE_MASK]`, which is the same
+for -512 to 511 and wraps beyond. The range is left by blocks that no picture
+gives, as in corrupt or hand-made files. Six gray files of 128x128 with random
+coefficients of up to ±1023, against `djpeg` of libjpeg-turbo 3.2.0 on x86-64
+with AVX2 (under Rosetta) and on an Apple M2:
+
+| Quantization step | Coefficients set | 2/8, 4/8, 8/8 | 1/8 | 3/8 | 5/8 to 7/8 | 9/8 to 16/8 |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 64 of 64 | 0 | 0 | 1.8% | 16.5 to 30.2% | 33.5 to 34.6% |
+| 4 | 6 of 64 | 0 | 0 | 7.6% | 21.7 to 32.9% | 36.9 to 38.1% |
+| 16 | 6 of 64 | 0 | 6.2% | 27.3% | 46.5 to 55.2% | 55.1 to 56.4% |
+| 16 | 64 of 64 | 0 | 60.9% | 57.6% | 60.4 to 61.8% | 60.2 to 61.3% |
+| 255 | 6 of 64 | 0 | 8.6% | 31.8% | 50.7 to 59.7% | 60.6 to 62.4% |
+| 255 | 64 of 64 | 0 | 62.5% | 63.8% | 61.5 to 63.4% | 62.3 to 63.2% |
+
+The columns give the share of samples that differ, the same on both machines.
+2/8, 4/8 and 8/8 have vector kernels there, and those wrap and saturate like
+C's. Without AVX2 8/8 differs too, on up to 52.9% of the samples (P4-20).
+
+**Hypothesis (not checked).** The clamp explains it where the 32-bit sums do not
+wrap. C on a 64-bit system computes in 64 bits, so the first pass may differ as
+well for the largest steps.
+
+**Acceptance criteria.** The six files decode like `djpeg` at all 16 scales, on
+x86-64 and AArch64, and in a build without vector kernels like `djpeg` with
+`JSIMD_FORCENONE=1`. Ordinary pictures take no more time at 1/8.

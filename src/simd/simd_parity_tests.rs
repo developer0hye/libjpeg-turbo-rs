@@ -59,17 +59,17 @@ const N: usize = 1000;
 // ---------------------------------------------------------------------
 
 #[derive(Clone, Copy)]
-pub(super) struct Mulberry32 {
+pub(crate) struct Mulberry32 {
     state: u32,
 }
 
 impl Mulberry32 {
-    pub(super) const fn new(seed: u32) -> Self {
+    pub(crate) const fn new(seed: u32) -> Self {
         Self { state: seed }
     }
 
     #[inline]
-    fn next_u32(&mut self) -> u32 {
+    pub(crate) fn next_u32(&mut self) -> u32 {
         self.state = self.state.wrapping_add(0x6D2B79F5);
         let mut z: u32 = self.state;
         z = (z ^ (z >> 15)).wrapping_mul(z | 1);

@@ -38,12 +38,8 @@ src/decode/pipeline_impl/color.rs	1	component-count	YCbCr output has exactly 3 c
 src/decode/pipeline_impl/color.rs	1	component-count	YCbCr output has exactly 3 components (decode_ycbcr_override)	let mut strides: Vec<usize> = Vec::with_capacity(3);
 src/decode/pipeline_impl/colorspace.rs	5	row-scratch	one YCCK->CMYK row (width * 4) per output row	let mut cmyk_buf = vec![0u8; width * 4];
 src/decode/pipeline_impl/output.rs	1	fixed-size	three direct-RGB planes	let mut rgb_full: Vec<Cow<'_, [u8]>> = Vec::with_capacity(3);
-src/decode/pipeline_impl/output.rs	1	row-scratch	streamed H2V2 upsample row (full_width)	let mut cb_row_top = vec![0u8; full_width];
-src/decode/pipeline_impl/output.rs	1	row-scratch	streamed H2V2 upsample row (full_width)	let mut cb_row_bot = vec![0u8; full_width];
-src/decode/pipeline_impl/output.rs	1	row-scratch	streamed H2V2 upsample row (full_width)	let mut cr_row_top = vec![0u8; full_width];
-src/decode/pipeline_impl/output.rs	1	row-scratch	streamed H2V2 upsample row (full_width)	let mut cr_row_bot = vec![0u8; full_width];
-src/decode/pipeline_impl/output.rs	2	row-scratch	streamed H2V1 / H1V2 upsample row (full_width)	let mut cb_row: Vec<u8> = vec![0u8; full_width];
-src/decode/pipeline_impl/output.rs	2	row-scratch	streamed H2V1 / H1V2 upsample row (full_width)	let mut cr_row: Vec<u8> = vec![0u8; full_width];
+src/decode/pipeline_impl/output.rs	1	row-scratch	streamed H1V2 upsample row (full_width)	let mut cb_row: Vec<u8> = vec![0u8; full_width];
+src/decode/pipeline_impl/output.rs	1	row-scratch	streamed H1V2 upsample row (full_width)	let mut cr_row: Vec<u8> = vec![0u8; full_width];
 src/decode/pipeline_impl/progressive.rs	1	component-count	one optional DC table per scan component (<= 4)	vec![None; scan.components.len()]
 src/decode/pipeline_impl/raw.rs	1	component-count	one block size per frame component (<= 4)	let comp_block_sizes: Vec<usize> = vec![block_size; num_components];
 src/decode/pipeline_impl/raw.rs	1	component-count	one width per frame component (<= 4)	let mut plane_widths: Vec<usize> = Vec::with_capacity(num_components);

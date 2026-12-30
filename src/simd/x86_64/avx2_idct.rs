@@ -1,10 +1,11 @@
 //! AVX2-accelerated 8x8 IDCT (accurate integer, "islow").
 //!
-//! Direct port of libjpeg-turbo's `jidctint-avx2.asm`.
-//! Processes all 8 columns in 4 ymm registers using `vpmaddwd`.
-//! Includes DC-only sparsity fast path.
+//! [`super::avx2_idct_sums`] transforms every block whose coefficients keep
+//! the sums of libjpeg-turbo's kernel inside 16 bits, which is nearly every
+//! block that an encoder makes from pixels. The rest is for the port of that
+//! kernel, `jidctint-avx2.asm`, which wraps and saturates where C does.
 
-#[cfg(target_arch = "x86_64")]
+use super::avx2_idct_sums::{transform, BlockRows};
 use core::arch::x86_64::*;
 
 // IDCT constants (CONST_BITS=13, PASS1_BITS=2)
@@ -157,6 +158,8 @@ pub unsafe fn avx2_idct_islow_strided(
     avx2_idct_islow_core(coeffs, quant, output, stride);
 }
 
+/// # Safety
+/// As for [`avx2_idct_islow_strided`].
 #[target_feature(enable = "avx2")]
 unsafe fn avx2_idct_islow_core(
     coeffs: &[i16; 64],
@@ -164,67 +167,25 @@ unsafe fn avx2_idct_islow_core(
     output: *mut u8,
     stride: usize,
 ) {
-    let cptr = coeffs.as_ptr();
-
-    // --- Pure-DC pixel-fill shortcut ---
-    //
-    // When every AC coefficient is zero, the entire 8×8 output is a
-    // single constant pixel value derivable in scalar form. PR #278
-    // deleted an earlier version of this shortcut whose pass-1 shift
-    // used i32 arithmetic; for inputs where the dequantized DC times
-    // 4 exceeded i16 range, that diverged from the full pipeline's
-    // `_mm256_slli_epi16(..., 2)` (which wraps in i16). The fix below
-    // is to mirror **both** the i16 dequant multiply and the i16
-    // pass-1 left shift via `wrapping_mul` + `wrapping_shl(2)`, so
-    // the shortcut is bit-exact equivalent to the pipeline on every
-    // input — no runtime guard needed.
-    let row1 = _mm_loadu_si128(cptr.add(8) as *const __m128i);
-    let row2 = _mm_loadu_si128(cptr.add(16) as *const __m128i);
-    let row3 = _mm_loadu_si128(cptr.add(24) as *const __m128i);
-    let row4 = _mm_loadu_si128(cptr.add(32) as *const __m128i);
-    let row5 = _mm_loadu_si128(cptr.add(40) as *const __m128i);
-    let row6 = _mm_loadu_si128(cptr.add(48) as *const __m128i);
-    let row7 = _mm_loadu_si128(cptr.add(56) as *const __m128i);
-
-    let ac_or = _mm_or_si128(
-        _mm_or_si128(_mm_or_si128(row1, row2), _mm_or_si128(row3, row4)),
-        _mm_or_si128(_mm_or_si128(row5, row6), row7),
-    );
-
-    if _mm_testz_si128(ac_or, ac_or) != 0 {
-        let row0 = _mm_loadu_si128(cptr as *const __m128i);
-        let ac_mask = _mm_setr_epi16(0, -1, -1, -1, -1, -1, -1, -1);
-        let row0_ac = _mm_and_si128(row0, ac_mask);
-
-        if _mm_testz_si128(row0_ac, row0_ac) != 0 {
-            // i16 wrap throughout pass-1 (mirrors `_mm256_mullo_epi16`
-            // + `_mm256_slli_epi16(_, 2)`), i32 from pass-2 onward.
-            let dq_i16: i16 = (*cptr).wrapping_mul(*(quant.as_ptr() as *const i16));
-            let dq_shifted_i16: i16 = dq_i16.wrapping_shl(2);
-            let pass1_i32: i32 = dq_shifted_i16 as i32;
-            let pass2_i32: i32 = (pass1_i32 + (1 << 4)) >> 5;
-            let pv: u8 = (pass2_i32 + 128).clamp(0, 255) as u8;
-            let fill = _mm_set1_epi8(pv as i8);
-            for r in 0..8 {
-                _mm_storel_epi64(output.add(r * stride) as *mut __m128i, fill);
-            }
-            return;
+    // SAFETY: the caller guarantees AVX2 and the eight rows at `output`, which is
+    // all that the two kernels ask for; one runs after the other.
+    unsafe {
+        let rows = BlockRows::new(output, stride);
+        if !transform(coeffs, quant, rows) {
+            idct_as_in_c(coeffs, quant, output, stride);
         }
-
-        // AC-all-zero block (rows 1-7 zero) with a non-zero row-0 AC term.
-        // libjpeg-turbo's SIMD takes the `psllw` pass-1 shortcut here, which
-        // *wraps* each column DC in a 16-bit lane; the saturating full path
-        // below (`_mm256_packs_epi32`) would diverge from djpeg on out-of-range
-        // coefficients. This shape is rare and only matters for such corrupt
-        // inputs, so fall back to the i16-faithful scalar IDCT. Valid images
-        // never reach the wrap.
-        let mut tmp = [0u8; 64];
-        crate::simd::scalar::scalar_idct_islow(coeffs, quant, &mut tmp);
-        for r in 0..8 {
-            core::ptr::copy_nonoverlapping(tmp.as_ptr().add(r * 8), output.add(r * stride), 8);
-        }
-        return;
     }
+}
+
+/// The port of `jidctint-avx2.asm`.
+///
+/// # Safety
+/// As for [`avx2_idct_islow_strided`].
+#[cold]
+#[inline(never)]
+#[target_feature(enable = "avx2")]
+unsafe fn idct_as_in_c(coeffs: &[i16; 64], quant: &[u16; 64], output: *mut u8, stride: usize) {
+    let cptr = coeffs.as_ptr();
 
     // --- Load & dequantize: 2 rows per ymm ---
     let qptr = quant.as_ptr() as *const __m256i;
@@ -253,7 +214,15 @@ unsafe fn avx2_idct_islow_core(
     let ymm3 = _mm256_permute2x128_si256(ymm7, ymm6, 0x31); // hi(in6_7), hi(in4_5) = in7_5
 
     // --- Pass 1: columns (descale = 11) ---
-    let (d0, d1, d2, d3) = dodct!(ymm0, ymm1, ymm2, ymm3, 11);
+    let (d0, d1, d2, d3) = if coeffs[8..].iter().all(|&c| c == 0) {
+        // "AC terms all zero": C shifts row 0 (`vpsllw`), which wraps where the
+        // general pass saturates; every row of the output is the same.
+        let row = _mm256_permute2x128_si256(ymm4, ymm4, 0x00);
+        let row = _mm256_slli_epi16::<2>(row);
+        (row, row, row, row)
+    } else {
+        dodct!(ymm0, ymm1, ymm2, ymm3, 11)
+    };
 
     // --- Transpose ---
     let (t0, t1, t2, t3) = dotranspose(d0, d1, d2, d3);
