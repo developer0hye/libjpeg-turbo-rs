@@ -20436,12 +20436,15 @@ the output is longer than that. Only
 a new block that is as long as the last file, at the address of a buffer that
 was larger than that file, is still taken for the old one.
 
-Three consequences. The size slot is an input now, as it is upstream: a caller
+Four consequences. The size slot is an input now, as it is upstream: a caller
 whose slot claims more than the buffer has is overrun, where 0.3.2 never wrote
 into the buffer. An output exactly as long as the buffer stays in it, where
 upstream needs one byte more and moves it (P4-206). And a block that is too
 small is still freed, also one that is not from `malloc`; stock 3.2.0 aborts in
-`free` for such a block as well (run).
+`free` for such a block as well (run). With the choice above that includes the
+last buffer itself if a smaller number stands in its slot. And a program that
+sets the slot to 0 before each call and uses another handle for each image leaks
+each buffer, as with stock (run, 2,000 calls); 0.3.2 freed them.
 
 **Status (2026-12-30): closed.** `examples/output_buffer_oracle.c` calls the
 eight functions with a buffer that is large enough and not from `malloc`, three
@@ -20476,9 +20479,32 @@ of its own and copies the lengths back, as upstream does
 (`turbojpeg.c:3130-3152`).
 
 **Status (2026-12-30): closed.** `tests/capi_p4_368_unsigned_long.rs` declares
-the functions as `turbojpeg.h` does. Under Miri for `x86_64-pc-windows-msvc` its
-four tests failed before the repair (a read past the slot in three, a wrong
-return type in one) and pass now. No Windows machine has run it yet; the job
+the functions as `turbojpeg.h` does. Under Miri for `x86_64-pc-windows-msvc`
+four of its tests failed before the repair (a read past the slot in three, a
+wrong return type in one), and all pass now. The fifth keeps the slot of a NULL
+buffer that gets no output as it was. No Windows machine has run them yet; the job
 *Workspace build + targeted tests (windows)* does so from the release on.
 Elsewhere the tests pass before and after. Another difference on that platform,
 the width of `boolean`, is P4-334.
+
+## P4-371. A Compressor Did Not Publish the Sizes of Its Components — **CLOSED 2026-12-31**
+
+Found 2026-12-31 in a review of P4-364. `jcmaster.c`'s `initial_setup` fills in
+`width_in_blocks`, `height_in_blocks`, `downsampled_width`,
+`downsampled_height` and four more fields of each entry of `cinfo->comp_info`
+when an image starts. The shim did so for `jpeg_write_coefficients` alone, and
+only for the blocks. After `jpeg_start_compress` the sizes were 0, or since
+P4-364, which keeps the array for the life of the compressor, those of the
+image that had been transcoded before.
+
+libtiff sizes its rows of raw data by these fields. With this library as its
+libjpeg, `TIFFWriteEncodedStrip` returned -1 for a strip of subsampled YCbCr
+with JPEG compression (run with 0.3.2). P4-303 was the same defect of a
+decompressor.
+
+**Status (2026-12-31): closed.** `publish_component_sizes` (`jpeglib.rs`) fills
+in all fields that `initial_setup` does, for both functions.
+`examples/component_array_oracle.c` prints them after the start of twelve
+images of one compressor, two of them transcoded, and the lines equal those of
+stock 3.2.0 (`tests/capi_p4_364_component_array.rs`).
+`examples/libtiff_integration` writes a YCbCr 4:2:0 TIFF and reads it as RGB.

@@ -79,6 +79,7 @@ const TJPF_GRAY: c_int = 6;
 const TJSAMP_444: c_int = 0;
 const TJSAMP_GRAY: c_int = 3;
 const TJFLAG_NOREALLOC: c_int = 1024;
+const TJXOPT_NOOUTPUT: c_int = 16;
 
 const SIDE: usize = 16;
 
@@ -213,6 +214,43 @@ fn transforming_fills_an_array_of_slots() {
         assert_eq!(rc, 0);
         assert!(slots[..2].iter().all(|size: &c_ulong| *size > 0));
         assert_eq!(slots[2], 0x5A5A_5A5A);
+        tj3Free(jpeg.cast());
+        assert_eq!(tjDestroy(handle), 0);
+    }
+}
+
+/// The slot of a NULL buffer that gets no output keeps what it held, as with
+/// upstream, which copies it into its own array and back.
+#[test]
+fn a_transform_without_an_output_leaves_its_slot() {
+    let handle: *mut c_void = tjInitTransform();
+    // SAFETY: as above.
+    unsafe {
+        let (mut jpeg, mut slot): (*mut u8, Slot) = (null_mut(), Slot::new(0));
+        assert_eq!(compress(handle, &mut jpeg, &mut slot, 0), 0);
+        let mut transforms: [TjTransform; 2] = std::mem::zeroed();
+        transforms[0].options = TJXOPT_NOOUTPUT;
+        for (second, outputs) in [(0, 1), (99, 0)] {
+            transforms[1].op = second;
+            let mut buffers: [*mut u8; 2] = [null_mut(); 2];
+            let mut slots: [c_ulong; 3] = [1234, 5678, 0x5A5A_5A5A];
+            let rc: c_int = tjTransform(
+                handle,
+                jpeg,
+                slot.size,
+                2,
+                buffers.as_mut_ptr(),
+                slots.as_mut_ptr(),
+                transforms.as_ptr(),
+                0,
+            );
+            assert_eq!(rc, outputs - 1, "operation {second}");
+            let expected: c_ulong = if outputs == 1 { slot.size } else { 5678 };
+            assert_eq!(slots, [1234, expected, 0x5A5A_5A5A], "operation {second}");
+            assert!(buffers[0].is_null());
+            assert_eq!(buffers[1].is_null(), outputs == 0);
+            tj3Free(buffers[1].cast());
+        }
         tj3Free(jpeg.cast());
         assert_eq!(tjDestroy(handle), 0);
     }

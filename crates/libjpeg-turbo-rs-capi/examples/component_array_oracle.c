@@ -1,9 +1,10 @@
 /*
- * P4-364: the component array of a compressor.
+ * P4-364, P4-371: the component array of a compressor.
  *
  * `jpeg_set_defaults` allocates `comp_info` with `MAX_COMPONENTS` entries, and
  * an application may write to all of them or bring an array of its own. This
- * program does both, and asks for more components than there can be. It is
+ * program does both, and asks for more components than there can be. Then it
+ * prints the sizes that the start of an image leaves in the array. It is
  * built against stock libjpeg-turbo and against this crate's library, and
  * `tests/capi_p4_364_component_array.rs` compares the two outputs.
  *
@@ -232,6 +233,96 @@ static void too_many(const char *call, int components)
   printf("no error\n");
 }
 
+static void print_sizes(j_compress_ptr cinfo, const char *image)
+{
+  jpeg_component_info *entry;
+  int i;
+
+  printf("%s: up to %dx%d, %u iMCU rows", image, cinfo->max_h_samp_factor,
+         cinfo->max_v_samp_factor, cinfo->total_iMCU_rows);
+  for (i = 0; i < cinfo->num_components; i++) {
+    entry = &cinfo->comp_info[i];
+    printf("; %d: %ux%u blocks of %dx%d, %ux%u samples%s",
+           entry->component_index, entry->width_in_blocks,
+           entry->height_in_blocks, entry->DCT_h_scaled_size,
+           entry->DCT_v_scaled_size, entry->downsampled_width,
+           entry->downsampled_height, entry->component_needed ? "" : ", unused");
+  }
+  printf("\n");
+}
+
+/* The sizes after the start of each image of one compressor. An application
+ * that brings raw data sizes its rows by them. */
+static void component_sizes(void)
+{
+  static const struct {
+    const char *name;
+    int raw, lossless, components;
+    J_COLOR_SPACE space;
+    int factors[3][2];
+  } images[] = {
+    { "raw 4:2:0", 1, 0, 3, JCS_YCbCr, { { 2, 2 }, { 1, 1 }, { 1, 1 } } },
+    { "raw 4:1:1", 1, 0, 3, JCS_YCbCr, { { 4, 1 }, { 1, 1 }, { 1, 1 } } },
+    { "largest behind the first", 0, 0, 3, JCS_RGB,
+      { { 1, 1 }, { 2, 1 }, { 1, 2 } } },
+    { "gray 2x2", 0, 0, 1, JCS_GRAYSCALE, { { 2, 2 } } },
+    { "lossless", 0, 1, 3, JCS_RGB, { { 1, 1 }, { 1, 1 }, { 1, 1 } } }
+  };
+  struct jpeg_compress_struct cinfo;
+  struct jpeg_decompress_struct from;
+  struct jpeg_error_mgr jerr;
+  unsigned char *file = NULL, *copy = NULL;
+  unsigned long size = 0, copy_size = 0;
+  jvirt_barray_ptr *arrays;
+  int round, i, j;
+
+  cinfo.err = from.err = jpeg_std_error(&jerr);
+  jerr.error_exit = on_error;
+  if (setjmp(failed))
+    return;
+  jpeg_create_compress(&cinfo);
+  jpeg_create_decompress(&from);
+  jpeg_mem_dest(&cinfo, &file, &size);
+  describe(&cinfo, 3, JCS_RGB);
+  jpeg_set_defaults(&cinfo);
+  jpeg_start_compress(&cinfo, TRUE);
+  write_rows(&cinfo, SIDE);
+  jpeg_finish_compress(&cinfo);
+
+  for (round = 0; round < 2; round++) {
+    for (i = 0; i < (int)(sizeof(images) / sizeof(images[0])); i++) {
+      jpeg_mem_dest(&cinfo, &copy, &copy_size);
+      describe(&cinfo, images[i].components, images[i].space);
+      cinfo.image_width = round ? 33 : 201;
+      cinfo.image_height = round ? 75 : 50;
+      jpeg_set_defaults(&cinfo);
+      cinfo.raw_data_in = images[i].raw;
+      for (j = 0; j < images[i].components; j++) {
+        cinfo.comp_info[j].h_samp_factor = images[i].factors[j][0];
+        cinfo.comp_info[j].v_samp_factor = images[i].factors[j][1];
+      }
+      if (images[i].lossless)
+        jpeg_enable_lossless(&cinfo, 1, 0);
+      jpeg_start_compress(&cinfo, TRUE);
+      print_sizes(&cinfo, images[i].name);
+      jpeg_abort_compress(&cinfo);
+    }
+    jpeg_mem_src(&from, file, size);
+    jpeg_read_header(&from, TRUE);
+    arrays = jpeg_read_coefficients(&from);
+    jpeg_mem_dest(&cinfo, &copy, &copy_size);
+    jpeg_copy_critical_parameters(&from, &cinfo);
+    jpeg_write_coefficients(&cinfo, arrays);
+    print_sizes(&cinfo, "transcode");
+    jpeg_finish_compress(&cinfo);
+    jpeg_finish_decompress(&from);
+  }
+  jpeg_destroy_decompress(&from);
+  jpeg_destroy_compress(&cinfo);
+  free(file);
+  free(copy);
+}
+
 int main(void)
 {
   int i;
@@ -251,5 +342,6 @@ int main(void)
   too_many("jpeg_start_compress", MAX_COMPONENTS + 1);
   too_many("jpeg_copy_critical_parameters", MAX_COMPONENTS + 1);
   too_many("jpeg_write_coefficients", MAX_COMPONENTS + 1);
+  component_sizes();
   return 0;
 }

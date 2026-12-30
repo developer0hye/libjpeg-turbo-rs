@@ -12,11 +12,14 @@
  * wrote past the end of the caller's strip buffer (P4-353). Hence the guard
  * bytes behind every strip read here.
  *
- * libtiff calls jpeg_write_raw_data / jpeg_read_raw_data only for subsampled
- * PHOTOMETRIC_YCBCR (tif_jpeg.c, by reading, not traced), so this harness
- * does not cover the raw-data path. capi_p4_303_header_block_geometry.rs's
- * libtiff_shaped_raw_read_matches_stock replays that read's allocation and
- * call shape against stock libjpeg, without libtiff (P4-303 criterion 4).
+ * For subsampled PHOTOMETRIC_YCBCR libtiff calls jpeg_write_raw_data, with
+ * rows that it sizes by comp_info after jpeg_start_compress. The shim left the
+ * sizes at 0, and no strip was written (P4-371). subsampled_round_trip writes
+ * such strips and reads the picture as RGB, so the reading goes through
+ * jpeg_read_scanlines and not through jpeg_read_raw_data. For the raw reads
+ * capi_p4_303_header_block_geometry.rs's libtiff_shaped_raw_read_matches_stock
+ * replays libtiff's allocation and call shape against stock libjpeg, without
+ * libtiff (P4-303 criterion 4).
  *
  * Algorithm, for each layout:
  *   1. Build a 64x64 checkerboard in memory.
@@ -222,6 +225,83 @@ static int round_trip(const char *tif_path, const struct layout *layout)
     return status;
 }
 
+/* Write 4:2:0 strips of 16 rows, four luma samples and one of each chroma for
+ * 2x2 pixels, and compare the RGB picture at the middle of each square. */
+static int subsampled_round_trip(const char *tif_path)
+{
+    enum { SQUARE = 16, ROWS = 16, GROUP = 6 };
+    static const uint8_t ycc[2][3] = { { 200, 128, 128 }, { 80, 90, 160 } };
+    static const uint8_t rgb[2][3] = { { 200, 200, 200 }, { 125, 70, 13 } };
+    static uint8_t  strip[IMG_WIDTH / 2 * (ROWS / 2) * GROUP];
+    static uint32_t raster[IMG_WIDTH * IMG_HEIGHT];
+    int             max_diff = 0;
+
+    TIFF *tif = TIFFOpen(tif_path, "w");
+    if (!tif)
+        return 2;
+    TIFFSetField(tif, TIFFTAG_IMAGEWIDTH,       (uint32_t)IMG_WIDTH);
+    TIFFSetField(tif, TIFFTAG_IMAGELENGTH,      (uint32_t)IMG_HEIGHT);
+    TIFFSetField(tif, TIFFTAG_SAMPLESPERPIXEL,  3);
+    TIFFSetField(tif, TIFFTAG_BITSPERSAMPLE,    8);
+    TIFFSetField(tif, TIFFTAG_PLANARCONFIG,     PLANARCONFIG_CONTIG);
+    TIFFSetField(tif, TIFFTAG_PHOTOMETRIC,      PHOTOMETRIC_YCBCR);
+    TIFFSetField(tif, TIFFTAG_YCBCRSUBSAMPLING, 2, 2);
+    TIFFSetField(tif, TIFFTAG_COMPRESSION,      COMPRESSION_JPEG);
+    TIFFSetField(tif, TIFFTAG_JPEGQUALITY,      75);
+    TIFFSetField(tif, TIFFTAG_ROWSPERSTRIP,     (uint32_t)ROWS);
+    for (int s = 0; s < IMG_HEIGHT / ROWS; s++) {
+        uint8_t *at = strip;
+        for (int y = 0; y < ROWS; y += 2) {
+            for (int x = 0; x < IMG_WIDTH; x += 2) {
+                const uint8_t *color = ycc[(x / SQUARE + s * ROWS / SQUARE) & 1];
+                memset(at, color[0], GROUP - 2);
+                memcpy(at + GROUP - 2, color + 1, 2);
+                at += GROUP;
+            }
+        }
+        if (TIFFWriteEncodedStrip(tif, (tstrip_t)s, strip,
+                                  (tsize_t)sizeof(strip)) < 0) {
+            fprintf(stderr, "FAIL: YCbCr 4:2:0: TIFFWriteEncodedStrip strip=%d\n",
+                    s);
+            TIFFClose(tif);
+            return 2;
+        }
+    }
+    TIFFClose(tif);
+
+    tif = TIFFOpen(tif_path, "r");
+    if (!tif)
+        return 2;
+    int read = TIFFReadRGBAImageOriented(tif, IMG_WIDTH, IMG_HEIGHT, raster,
+                                         ORIENTATION_TOPLEFT, 1);
+    TIFFClose(tif);
+    if (!read) {
+        fprintf(stderr, "FAIL: YCbCr 4:2:0: TIFFReadRGBAImageOriented\n");
+        return 2;
+    }
+    for (int y = SQUARE / 2; y < IMG_HEIGHT; y += SQUARE) {
+        for (int x = SQUARE / 2; x < IMG_WIDTH; x += SQUARE) {
+            const uint8_t *color = rgb[(x / SQUARE + y / SQUARE) & 1];
+            uint32_t       pixel = raster[y * IMG_WIDTH + x];
+            int            got[3] = { (int)TIFFGetR(pixel), (int)TIFFGetG(pixel),
+                                      (int)TIFFGetB(pixel) };
+            for (int i = 0; i < 3; i++) {
+                int d = abs(got[i] - (int)color[i]);
+                if (d > max_diff)
+                    max_diff = d;
+            }
+        }
+    }
+    if (max_diff > MAX_DIFF_TOLERANCE) {
+        fprintf(stderr, "FAIL: YCbCr 4:2:0: diff=%d (tolerance=%d)\n", max_diff,
+                MAX_DIFF_TOLERANCE);
+        return 1;
+    }
+    printf("OK libtiff_integration YCbCr 4:2:0 max_diff=%d tolerance=%d\n",
+           max_diff, MAX_DIFF_TOLERANCE);
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     const char *tif_path = (argc > 1) ? argv[1]
@@ -237,5 +317,5 @@ int main(int argc, char **argv)
         if (status != 0)
             return status;
     }
-    return 0;
+    return subsampled_round_trip(tif_path);
 }

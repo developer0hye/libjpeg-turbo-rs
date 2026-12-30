@@ -10523,6 +10523,52 @@ fn component_sampling(c: &JpegCompressPublic, index: usize) -> (c_int, c_int) {
     }
 }
 
+/// Fill the fields that `jcmaster.c`'s `initial_setup` derives from the size of
+/// the image and the sampling factors: the largest factors, the sizes of each
+/// component, and the number of iMCU rows. An application may read them after
+/// `jpeg_start_compress`, as libtiff does to size its rows of raw data, and
+/// `transupp.c` reads them after `jpeg_write_coefficients`.
+///
+/// `width_in_blocks` and `height_in_blocks` count the blocks that have samples
+/// of the image, not those that fill the last MCU. The encoder computes the
+/// padded extent on its own.
+///
+/// The caller has refused more components than `comp_info` can hold.
+fn publish_component_sizes(
+    c: &mut JpegCompressPublic,
+    (width, height): (JDimension, JDimension),
+    data_unit: c_int,
+) {
+    let (mut max_h, mut max_v): (c_int, c_int) = (1, 1);
+    for index in 0..MAX_COMPONENTS {
+        let (h, v): (c_int, c_int) = component_sampling(c, index);
+        max_h = max_h.max(h);
+        max_v = max_v.max(v);
+    }
+    c.max_h_samp_factor = max_h;
+    c.max_v_samp_factor = max_v;
+    let (max_h, max_v, unit): (u64, u64, u64) = (max_h as u64, max_v as u64, data_unit as u64);
+    c.total_iMCU_rows = ceil_scaled(height, 1, max_v * unit);
+    if c.comp_info.is_null() {
+        return;
+    }
+    for index in 0..c.num_components.max(0) as usize {
+        let (h, v): (c_int, c_int) = component_sampling(c, index);
+        let (h, v): (u64, u64) = (h.max(1) as u64, v.max(1) as u64);
+        // SAFETY: as in `component_sampling`, and `index` is below
+        // `num_components`.
+        let component: &mut JpegComponentInfoPublic = unsafe { &mut *c.comp_info.add(index) };
+        component.component_index = index as c_int;
+        component.dct_h_scaled_size = data_unit;
+        component.dct_v_scaled_size = data_unit;
+        component.width_in_blocks = ceil_scaled(width, h, max_h * unit);
+        component.height_in_blocks = ceil_scaled(height, v, max_v * unit);
+        component.downsampled_width = ceil_scaled(width, h, max_h);
+        component.downsampled_height = ceil_scaled(height, v, max_v);
+        component.component_needed = 1;
+    }
+}
+
 /// Derive the chroma subsampling that applies to the YCbCr luma channel,
 /// consulting `comp_info[0]` since that's what cjpeg-style callers set.
 fn subsampling_from_comp_info(
@@ -10597,23 +10643,7 @@ pub unsafe extern "C" fn jpeg_start_compress(cinfo: *mut c_void, _write_all_tabl
         };
         c.next_scanline = 0;
 
-        // --- Populate derived fields (libjpeg `jcmaster.c::initial_setup`). ---
         calc_compress_jpeg_dimensions(c, priv_state.lossless_predictor != 0);
-        // max_h/v_samp_factor = max of comp_info[i].h/v_samp_factor.
-        let mut max_h: c_int = 1;
-        let mut max_v: c_int = 1;
-        for index in 0..MAX_COMPONENTS {
-            let (h, v): (c_int, c_int) = component_sampling(c, index);
-            max_h = max_h.max(h);
-            max_v = max_v.max(v);
-        }
-        c.max_h_samp_factor = max_h;
-        c.max_v_samp_factor = max_v;
-        // total_iMCU_rows = ceil(image_height / (max_v_samp_factor * data_unit)).
-        // `data_unit` is 8 for lossy JPEG and 1 for lossless JPEG.
-        let data_unit: u32 = c.min_DCT_v_scaled_size.max(1) as u32;
-        let imcu_row_height: u32 = (max_v as u32).saturating_mul(data_unit).max(1);
-        c.total_iMCU_rows = c.image_height.div_ceil(imcu_row_height);
 
         let input_components: usize = c.input_components.max(1) as usize;
         let width: usize = c.image_width as usize;
@@ -10658,6 +10688,7 @@ pub unsafe extern "C" fn jpeg_start_compress(cinfo: *mut c_void, _write_all_tabl
         if refuse_component_count(cinfo, c.num_components) {
             return;
         }
+        publish_component_sizes(c, (c.image_width, c.image_height), c.min_DCT_v_scaled_size);
         priv_state.pixels_u8.clear();
         priv_state.pixels_u16.clear();
         // In raw-data mode we don't pre-allocate a pixel buffer — rows come
@@ -12751,14 +12782,27 @@ pub unsafe extern "C" fn jpeg_write_coefficients(cinfo: *mut c_void, coef_arrays
         priv_state.have_started = true;
         c.global_state = CSTATE_WRCOEFS;
 
-        // Mirror upstream `transencode_master_selection → jinit_c_master_control →
-        // initial_setup` for the subset of derived fields that transupp's
-        // `jtransform_execute_transformation` reads off the dst comp_info:
-        // `width_in_blocks` and `height_in_blocks`, plus the dst-side
-        // `max_h_samp_factor / max_v_samp_factor` and `total_iMCU_rows`.
-        // Without these, `do_rot_90 / do_transpose / …` see height_in_blocks=0
-        // and skip writing the dst arrays entirely.
-        populate_dst_block_dims_for_transform(c);
+        // Upstream runs `initial_setup` here too (`transencode_master_selection`
+        // and `jinit_c_master_control`). Without the sizes of the components
+        // transupp's `do_rot_90` and its siblings see arrays without rows, and
+        // fill none.
+        //
+        // `jpeg_width` / `jpeg_height` are those of the image after transupp's
+        // transform, if they are set. Otherwise `image_width` / `image_height`
+        // are: its `transpose_critical_parameters` swaps those.
+        let size: (JDimension, JDimension) = (
+            if c.jpeg_width != 0 {
+                c.jpeg_width
+            } else {
+                c.image_width
+            },
+            if c.jpeg_height != 0 {
+                c.jpeg_height
+            } else {
+                c.image_height
+            },
+        );
+        publish_component_sizes(c, size, DCTSIZE as c_int);
 
         // Kick init_destination once so the staging buffer is live by the
         // time finish_compress streams bytes through it. Matches the libjpeg
@@ -12772,73 +12816,6 @@ pub unsafe extern "C" fn jpeg_write_coefficients(cinfo: *mut c_void, coef_arrays
             }
         }
     })
-}
-
-/// Populate the per-component `width_in_blocks / height_in_blocks` and
-/// the cinfo-level `max_h_samp_factor / max_v_samp_factor /
-/// total_iMCU_rows` from `jpeg_width / jpeg_height` and each
-/// component's sampling factor. Matches `jcmaster.c::initial_setup`'s
-/// transcode-only path (the fields transupp's transform helpers
-/// dereference).
-///
-/// The caller has refused more components than `comp_info` can hold.
-fn populate_dst_block_dims_for_transform(c: &mut JpegCompressPublic) {
-    if c.comp_info.is_null() || c.num_components <= 0 {
-        return;
-    }
-    let n: usize = c.num_components as usize;
-    let comps: &mut [JpegComponentInfoPublic] =
-        unsafe { std::slice::from_raw_parts_mut(c.comp_info, n) };
-    let mut max_h: c_int = 1;
-    let mut max_v: c_int = 1;
-    for comp in comps.iter() {
-        max_h = max_h.max(comp.h_samp_factor);
-        max_v = max_v.max(comp.v_samp_factor);
-    }
-    c.max_h_samp_factor = max_h;
-    c.max_v_samp_factor = max_v;
-    // Prefer `jpeg_width / jpeg_height` when set; fall back to the
-    // 8.x baseline `image_width / image_height`. transupp's
-    // `transpose_critical_parameters` swaps `image_width / image_height`
-    // for ROT_90/TRANSPOSE, so by the time we get here those dims
-    // already reflect the post-transform geometry.
-    let w: u32 = if c.jpeg_width != 0 {
-        c.jpeg_width
-    } else {
-        c.image_width
-    };
-    let h: u32 = if c.jpeg_height != 0 {
-        c.jpeg_height
-    } else {
-        c.image_height
-    };
-    let denom_w: u64 = (max_h as u64) * 8;
-    let denom_h: u64 = (max_v as u64) * 8;
-    if denom_w == 0 || denom_h == 0 {
-        return;
-    }
-    // Logical block count (matches stock libjpeg's
-    // `jcmaster.c::initial_setup`): the public `comp_info` fields
-    // report the number of *real* blocks of coefficient data, NOT
-    // the MCU-padded virtual-array extent. C callers reading
-    // `dstinfo->comp_info` after `jpeg_write_coefficients` rely on
-    // this to know how many real coefficients are present (vs
-    // dummy edge blocks the encoder pads on emit).
-    //
-    // The encoder iterates MCU-aligned bounds internally — the
-    // foreign-array materialise path in
-    // `materialize_foreign_coef_arrays` derives that padded extent
-    // from `iMCU_count * samp_factor` separately so we don't have
-    // to lie in `comp_info`.
-    for comp in comps.iter_mut() {
-        let h_samp: u64 = comp.h_samp_factor.max(1) as u64;
-        let v_samp: u64 = comp.v_samp_factor.max(1) as u64;
-        comp.width_in_blocks = (w as u64 * h_samp).div_ceil(denom_w) as JDimension;
-        comp.height_in_blocks = (h as u64 * v_samp).div_ceil(denom_h) as JDimension;
-        comp.dct_h_scaled_size = 8;
-        comp.dct_v_scaled_size = 8;
-    }
-    c.total_iMCU_rows = (h as u64).div_ceil(denom_h) as JDimension;
 }
 
 /// Read coefficient blocks out of a foreign `jvirt_barray_ptr*` array
@@ -12917,7 +12894,7 @@ fn materialize_foreign_coef_arrays(
     // Recover blocks_x / blocks_y per component. The encoder
     // iterates MCU-aligned bounds, NOT the logical
     // `comp_info[ci].width_in_blocks` (which is intentionally
-    // logical — see `populate_dst_block_dims_for_transform`).
+    // logical — see `publish_component_sizes`).
     // Compute MCU-aligned per-component block counts inline:
     //
     //   blocks_x = ceil(image_width  / (max_h * 8)) * h_samp
@@ -12968,7 +12945,7 @@ fn materialize_foreign_coef_arrays(
         // wrote into the workspace. For workspace transforms
         // (`-rotate`, `-transpose`, etc.) this is `comp_info[ci]
         // .{width,height}_in_blocks` as set by
-        // `populate_dst_block_dims_for_transform`. For the
+        // `publish_component_sizes`. For the
         // no-workspace case where dst aliases the source's full
         // barray, the logical extent reflects the cropped/transformed
         // dst geometry, smaller than `full_x / full_y`. We must NOT

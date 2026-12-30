@@ -669,10 +669,15 @@ pub unsafe extern "C" fn tjTransform(
         };
         // Upstream copies the produced sizes back unconditionally
         // (`turbojpeg.c:3151-3152`), so a caller reading `dstSizes` after a
-        // partial failure sees what was written.
+        // partial failure sees what was written. The slot of a buffer that was
+        // NULL and still is keeps what it held: it was not read above.
         for (index, size) in sizes.iter().enumerate() {
-            // SAFETY: `dst_sizes` has `n` entries per the contract.
-            unsafe { *dst_sizes.add(index) = *size as ULong };
+            // SAFETY: both arrays have `n` entries per the contract.
+            unsafe {
+                if norealloc || !(*dst_bufs.add(index)).is_null() {
+                    *dst_sizes.add(index) = *size as ULong;
+                }
+            }
         }
         rc
     })

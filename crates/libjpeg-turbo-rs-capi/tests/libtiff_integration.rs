@@ -8,7 +8,9 @@
 //! never exercised.  `main.c` writes and reads grayscale, RGB and CMYK strips.
 //! libtiff asks for the stored samples of all three, and passes its
 //! application's strip buffer to `jpeg_read_scanlines`; guard bytes behind
-//! each strip catch a row that is wider than that (P4-353).
+//! each strip catch a row that is wider than that (P4-353).  Strips of
+//! subsampled YCbCr go through `jpeg_write_raw_data`, with rows that libtiff
+//! sizes by the component array (P4-371).
 //!
 //! This test:
 //!   1. Shells out to `examples/libtiff_integration/build.sh` to compile

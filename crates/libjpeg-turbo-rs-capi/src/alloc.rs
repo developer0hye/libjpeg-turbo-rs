@@ -144,6 +144,13 @@ impl LastOutput {
             size.min(self.capacity)
         }
     }
+
+    /// Whether `buffer` is freed when an output does not fit into it. A size
+    /// of 0 says nothing about a buffer, and upstream forgets it without
+    /// freeing it, unless it is the one it remembers.
+    fn is_freed(&self, buffer: *mut u8, size: usize) -> bool {
+        size != 0 || buffer as usize == self.address
+    }
 }
 
 /// Hand `jpeg` to a TurboJPEG `(jpeg_buf, jpeg_size)` out-pair, honouring
@@ -234,9 +241,7 @@ pub(crate) unsafe fn deliver_compressed_output(
     if fresh.is_null() && !jpeg.is_empty() {
         return OutputDelivery::OutOfMemory;
     }
-    // A size of 0 says nothing about the buffer, and upstream forgets it
-    // without freeing it, unless the buffer is the one it remembers.
-    if size != 0 || prior as usize == last.address {
+    if last.is_freed(prior, size) {
         // `prior` came from this same allocator per the documented ownership
         // contract, and is released only now that its replacement exists — an
         // early free would strand the caller's slot on the OOM path above.
@@ -341,5 +346,20 @@ mod tests {
         assert!(goes_into_the_same_buffer(ROOM, 0), "no size");
         assert!(goes_into_the_same_buffer(ROOM, usize::MAX), "a wrong size");
         assert!(!goes_into_the_same_buffer(ROOM + 1, usize::MAX));
+    }
+
+    /// A buffer that is too small is freed, but not one whose size is unknown.
+    #[test]
+    fn the_last_buffer_is_freed_without_a_size() {
+        let last: LastOutput = LastOutput {
+            address: 4096,
+            capacity: ROOM,
+            length: 10,
+        };
+        let (known, other): (*mut u8, *mut u8) = (4096 as *mut u8, 8192 as *mut u8);
+        assert!(last.is_freed(known, 0), "the handle knows its size");
+        assert!(last.is_freed(known, 10));
+        assert!(last.is_freed(other, 10));
+        assert!(!last.is_freed(other, 0));
     }
 }

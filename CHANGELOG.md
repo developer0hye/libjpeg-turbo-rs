@@ -119,7 +119,9 @@ and `git log` between tags.
   program that checks `*jpegBuf` after each call, as `turbojpeg.h` asks for, was
   not affected. **Behaviour change:** `*jpegSize` has to be the size of the
   buffer when the call is made, as `turbojpeg.h` says; it was ignored without
-  `TJPARAM_NOREALLOC` before.
+  `TJPARAM_NOREALLOC` before. If it is 0, a buffer that this handle did not
+  deliver last is neither written nor freed, as in libjpeg-turbo, so a program
+  that relied on the function to free it leaks it now.
 - **On 64-bit Windows the TurboJPEG functions before version 3 wrote past the
   caller's size variables** (P4-368; every published capi, 0.1.0-0.3.2).
   `unsigned long` has 32 bits there. `tjCompress2` wrote eight bytes to
@@ -184,6 +186,10 @@ and `git log` between tags.
   (P4-365): the list that `jpeg_read_coefficients` returns has ten slots, NULL
   behind the components of the image; a saved marker has zeros behind its data,
   also when it has no data; and `jpeg_message_table` ends with a NULL.
+- `jpeg_start_compress` fills in the sizes of the components in
+  `cinfo->comp_info`, as libjpeg-turbo does (P4-371). They were 0, so libtiff
+  could not write a strip of subsampled YCbCr with JPEG compression through this
+  library.
 - `jpeg_finish_compress` drops the markers and the ICC profile it has written
   (P4-363). They were written again into every later image of the same
   compressor, unless `jpeg_abort_compress` was called in between, so the

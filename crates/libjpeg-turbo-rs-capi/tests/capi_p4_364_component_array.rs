@@ -472,7 +472,8 @@ fn suppressing_the_tables_keeps_the_component_array() {
 
 /// The same writes from C, compared with stock libjpeg-turbo: the files, the
 /// arrays that an application brings itself, the components of `JCS_UNKNOWN`,
-/// and the errors for more components than there can be.
+/// the errors for more components than there can be, and the sizes that the
+/// start of an image leaves in the array (P4-371).
 #[cfg(unix)]
 #[test]
 fn a_c_program_gets_the_files_and_errors_of_stock_libjpeg() {
@@ -493,6 +494,6 @@ fn a_c_program_gets_the_files_and_errors_of_stock_libjpeg() {
     );
     let stock: String = helpers::run_oracle(&stock, &[]);
     let ours: String = helpers::run_against_shim(&ours, &[]);
-    assert_eq!(stock.lines().count(), 28, "{stock}");
+    assert_eq!(stock.lines().count(), 40, "{stock}");
     assert_eq!(ours, stock);
 }
