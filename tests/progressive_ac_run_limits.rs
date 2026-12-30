@@ -107,3 +107,18 @@ fn scans_with_more_codes_than_the_list_holds_are_those_of_jpegtran() {
         assert_jpegtran_writes_the_same(&coefficients, name);
     }
 }
+
+/// A picture of width 0 has no column, and this one has no block either. No file
+/// is read as such a picture, but a caller can make one.
+#[test]
+fn a_picture_without_columns_gives_a_file_without_data() {
+    let mut coefficients: JpegCoefficients = gray(4);
+    coefficients.width = 0;
+    coefficients.components[0].blocks.clear();
+    for restart_interval in [0, 1] {
+        coefficients.restart_interval = restart_interval;
+        let file: Vec<u8> =
+            write_coefficients_progressive(&coefficients, None).expect("write a file");
+        assert!(file.ends_with(&[0xFF, 0xD9]));
+    }
+}
