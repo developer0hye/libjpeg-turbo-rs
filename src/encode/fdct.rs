@@ -511,6 +511,16 @@ pub fn fdct_float(input: &[i16; 64], output: &mut [i32; 64]) {
     }
 }
 
+// Cosine constants taken verbatim from libjpeg-turbo `jfdctflt.c` so that
+// `0.707106781_f64 as f32` matches `(FAST_FLOAT)0.707106781` exactly.
+// Using `f64::consts::FRAC_1_SQRT_2` would round identically here, but
+// keeping the literal preserves direct line-for-line parity with C.
+#[allow(clippy::approx_constant)]
+pub(crate) const AAN_C4: f32 = 0.707106781_f64 as f32;
+pub(crate) const AAN_C6: f32 = 0.382683433_f64 as f32;
+pub(crate) const AAN_C2_MINUS_C6: f32 = 0.541196100_f64 as f32;
+pub(crate) const AAN_C2_PLUS_C6: f32 = 1.306562965_f64 as f32;
+
 /// Forward DCT (floating-point, f32) — AA&N algorithm.
 ///
 /// Bit-exact port of libjpeg-turbo's `jfdctflt.c` (`jpeg_fdct_float`).
@@ -547,18 +557,8 @@ pub fn fdct_float_workspace(data: &mut [f32; 64]) {
 /// changes, never the coefficients. (A `no_std` build routes both copies
 /// through the unfused `float_compat` shim, so they stay identical to each
 /// other there too, though not to `cjpeg -dct float`.)
-#[allow(clippy::approx_constant)]
 #[inline(always)]
 pub(crate) fn fdct_float_workspace_body(data: &mut [f32; 64]) {
-    // Cosine constants taken verbatim from libjpeg-turbo `jfdctflt.c` so that
-    // `0.707106781_f64 as f32` matches `(FAST_FLOAT)0.707106781` exactly.
-    // Using `f64::consts::FRAC_1_SQRT_2` would round identically here, but
-    // keeping the literal preserves direct line-for-line parity with C.
-    const C4: f32 = 0.707106781_f64 as f32;
-    const C6: f32 = 0.382683433_f64 as f32;
-    const C2_MINUS_C6: f32 = 0.541196100_f64 as f32;
-    const C2_PLUS_C6: f32 = 1.306562965_f64 as f32;
-
     // Pass 1: rows
     for row in 0..8 {
         let base: usize = row * 8;
@@ -579,7 +579,7 @@ pub(crate) fn fdct_float_workspace_body(data: &mut [f32; 64]) {
         data[base] = tmp10 + tmp11;
         data[base + 4] = tmp10 - tmp11;
 
-        let z1: f32 = (tmp12 + tmp13) * C4;
+        let z1: f32 = (tmp12 + tmp13) * AAN_C4;
         data[base + 2] = tmp13 + z1;
         data[base + 6] = tmp13 - z1;
 
@@ -587,10 +587,10 @@ pub(crate) fn fdct_float_workspace_body(data: &mut [f32; 64]) {
         let tmp11b: f32 = tmp5 + tmp6;
         let tmp12b: f32 = tmp6 + tmp7;
 
-        let z5: f32 = (tmp10b - tmp12b) * C6;
-        let z2: f32 = C2_MINUS_C6.__mul_add_compat(tmp10b, z5);
-        let z4: f32 = C2_PLUS_C6.__mul_add_compat(tmp12b, z5);
-        let z3: f32 = tmp11b * C4;
+        let z5: f32 = (tmp10b - tmp12b) * AAN_C6;
+        let z2: f32 = AAN_C2_MINUS_C6.__mul_add_compat(tmp10b, z5);
+        let z4: f32 = AAN_C2_PLUS_C6.__mul_add_compat(tmp12b, z5);
+        let z3: f32 = tmp11b * AAN_C4;
 
         let z11: f32 = tmp7 + z3;
         let z13: f32 = tmp7 - z3;
@@ -619,7 +619,7 @@ pub(crate) fn fdct_float_workspace_body(data: &mut [f32; 64]) {
         data[col] = tmp10 + tmp11;
         data[col + 32] = tmp10 - tmp11;
 
-        let z1: f32 = (tmp12 + tmp13) * C4;
+        let z1: f32 = (tmp12 + tmp13) * AAN_C4;
         data[col + 16] = tmp13 + z1;
         data[col + 48] = tmp13 - z1;
 
@@ -627,10 +627,10 @@ pub(crate) fn fdct_float_workspace_body(data: &mut [f32; 64]) {
         let tmp11b: f32 = tmp5 + tmp6;
         let tmp12b: f32 = tmp6 + tmp7;
 
-        let z5: f32 = (tmp10b - tmp12b) * C6;
-        let z2: f32 = C2_MINUS_C6.__mul_add_compat(tmp10b, z5);
-        let z4: f32 = C2_PLUS_C6.__mul_add_compat(tmp12b, z5);
-        let z3: f32 = tmp11b * C4;
+        let z5: f32 = (tmp10b - tmp12b) * AAN_C6;
+        let z2: f32 = AAN_C2_MINUS_C6.__mul_add_compat(tmp10b, z5);
+        let z4: f32 = AAN_C2_PLUS_C6.__mul_add_compat(tmp12b, z5);
+        let z3: f32 = tmp11b * AAN_C4;
 
         let z11: f32 = tmp7 + z3;
         let z13: f32 = tmp7 - z3;

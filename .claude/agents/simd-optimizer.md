@@ -20,8 +20,8 @@ Multi-ISA SIMD optimization specialist for the libjpeg-turbo-rs project. Guides 
   - Upsample: `references/libjpeg-turbo/simd/x86_64/jdsample-sse2.asm`, `jdsample-avx2.asm`
   - Merged: `references/libjpeg-turbo/simd/x86_64/jdmrgext-sse2.asm`, `jdmrgext-avx2.asm`
   - Huffman: `references/libjpeg-turbo/simd/x86_64/jchuff-sse2.asm`
-  - NEON: `references/libjpeg-turbo/simd/arm64/` (C intrinsics)
-  - Dispatch: `references/libjpeg-turbo/simd/jsimd.h`, `simd/x86_64/jsimd.c`
+  - NEON: `references/libjpeg-turbo/simd/arm/` (C intrinsics)
+  - Dispatch: `references/libjpeg-turbo/simd/jsimd.h`, `simd/jsimd.c`
 - **Rust SIMD code**: `src/simd/` (aarch64, x86_64, wasm32, scalar)
 - **Experiment logs**: `experiments/*.tsv` — only read the TSV relevant to current target
 - **Scalar fallbacks**: `src/simd/scalar.rs`
@@ -32,7 +32,7 @@ Multi-ISA SIMD optimization specialist for the libjpeg-turbo-rs project. Guides 
 
 **Key structs**:
 - `SimdRoutines`: `idct_islow`, `idct_ifast`, `idct_float`, `ycbcr_to_rgb_row`, `fancy_upsample_h2v1`
-- `EncoderSimdRoutines`: `rgb_to_ycbcr_row`, `fdct_quantize`, `fdct_float_quantize`
+- `EncoderSimdRoutines`: `rgb_to_ycbcr_row`, `fdct_quantize`, `fdct_ifast_quantize`, `fdct_float_quantize`, `block_rows` (kernels that read rows of blocks straight from a plane)
 - `QuantDivisors`: pre-computed reciprocals/corrections/shifts for division-free quantization
 
 ### Current SIMD Coverage
@@ -42,22 +42,23 @@ Multi-ISA SIMD optimization specialist for the libjpeg-turbo-rs project. Guides 
 | IDCT (islow) | Y | Y | Y | Y | Y |
 | IDCT (ifast) | - | - | - | - | Y |
 | IDCT (float) | - | - | - | - | Y |
-| Scaled IDCT (4x4/2x2/1x1) | Y | - | - | - | - |
-| FDCT (islow) | Y | Y | - | Y | - |
-| Quantize (reciprocal) | Y | Y | - | Y | - |
+| Scaled IDCT (4x4/2x2) | Y | Y (4x4) | Y | Y | Y |
+| FDCT (islow) | Y | Y | - | Y | Y |
+| FDCT (ifast) | Y | Y | - | - | Y |
+| FDCT (float) | - | Y (with FMA) | - | - | Y |
+| Quantize (reciprocal) | Y | Y | - | Y | Y |
 | YCbCr->RGB | Y | Y | Y | Y | Y |
 | RGB->YCbCr | Y | Y | - | Y | Y |
 | Upsample (H2V1) | Y | Y | Y | Y | Y |
-| Downsample (H2V1/H2V2) | Y | - | - | - | - |
-| Merged Upsample+Color | - | Y | - | - | - |
+| Downsample (H2V1/H2V2) | Y | Y | - | Y | Y |
+| Merged Upsample+Color | Y | Y | - | Y | - |
 | Fused FDCT+Quantize | Y | Y | - | Y | - |
 
 ### Missing SIMD (opportunities)
 1. **IDCT ifast/float** — scalar-only across all ISAs
 2. **SSE2**: missing FDCT, Quantize, RGB->YCbCr, Downsample, Merged
-3. **NEON**: missing Merged upsample+color (AVX2-only)
-4. **WASM128**: missing Downsample, Merged
-5. **Scaled IDCT**: NEON-only, no x86_64/WASM variants
+3. **NEON**: missing FDCT float
+4. **WASM128**: missing FDCT ifast/float
 
 ## ISA-Specific Guidance
 
@@ -77,7 +78,7 @@ Multi-ISA SIMD optimization specialist for the libjpeg-turbo-rs project. Guides 
 - **Register width**: 256-bit (`__m256i`)
 - **Key intrinsics**: `_mm256_madd_epi16` (vpmaddwd), `_mm256_mulhi_epi16` (vpmulhw), `_mm256_permute4x64_epi64` (cross-lane), `_mm256_shuffle_epi8` (vpshufb, SSSE3)
 - **Lane crossing**: AVX2 operates on two 128-bit lanes. Cross-lane shuffles (`vperm2i128`, `vpermq`) are expensive — minimize them.
-- **Fused ops**: `avx2_extract_fdct_quantize`, `avx2_merged_h2v1/h2v2_ycbcr_to_rgb` — eliminate intermediate buffers
+- **Fused ops**: `avx2_encode_blocks::block_rows` (samples to quantized zigzag coefficients, two blocks at a time), `avx2_merged_h2v1/h2v2_ycbcr_to_rgb` — eliminate intermediate buffers
 
 ### WASM SIMD128
 - **Register width**: 128-bit (`v128`)

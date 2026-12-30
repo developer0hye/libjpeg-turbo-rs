@@ -1,1529 +1,617 @@
-#[cfg(all(target_arch = "x86_64", feature = "simd"))]
-use super::AcTier;
-#[cfg(all(target_arch = "x86_64", feature = "simd"))]
-use super::{downsample_chroma_block, downsample_chroma_block_h2v1_ssse3};
-use super::{
-    extract_block, gather_downsampled_block, may_use_islow_simd_kernel, BitWriter, HuffTable,
-    HuffmanEncoder, QuantDivisors, Subsampling,
-};
+//! The blocks of an interleaved scan, MCU by MCU.
 
-/// Encode a single 8x8 block through the DCT -> quantize -> Huffman pipeline.
-#[allow(clippy::too_many_arguments)]
-#[inline]
-pub(super) fn encode_single_block(
-    plane: &[u8],
-    plane_width: usize,
-    plane_height: usize,
-    block_x: usize,
-    block_y: usize,
-    quant_table: &QuantDivisors,
-    dc_table: &HuffTable,
-    ac_table: &HuffTable,
-    writer: &mut BitWriter,
-    prev_dc: &mut i16,
-    fdct_quantize_fn: fn(&mut [i16; 64], &QuantDivisors, &mut [i16; 64]),
-) {
-    // C jccoefct.c:178-199 — when a block is entirely outside the image
-    // (subsampled MCU stride exceeds image dimensions), emit a dummy block:
-    // DC = previous block's DC (so DC diff = 0), AC all zero. This matches
-    // upstream's "Create a row of dummy blocks at the bottom of the image"
-    // path and keeps the DC frequency distribution byte-identical to cjpeg
-    // for non-444 subsamplings whose MCU height/width does not divide the
-    // image dimensions evenly.
-    if block_x >= plane_width || block_y >= plane_height {
-        let mut dummy = [0i16; 64];
-        dummy[0] = *prev_dc;
-        HuffmanEncoder::encode_block(writer, &dummy, prev_dc, dc_table, ac_table);
-        return;
+use super::block_dct::{BlockDct, Plane};
+use super::{vec, BitWriter, HuffTable, HuffmanEncoder, Vec};
+use crate::encode::huff_opt::{gather_ac_symbols, gather_dc_symbol};
+use core::ops::Range;
+
+/// One component of a scan: how its blocks are made and where they lie.
+pub(super) struct ScanComponent<'a> {
+    pub(super) dct: &'a BlockDct,
+    /// Columns and rows of the plane that make one sample of the component.
+    pub(super) step: (usize, usize),
+    /// Columns and rows of blocks in an MCU: the sampling factors.
+    pub(super) factors: (usize, usize),
+    /// Columns and rows of blocks with samples of the picture, libjpeg's
+    /// `width_in_blocks` and `height_in_blocks`.
+    pub(super) size: (usize, usize),
+}
+
+impl ScanComponent<'_> {
+    pub(super) fn blocks_per_mcu(&self) -> usize {
+        self.factors.0 * self.factors.1
     }
 
-    let mut quantized = [0i16; 64];
+    /// Fills `blocks` with the component's blocks of the MCUs `mcus` in MCU row
+    /// `row`: one row of blocks behind the other, each from left to right.
+    ///
+    /// A block outside the picture is a dummy (`jccoefct.c`): it has no AC
+    /// coefficients and the DC of the block that is coded before it. `last_dc`
+    /// is that DC for the first block, and becomes the DC of the last one. It
+    /// matters only for a gray plane from a caller that is smaller than the
+    /// picture: in every other case an MCU starts with a real block.
+    pub(super) fn transform(
+        &self,
+        plane: Plane<'_>,
+        row: usize,
+        mcus: Range<usize>,
+        last_dc: &mut i16,
+        blocks: &mut [[i16; 64]],
+    ) {
+        let (h, v): (usize, usize) = self.factors;
+        let first_column: usize = mcus.start * h;
+        let first_row: usize = row * v;
+        let columns: usize = mcus.len() * h;
+        let real_columns: usize = self.size.0.saturating_sub(first_column).min(columns);
+        let real_rows: usize = self.size.1.saturating_sub(first_row).min(v);
 
-    // The fused SIMD path uses islow FDCT internally. Skip it for ifast/float
-    // so the caller-provided fdct_quantize_fn (with correct divisors) is used.
-    let use_fused_simd: bool = may_use_islow_simd_kernel(fdct_quantize_fn);
+        for index in 0..real_rows {
+            self.dct.row(
+                plane,
+                self.step,
+                8 * self.step.0 * first_column,
+                8 * self.step.1 * (first_row + index),
+                &mut blocks[index * columns..][..real_columns],
+            );
+        }
 
-    // Fused path for interior blocks: load u8 → FDCT → quantize → zigzag
-    // without intermediate [i16; 64] buffer between extract and FDCT.
-    if use_fused_simd && block_x + 8 <= plane_width && block_y + 8 <= plane_height {
-        #[cfg(all(target_arch = "aarch64", feature = "simd"))]
-        {
-            unsafe {
-                crate::simd::aarch64::neon_extract_fdct_quantize(
-                    plane.as_ptr().add(block_y * plane_width + block_x),
-                    plane_width,
-                    quant_table,
-                    &mut quantized,
-                );
-            }
-            HuffmanEncoder::encode_block(writer, &quantized, prev_dc, dc_table, ac_table);
+        if real_columns == columns && real_rows == v {
+            *last_dc = blocks[v * columns - 1][0];
             return;
         }
-        #[cfg(all(target_arch = "x86_64", feature = "simd"))]
-        {
-            if crate::cpu_has!("avx2") {
-                unsafe {
-                    crate::simd::x86_64::avx2_extract_fdct_quantize(
-                        plane.as_ptr().add(block_y * plane_width + block_x),
-                        plane_width,
-                        quant_table,
-                        &mut quantized,
-                    );
-                }
-                HuffmanEncoder::encode_block(writer, &quantized, prev_dc, dc_table, ac_table);
-                return;
-            }
-        }
-        #[cfg(all(target_arch = "wasm32", feature = "simd", target_feature = "simd128"))]
-        {
-            unsafe {
-                crate::simd::wasm32::wasm_extract_fdct_quantize(
-                    plane.as_ptr().add(block_y * plane_width + block_x),
-                    plane_width,
-                    quant_table,
-                    &mut quantized,
-                );
-            }
-            HuffmanEncoder::encode_block(writer, &quantized, prev_dc, dc_table, ac_table);
-            return;
-        }
-    }
-
-    // Border blocks: pad to a local 8×8 buffer with replicated-last-pixel,
-    // then use the NEON/AVX2 fused path.  This ensures byte-identical output
-    // with C libjpeg-turbo's expand_right_edge + NEON convsamp/fdct path.
-    let is_edge: bool = block_x + 8 > plane_width || block_y + 8 > plane_height;
-    if is_edge {
-        let mut local_buf = [0u8; 64]; // 8×8 padded block
-        for row in 0..8usize {
-            let src_y: usize = (block_y + row).min(plane_height - 1);
-            for col in 0..8usize {
-                let src_x: usize = (block_x + col).min(plane_width - 1);
-                local_buf[row * 8 + col] = plane[src_y * plane_width + src_x];
-            }
-        }
-
-        if use_fused_simd {
-            #[cfg(all(target_arch = "aarch64", feature = "simd"))]
-            {
-                unsafe {
-                    crate::simd::aarch64::neon_extract_fdct_quantize(
-                        local_buf.as_ptr(),
-                        8,
-                        quant_table,
-                        &mut quantized,
-                    );
-                }
-                HuffmanEncoder::encode_block(writer, &quantized, prev_dc, dc_table, ac_table);
-                return;
-            }
-            #[cfg(all(target_arch = "x86_64", feature = "simd"))]
-            {
-                if crate::cpu_has!("avx2") {
-                    unsafe {
-                        crate::simd::x86_64::avx2_extract_fdct_quantize(
-                            local_buf.as_ptr(),
-                            8,
-                            quant_table,
-                            &mut quantized,
-                        );
+        for mcu in 0..mcus.len() {
+            for block_row in 0..v {
+                for column in mcu * h..(mcu + 1) * h {
+                    let block: &mut [i16; 64] = &mut blocks[block_row * columns + column];
+                    if block_row >= real_rows || column >= real_columns {
+                        *block = [0; 64];
+                        block[0] = *last_dc;
                     }
-                    HuffmanEncoder::encode_block(writer, &quantized, prev_dc, dc_table, ac_table);
-                    return;
+                    *last_dc = block[0];
                 }
             }
         }
     }
-
-    // Generic path: extract block + caller-provided FDCT+quantize.
-    // Used for ifast, float, and non-SIMD fallback.
-    let mut block = [0i16; 64];
-    extract_block(
-        plane,
-        plane_width,
-        plane_height,
-        block_x,
-        block_y,
-        &mut block,
-    );
-    fdct_quantize_fn(&mut block, quant_table, &mut quantized);
-    HuffmanEncoder::encode_block(writer, &quantized, prev_dc, dc_table, ac_table);
 }
 
-/// Encode a full color MCU (multiple Y blocks + Cb + Cr blocks).
-#[allow(clippy::too_many_arguments)]
-#[inline]
-pub(super) fn encode_color_mcu(
-    y_plane: &[u8],
-    cb_plane: &[u8],
-    cr_plane: &[u8],
-    width: usize,
-    height: usize,
-    x0: usize,
-    y0: usize,
-    subsampling: Subsampling,
-    luma_quant: &QuantDivisors,
-    chroma_quant: &QuantDivisors,
-    dc_luma_table: &HuffTable,
-    ac_luma_table: &HuffTable,
-    dc_chroma_table: &HuffTable,
-    ac_chroma_table: &HuffTable,
-    writer: &mut BitWriter,
-    prev_dc_y: &mut i16,
-    prev_dc_cb: &mut i16,
-    prev_dc_cr: &mut i16,
-    fdct_quantize_fn: fn(&mut [i16; 64], &QuantDivisors, &mut [i16; 64]),
-) {
-    match subsampling {
-        Subsampling::S444 | Subsampling::Unknown => {
-            // 1 Y + 1 Cb + 1 Cr = 3 blocks, MCU-level hoisting saves 2 begin/end pairs
+/// The components of a picture of `width` by `height` samples: one whose blocks
+/// tile the MCU, `h` by `v` of them, and with a transform for `chroma` two that
+/// have a single block in it.
+///
+/// Every component is made from a plane with the picture's resolution.
+pub(super) fn frame_components<'a>(
+    luma: &'a BlockDct,
+    chroma: Option<&'a BlockDct>,
+    (h, v): (usize, usize),
+    (width, height): (usize, usize),
+) -> Vec<ScanComponent<'a>> {
+    let mut components: Vec<ScanComponent> = vec![ScanComponent {
+        dct: luma,
+        step: (1, 1),
+        factors: (h, v),
+        size: (width.div_ceil(8), height.div_ceil(8)),
+    }];
+    if let Some(dct) = chroma {
+        for _ in 0..2 {
+            components.push(ScanComponent {
+                dct,
+                step: (h, v),
+                factors: (1, 1),
+                size: (width.div_ceil(8 * h), height.div_ceil(8 * v)),
+            });
+        }
+    }
+    components
+}
+
+/// All blocks of each component, dummies included: `mcus_y` MCU rows of `mcus_x`
+/// MCUs, laid out as by [`ScanComponent::transform`] for a whole MCU row.
+pub(super) fn transform_planes(
+    components: &[ScanComponent<'_>],
+    planes: &[Plane<'_>],
+    mcus_x: usize,
+    mcus_y: usize,
+) -> Vec<Vec<[i16; 64]>> {
+    components
+        .iter()
+        .zip(planes)
+        .map(|(component, &plane)| {
+            let row_blocks: usize = mcus_x * component.blocks_per_mcu();
+            let mut blocks: Vec<[i16; 64]> = vec![[0; 64]; row_blocks * mcus_y];
+            for (row, line) in blocks.chunks_exact_mut(row_blocks).enumerate() {
+                component.transform(plane, row, 0..mcus_x, &mut 0, line);
+            }
+            blocks
+        })
+        .collect()
+}
+
+/// The components of an interleaved scan, in the order of the scan.
+pub(super) struct McuScan<'a> {
+    pub(super) components: Vec<ScanComponent<'a>>,
+    mcus_x: usize,
+    pub(super) blocks_per_mcu: usize,
+    /// How many MCUs are transformed together.
+    together: usize,
+    last_dc: Vec<i16>,
+    /// The blocks of an MCU in the order of the scan.
+    order: Vec<Place>,
+}
+
+/// Where [`McuScan::transform`] puts a block of an MCU.
+struct Place {
+    /// The number of its component.
+    component: usize,
+    /// How many blocks of the MCU lie in the rows of blocks before its own.
+    before: usize,
+    /// Its place in the MCU's part of the row, and how long that part is.
+    column: usize,
+    columns: usize,
+}
+
+impl<'a> McuScan<'a> {
+    /// How many blocks are transformed before they are coded. Long runs of one
+    /// kind of work take less time: against 4 MCUs, the size before, a photo of
+    /// 1920x1080 took 3% less at 4:2:0 and 5% less at 4:4:4 on an i5-10400.
+    /// These 12 KiB leave room for the samples in a first-level cache of 32 KiB.
+    const TOGETHER: usize = 96;
+
+    pub(super) fn new(components: Vec<ScanComponent<'a>>, mcus_x: usize) -> Self {
+        let blocks_per_mcu: usize = components.iter().map(ScanComponent::blocks_per_mcu).sum();
+        Self {
+            mcus_x,
+            blocks_per_mcu,
+            together: (Self::TOGETHER / blocks_per_mcu).max(1),
+            last_dc: vec![0; components.len()],
+            order: Self::order(&components),
+            components,
+        }
+    }
+
+    /// The blocks of an MCU as an interleaved scan has them: component by
+    /// component, and in each from left to right and from top to bottom.
+    fn order(components: &[ScanComponent<'_>]) -> Vec<Place> {
+        let mut order: Vec<Place> = Vec::new();
+        for (component, &ScanComponent { factors, .. }) in components.iter().enumerate() {
+            let (columns, rows): (usize, usize) = factors;
+            for _ in 0..rows {
+                let before: usize = order.len();
+                order.extend((0..columns).map(|column| Place {
+                    component,
+                    before,
+                    column,
+                    columns,
+                }));
+            }
+        }
+        order
+    }
+
+    /// An MCU row in pieces, each for one call of [`Self::transform`].
+    pub(super) fn pieces(&self) -> impl Iterator<Item = Range<usize>> {
+        let (end, together): (usize, usize) = (self.mcus_x, self.together);
+        (0..end)
+            .step_by(together)
+            .map(move |start| start..(start + together).min(end))
+    }
+
+    /// Room for the blocks of any piece.
+    pub(super) fn staging(&self) -> Vec<[i16; 64]> {
+        vec![[0; 64]; self.together.min(self.mcus_x) * self.blocks_per_mcu]
+    }
+
+    /// Fills `blocks` with the blocks of the MCUs `mcus` in MCU row `row`, one
+    /// component behind the other. `planes` has a plane for each component.
+    pub(super) fn transform(
+        &mut self,
+        planes: &[Plane<'_>],
+        row: usize,
+        mcus: Range<usize>,
+        blocks: &mut [[i16; 64]],
+    ) {
+        let mut rest: &mut [[i16; 64]] = blocks;
+        for ((component, &plane), last_dc) in
+            self.components.iter().zip(planes).zip(&mut self.last_dc)
+        {
+            let (own, others) = rest.split_at_mut(mcus.len() * component.blocks_per_mcu());
+            component.transform(plane, row, mcus.clone(), last_dc, own);
+            rest = others;
+        }
+    }
+
+    /// Transforms all `mcus_y` MCU rows of complete `planes`, piece by piece, and
+    /// hands each piece to `visit` with the number of its MCUs.
+    pub(super) fn transform_picture(
+        &mut self,
+        planes: &[Plane<'_>],
+        mcus_y: usize,
+        mut visit: impl FnMut(&Self, &[[i16; 64]], usize),
+    ) {
+        let mut staging: Vec<[i16; 64]> = self.staging();
+        for row in 0..mcus_y {
+            for mcus in self.pieces() {
+                let count: usize = mcus.len();
+                let blocks: &mut [[i16; 64]] = &mut staging[..count * self.blocks_per_mcu];
+                self.transform(planes, row, mcus, blocks);
+                visit(self, blocks, count);
+            }
+        }
+    }
+
+    /// Hands the blocks of the MCU `mcu` to `visit` in the order of the scan,
+    /// each with the number of its component. `blocks` are `mcus` MCUs from
+    /// [`Self::transform`].
+    #[inline(always)]
+    pub(super) fn for_each_block(
+        &self,
+        blocks: &[[i16; 64]],
+        mcus: usize,
+        mcu: usize,
+        mut visit: impl FnMut(usize, &[i16; 64]),
+    ) {
+        // One loop, not one for each component and row: their ends would be
+        // branches that the processor often guesses wrong.
+        for place in &self.order {
+            let block: usize = mcus * place.before + mcu * place.columns + place.column;
+            visit(place.component, &blocks[block]);
+        }
+    }
+}
+
+/// Finds the MCUs that a restart marker stands before.
+pub(super) struct Restarts {
+    /// MCUs from one marker to the next, 0 for none at all.
+    interval: u32,
+    /// MCUs since the last marker.
+    coded: u32,
+    markers: u8,
+}
+
+impl Restarts {
+    pub(super) fn new(interval: u16) -> Self {
+        Self {
+            interval: u32::from(interval),
+            coded: 0,
+            markers: 0,
+        }
+    }
+
+    /// Counts the next `mcus` MCUs, of which only the first can follow a
+    /// marker. Returns that marker's number, 0 to 7.
+    #[inline]
+    pub(super) fn advance(&mut self, mcus: u32) -> Option<u8> {
+        if self.interval == 0 {
+            return None;
+        }
+        let marker: Option<u8> = (self.coded == self.interval).then_some(self.markers & 7);
+        if marker.is_some() {
+            self.markers = self.markers.wrapping_add(1);
+            self.coded = 0;
+        }
+        self.coded += mcus;
+        marker
+    }
+}
+
+/// Codes the blocks of a sequential scan with Huffman tables.
+pub(super) struct ScanCoder<'a> {
+    /// The DC and the AC table of each component.
+    tables: Vec<[&'a HuffTable; 2]>,
+    prev_dc: Vec<i16>,
+    restarts: Restarts,
+}
+
+impl<'a> ScanCoder<'a> {
+    pub(super) fn new(tables: Vec<[&'a HuffTable; 2]>, restart_interval: u16) -> Self {
+        Self {
+            prev_dc: vec![0; tables.len()],
+            tables,
+            restarts: Restarts::new(restart_interval),
+        }
+    }
+
+    /// Codes `mcus` MCUs from [`McuScan::transform`], and the restart markers
+    /// between them.
+    pub(super) fn code(
+        &mut self,
+        writer: &mut BitWriter,
+        scan: &McuScan<'_>,
+        blocks: &[[i16; 64]],
+        mcus: usize,
+    ) {
+        for mcu in 0..mcus {
+            self.start_mcus(writer, 1);
             #[cfg(all(target_arch = "x86_64", feature = "simd"))]
-            {
-                encode_mcu_444_x86_64(
-                    y_plane,
-                    cb_plane,
-                    cr_plane,
-                    width,
-                    height,
-                    x0,
-                    y0,
-                    luma_quant,
-                    chroma_quant,
-                    dc_luma_table,
-                    ac_luma_table,
-                    dc_chroma_table,
-                    ac_chroma_table,
-                    writer,
-                    prev_dc_y,
-                    prev_dc_cb,
-                    prev_dc_cr,
-                    fdct_quantize_fn,
-                );
-            }
-            #[cfg(not(all(target_arch = "x86_64", feature = "simd")))]
-            {
-                encode_single_block(
-                    y_plane,
-                    width,
-                    height,
-                    x0,
-                    y0,
-                    luma_quant,
-                    dc_luma_table,
-                    ac_luma_table,
-                    writer,
-                    prev_dc_y,
-                    fdct_quantize_fn,
-                );
-                encode_single_block(
-                    cb_plane,
-                    width,
-                    height,
-                    x0,
-                    y0,
-                    chroma_quant,
-                    dc_chroma_table,
-                    ac_chroma_table,
-                    writer,
-                    prev_dc_cb,
-                    fdct_quantize_fn,
-                );
-                encode_single_block(
-                    cr_plane,
-                    width,
-                    height,
-                    x0,
-                    y0,
-                    chroma_quant,
-                    dc_chroma_table,
-                    ac_chroma_table,
-                    writer,
-                    prev_dc_cr,
-                    fdct_quantize_fn,
-                );
-            }
-        }
-        Subsampling::S422 => {
-            // 2 Y + 1 Cb + 1 Cr = 4 blocks, MCU-level hoisting saves 3 begin/end pairs
-            #[cfg(all(target_arch = "x86_64", feature = "simd"))]
-            {
-                encode_mcu_422_x86_64(
-                    y_plane,
-                    cb_plane,
-                    cr_plane,
-                    width,
-                    height,
-                    x0,
-                    y0,
-                    luma_quant,
-                    chroma_quant,
-                    dc_luma_table,
-                    ac_luma_table,
-                    dc_chroma_table,
-                    ac_chroma_table,
-                    writer,
-                    prev_dc_y,
-                    prev_dc_cb,
-                    prev_dc_cr,
-                    fdct_quantize_fn,
-                );
-            }
-            #[cfg(not(all(target_arch = "x86_64", feature = "simd")))]
-            {
-                encode_single_block(
-                    y_plane,
-                    width,
-                    height,
-                    x0,
-                    y0,
-                    luma_quant,
-                    dc_luma_table,
-                    ac_luma_table,
-                    writer,
-                    prev_dc_y,
-                    fdct_quantize_fn,
-                );
-                encode_single_block(
-                    y_plane,
-                    width,
-                    height,
-                    x0 + 8,
-                    y0,
-                    luma_quant,
-                    dc_luma_table,
-                    ac_luma_table,
-                    writer,
-                    prev_dc_y,
-                    fdct_quantize_fn,
-                );
-                encode_downsampled_chroma_block(
-                    cb_plane,
-                    width,
-                    height,
-                    x0,
-                    y0,
-                    2,
-                    1,
-                    chroma_quant,
-                    dc_chroma_table,
-                    ac_chroma_table,
-                    writer,
-                    prev_dc_cb,
-                    fdct_quantize_fn,
-                );
-                encode_downsampled_chroma_block(
-                    cr_plane,
-                    width,
-                    height,
-                    x0,
-                    y0,
-                    2,
-                    1,
-                    chroma_quant,
-                    dc_chroma_table,
-                    ac_chroma_table,
-                    writer,
-                    prev_dc_cr,
-                    fdct_quantize_fn,
-                );
-            }
-        }
-        Subsampling::S420 => {
-            // 4 Y blocks (2x2 arrangement) + 1 downsampled Cb + 1 downsampled Cr
-            // Optimized path: do all FDCT+quantize first, then all Huffman encoding
-            // with a single hoisted begin_block/end_block per MCU (saves 5 pairs).
-            #[cfg(all(target_arch = "x86_64", feature = "simd"))]
-            {
-                encode_mcu_420_x86_64(
-                    y_plane,
-                    cb_plane,
-                    cr_plane,
-                    width,
-                    height,
-                    x0,
-                    y0,
-                    luma_quant,
-                    chroma_quant,
-                    dc_luma_table,
-                    ac_luma_table,
-                    dc_chroma_table,
-                    ac_chroma_table,
-                    writer,
-                    prev_dc_y,
-                    prev_dc_cb,
-                    prev_dc_cr,
-                    fdct_quantize_fn,
-                );
-            }
-            #[cfg(not(all(target_arch = "x86_64", feature = "simd")))]
-            {
-                // Y blocks in order: top-left, top-right, bottom-left, bottom-right
-                encode_single_block(
-                    y_plane,
-                    width,
-                    height,
-                    x0,
-                    y0,
-                    luma_quant,
-                    dc_luma_table,
-                    ac_luma_table,
-                    writer,
-                    prev_dc_y,
-                    fdct_quantize_fn,
-                );
-                encode_single_block(
-                    y_plane,
-                    width,
-                    height,
-                    x0 + 8,
-                    y0,
-                    luma_quant,
-                    dc_luma_table,
-                    ac_luma_table,
-                    writer,
-                    prev_dc_y,
-                    fdct_quantize_fn,
-                );
-                encode_single_block(
-                    y_plane,
-                    width,
-                    height,
-                    x0,
-                    y0 + 8,
-                    luma_quant,
-                    dc_luma_table,
-                    ac_luma_table,
-                    writer,
-                    prev_dc_y,
-                    fdct_quantize_fn,
-                );
-                encode_single_block(
-                    y_plane,
-                    width,
-                    height,
-                    x0 + 8,
-                    y0 + 8,
-                    luma_quant,
-                    dc_luma_table,
-                    ac_luma_table,
-                    writer,
-                    prev_dc_y,
-                    fdct_quantize_fn,
-                );
-                // Downsample chroma: 2x2 box filter
-                encode_downsampled_chroma_block(
-                    cb_plane,
-                    width,
-                    height,
-                    x0,
-                    y0,
-                    2,
-                    2,
-                    chroma_quant,
-                    dc_chroma_table,
-                    ac_chroma_table,
-                    writer,
-                    prev_dc_cb,
-                    fdct_quantize_fn,
-                );
-                encode_downsampled_chroma_block(
-                    cr_plane,
-                    width,
-                    height,
-                    x0,
-                    y0,
-                    2,
-                    2,
-                    chroma_quant,
-                    dc_chroma_table,
-                    ac_chroma_table,
-                    writer,
-                    prev_dc_cr,
-                    fdct_quantize_fn,
-                );
-            }
-        }
-        Subsampling::S440 => {
-            // 2 Y blocks vertically: (x0, y0) and (x0, y0+8)
-            encode_single_block(
-                y_plane,
-                width,
-                height,
-                x0,
-                y0,
-                luma_quant,
-                dc_luma_table,
-                ac_luma_table,
-                writer,
-                prev_dc_y,
-                fdct_quantize_fn,
-            );
-            encode_single_block(
-                y_plane,
-                width,
-                height,
-                x0,
-                y0 + 8,
-                luma_quant,
-                dc_luma_table,
-                ac_luma_table,
-                writer,
-                prev_dc_y,
-                fdct_quantize_fn,
-            );
-            // Cb/Cr downsampled 1x2
-            encode_downsampled_chroma_block(
-                cb_plane,
-                width,
-                height,
-                x0,
-                y0,
-                1,
-                2,
-                chroma_quant,
-                dc_chroma_table,
-                ac_chroma_table,
-                writer,
-                prev_dc_cb,
-                fdct_quantize_fn,
-            );
-            encode_downsampled_chroma_block(
-                cr_plane,
-                width,
-                height,
-                x0,
-                y0,
-                1,
-                2,
-                chroma_quant,
-                dc_chroma_table,
-                ac_chroma_table,
-                writer,
-                prev_dc_cr,
-                fdct_quantize_fn,
-            );
-        }
-        Subsampling::S411 => {
-            // 4 Y blocks horizontally
-            for i in 0..4 {
-                encode_single_block(
-                    y_plane,
-                    width,
-                    height,
-                    x0 + i * 8,
-                    y0,
-                    luma_quant,
-                    dc_luma_table,
-                    ac_luma_table,
-                    writer,
-                    prev_dc_y,
-                    fdct_quantize_fn,
-                );
-            }
-            // Cb/Cr downsampled 4x1
-            encode_downsampled_chroma_block(
-                cb_plane,
-                width,
-                height,
-                x0,
-                y0,
-                4,
-                1,
-                chroma_quant,
-                dc_chroma_table,
-                ac_chroma_table,
-                writer,
-                prev_dc_cb,
-                fdct_quantize_fn,
-            );
-            encode_downsampled_chroma_block(
-                cr_plane,
-                width,
-                height,
-                x0,
-                y0,
-                4,
-                1,
-                chroma_quant,
-                dc_chroma_table,
-                ac_chroma_table,
-                writer,
-                prev_dc_cr,
-                fdct_quantize_fn,
-            );
-        }
-        Subsampling::S441 => {
-            // 4 Y blocks vertically
-            for i in 0..4 {
-                encode_single_block(
-                    y_plane,
-                    width,
-                    height,
-                    x0,
-                    y0 + i * 8,
-                    luma_quant,
-                    dc_luma_table,
-                    ac_luma_table,
-                    writer,
-                    prev_dc_y,
-                    fdct_quantize_fn,
-                );
-            }
-            // Cb/Cr downsampled 1x4
-            encode_downsampled_chroma_block(
-                cb_plane,
-                width,
-                height,
-                x0,
-                y0,
-                1,
-                4,
-                chroma_quant,
-                dc_chroma_table,
-                ac_chroma_table,
-                writer,
-                prev_dc_cb,
-                fdct_quantize_fn,
-            );
-            encode_downsampled_chroma_block(
-                cr_plane,
-                width,
-                height,
-                x0,
-                y0,
-                1,
-                4,
-                chroma_quant,
-                dc_chroma_table,
-                ac_chroma_table,
-                writer,
-                prev_dc_cr,
-                fdct_quantize_fn,
-            );
-        }
-        Subsampling::S410 => {
-            // 4 Y horizontal × 2 vertical = 8 luma blocks per MCU
-            for dy in [0usize, 8] {
-                for dx in [0usize, 8, 16, 24] {
-                    encode_single_block(
-                        y_plane,
-                        width,
-                        height,
-                        x0 + dx,
-                        y0 + dy,
-                        luma_quant,
-                        dc_luma_table,
-                        ac_luma_table,
-                        writer,
-                        prev_dc_y,
-                        fdct_quantize_fn,
-                    );
-                }
-            }
-            // Cb/Cr downsampled 4x2
-            for (plane, prev_dc) in [(cb_plane, &mut *prev_dc_cb), (cr_plane, &mut *prev_dc_cr)] {
-                encode_downsampled_chroma_block(
-                    plane,
-                    width,
-                    height,
-                    x0,
-                    y0,
-                    4,
-                    2,
-                    chroma_quant,
-                    dc_chroma_table,
-                    ac_chroma_table,
-                    writer,
-                    prev_dc,
-                    fdct_quantize_fn,
-                );
-            }
-        }
-        Subsampling::S24 => {
-            // 2 Y horizontal × 4 vertical = 8 luma blocks per MCU
-            for dy in [0usize, 8, 16, 24] {
-                for dx in [0usize, 8] {
-                    encode_single_block(
-                        y_plane,
-                        width,
-                        height,
-                        x0 + dx,
-                        y0 + dy,
-                        luma_quant,
-                        dc_luma_table,
-                        ac_luma_table,
-                        writer,
-                        prev_dc_y,
-                        fdct_quantize_fn,
-                    );
-                }
-            }
-            // Cb/Cr downsampled 2x4
-            for (plane, prev_dc) in [(cb_plane, &mut *prev_dc_cb), (cr_plane, &mut *prev_dc_cr)] {
-                encode_downsampled_chroma_block(
-                    plane,
-                    width,
-                    height,
-                    x0,
-                    y0,
-                    2,
-                    4,
-                    chroma_quant,
-                    dc_chroma_table,
-                    ac_chroma_table,
-                    writer,
-                    prev_dc,
-                    fdct_quantize_fn,
-                );
-            }
-        }
-    }
-}
-
-/// Check if a Y block at the given pixel position is a dummy block
-/// (beyond the real image boundary in either dimension).
-/// C libjpeg-turbo creates dummy blocks with AC=0, DC=prev for these positions.
-#[inline]
-pub(super) fn is_y_dummy(block_x_px: usize, block_y_px: usize, y_wib: usize, y_hib: usize) -> bool {
-    block_x_px / 8 >= y_wib || block_y_px / 8 >= y_hib
-}
-
-/// Encode a color MCU with dummy Y blocks for the last MCU column.
-///
-/// C libjpeg-turbo creates "dummy" blocks beyond `width_in_blocks`: all AC=0,
-/// DC = previous block's DC (jccoefct.c lines 184-191). This produces smaller
-/// output than FDCT'ing the padded pixel data.
-#[allow(clippy::too_many_arguments)]
-#[inline]
-pub(super) fn encode_color_mcu_with_dummies(
-    y_plane: &[u8],
-    cb_plane: &[u8],
-    cr_plane: &[u8],
-    width: usize,
-    height: usize,
-    x0: usize,
-    y0: usize,
-    subsampling: Subsampling,
-    luma_quant: &QuantDivisors,
-    chroma_quant: &QuantDivisors,
-    dc_luma_table: &HuffTable,
-    ac_luma_table: &HuffTable,
-    dc_chroma_table: &HuffTable,
-    ac_chroma_table: &HuffTable,
-    writer: &mut BitWriter,
-    prev_dc_y: &mut i16,
-    prev_dc_cb: &mut i16,
-    prev_dc_cr: &mut i16,
-    fdct_quantize_fn: fn(&mut [i16; 64], &QuantDivisors, &mut [i16; 64]),
-    eff_col_width: usize,
-    eff_row_height: usize,
-) {
-    let (h_samp, v_samp) = subsampling.sampling_factors();
-    let y_mcu_width: usize = h_samp as usize;
-    let y_mcu_height: usize = v_samp as usize;
-
-    // Encode Y blocks: real blocks where vy < eff_row_height && hx < eff_col_width,
-    // dummy blocks elsewhere (AC=0, DC=prev_dc, matching C jccoefct.c lines 184-199).
-    for vy in 0..y_mcu_height {
-        let is_dummy_row: bool = vy >= eff_row_height;
-        for hx in 0..y_mcu_width {
-            let is_dummy_col: bool = hx >= eff_col_width;
-            if is_dummy_row || is_dummy_col {
-                // Dummy block: AC=0, DC=previous block's DC
-                let mut dummy = [0i16; 64];
-                dummy[0] = *prev_dc_y;
-                HuffmanEncoder::encode_block(
-                    writer,
-                    &dummy,
-                    prev_dc_y,
-                    dc_luma_table,
-                    ac_luma_table,
-                );
-            } else {
-                let bx: usize = x0 + hx * 8;
-                let by: usize = y0 + vy * 8;
-                encode_single_block(
-                    y_plane,
-                    width,
-                    height,
-                    bx,
-                    by,
-                    luma_quant,
-                    dc_luma_table,
-                    ac_luma_table,
-                    writer,
-                    prev_dc_y,
-                    fdct_quantize_fn,
-                );
-            }
-        }
-    }
-
-    // Chroma blocks: always encode normally (chroma MCU_width=1 for S422/S420)
-    encode_downsampled_chroma_block(
-        cb_plane,
-        width,
-        height,
-        x0,
-        y0,
-        h_samp as usize,
-        v_samp as usize,
-        chroma_quant,
-        dc_chroma_table,
-        ac_chroma_table,
-        writer,
-        prev_dc_cb,
-        fdct_quantize_fn,
-    );
-    encode_downsampled_chroma_block(
-        cr_plane,
-        width,
-        height,
-        x0,
-        y0,
-        h_samp as usize,
-        v_samp as usize,
-        chroma_quant,
-        dc_chroma_table,
-        ac_chroma_table,
-        writer,
-        prev_dc_cr,
-        fdct_quantize_fn,
-    );
-}
-
-/// Helper: FDCT+quantize a single block (interior: fused SIMD, border: scalar fallback).
-#[cfg(all(target_arch = "x86_64", feature = "simd"))]
-#[allow(clippy::too_many_arguments)]
-pub(super) fn fdct_quantize_block(
-    plane: &[u8],
-    plane_width: usize,
-    plane_height: usize,
-    block_x: usize,
-    block_y: usize,
-    quant: &QuantDivisors,
-    fdct_quantize_fn: fn(&mut [i16; 64], &QuantDivisors, &mut [i16; 64]),
-    out: &mut [i16; 64],
-) {
-    if block_x + 8 <= plane_width
-        && block_y + 8 <= plane_height
-        && crate::cpu_has!("avx2")
-        && may_use_islow_simd_kernel(fdct_quantize_fn)
-    {
-        unsafe {
-            crate::simd::x86_64::avx2_extract_fdct_quantize(
-                plane.as_ptr().add(block_y * plane_width + block_x),
-                plane_width,
-                quant,
-                out,
-            );
-        }
-    } else {
-        let mut block = [0i16; 64];
-        extract_block(
-            plane,
-            plane_width,
-            plane_height,
-            block_x,
-            block_y,
-            &mut block,
-        );
-        fdct_quantize_fn(&mut block, quant, out);
-    }
-}
-
-/// Helper: FDCT+quantize a downsampled H2V1 chroma block.
-#[cfg(all(target_arch = "x86_64", feature = "simd"))]
-#[allow(clippy::too_many_arguments)]
-pub(super) fn fdct_quantize_chroma_h2v1(
-    plane: &[u8],
-    plane_width: usize,
-    plane_height: usize,
-    block_x: usize,
-    block_y: usize,
-    quant: &QuantDivisors,
-    fdct_quantize_fn: fn(&mut [i16; 64], &QuantDivisors, &mut [i16; 64]),
-    out: &mut [i16; 64],
-) {
-    // Fused path: downsample + FDCT + quantize in one pass (AVX2)
-    if block_x + 16 <= plane_width
-        && block_y + 8 <= plane_height
-        && crate::cpu_has!("avx2")
-        && may_use_islow_simd_kernel(fdct_quantize_fn)
-    {
-        unsafe {
-            crate::simd::x86_64::avx2_downsample_h2v1_fdct_quantize(
-                plane.as_ptr().add(block_y * plane_width + block_x),
-                plane_width,
-                quant,
-                out,
-            );
-        }
-        return;
-    }
-    // Separate downsample + FDCT (SSSE3 downsample only)
-    if block_x + 16 <= plane_width
-        && block_y + 8 <= plane_height
-        && crate::cpu_has!("ssse3")
-        && may_use_islow_simd_kernel(fdct_quantize_fn)
-    {
-        let mut block = [0i16; 64];
-        unsafe {
-            downsample_chroma_block_h2v1_ssse3(plane, plane_width, block_x, block_y, &mut block);
-        }
-        fdct_quantize_fn(&mut block, quant, out);
-    } else {
-        let mut block = [0i16; 64];
-        downsample_chroma_block(
-            plane,
-            plane_width,
-            plane_height,
-            block_x,
-            block_y,
-            2,
-            1,
-            &mut block,
-        );
-        fdct_quantize_fn(&mut block, quant, out);
-    }
-}
-
-/// Optimized 4:4:4 MCU encoding with MCU-level BitWriter hoisting.
-///
-/// 3 blocks (Y + Cb + Cr), saves 2 begin/end pairs per MCU.
-#[cfg(all(target_arch = "x86_64", feature = "simd"))]
-#[allow(clippy::too_many_arguments)]
-pub(super) fn encode_mcu_444_x86_64(
-    y_plane: &[u8],
-    cb_plane: &[u8],
-    cr_plane: &[u8],
-    width: usize,
-    height: usize,
-    x0: usize,
-    y0: usize,
-    luma_quant: &QuantDivisors,
-    chroma_quant: &QuantDivisors,
-    dc_luma_table: &HuffTable,
-    ac_luma_table: &HuffTable,
-    dc_chroma_table: &HuffTable,
-    ac_chroma_table: &HuffTable,
-    writer: &mut BitWriter,
-    prev_dc_y: &mut i16,
-    prev_dc_cb: &mut i16,
-    prev_dc_cr: &mut i16,
-    fdct_quantize_fn: fn(&mut [i16; 64], &QuantDivisors, &mut [i16; 64]),
-) {
-    let mut q: [[i16; 64]; 3] = [[0i16; 64]; 3];
-    // The AVX2 kernels below are islow-only; ifast/float carry divisors
-    // scaled for their own transforms (#330).
-    let has_avx2: bool = crate::cpu_has!("avx2") && may_use_islow_simd_kernel(fdct_quantize_fn);
-    let interior: bool = x0 + 8 <= width && y0 + 8 <= height;
-
-    if interior && has_avx2 {
-        unsafe {
-            crate::simd::x86_64::avx2_extract_fdct_quantize(
-                y_plane.as_ptr().add(y0 * width + x0),
-                width,
-                luma_quant,
-                &mut q[0],
-            );
-            crate::simd::x86_64::avx2_extract_fdct_quantize(
-                cb_plane.as_ptr().add(y0 * width + x0),
-                width,
-                chroma_quant,
-                &mut q[1],
-            );
-            crate::simd::x86_64::avx2_extract_fdct_quantize(
-                cr_plane.as_ptr().add(y0 * width + x0),
-                width,
-                chroma_quant,
-                &mut q[2],
-            );
-        }
-    } else {
-        fdct_quantize_block(
-            y_plane,
-            width,
-            height,
-            x0,
-            y0,
-            luma_quant,
-            fdct_quantize_fn,
-            &mut q[0],
-        );
-        fdct_quantize_block(
-            cb_plane,
-            width,
-            height,
-            x0,
-            y0,
-            chroma_quant,
-            fdct_quantize_fn,
-            &mut q[1],
-        );
-        fdct_quantize_block(
-            cr_plane,
-            width,
-            height,
-            x0,
-            y0,
-            chroma_quant,
-            fdct_quantize_fn,
-            &mut q[2],
-        );
-    }
-
-    unsafe {
-        let ac_tier: AcTier = writer.ac_tier();
-        let (mut pb, mut fb, mut buf) = writer.begin_block(1536);
-        HuffmanEncoder::encode_block_hoisted(
-            &mut pb,
-            &mut fb,
-            &mut buf,
-            ac_tier,
-            &q[0],
-            prev_dc_y,
-            dc_luma_table,
-            ac_luma_table,
-        );
-        HuffmanEncoder::encode_block_hoisted(
-            &mut pb,
-            &mut fb,
-            &mut buf,
-            ac_tier,
-            &q[1],
-            prev_dc_cb,
-            dc_chroma_table,
-            ac_chroma_table,
-        );
-        HuffmanEncoder::encode_block_hoisted(
-            &mut pb,
-            &mut fb,
-            &mut buf,
-            ac_tier,
-            &q[2],
-            prev_dc_cr,
-            dc_chroma_table,
-            ac_chroma_table,
-        );
-        writer.end_block(pb, fb, buf);
-    }
-}
-
-/// Optimized 4:2:2 MCU encoding with MCU-level BitWriter hoisting.
-///
-/// 4 blocks (2 Y + Cb + Cr), saves 3 begin/end pairs per MCU.
-#[cfg(all(target_arch = "x86_64", feature = "simd"))]
-#[allow(clippy::too_many_arguments)]
-pub(super) fn encode_mcu_422_x86_64(
-    y_plane: &[u8],
-    cb_plane: &[u8],
-    cr_plane: &[u8],
-    width: usize,
-    height: usize,
-    x0: usize,
-    y0: usize,
-    luma_quant: &QuantDivisors,
-    chroma_quant: &QuantDivisors,
-    dc_luma_table: &HuffTable,
-    ac_luma_table: &HuffTable,
-    dc_chroma_table: &HuffTable,
-    ac_chroma_table: &HuffTable,
-    writer: &mut BitWriter,
-    prev_dc_y: &mut i16,
-    prev_dc_cb: &mut i16,
-    prev_dc_cr: &mut i16,
-    fdct_quantize_fn: fn(&mut [i16; 64], &QuantDivisors, &mut [i16; 64]),
-) {
-    let mut q: [[i16; 64]; 4] = [[0i16; 64]; 4];
-    // The AVX2 kernels below are islow-only; ifast/float carry divisors
-    // scaled for their own transforms (#330).
-    let has_avx2: bool = crate::cpu_has!("avx2") && may_use_islow_simd_kernel(fdct_quantize_fn);
-    // Interior check: 2 Y blocks (16 wide) + H2V1 chroma (16 wide, 8 tall)
-    let interior: bool = x0 + 16 <= width && y0 + 8 <= height;
-
-    if interior && has_avx2 {
-        unsafe {
-            let y_ptr: *const u8 = y_plane.as_ptr().add(y0 * width + x0);
-            crate::simd::x86_64::avx2_extract_fdct_quantize(y_ptr, width, luma_quant, &mut q[0]);
-            crate::simd::x86_64::avx2_extract_fdct_quantize(
-                y_ptr.add(8),
-                width,
-                luma_quant,
-                &mut q[1],
-            );
-            crate::simd::x86_64::avx2_downsample_h2v1_fdct_quantize(
-                cb_plane.as_ptr().add(y0 * width + x0),
-                width,
-                chroma_quant,
-                &mut q[2],
-            );
-            crate::simd::x86_64::avx2_downsample_h2v1_fdct_quantize(
-                cr_plane.as_ptr().add(y0 * width + x0),
-                width,
-                chroma_quant,
-                &mut q[3],
-            );
-        }
-    } else {
-        fdct_quantize_block(
-            y_plane,
-            width,
-            height,
-            x0,
-            y0,
-            luma_quant,
-            fdct_quantize_fn,
-            &mut q[0],
-        );
-        fdct_quantize_block(
-            y_plane,
-            width,
-            height,
-            x0 + 8,
-            y0,
-            luma_quant,
-            fdct_quantize_fn,
-            &mut q[1],
-        );
-        fdct_quantize_chroma_h2v1(
-            cb_plane,
-            width,
-            height,
-            x0,
-            y0,
-            chroma_quant,
-            fdct_quantize_fn,
-            &mut q[2],
-        );
-        fdct_quantize_chroma_h2v1(
-            cr_plane,
-            width,
-            height,
-            x0,
-            y0,
-            chroma_quant,
-            fdct_quantize_fn,
-            &mut q[3],
-        );
-    }
-
-    unsafe {
-        let ac_tier: AcTier = writer.ac_tier();
-        let (mut pb, mut fb, mut buf) = writer.begin_block(2048);
-        HuffmanEncoder::encode_block_hoisted(
-            &mut pb,
-            &mut fb,
-            &mut buf,
-            ac_tier,
-            &q[0],
-            prev_dc_y,
-            dc_luma_table,
-            ac_luma_table,
-        );
-        HuffmanEncoder::encode_block_hoisted(
-            &mut pb,
-            &mut fb,
-            &mut buf,
-            ac_tier,
-            &q[1],
-            prev_dc_y,
-            dc_luma_table,
-            ac_luma_table,
-        );
-        HuffmanEncoder::encode_block_hoisted(
-            &mut pb,
-            &mut fb,
-            &mut buf,
-            ac_tier,
-            &q[2],
-            prev_dc_cb,
-            dc_chroma_table,
-            ac_chroma_table,
-        );
-        HuffmanEncoder::encode_block_hoisted(
-            &mut pb,
-            &mut fb,
-            &mut buf,
-            ac_tier,
-            &q[3],
-            prev_dc_cr,
-            dc_chroma_table,
-            ac_chroma_table,
-        );
-        writer.end_block(pb, fb, buf);
-    }
-}
-
-/// Optimized 4:2:0 MCU encoding with MCU-level BitWriter hoisting.
-///
-/// Does all FDCT+quantize for 6 blocks first, then all Huffman encoding in one
-/// hoisted begin_block/end_block pair. Saves 5 begin/end pairs per MCU.
-/// 6 blocks × 128 bytes = 768 bytes of quantized data fits in L1.
-#[cfg(all(target_arch = "x86_64", feature = "simd"))]
-#[allow(clippy::too_many_arguments)]
-pub(super) fn encode_mcu_420_x86_64(
-    y_plane: &[u8],
-    cb_plane: &[u8],
-    cr_plane: &[u8],
-    width: usize,
-    height: usize,
-    x0: usize,
-    y0: usize,
-    luma_quant: &QuantDivisors,
-    chroma_quant: &QuantDivisors,
-    dc_luma_table: &HuffTable,
-    ac_luma_table: &HuffTable,
-    dc_chroma_table: &HuffTable,
-    ac_chroma_table: &HuffTable,
-    writer: &mut BitWriter,
-    prev_dc_y: &mut i16,
-    prev_dc_cb: &mut i16,
-    prev_dc_cr: &mut i16,
-    fdct_quantize_fn: fn(&mut [i16; 64], &QuantDivisors, &mut [i16; 64]),
-) {
-    // Phase 1: FDCT + quantize all 6 blocks (4 Y + 1 Cb + 1 Cr)
-    // Cache feature detection once per MCU (not per block).
-    let mut q: [[i16; 64]; 6] = [[0i16; 64]; 6];
-    // The AVX2 kernels below are islow-only; ifast/float carry divisors
-    // scaled for their own transforms (#330).
-    let has_avx2: bool = crate::cpu_has!("avx2") && may_use_islow_simd_kernel(fdct_quantize_fn);
-
-    // Check if all 4 Y blocks and both chroma blocks are interior (common case).
-    // For 1080p with 16x16 MCUs, only edge MCUs fail this check.
-    let interior: bool = x0 + 16 <= width && y0 + 16 <= height;
-
-    let use_fused_islow: bool = may_use_islow_simd_kernel(fdct_quantize_fn);
-
-    if use_fused_islow && interior && has_avx2 {
-        // Fast path: all blocks are interior, use fused SIMD for everything
-        unsafe {
-            let y_ptr: *const u8 = y_plane.as_ptr().add(y0 * width + x0);
-            crate::simd::x86_64::avx2_extract_fdct_quantize(y_ptr, width, luma_quant, &mut q[0]);
-            crate::simd::x86_64::avx2_extract_fdct_quantize(
-                y_ptr.add(8),
-                width,
-                luma_quant,
-                &mut q[1],
-            );
-            crate::simd::x86_64::avx2_extract_fdct_quantize(
-                y_ptr.add(8 * width),
-                width,
-                luma_quant,
-                &mut q[2],
-            );
-            crate::simd::x86_64::avx2_extract_fdct_quantize(
-                y_ptr.add(8 * width + 8),
-                width,
-                luma_quant,
-                &mut q[3],
-            );
-            crate::simd::x86_64::avx2_downsample_h2v2_fdct_quantize(
-                cb_plane.as_ptr().add(y0 * width + x0),
-                width,
-                chroma_quant,
-                &mut q[4],
-            );
-            crate::simd::x86_64::avx2_downsample_h2v2_fdct_quantize(
-                cr_plane.as_ptr().add(y0 * width + x0),
-                width,
-                chroma_quant,
-                &mut q[5],
-            );
-        }
-    } else {
-        // Slow path: handle edge MCUs with per-block bounds checking
-        let y_offsets: [(usize, usize); 4] =
-            [(x0, y0), (x0 + 8, y0), (x0, y0 + 8), (x0 + 8, y0 + 8)];
-        for (idx, &(bx, by)) in y_offsets.iter().enumerate() {
-            if use_fused_islow && has_avx2 && bx + 8 <= width && by + 8 <= height {
+            if writer.spare_capacity() >= 512 * scan.blocks_per_mcu {
+                let ac_tier = writer.ac_tier();
+                // SAFETY: `begin_block` sees to 512 bytes for each block, more
+                // than one can take, and its state goes back to the same writer
+                // before that is used again. The tier is the writer's own.
                 unsafe {
-                    crate::simd::x86_64::avx2_extract_fdct_quantize(
-                        y_plane.as_ptr().add(by * width + bx),
-                        width,
-                        luma_quant,
-                        &mut q[idx],
-                    );
+                    let (mut bits, mut free, mut end) =
+                        writer.begin_block(512 * scan.blocks_per_mcu);
+                    scan.for_each_block(blocks, mcus, mcu, |component, block| {
+                        let [dc, ac] = self.tables[component];
+                        HuffmanEncoder::encode_block_hoisted(
+                            &mut bits,
+                            &mut free,
+                            &mut end,
+                            ac_tier,
+                            block,
+                            &mut self.prev_dc[component],
+                            dc,
+                            ac,
+                        );
+                    });
+                    writer.end_block(bits, free, end);
                 }
-            } else {
-                let mut block = [0i16; 64];
-                extract_block(y_plane, width, height, bx, by, &mut block);
-                fdct_quantize_fn(&mut block, luma_quant, &mut q[idx]);
+                continue;
             }
-        }
-        if use_fused_islow && has_avx2 && x0 + 16 <= width && y0 + 16 <= height {
-            unsafe {
-                crate::simd::x86_64::avx2_downsample_h2v2_fdct_quantize(
-                    cb_plane.as_ptr().add(y0 * width + x0),
-                    width,
-                    chroma_quant,
-                    &mut q[4],
-                );
-            }
-        } else {
-            let mut block = [0i16; 64];
-            downsample_chroma_block(cb_plane, width, height, x0, y0, 2, 2, &mut block);
-            fdct_quantize_fn(&mut block, chroma_quant, &mut q[4]);
-        }
-        if use_fused_islow && has_avx2 && x0 + 16 <= width && y0 + 16 <= height {
-            unsafe {
-                crate::simd::x86_64::avx2_downsample_h2v2_fdct_quantize(
-                    cr_plane.as_ptr().add(y0 * width + x0),
-                    width,
-                    chroma_quant,
-                    &mut q[5],
-                );
-            }
-        } else {
-            let mut block = [0i16; 64];
-            downsample_chroma_block(cr_plane, width, height, x0, y0, 2, 2, &mut block);
-            fdct_quantize_fn(&mut block, chroma_quant, &mut q[5]);
+            self.code_mcu(writer, scan, blocks, mcus, mcu);
         }
     }
 
-    // Phase 2: Huffman encode all 6 blocks with MCU-level hoisted state.
-    // 3072 bytes = 6 blocks × 512 bytes worst-case per block.
-    unsafe {
-        let ac_tier: AcTier = writer.ac_tier();
-        let (mut pb, mut fb, mut buf) = writer.begin_block(3072);
+    /// Codes one MCU and asks for room block by block. On x86-64 this is for
+    /// the end of the buffer: the way above needs room for a whole MCU of the
+    /// longest codes, and a small file's buffer would grow for nothing.
+    #[cfg_attr(all(target_arch = "x86_64", feature = "simd"), cold, inline(never))]
+    fn code_mcu(
+        &mut self,
+        writer: &mut BitWriter,
+        scan: &McuScan<'_>,
+        blocks: &[[i16; 64]],
+        mcus: usize,
+        mcu: usize,
+    ) {
+        scan.for_each_block(blocks, mcus, mcu, |component, block| {
+            let [dc, ac] = self.tables[component];
+            HuffmanEncoder::encode_block(writer, block, &mut self.prev_dc[component], dc, ac);
+        });
+    }
 
-        // 4 Y blocks
-        for block in q.iter().take(4) {
-            HuffmanEncoder::encode_block_hoisted(
-                &mut pb,
-                &mut fb,
-                &mut buf,
-                ac_tier,
-                block,
-                prev_dc_y,
-                dc_luma_table,
-                ac_luma_table,
-            );
+    /// Counts the next `mcus` MCUs and writes the restart marker before them,
+    /// if there is one.
+    pub(super) fn start_mcus(&mut self, writer: &mut BitWriter, mcus: u32) {
+        if let Some(marker) = self.restarts.advance(mcus) {
+            writer.flush_restart();
+            writer.write_restart_marker(marker);
+            self.prev_dc.fill(0);
         }
-        // Cb
-        HuffmanEncoder::encode_block_hoisted(
-            &mut pb,
-            &mut fb,
-            &mut buf,
-            ac_tier,
-            &q[4],
-            prev_dc_cb,
-            dc_chroma_table,
-            ac_chroma_table,
-        );
-        // Cr
-        HuffmanEncoder::encode_block_hoisted(
-            &mut pb,
-            &mut fb,
-            &mut buf,
-            ac_tier,
-            &q[5],
-            prev_dc_cr,
-            dc_chroma_table,
-            ac_chroma_table,
-        );
-
-        writer.end_block(pb, fb, buf);
     }
 }
 
-/// Encode one 420 MCU using pre-downsampled half-resolution chroma buffers.
-///
-/// Y blocks are read from full-resolution `y_plane` (stride = `y_stride`).
-/// Cb/Cr blocks are read from half-resolution buffers (stride = `chroma_stride`).
-/// Since chroma is already downsampled, we use `avx2_extract_fdct_quantize`
-/// instead of the heavier `avx2_downsample_h2v2_fdct_quantize`.
-#[cfg(all(target_arch = "x86_64", feature = "simd"))]
-#[allow(clippy::too_many_arguments, dead_code)]
-pub(super) fn encode_mcu_420_half_chroma(
-    y_plane: &[u8],
-    y_stride: usize,
-    cb_half: &[u8],
-    cr_half: &[u8],
-    chroma_stride: usize,
-    y_x0: usize,
-    y_y0: usize,
-    chroma_x0: usize,
-    chroma_y0: usize,
-    luma_quant: &QuantDivisors,
-    chroma_quant: &QuantDivisors,
-    dc_luma_table: &HuffTable,
-    ac_luma_table: &HuffTable,
-    dc_chroma_table: &HuffTable,
-    ac_chroma_table: &HuffTable,
-    writer: &mut BitWriter,
-    prev_dc_y: &mut i16,
-    prev_dc_cb: &mut i16,
-    prev_dc_cr: &mut i16,
-    fdct_quantize_fn: fn(&mut [i16; 64], &QuantDivisors, &mut [i16; 64]),
-) {
-    let mut q: [[i16; 64]; 6] = [[0i16; 64]; 6];
-    // The AVX2 kernels below are islow-only; ifast/float carry divisors
-    // scaled for their own transforms (#330).
-    let has_avx2: bool = crate::cpu_has!("avx2") && may_use_islow_simd_kernel(fdct_quantize_fn);
+/// Counts the symbols that [`ScanCoder`] writes.
+pub(super) struct SymbolCounter {
+    /// Counts of the DC and the AC symbols for each pair of tables.
+    pub(super) counts: Vec<[[u32; 257]; 2]>,
+    /// The pair of tables that each component uses.
+    pairs: Vec<usize>,
+    prev_dc: Vec<i16>,
+    restarts: Restarts,
+}
 
-    // Check if all blocks are interior (common case for non-edge MCUs)
-    let y_interior: bool = y_x0 + 16 <= y_stride && y_y0 + 16 <= 16;
-    let c_interior: bool = chroma_x0 + 8 <= chroma_stride && chroma_y0 + 8 <= 8;
-
-    let use_fused_islow: bool = may_use_islow_simd_kernel(fdct_quantize_fn);
-
-    if use_fused_islow && y_interior && c_interior && has_avx2 {
-        unsafe {
-            // 4 Y blocks from full-res plane
-            let y_ptr: *const u8 = y_plane.as_ptr().add(y_y0 * y_stride + y_x0);
-            crate::simd::x86_64::avx2_extract_fdct_quantize(y_ptr, y_stride, luma_quant, &mut q[0]);
-            crate::simd::x86_64::avx2_extract_fdct_quantize(
-                y_ptr.add(8),
-                y_stride,
-                luma_quant,
-                &mut q[1],
-            );
-            crate::simd::x86_64::avx2_extract_fdct_quantize(
-                y_ptr.add(8 * y_stride),
-                y_stride,
-                luma_quant,
-                &mut q[2],
-            );
-            crate::simd::x86_64::avx2_extract_fdct_quantize(
-                y_ptr.add(8 * y_stride + 8),
-                y_stride,
-                luma_quant,
-                &mut q[3],
-            );
-            // Cb/Cr from half-res plane (already downsampled, just extract 8×8)
-            crate::simd::x86_64::avx2_extract_fdct_quantize(
-                cb_half.as_ptr().add(chroma_y0 * chroma_stride + chroma_x0),
-                chroma_stride,
-                chroma_quant,
-                &mut q[4],
-            );
-            crate::simd::x86_64::avx2_extract_fdct_quantize(
-                cr_half.as_ptr().add(chroma_y0 * chroma_stride + chroma_x0),
-                chroma_stride,
-                chroma_quant,
-                &mut q[5],
-            );
+impl SymbolCounter {
+    /// `pairs` names the pair of tables that each component uses, from 0 on.
+    pub(super) fn new(pairs: Vec<usize>, restart_interval: u16) -> Self {
+        Self {
+            counts: vec![[[0; 257]; 2]; pairs.iter().max().map_or(0, |last| last + 1)],
+            prev_dc: vec![0; pairs.len()],
+            pairs,
+            restarts: Restarts::new(restart_interval),
         }
-    } else {
-        // Fallback: scalar extract for edge MCUs
-        let y_offsets: [(usize, usize); 4] = [
-            (y_x0, y_y0),
-            (y_x0 + 8, y_y0),
-            (y_x0, y_y0 + 8),
-            (y_x0 + 8, y_y0 + 8),
+    }
+
+    /// Counts the symbols of `mcus` MCUs from [`McuScan::transform`].
+    pub(super) fn add(&mut self, scan: &McuScan<'_>, blocks: &[[i16; 64]], mcus: usize) {
+        for mcu in 0..mcus {
+            if self.restarts.advance(1).is_some() {
+                self.prev_dc.fill(0);
+            }
+            scan.for_each_block(blocks, mcus, mcu, |component, block| {
+                let [dc, ac] = &mut self.counts[self.pairs[component]];
+                gather_dc_symbol(block[0].wrapping_sub(self.prev_dc[component]), dc);
+                self.prev_dc[component] = block[0];
+                gather_ac_symbols(block, ac);
+            });
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::DctMethod;
+    use super::*;
+
+    const SAMPLINGS: [(usize, usize); 8] = [
+        (1, 1),
+        (2, 1),
+        (2, 2),
+        (1, 2),
+        (4, 1),
+        (1, 4),
+        (4, 2),
+        (2, 4),
+    ];
+
+    /// The sample that fills the block in `column` and `row` of a component.
+    fn sample(component: usize, column: usize, row: usize) -> u8 {
+        (component * 80 + row * 13 + column) as u8
+    }
+
+    /// The numbers of the components and the DC coefficients of a scan, as
+    /// `compress_data` of `jccoefct.c` puts them together.
+    fn reference(
+        sizes: &[((usize, usize), (usize, usize))],
+        mcus_x: usize,
+        mcus_y: usize,
+    ) -> Vec<(usize, i16)> {
+        let mut blocks: Vec<(usize, i16)> = Vec::new();
+        let mut last_dc: Vec<i16> = vec![0; sizes.len()];
+        for mcu in 0..mcus_x * mcus_y {
+            let (mcu_y, mcu_x): (usize, usize) = (mcu / mcus_x, mcu % mcus_x);
+            for (component, &((h, v), (columns, rows))) in sizes.iter().enumerate() {
+                for place in 0..h * v {
+                    let column: usize = mcu_x * h + place % h;
+                    let row: usize = mcu_y * v + place / h;
+                    if column < columns && row < rows {
+                        // Eight times the average, which is what steps of 1 leave.
+                        last_dc[component] = 8 * (i16::from(sample(component, column, row)) - 128);
+                    }
+                    blocks.push((component, last_dc[component]));
+                }
+            }
+        }
+        blocks
+    }
+
+    /// Pictures whose blocks have one value each, in all samplings, with and
+    /// without a part of an MCU at the edges, and pieces of any length.
+    #[test]
+    fn blocks_come_in_the_order_of_the_scan_with_dummies_outside_the_picture() {
+        let simd = crate::simd::detect_encoder();
+        let dct = BlockDct::new(&simd, DctMethod::IsLow, &[1; 64]);
+        for (h, v) in SAMPLINGS {
+            // Miri takes minutes for all of them. It gets one row of MCUs, the
+            // last of them partly outside the picture.
+            if cfg!(miri) && !matches!((h, v), (1, 1) | (2, 2)) {
+                continue;
+            }
+            let shapes = [
+                (h + 1, v),
+                (1, 1),
+                (2 * h + 1, 2 * v),
+                (5 * h, v + 1),
+                (9 * h, v),
+            ];
+            for &(columns, rows) in &shapes[..if cfg!(miri) { 1 } else { shapes.len() }] {
+                // The last blocks have seven of their eight columns and lines.
+                let (width, height): (usize, usize) = (8 * columns - 1, 8 * rows - 1);
+                let (mcus_x, mcus_y): (usize, usize) = (columns.div_ceil(h), rows.div_ceil(v));
+                for has_chroma in [false, true] {
+                    let mut sizes = vec![((h, v), (columns, rows))];
+                    if has_chroma {
+                        sizes.extend([((1, 1), (mcus_x, mcus_y)); 2]);
+                    }
+                    let samples: Vec<Vec<u8>> = (0..sizes.len())
+                        .map(|component| {
+                            // The area of the picture that makes a block.
+                            let (across, down): (usize, usize) = if component == 0 {
+                                (8, 8)
+                            } else {
+                                (8 * h, 8 * v)
+                            };
+                            (0..width * height)
+                                .map(|i| sample(component, i % width / across, i / width / down))
+                                .collect()
+                        })
+                        .collect();
+                    let planes: Vec<Plane> = samples
+                        .iter()
+                        .map(|samples| Plane::whole(samples, width, height))
+                        .collect();
+                    let components = || {
+                        frame_components(&dct, has_chroma.then_some(&dct), (h, v), (width, height))
+                    };
+                    let wanted: Vec<(usize, i16)> = reference(&sizes, mcus_x, mcus_y);
+                    let name = format!("{h}x{v}, {columns}x{rows} blocks, chroma: {has_chroma}");
+
+                    let mut found: Vec<(usize, i16)> = Vec::new();
+                    let mut collect = |scan: &McuScan, blocks: &[[i16; 64]], mcus: usize| {
+                        for mcu in 0..mcus {
+                            scan.for_each_block(blocks, mcus, mcu, |component, block| {
+                                assert_eq!(block[1..], [0; 63], "{name}: AC coefficients");
+                                found.push((component, block[0]));
+                            });
+                        }
+                    };
+                    McuScan::new(components(), mcus_x).transform_picture(
+                        &planes,
+                        mcus_y,
+                        &mut collect,
+                    );
+                    for together in 1..=mcus_x {
+                        let mut scan = McuScan::new(components(), mcus_x);
+                        let mut blocks = vec![[0; 64]; together * scan.blocks_per_mcu];
+                        for row in 0..mcus_y {
+                            for start in (0..mcus_x).step_by(together) {
+                                let mcus = start..(start + together).min(mcus_x);
+                                let blocks = &mut blocks[..mcus.len() * scan.blocks_per_mcu];
+                                scan.transform(&planes, row, mcus.clone(), blocks);
+                                collect(&scan, blocks, mcus.len());
+                            }
+                        }
+                    }
+                    for (pass, found) in found.chunks(wanted.len()).enumerate() {
+                        assert_eq!(found, wanted, "{name}, {pass} MCUs in a piece");
+                    }
+                    assert_eq!(found.len(), wanted.len() * (1 + mcus_x), "{name}");
+                }
+            }
+        }
+    }
+
+    /// On x86-64 the room left in the buffer decides how an MCU is coded.
+    #[test]
+    fn a_buffer_that_fills_up_does_not_change_the_code() {
+        use crate::encode::huffman_encode::build_huff_table;
+        use crate::encode::tables::*;
+
+        let luma = [
+            build_huff_table(&DC_LUMINANCE_BITS, &DC_LUMINANCE_VALUES),
+            build_huff_table(&AC_LUMINANCE_BITS, &AC_LUMINANCE_VALUES),
         ];
-        for (idx, &(bx, by)) in y_offsets.iter().enumerate() {
-            if use_fused_islow && has_avx2 && bx + 8 <= y_stride && by + 8 <= 16 {
-                unsafe {
-                    crate::simd::x86_64::avx2_extract_fdct_quantize(
-                        y_plane.as_ptr().add(by * y_stride + bx),
-                        y_stride,
-                        luma_quant,
-                        &mut q[idx],
-                    );
-                }
-            } else {
-                let mut block = [0i16; 64];
-                extract_block(y_plane, y_stride, 16, bx, by, &mut block);
-                fdct_quantize_fn(&mut block, luma_quant, &mut q[idx]);
-            }
-        }
-        // Chroma from half-res
-        if use_fused_islow && has_avx2 && chroma_x0 + 8 <= chroma_stride && chroma_y0 + 8 <= 8 {
-            unsafe {
-                crate::simd::x86_64::avx2_extract_fdct_quantize(
-                    cb_half.as_ptr().add(chroma_y0 * chroma_stride + chroma_x0),
-                    chroma_stride,
-                    chroma_quant,
-                    &mut q[4],
-                );
-                crate::simd::x86_64::avx2_extract_fdct_quantize(
-                    cr_half.as_ptr().add(chroma_y0 * chroma_stride + chroma_x0),
-                    chroma_stride,
-                    chroma_quant,
-                    &mut q[5],
-                );
-            }
-        } else {
-            let mut block = [0i16; 64];
-            extract_block(cb_half, chroma_stride, 8, chroma_x0, chroma_y0, &mut block);
-            fdct_quantize_fn(&mut block, chroma_quant, &mut q[4]);
-            extract_block(cr_half, chroma_stride, 8, chroma_x0, chroma_y0, &mut block);
-            fdct_quantize_fn(&mut block, chroma_quant, &mut q[5]);
-        }
+        let chroma = [
+            build_huff_table(&DC_CHROMINANCE_BITS, &DC_CHROMINANCE_VALUES),
+            build_huff_table(&AC_CHROMINANCE_BITS, &AC_CHROMINANCE_VALUES),
+        ];
+        let simd = crate::simd::detect_encoder();
+        let dct = BlockDct::new(&simd, DctMethod::IsLow, &[1; 64]);
+        const MCUS: usize = if cfg!(miri) { 8 } else { 60 };
+        let components = frame_components(&dct, Some(&dct), (2, 2), (16 * MCUS, 16));
+        let scan = McuScan::new(components, MCUS);
+        let mut state: u32 = 1;
+        let blocks: Vec<[i16; 64]> = (0..MCUS * scan.blocks_per_mcu)
+            .map(|_| {
+                core::array::from_fn(|_| {
+                    state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    let magnitude: i16 = (state >> 22) as i16 >> (state >> 8 & 15);
+                    if state >> 7 & 1 == 0 {
+                        magnitude
+                    } else {
+                        -magnitude
+                    }
+                })
+            })
+            .collect();
+        let code = |capacity: usize| -> Vec<u8> {
+            let mut writer = BitWriter::new(capacity);
+            let tables = [&luma, &chroma, &chroma].map(|[dc, ac]| [dc, ac]);
+            ScanCoder::new(tables.to_vec(), 7).code(&mut writer, &scan, &blocks, MCUS);
+            writer.flush();
+            writer.data().to_vec()
+        };
+        let roomy: Vec<u8> = code(1 << 20);
+        assert!(roomy.len() > 300 * MCUS, "{} bytes", roomy.len());
+        assert_eq!(code(0), roomy);
     }
 
-    // Huffman encode all 6 blocks with MCU-level hoisted state
-    unsafe {
-        let ac_tier: AcTier = writer.ac_tier();
-        let (mut pb, mut fb, mut buf) = writer.begin_block(3072);
-        for block in q.iter().take(4) {
-            HuffmanEncoder::encode_block_hoisted(
-                &mut pb,
-                &mut fb,
-                &mut buf,
-                ac_tier,
-                block,
-                prev_dc_y,
-                dc_luma_table,
-                ac_luma_table,
-            );
-        }
-        HuffmanEncoder::encode_block_hoisted(
-            &mut pb,
-            &mut fb,
-            &mut buf,
-            ac_tier,
-            &q[4],
-            prev_dc_cb,
-            dc_chroma_table,
-            ac_chroma_table,
-        );
-        HuffmanEncoder::encode_block_hoisted(
-            &mut pb,
-            &mut fb,
-            &mut buf,
-            ac_tier,
-            &q[5],
-            prev_dc_cr,
-            dc_chroma_table,
-            ac_chroma_table,
-        );
-        writer.end_block(pb, fb, buf);
-    }
-}
+    #[test]
+    fn restart_markers_stand_between_intervals_and_count_from_0_to_7() {
+        let mut restarts = Restarts::new(3);
+        let markers: Vec<(u32, u8)> = (0..31)
+            .filter_map(|mcu| restarts.advance(1).map(|marker| (mcu, marker)))
+            .collect();
+        let numbers = [0, 1, 2, 3, 4, 5, 6, 7, 0, 1];
+        let expected: Vec<(u32, u8)> = (1..).map(|n| 3 * n).zip(numbers).collect();
+        assert_eq!(markers, expected);
 
-// The caller supplies an MCU-padded row strip or whole plane, including
-// for partial right/bottom MCUs with dummy Y blocks. All chroma blocks
-// thus remain eligible for the same fused kernels at image edges.
-#[allow(clippy::too_many_arguments)]
-#[inline]
-fn encode_downsampled_chroma_block(
-    plane: &[u8],
-    plane_width: usize,
-    plane_height: usize,
-    block_x: usize,
-    block_y: usize,
-    h_factor: usize,
-    v_factor: usize,
-    quant_table: &QuantDivisors,
-    dc_table: &HuffTable,
-    ac_table: &HuffTable,
-    writer: &mut BitWriter,
-    prev_dc: &mut i16,
-    fdct_quantize_fn: fn(&mut [i16; 64], &QuantDivisors, &mut [i16; 64]),
-) {
-    let quantized = gather_downsampled_block(
-        plane,
-        plane_width,
-        plane_height,
-        block_x,
-        block_y,
-        h_factor,
-        v_factor,
-        quant_table,
-        fdct_quantize_fn,
-    );
-    HuffmanEncoder::encode_block(writer, &quantized, prev_dc, dc_table, ac_table);
+        let mut in_runs = Restarts::new(4);
+        assert_eq!(
+            [4, 1, 3, 4].map(|mcus| in_runs.advance(mcus)),
+            [None, Some(0), None, Some(1)]
+        );
+
+        let mut none = Restarts::new(0);
+        assert!((0..9).all(|_| none.advance(7).is_none()));
+    }
 }

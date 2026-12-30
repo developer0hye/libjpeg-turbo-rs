@@ -66,7 +66,7 @@ pub fn scalar_fancy_upsample_h2v1(input: &[u8], in_width: usize, output: &mut [u
 // --- Encoder dispatch ---
 
 use crate::encode::{color as enc_color, fdct};
-use crate::simd::{EncoderSimdRoutines, QuantDivisors};
+use crate::simd::{BlockRowKernels, EncoderSimdRoutines, QuantDivisors};
 
 /// Return scalar encoder dispatch table.
 pub fn encoder_routines() -> EncoderSimdRoutines {
@@ -74,6 +74,8 @@ pub fn encoder_routines() -> EncoderSimdRoutines {
         rgb_to_ycbcr_row: scalar_rgb_to_ycbcr_row_enc,
         fdct_quantize: scalar_fdct_quantize,
         fdct_float_quantize: scalar_fdct_float_quantize,
+        fdct_ifast_quantize: scalar_fdct_ifast_quantize,
+        block_rows: |_| BlockRowKernels::default(),
     }
 }
 
@@ -102,7 +104,7 @@ pub fn scalar_fdct_quantize(input: &mut [i16; 64], quant: &QuantDivisors, output
 /// Scalar fused FDCT (ifast) + quantize + zigzag reorder.
 ///
 /// Uses `fdct_ifast_raw` (no AA&N rescaling) paired with AA&N-scaled divisors
-/// from `scale_quant_for_ifast`, matching C libjpeg-turbo's ifast path exactly.
+/// from `quant_divisors`, matching C libjpeg-turbo's ifast path exactly.
 pub fn scalar_fdct_ifast_quantize(
     input: &mut [i16; 64],
     quant: &QuantDivisors,

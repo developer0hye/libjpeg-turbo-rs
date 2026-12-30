@@ -67,6 +67,11 @@ fn store_bytes(to: &mut [u8; 16], bytes: uint8x16_t) {
 /// `v = 2(x - [x < 0]) + d + 1`. `v` is odd and `2d` even, so the quotient is
 /// never closer to an integer than `1 / 2d`, and a reciprocal of 15 bits gives
 /// the same floor for every `|v| < 32768` (`every_divisor_and_input` checks it).
+///
+/// Aligned, because the kernel reads 32 bytes at once: half of these reads
+/// would lie in two cache lines if the rows began 16 bytes behind the start of
+/// one.
+#[repr(align(64))]
 pub(crate) struct StagingQuant {
     rows: [QuantRow; 8],
 }
@@ -92,8 +97,7 @@ impl StagingQuant {
     const LARGEST: u16 = 16_000;
 
     /// `divisors` are eight times the quantization steps, in natural order, as
-    /// `scale_quant_for_fdct` leaves them: steps from 8,192 on have wrapped, as
-    /// in C.
+    /// `quant_divisors` leaves them: steps from 8,192 on have wrapped, as in C.
     ///
     /// `None` if one of them is zero or too large, which only 16-bit tables have.
     pub(crate) fn new(divisors: &[u16; 64]) -> Option<Self> {

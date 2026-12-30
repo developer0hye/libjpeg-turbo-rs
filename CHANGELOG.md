@@ -66,6 +66,17 @@ and `git log` between tags.
 - On x86-64 with AVX2, blocks whose coefficients lie in the first row alone
   and are far out of range, as in damaged files, decode to the same samples as
   with libjpeg-turbo's AVX2 code (P4-20, still open for SSE2).
+- Progressive encodes with 4:2:2 or 4:2:0 chroma gave other files on
+  WebAssembly with `simd128` than on every other target, because the average of
+  two or four chroma samples was not rounded as libjpeg-turbo rounds it. Every
+  decoder reads those files, the difference is in single coefficients. All
+  targets now write the same file (P4-367).
+- Quantization steps of 8,192, 16,384 and other multiples of 8,192 give a sound
+  file in every coding mode with the default transform: all coefficients with
+  such a step are 0. Before, builds without vector code wrote a broken file, as
+  `cjpeg` does. With `DctMethod::Float` a step of 0 has the same effect now; it
+  made arbitrary coefficients before, and a panic in builds with overflow
+  checks. Only tables that a caller makes by hand have such steps (P4-349).
 - Files with optimized Huffman tables and a quantization step above 255 declare
   an extended frame (SOF1), as `cjpeg` writes them and as the other sequential
   modes already did. They declared a baseline frame (SOF0) before, which has no
@@ -133,6 +144,22 @@ and `git log` between tags.
   Huffman tables, at most four; those for the two standard pairs are made once
   per process and kept. The method follows ideas from lamelle-jpeg and Bun;
   [`docs/PROVENANCE.md`](docs/PROVENANCE.md) names all sources.
+
+- Encoding is faster on x86-64 with AVX2, and `DctMethod::IsFast` is now fast on
+  64-bit Arm too. The forward DCT, the quantizer and the zigzag order have new
+  kernels that read blocks straight from the planes, for the accurate, the fast
+  and (AVX2 with FMA) the float transform, and all coding modes but the
+  progressive ones share one loop over the MCUs. On an Intel i5-10400, 25
+  combinations of subsampling, quality, coding mode and transform for six
+  pictures take 5 to 80% less time than in 0.10.2: a 1920x1080 photo at 4:2:0
+  and quality 75 6.7 to 5.8 ms, with optimized Huffman tables 14.3 to 8.6 ms, at
+  4:4:0 24.3 to 7.5 ms, and with `DctMethod::IsFast` 21.8 to 5.6 ms, where
+  libjpeg-turbo 3.2.0 takes 6.7, 17.6, 25.2 and 6.7 ms. Of 832 cases with very
+  narrow or very small pictures 816 take less time than before, by up to 80%,
+  and the others at most 1.4% more. The files are the same (#603).
+- With `JSIMD_FORCENONE=1` the encoder transforms its blocks with scalar code in
+  every coding mode, as libjpeg-turbo does. The files are the same, the encode
+  takes longer (#603, P4-272).
 
 ## [0.10.2] - 2026-12-11
 

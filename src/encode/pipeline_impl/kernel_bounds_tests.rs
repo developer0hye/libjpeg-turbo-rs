@@ -1,215 +1,230 @@
-//! P4-191 (#609): the AVX2 arms of the per-block encode helpers in `mcu.rs`,
-//! driven directly at their interior-bound edges.
+//! [`BlockDct::row`] against scalar code that is written out here, on planes
+//! that end where their last block does.
 //!
-//! `fdct_quantize_block` and `fdct_quantize_chroma_h2v1` each guard a raw-pointer
-//! AVX2 kernel with an interior test (`block_x + 8 <= plane_width`, or `+ 16`
-//! for the H2V1 chroma window). In the encoder those arms never run: the MCU
-//! loops pad their strips so `interior` is always true and the helpers are
-//! entered only when AVX2 is absent, which also switches their own AVX2 arm
-//! off. So no CI leg executed either arm, and no sanitizer saw their reads.
+//! A vector kernel reads the blocks that lie inside the plane from it, and the
+//! others from a copy whose edges repeat. Each plane is a heap allocation of
+//! exactly `width * height` bytes, and so is each strip of it. Where a kernel
+//! reads a block from the plane that is not whole, it panics (`block_lines`) or
+//! takes a sample of the next line instead of the repeated edge. Where it reads
+//! beyond the lines it was promised, AddressSanitizer reports it: the jobs
+//! `asan` and `ubsan` of `.github/workflows/sanitizers.yml` run this module
+//! (P4-191, #609).
 //!
-//! Here each plane is a heap allocation of exactly `plane_width * plane_height`
-//! bytes — the size the helpers' callers promise and nothing more — and each
-//! block sits on or just beyond the interior edge. On the last interior block
-//! the kernel's final row load ends on the allocation's last byte, so a bound
-//! loosened by one column reads one byte past it (ASan: heap-buffer-overflow)
-//! and, on a leg without ASan, takes the next row's first pixel where the
-//! border path would replicate the edge, which the comparison below reports.
+//! The reference shares nothing with `sampling.rs`, whose functions for whole
+//! blocks are vector code themselves. It ends in the scalar transforms, which
+//! `tests/regression_dct_method_parity.rs` compares with C.
 //!
-//! The reference is written out here rather than borrowed from `sampling.rs`,
-//! whose interior paths are themselves SIMD (`extract_block_sse2`,
-//! `downsample_chroma_block_h2v1_ssse3`): a scalar statement of the same
-//! arithmetic — clamp-to-edge sampling, level shift, the alternating H2V1
-//! bias of `jcsample.c` — followed by the scalar islow FDCT.
-//!
-//! Selected by the `kernel_bounds_tests` filter in
-//! `.github/workflows/sanitizers.yml`; keep the module name when moving it.
+//! The workflow selects these tests by the module's name; keep it when moving
+//! the file.
 
-use super::mcu::{fdct_quantize_block, fdct_quantize_chroma_h2v1};
-use super::quant_divisors::scale_quant_for_fdct;
-use super::QuantDivisors;
-use crate::encode::tables::{
-    quality_scale_quant_table, STD_CHROMINANCE_QUANT_TABLE, STD_LUMINANCE_QUANT_TABLE,
-};
-use crate::simd::scalar::scalar_fdct_quantize;
+use super::block_dct::{BlockDct, Plane};
+use super::DctMethod;
+use crate::encode::tables::{quality_scale_quant_table, STD_LUMINANCE_QUANT_TABLE, ZIGZAG_ORDER};
+use crate::simd::{detect_encoder_native, scalar, QuantDivisors};
+use alloc::vec::Vec;
 
-/// A deterministic textured plane: a diagonal gradient with an XOR pattern, so
-/// neighbouring columns and rows differ and a one-pixel misread changes the
-/// coefficients.
-fn textured_plane(width: usize, height: usize) -> Vec<u8> {
-    let mut plane: Vec<u8> = Vec::with_capacity(width * height);
-    for y in 0..height {
-        for x in 0..width {
-            plane.push(((x * 7 + y * 13) ^ (x * y)) as u8);
-        }
-    }
-    assert_eq!(plane.capacity(), width * height, "exact-size allocation");
-    plane
+/// Columns and rows of a plane that make one sample of a block: the three that
+/// have kernels and one that has none.
+const RATIOS: [(usize, usize); 4] = [(1, 1), (2, 1), (2, 2), (4, 2)];
+
+/// The transform with this build's kernels, and the scalar one.
+fn transforms(method: DctMethod) -> (BlockDct, fn(&mut [i16; 64], &QuantDivisors, &mut [i16; 64])) {
+    let quant: [u16; 64] = quality_scale_quant_table(&STD_LUMINANCE_QUANT_TABLE, 95);
+    let scalar = match method {
+        DctMethod::IsLow => scalar::scalar_fdct_quantize,
+        DctMethod::IsFast => scalar::scalar_fdct_ifast_quantize,
+        DctMethod::Float => scalar::scalar_fdct_float_quantize,
+    };
+    (
+        BlockDct::new(&detect_encoder_native(), method, &quant),
+        scalar,
+    )
 }
 
-/// Clamp-to-edge 8x8 extraction with the -128 level shift, then scalar islow
-/// FDCT + quantize: what `fdct_quantize_block` must produce on either arm.
-fn reference_luma_block(
-    plane: &[u8],
-    plane_width: usize,
-    plane_height: usize,
-    block_x: usize,
-    block_y: usize,
-    quant: &QuantDivisors,
-) -> [i16; 64] {
-    let mut block: [i16; 64] = [0i16; 64];
-    for row in 0..8 {
-        let source_y: usize = (block_y + row).min(plane_height - 1);
-        for col in 0..8 {
-            let source_x: usize = (block_x + col).min(plane_width - 1);
-            block[row * 8 + col] = plane[source_y * plane_width + source_x] as i16 - 128;
-        }
-    }
-    let mut out: [i16; 64] = [0i16; 64];
-    scalar_fdct_quantize(&mut block, quant, &mut out);
-    out
-}
-
-/// H2V1 downsample of a 16x8 source window — pairs averaged with a bias that
-/// alternates 0, 1, 0, 1 across each output row (`jcsample.c`
-/// `h2v1_downsample`), source pixels clamped to the edge — then level shift and
-/// scalar islow FDCT + quantize.
-fn reference_chroma_h2v1_block(
-    plane: &[u8],
-    plane_width: usize,
-    plane_height: usize,
-    block_x: usize,
-    block_y: usize,
-    quant: &QuantDivisors,
-) -> [i16; 64] {
-    let mut block: [i16; 64] = [0i16; 64];
-    for row in 0..8 {
-        let source_y: usize = (block_y + row).min(plane_height - 1);
-        let mut bias: u32 = 0;
-        for col in 0..8 {
-            let mut sum: u32 = 0;
-            for dx in 0..2 {
-                let source_x: usize = (block_x + col * 2 + dx).min(plane_width - 1);
-                sum += plane[source_y * plane_width + source_x] as u32;
-            }
-            block[row * 8 + col] = ((sum + bias) >> 1) as i16 - 128;
-            bias ^= 1;
-        }
-    }
-    let mut out: [i16; 64] = [0i16; 64];
-    scalar_fdct_quantize(&mut block, quant, &mut out);
-    out
-}
-
-fn luma_divisors() -> QuantDivisors {
-    scale_quant_for_fdct(&quality_scale_quant_table(&STD_LUMINANCE_QUANT_TABLE, 90))
-}
-
-fn chroma_divisors() -> QuantDivisors {
-    scale_quant_for_fdct(&quality_scale_quant_table(&STD_CHROMINANCE_QUANT_TABLE, 90))
-}
-
-fn note_when_avx2_absent() {
-    if !is_x86_feature_detected!("avx2") {
-        eprintln!("NOTE: no AVX2 on this host; only the border arms are compared");
-    }
-}
-
-/// P4-191: `fdct_quantize_block`'s AVX2 arm (`avx2_extract_fdct_quantize`,
-/// eight 8-byte loads at `stride = plane_width`) on exactly sized planes.
+/// A block of `plane`, less 128, as `jcprepct.c` and `jcsample.c` make it.
 ///
-/// Geometries: the minimum plane, 8x8, whose only block is interior and whose
-/// last load ends on the last byte; a 24x16 plane walked block by block to
-/// (16, 8), the last interior block; and planes one column (23x16) or one row
-/// (24x15) short of that, where the final block is *not* interior and must take
-/// the border arm; and 9x9, one interior block beside border blocks one pixel
-/// wide or tall. Loosening either half of the interior test to `+ 7` would
-/// send that final block into the kernel, which then reads past the allocation.
-#[test]
-fn fdct_quantize_block_avx2_arm_matches_scalar_at_the_interior_edge() {
-    note_when_avx2_absent();
-    let quant: QuantDivisors = luma_divisors();
-    for (plane_width, plane_height) in [(8usize, 8usize), (24, 16), (23, 16), (24, 15), (9, 9)] {
-        let plane: Vec<u8> = textured_plane(plane_width, plane_height);
-        let mut block_y: usize = 0;
-        while block_y < plane_height {
-            let mut block_x: usize = 0;
-            while block_x < plane_width {
-                let want: [i16; 64] = reference_luma_block(
-                    &plane,
-                    plane_width,
-                    plane_height,
-                    block_x,
-                    block_y,
-                    &quant,
-                );
-                let mut got: [i16; 64] = [0i16; 64];
-                fdct_quantize_block(
-                    &plane,
-                    plane_width,
-                    plane_height,
-                    block_x,
-                    block_y,
-                    &quant,
-                    scalar_fdct_quantize,
-                    &mut got,
-                );
-                assert_eq!(
-                    got, want,
-                    "{plane_width}x{plane_height} plane, block at ({block_x}, {block_y})"
-                );
-                block_x += 8;
+/// Beyond the right edge the last column repeats. Below the plane the last
+/// line completes its group of `v`, and then the last row of averages repeats.
+fn reference_block(plane: Plane<'_>, (h, v): (usize, usize), left: usize, top: usize) -> [i16; 64] {
+    let Plane { width, height, .. } = plane;
+    core::array::from_fn(|index| {
+        let (row, column): (usize, usize) = (index / 8, index % 8);
+        let row: usize = (top / v + row).min((height - 1) / v);
+        let mut sum: usize = 0;
+        for y in row * v..(row + 1) * v {
+            for x in left + column * h..left + (column + 1) * h {
+                let y: usize = y.min(height - 1);
+                sum += usize::from(plane.samples[y * width + x.min(width - 1)]);
             }
-            block_y += 8;
+        }
+        let rounding: usize = match (h, v) {
+            (2, 1) => column % 2,
+            (2, 2) => 1 + column % 2,
+            _ => h * v / 2,
+        };
+        ((sum + rounding) / (h * v)) as i16 - 128
+    })
+}
+
+/// Compares every block of `plane`: all blocks of a row in one call, and each
+/// alone in a strip that ends with the block's last line.
+fn compare(method: DctMethod, plane: Plane<'_>, (h, v): (usize, usize)) {
+    let (dct, scalar) = transforms(method);
+    let Plane { width, height, .. } = plane;
+    let columns: usize = width.div_ceil(8 * h);
+
+    for y in (0..height).step_by(8 * v) {
+        let wanted: Vec<[i16; 64]> = (0..columns)
+            .map(|column| {
+                let mut output: [i16; 64] = [0; 64];
+                let mut block: [i16; 64] = reference_block(plane, (h, v), column * 8 * h, y);
+                scalar(&mut block, &dct.divisors, &mut output);
+                output
+            })
+            .collect();
+
+        let mut together: Vec<[i16; 64]> = vec![[i16::MIN; 64]; columns];
+        dct.row(plane, (h, v), 0, y, &mut together);
+        assert!(
+            together == wanted,
+            "{method:?}, {h}x{v}, the row at {y} of a {width}x{height} plane"
+        );
+
+        let end: usize = (y + 8 * v).min(height);
+        let lines: Vec<u8> = plane.samples[y * width..end * width].to_vec();
+        let strip = Plane {
+            samples: &lines,
+            width,
+            height: end - y,
+            top: y,
+        };
+        for (column, wanted) in wanted.iter().enumerate() {
+            let mut alone: [[i16; 64]; 1] = [[i16::MIN; 64]];
+            dct.row(strip, (h, v), column * 8 * h, y, &mut alone);
+            assert!(
+                alone[0] == *wanted,
+                "{method:?}, {h}x{v}, the block at ({}, {y}) of a {width}x{height} plane",
+                column * 8 * h
+            );
         }
     }
 }
 
-/// P4-191: `fdct_quantize_chroma_h2v1`'s site 1 (`avx2_downsample_h2v1_fdct_quantize`,
-/// eight 16-byte loads) on exactly sized planes.
-///
-/// Geometries: 16x8, the minimum interior window, whose last load ends on the
-/// last byte; 48x16 walked to (32, 8), the last interior window; and 47x16 /
-/// 48x15, where the final window is one column or one row short and must take
-/// the border arm; and 17x9, one interior window beside border windows one
-/// pixel wide or tall. 4:2:2 chroma windows are 16 source columns wide, so the
-/// bound is `block_x + 16 <= plane_width`.
-#[test]
-fn fdct_quantize_chroma_h2v1_avx2_arm_matches_scalar_at_the_interior_edge() {
-    note_when_avx2_absent();
-    let quant: QuantDivisors = chroma_divisors();
-    for (plane_width, plane_height) in [(16usize, 8usize), (48, 16), (47, 16), (48, 15), (17, 9)] {
-        let plane: Vec<u8> = textured_plane(plane_width, plane_height);
-        let mut block_y: usize = 0;
-        while block_y < plane_height {
-            let mut block_x: usize = 0;
-            while block_x < plane_width {
-                let want: [i16; 64] = reference_chroma_h2v1_block(
-                    &plane,
-                    plane_width,
-                    plane_height,
-                    block_x,
-                    block_y,
-                    &quant,
-                );
-                let mut got: [i16; 64] = [0i16; 64];
-                fdct_quantize_chroma_h2v1(
-                    &plane,
-                    plane_width,
-                    plane_height,
-                    block_x,
-                    block_y,
-                    &quant,
-                    scalar_fdct_quantize,
-                    &mut got,
-                );
-                assert_eq!(
-                    got, want,
-                    "{plane_width}x{plane_height} plane, window at ({block_x}, {block_y})"
-                );
-                block_x += 16;
+/// Planes one to three blocks wide and one or two high that end with a block,
+/// a line or a column before its end, or one behind it, and planes with any
+/// part of one block. Neighbouring samples differ, so that one from the wrong place changes
+/// the coefficients.
+fn compare_at_the_edges(method: DctMethod) {
+    let ends =
+        |block: usize, blocks: usize| (1..=blocks).flat_map(move |n| block * n - 1..=block * n + 1);
+    for (h, v) in RATIOS {
+        let (columns, lines): (usize, usize) = (8 * h, 8 * v);
+        let sizes = ends(columns, 3)
+            .flat_map(|width| ends(lines, 2).map(move |height| (width, height)))
+            .chain((1..columns).map(|width| (width, lines - 1)))
+            .chain((1..lines).map(|height| (columns - 1, height)));
+        for (width, height) in sizes {
+            let mut samples: Vec<u8> = Vec::with_capacity(width * height);
+            for y in 0..height {
+                samples.extend((0..width).map(|x| ((x * 7 + y * 13) ^ (x * y)) as u8));
             }
-            block_y += 8;
+            assert_eq!(samples.capacity(), samples.len(), "exact size");
+            compare(method, Plane::whole(&samples, width, height), (h, v));
         }
     }
+}
+
+/// Blocks of black and white samples, their signs the product of a row's and
+/// of a column's. Among these are the largest results that any step of either
+/// pass can have.
+fn compare_at_the_limits(method: DctMethod) {
+    let is_white = |signs: usize, place: usize| signs >> (place % 8) & 1 == 1;
+    let samples: Vec<u8> = (0..1024 * 1024)
+        .map(|index| {
+            let (y, x): (usize, usize) = (index / 1024, index % 1024);
+            if is_white(y / 8, y) == is_white(x / 8, x) {
+                255
+            } else {
+                0
+            }
+        })
+        .collect();
+    compare(method, Plane::whole(&samples, 1024, 1024), (1, 1));
+}
+
+/// The steps of the float transform round one after the other, and a kernel
+/// has to round each as the scalar code does. With the steps of a real table
+/// the last bit of a result almost never changes a coefficient. Here the
+/// divisors bring the coefficients near 16,000, close to the 16,384 that the
+/// quantizer's offset allows, and then a difference in the last bit of a few
+/// thousand results shows.
+fn compare_the_rounding_of_floats() {
+    let (mut dct, scalar) = transforms(DctMethod::Float);
+    let mut state: u32 = 1;
+    for number in 0..400 {
+        let samples: Vec<u8> = (0..64)
+            .map(|_| {
+                state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                (state >> 16) as u8
+            })
+            .collect();
+        let plane = Plane::whole(&samples, 8, 8);
+        let block: [i16; 64] = reference_block(plane, (1, 1), 0, 0);
+        let mut coefficients: [i16; 64] = [0; 64];
+        dct.divisors.float_divisors = [1.0; 64];
+        scalar(&mut block.clone(), &dct.divisors, &mut coefficients);
+        for (coefficient, natural) in coefficients.iter().zip(ZIGZAG_ORDER) {
+            let size: f32 = f32::from(coefficient.unsigned_abs());
+            dct.divisors.float_divisors[natural] = 16_000.0 / (size + 1.0);
+        }
+
+        let mut wanted: [i16; 64] = [0; 64];
+        scalar(&mut block.clone(), &dct.divisors, &mut wanted);
+        let mut output: [[i16; 64]; 1] = [[0; 64]];
+        dct.row(plane, (1, 1), 0, 0, &mut output);
+        assert!(output[0] == wanted, "block {number}");
+    }
+}
+
+/// The kernels exist where they should: without this, a comparison of scalar
+/// code with itself would look like a success.
+fn check_that_kernels_exist(method: DctMethod) {
+    #[cfg(target_arch = "x86_64")]
+    let are_expected: bool =
+        crate::cpu_has!("avx2") && (method != DctMethod::Float || crate::cpu_has!("fma"));
+    #[cfg(not(target_arch = "x86_64"))]
+    let are_expected: bool = match method {
+        DctMethod::IsLow => cfg!(any(target_arch = "aarch64", target_feature = "simd128")),
+        DctMethod::IsFast => cfg!(target_arch = "aarch64"),
+        DctMethod::Float => false,
+    };
+    if !are_expected {
+        eprintln!("NOTE: no vector kernels for {method:?} here; scalar code is compared");
+    }
+    let rows = (detect_encoder_native().block_rows)(method);
+    for kernel in [rows.h1v1, rows.h2v1, rows.h2v2] {
+        assert_eq!(kernel.is_some(), are_expected, "{method:?}");
+    }
+}
+
+#[test]
+fn accurate_transform_of_rows_of_blocks_matches_scalar_code() {
+    check_that_kernels_exist(DctMethod::IsLow);
+    compare_at_the_edges(DctMethod::IsLow);
+    compare_at_the_limits(DctMethod::IsLow);
+}
+
+#[test]
+fn fast_transform_of_rows_of_blocks_matches_scalar_code() {
+    check_that_kernels_exist(DctMethod::IsFast);
+    compare_at_the_edges(DctMethod::IsFast);
+    compare_at_the_limits(DctMethod::IsFast);
+}
+
+#[test]
+fn float_transform_of_rows_of_blocks_matches_scalar_code() {
+    check_that_kernels_exist(DctMethod::Float);
+    compare_at_the_edges(DctMethod::Float);
+    compare_at_the_limits(DctMethod::Float);
+    compare_the_rounding_of_floats();
 }

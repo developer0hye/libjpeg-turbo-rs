@@ -71,6 +71,26 @@ not mean that nobody did it before. Patents were not checked.
 | 4x4 and 2x2 transforms | libjpeg-turbo, `jidctred-neon.c`, `jidctred-sse2.asm` | port |
 | The AVX2 form of the 4x4 transform | own | |
 
+## Forward DCT and quantizer
+
+`src/simd/x86_64/avx2_encode_blocks.rs`, `src/simd/x86_64/avx2_encode_single.rs`,
+`src/simd/x86_64/avx2_encode_float.rs`, `src/simd/aarch64/{fdct,mod}.rs`,
+`src/simd/wasm32/{fdct,mod}.rs`, `src/encode/pipeline_impl/block_dct.rs`,
+`src/encode/pipeline_impl/quant_divisors.rs`
+
+| Technique | Source | Use |
+| --- | --- | --- |
+| The accurate transform | libjpeg-turbo, `jfdctint-sse2.asm`, `jfdctint-neon.c` | port |
+| The same for one block, with two outputs in each register | libjpeg-turbo, `jfdctint-avx2.asm` | port |
+| The fast transform, after Arai, Agui and Nakajima | libjpeg-turbo, `jfdctfst.c`, `jfdctfst-sse2.asm`, `jfdctfst-neon.c` | port |
+| Its products without the shift that overflows in the SSE2 code | own | |
+| The float transform | libjpeg-turbo, `jfdctflt.c` | port |
+| Quantizing by a reciprocal and a scale or a shift | libjpeg-turbo, `jcdctmgr.c`, `jquanti-avx2.asm`, `jquanti-neon.c` | port |
+| Reciprocals that are right for divisors of 1 and 2 as well | own | |
+| Two blocks in each register, from the samples to the zigzag order | own | |
+| One byte shuffle for the coefficients of several blended rows | own | |
+| Zigzag rows from both ends of one block in one register | own | |
+
 ## Encoder on Arm
 
 `src/encode/huffman_batch.rs`, `src/simd/aarch64/huffman_batch.rs`,

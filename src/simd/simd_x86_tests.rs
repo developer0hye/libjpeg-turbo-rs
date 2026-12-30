@@ -224,7 +224,11 @@ fn feature_checked_wrappers_match_scalar_on_any_cpu() {
     let mut scalar_in = block;
     crate::simd::scalar::scalar_fdct_quantize(&mut scalar_in, &divisors, &mut fdct_expected);
     let mut simd_in = block;
-    crate::simd::x86_64::avx2_fdct_quantize(&mut simd_in, &divisors, &mut fdct_got);
+    crate::simd::x86_64::avx2_encode_blocks::avx2_fdct_quantize(
+        &mut simd_in,
+        &divisors,
+        &mut fdct_got,
+    );
     assert_eq!(
         fdct_got, fdct_expected,
         "avx2_fdct_quantize diverges from scalar"

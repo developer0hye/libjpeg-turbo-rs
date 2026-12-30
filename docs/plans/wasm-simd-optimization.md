@@ -5,6 +5,9 @@ Optimize WASM simd128 decode/encode pipeline to close the performance gap with b
 
 ## Current State
 
+(As of the plan. The forward DCT kernels named here were replaced on
+2026-12-30.)
+
 ### Implemented (SIMD128)
 | Component | Function | Status |
 |-----------|----------|--------|

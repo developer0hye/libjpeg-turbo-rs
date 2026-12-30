@@ -1,8 +1,8 @@
 //! Issue #330: `DctMethod::IsFast` produced output both lower quality *and*
 //! larger than C's `-dct fast`. Also the measurement behind #319 / P4-44.
 //!
-//! The fused SIMD extract+FDCT+quantize kernels hardcode the **islow**
-//! transform. `ifast` and `float` come with divisor tables scaled for their own
+//! The fused SIMD extract+FDCT+quantize kernels had the **islow** transform
+//! alone. `ifast` and `float` come with divisor tables scaled for their own
 //! transforms, so feeding islow coefficients to those divisors mis-scaled every
 //! output by the AA&N factor. Several call sites guarded against this
 //! (`encode_single_block`, `encode_downsampled_chroma_block`) and several did
@@ -12,13 +12,16 @@
 //!
 //! That is why the symptom looked selective: grayscale and the 4-factor
 //! subsamplings (which take generic paths) matched C, while 4:4:4, 4:2:2 and
-//! 4:2:0 did not. The guard is now a single `may_use_islow_simd_kernel` helper
-//! applied at every site.
+//! 4:2:0 did not. Since #603 there is one place that chooses a transform, its
+//! vector kernels and its divisors together, `BlockDct::new` in
+//! `src/encode/pipeline_impl/block_dct.rs`. Every path for 8-bit samples uses
+//! it, or asks for the method by name as `BatchedScan::new` does.
 //!
 //! # What each DCT method guarantees
 //!
 //! - `IsLow` — byte-identical to `cjpeg -dct int`.
-//! - `IsFast` — byte-identical to `cjpeg -dct fast`.
+//! - `IsFast` — byte-identical to `cjpeg -dct fast`, apart from blocks that
+//!   overflow in the SSE2 code of libjpeg-turbo (P4-369).
 //! - `Float` — *not* byte-identical. It matches C's quality and size but
 //!   differs in the low bits from floating-point operation ordering; see
 //!   `float_is_pixel_equivalent_to_cjpeg` for the measured bound.
@@ -26,7 +29,9 @@
 mod helpers;
 
 use libjpeg_turbo_rs::encode::pipeline::{compress_with_params, CompressParams};
-use libjpeg_turbo_rs::{decompress_to, DctMethod, Encoder, PixelFormat, Subsampling};
+use libjpeg_turbo_rs::{
+    decompress_to, read_coefficients, DctMethod, Encoder, PixelFormat, Subsampling,
+};
 
 fn pixels(width: usize, height: usize, channels: usize) -> Vec<u8> {
     let mut buffer: Vec<u8> = vec![0u8; width * height * channels];
@@ -173,6 +178,10 @@ const MODES: [(&str, &[&str]); 4] = [
     ("arithmetic", &["-arithmetic"]),
 ];
 
+fn encoder<'a>(raw: &'a [u8], width: usize, height: usize, mode: &str) -> Encoder<'a> {
+    in_mode(Encoder::new(raw, width, height, PixelFormat::Rgb), mode)
+}
+
 fn in_mode<'a>(encoder: Encoder<'a>, mode: &str) -> Encoder<'a> {
     match mode {
         "sequential" => encoder,
@@ -180,6 +189,125 @@ fn in_mode<'a>(encoder: Encoder<'a>, mode: &str) -> Encoder<'a> {
         "progressive" => encoder.progressive(true),
         "arithmetic" => encoder.arithmetic(true),
         _ => panic!("no such mode: {mode}"),
+    }
+}
+
+/// `djpeg -strict` ends with an error where `djpeg` only warns.
+fn assert_strict_djpeg_reads(djpeg: &std::path::Path, jpeg: &[u8], name: &str) {
+    let file = helpers::TempFile::new(&format!("{name}.jpg"));
+    file.write_bytes(jpeg);
+    let output = std::process::Command::new(djpeg)
+        .args(["-strict", "-ppm"])
+        .arg(file.path())
+        .output()
+        .expect("djpeg starts");
+    assert!(
+        output.status.success() && output.stderr.is_empty(),
+        "{name}: djpeg: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// #603: the transforms in every coding mode, with pictures whose last blocks
+/// and last MCUs are not whole in either direction.
+#[test]
+fn issue_603_int_and_fast_match_cjpeg_in_every_mode() {
+    let cjpeg = require_c_tool!("cjpeg");
+    for (width, height) in [(131, 37), (66, 70)] {
+        let raw: Vec<u8> = pixels(width, height, 3);
+        let ppm: Vec<u8> = helpers::build_ppm(&raw, width, height);
+        for (mode, switches) in MODES {
+            for &(subsampling, sample) in SUBSAMPLINGS {
+                for (dct_method, dct_name) in
+                    [(DctMethod::IsLow, "int"), (DctMethod::IsFast, "fast")]
+                {
+                    let name = format!("i603_{mode}_{dct_name}_{width}x{height}_{sample}");
+                    let ours: Vec<u8> = encoder(&raw, width, height, mode)
+                        .quality(92)
+                        .subsampling(subsampling)
+                        .dct_method(dct_method)
+                        .encode()
+                        .unwrap_or_else(|error| panic!("{name}: {error}"));
+                    let mut args: Vec<&str> =
+                        vec!["-quality", "92", "-sample", sample, "-dct", dct_name];
+                    args.extend(switches);
+                    let theirs: Vec<u8> = helpers::encode_with_c_cjpeg(&cjpeg, &ppm, &args, &name);
+                    helpers::assert_bytes_identical(&ours, &theirs, &name);
+                }
+            }
+        }
+    }
+}
+
+/// P4-349: `cjpeg` keeps a step's divisor in 16 bits. With the accurate
+/// transform it is eight times the step, so 8,193 becomes 8, as in C, and a
+/// multiple of 8,192 becomes 0. C divides by 1 then and writes coefficients
+/// that have no Huffman code: `cjpeg` 3.2.0 leaves a broken file, or refuses
+/// with `-optimize` and `-progressive`. Here they are 0, what the quotient by
+/// such a step is, and every mode writes a sound file.
+#[test]
+fn p4_349_steps_that_are_multiples_of_8192_leave_no_coefficients() {
+    // The coefficients of 0 are for every target, also for those without tools.
+    let cjpeg = helpers::optional_c_tool("cjpeg");
+    let djpeg = helpers::optional_c_tool("djpeg");
+    let (width, height) = (67, 45);
+    // Black and white blocks: the largest coefficients there are.
+    let raw: Vec<u8> = (0..width * height * 3)
+        .map(|i| {
+            let (x, y) = (i / 3 % width, i / 3 / width);
+            if (x / 8 + y / 8) % 2 == 0 {
+                0
+            } else {
+                255
+            }
+        })
+        .collect();
+    let with_step = |step: u16, mode: &str| -> Vec<u8> {
+        encoder(&raw, width, height, mode)
+            .subsampling(Subsampling::S444)
+            .quant_table(0, [step; 64])
+            .quant_table(1, [step; 64])
+            .encode()
+            .unwrap_or_else(|error| panic!("{mode}, step {step}: {error}"))
+    };
+
+    for (mode, switches) in MODES {
+        for step in [8_192, 16_384, 24_576] {
+            let name = format!("p4_349_{mode}_{step}");
+            let jpeg: Vec<u8> = with_step(step, mode);
+            let coefficients = read_coefficients(&jpeg).expect("our own file");
+            for component in &coefficients.components {
+                assert!(
+                    component.blocks.iter().all(|block| *block == [0; 64]),
+                    "{name}: a coefficient is not 0"
+                );
+            }
+            if let Some(djpeg) = &djpeg {
+                assert_strict_djpeg_reads(djpeg, &jpeg, &name);
+            }
+        }
+
+        let Some(cjpeg) = &cjpeg else {
+            continue;
+        };
+        // The neighbours of 8,192 have the divisors 65,528 and, wrapped, 8, and
+        // give C's file.
+        for step in [8_191, 8_193] {
+            let name = format!("p4_349_{mode}_{step}");
+            let table = helpers::TempFile::new(&format!("{name}.txt"));
+            table.write_bytes(format!("{step} ").repeat(64).as_bytes());
+            let table: &str = table.path().to_str().expect("a path in UTF-8");
+            let mut args: Vec<&str> = vec!["-qtables", table, "-sample", "1x1"];
+            args.extend(switches);
+            let ppm: Vec<u8> = helpers::build_ppm(&raw, width, height);
+            let theirs: Vec<u8> = helpers::encode_with_c_cjpeg(cjpeg, &ppm, &args, &name);
+            // One table for all components is what `cjpeg` makes of one table.
+            let ours = read_coefficients(&with_step(step, mode)).expect("our own file");
+            let theirs = read_coefficients(&theirs).expect("the file of cjpeg");
+            for (ours, theirs) in ours.components.iter().zip(&theirs.components) {
+                assert!(ours.blocks == theirs.blocks, "{name}: not C's coefficients");
+            }
+        }
     }
 }
 
@@ -217,6 +345,95 @@ fn steps_above_255_give_the_file_of_cjpeg_in_every_mode() {
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
             helpers::assert_bytes_identical(&ours, &theirs, &name);
         }
+    }
+}
+
+/// P4-349: a JPEG file must not have a quantization step of 0, but a caller can
+/// ask for one. The reciprocal that follows the float transform was infinite
+/// then: a build with overflow checks panicked, and in others the coefficient
+/// depended on the machine. It is 0 now, as after the accurate transform, and
+/// the coefficients with other steps are not touched.
+#[test]
+fn p4_349_a_step_of_0_leaves_no_coefficient() {
+    let djpeg = helpers::optional_c_tool("djpeg");
+    let (width, height) = (67, 45);
+    let raw: Vec<u8> = pixels(width, height, 3);
+    let blocks_with = |table: [u16; 64], dct_method: DctMethod, mode: &str| {
+        let jpeg: Vec<u8> = encoder(&raw, width, height, mode)
+            .dct_method(dct_method)
+            .quant_table(0, table)
+            .quant_table(1, table)
+            .encode()
+            .unwrap_or_else(|error| panic!("{mode}, {dct_method:?}: {error}"));
+        if let Some(djpeg) = &djpeg {
+            assert_strict_djpeg_reads(djpeg, &jpeg, &format!("p4_349_{mode}_{dct_method:?}"));
+        }
+        let components = read_coefficients(&jpeg).expect("our own file").components;
+        components
+            .into_iter()
+            .flat_map(|component| component.blocks)
+            .collect::<Vec<[i16; 64]>>()
+    };
+    // The first and the last place are the same in zigzag order.
+    let mut without_ends: [u16; 64] = [3; 64];
+    without_ends[0] = 0;
+    without_ends[63] = 0;
+    for dct_method in [DctMethod::IsLow, DctMethod::Float] {
+        for (mode, _) in MODES {
+            let name = format!("{mode}, {dct_method:?}");
+            for block in blocks_with([0; 64], dct_method, mode) {
+                assert_eq!(block, [0; 64], "{name}: all steps 0");
+            }
+            let whole = blocks_with([3; 64], dct_method, mode);
+            let without = blocks_with(without_ends, dct_method, mode);
+            assert_eq!(whole.len(), without.len(), "{name}");
+            for (whole, without) in whole.iter().zip(&without) {
+                assert_eq!((without[0], without[63]), (0, 0), "{name}: step 0");
+                assert_eq!(whole[1..63], without[1..63], "{name}: step 3");
+            }
+        }
+    }
+}
+
+/// P4-369: libjpeg-turbo's SSE2 code for the fast transform shifts words to the
+/// left before it multiplies them, which overflows from 8,192 on. Of the 16,384
+/// blocks here it breaks 20, and their samples are off by up to 255. All
+/// kernels here give what C's scalar code gives, which `JSIMD_FORCENONE=1`
+/// selects.
+#[test]
+fn p4_369_fast_transform_does_not_overflow_in_black_and_white_blocks() {
+    let cjpeg = require_c_tool!("cjpeg");
+    let side: usize = 1024;
+    // The sign of a sample is the product of its row's and its column's, and
+    // every block has signs of its own.
+    let is_white = |signs: usize, place: usize| signs >> (place % 8) & 1 == 1;
+    let samples: Vec<u8> = (0..side * side)
+        .map(|index| {
+            let (y, x) = (index / side, index % side);
+            if is_white(y / 8, y) == is_white(x / 8, x) {
+                255
+            } else {
+                0
+            }
+        })
+        .collect();
+    let picture = helpers::TempFile::new("p4_369.pgm");
+    picture.write_bytes(&helpers::build_pgm(&samples, side, side));
+    for quality in [75, 100] {
+        let output = std::process::Command::new(&cjpeg)
+            .args(["-dct", "fast", "-quality", &quality.to_string()])
+            .arg(picture.path())
+            .env("JSIMD_FORCENONE", "1")
+            .output()
+            .expect("cjpeg starts");
+        assert!(output.status.success(), "cjpeg at quality {quality}");
+        let ours = Encoder::new(&samples, side, side, PixelFormat::Grayscale)
+            .quality(quality)
+            .dct_method(DctMethod::IsFast)
+            .encode()
+            .expect("our encoder");
+        let label = format!("p4_369_q{quality}");
+        helpers::assert_bytes_identical(&ours, &output.stdout, &label);
     }
 }
 

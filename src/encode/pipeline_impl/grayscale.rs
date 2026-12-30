@@ -1,16 +1,20 @@
-/// Visit grayscale MCUs in scan order. A run longer than one consists of
-/// complete, identical, constant blocks within one restart interval.
+const BLOCK: usize = 8;
+
+/// The largest number of blocks in one call of `visit`. It bounds how much of
+/// the first row can be rescanned if a later row differs, too.
+pub(super) const MAX_RUN: usize = 16;
+
+/// Visit grayscale MCUs in scan order: the first one's place, how many lie side
+/// by side, and whether these are complete, identical, constant blocks within
+/// one restart interval. Only runs of two or more are reported as constant.
 pub(super) fn for_each_grayscale_run(
     pixels: &[u8],
     width: usize,
     height: usize,
     restart_interval: u16,
     can_repeat: bool,
-    mut visit: impl FnMut(usize, usize, usize),
+    mut visit: impl FnMut(usize, usize, usize, bool),
 ) {
-    const BLOCK: usize = 8;
-    // Bound how much of the first row can be rescanned if a later row differs.
-    const MAX_RUN: usize = 16;
     let blocks_per_row = width.div_ceil(BLOCK);
     let restart = usize::from(restart_interval);
 
@@ -26,8 +30,9 @@ pub(super) fn for_each_grayscale_run(
                 .step_by(8)
                 .any(|p| p == [p[0]; 2 * BLOCK]);
         if !probe_runs {
-            for x in (0..width).step_by(BLOCK) {
-                visit(x, y, 1);
+            for first in (0..blocks_per_row).step_by(MAX_RUN) {
+                let count = (blocks_per_row - first).min(MAX_RUN);
+                visit(first * BLOCK, y, count, false);
             }
             continue;
         }
@@ -41,7 +46,7 @@ pub(super) fn for_each_grayscale_run(
             if limit < 2 {
                 // The restart or right edge leaves a single block. The next
                 // block may start a run even though this one cannot.
-                visit(x, y, 1);
+                visit(x, y, 1, false);
                 x += BLOCK;
                 continue;
             }
@@ -59,14 +64,12 @@ pub(super) fn for_each_grayscale_run(
                     .count();
             }
             if count >= 2 {
-                visit(x, y, count);
+                visit(x, y, count, true);
                 x += count * BLOCK;
             } else {
                 // Amortize unsuccessful probes over the next cache line.
                 let end = (x + 64).min(width);
-                for block_x in (x..end).step_by(BLOCK) {
-                    visit(block_x, y, 1);
-                }
+                visit(x, y, (end - x).div_ceil(BLOCK), false);
                 x = end;
             }
         }
@@ -75,17 +78,17 @@ pub(super) fn for_each_grayscale_run(
 
 #[cfg(test)]
 mod tests {
-    use super::for_each_grayscale_run;
+    use super::{for_each_grayscale_run, MAX_RUN};
     use alloc::{vec, vec::Vec};
 
     #[test]
     fn ordinary_scan_visits_every_block_when_reuse_is_disabled() {
-        let pixels = [51; 24 * 8];
+        let pixels = [51; 20 * 8 * 8];
         let mut visits = Vec::new();
-        for_each_grayscale_run(&pixels, 24, 8, 0, false, |x, y, count| {
-            visits.push((x, y, count));
+        for_each_grayscale_run(&pixels, 20 * 8, 8, 0, false, |x, y, count, is_constant| {
+            visits.push((x, y, count, is_constant));
         });
-        assert_eq!(visits, [(0, 0, 1), (8, 0, 1), (16, 0, 1)]);
+        assert_eq!(visits, [(0, 0, MAX_RUN, false), (128, 0, 4, false)]);
     }
 
     #[test]
@@ -95,13 +98,20 @@ mod tests {
         let (width, height) = (33 * 8, 16);
         let pixels = vec![172; width * height];
         let mut second_band = Vec::new();
-        for_each_grayscale_run(&pixels, width, height, 2, true, |x, y, count| {
-            if y == 8 {
-                second_band.push((x, count));
-            }
-        });
-        assert_eq!(second_band[0], (0, 1));
-        assert_eq!(second_band[1], (8, 2));
+        for_each_grayscale_run(
+            &pixels,
+            width,
+            height,
+            2,
+            true,
+            |x, y, count, is_constant| {
+                if y == 8 {
+                    second_band.push((x, count, is_constant));
+                }
+            },
+        );
+        assert_eq!(second_band[0], (0, 1, false));
+        assert_eq!(second_band[1], (8, 2, true));
     }
 
     /// Issue #700: large constant strips should use one transform per run,
@@ -111,18 +121,19 @@ mod tests {
         let (width, height) = (99, 9);
         let pixels = vec![153; width * height];
         let mut runs = Vec::new();
-        for_each_grayscale_run(&pixels, width, height, 5, true, |x, y, n| {
-            runs.push((x, y, n));
+        for_each_grayscale_run(&pixels, width, height, 5, true, |x, y, n, is_constant| {
+            runs.push((x, y, n, is_constant));
         });
-        let first_row: Vec<_> = runs
-            .iter()
-            .copied()
-            .take_while(|&(_, y, _)| y == 0)
-            .collect();
-        assert_eq!(first_row, [(0, 0, 5), (40, 0, 5), (80, 0, 2), (96, 0, 1)]);
-        assert_eq!(runs.len() - first_row.len(), 13);
-        assert!(runs[first_row.len()..]
-            .iter()
-            .all(|&(_, y, n)| y == 8 && n == 1));
+        assert_eq!(
+            runs,
+            [
+                (0, 0, 5, true),
+                (40, 0, 5, true),
+                (80, 0, 2, true),
+                (96, 0, 1, false),
+                // The band of one line has no complete block.
+                (0, 8, 13, false),
+            ]
+        );
     }
 }

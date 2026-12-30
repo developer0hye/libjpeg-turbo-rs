@@ -7,129 +7,14 @@
 
 //! Integration tests for aarch64 NEON encode-side SIMD operations.
 //!
-//! Verifies that NEON-accelerated FDCT, RGB->YCbCr color conversion,
-//! and chroma downsampling produce identical results to their scalar equivalents.
+//! Verifies that NEON-accelerated RGB->YCbCr color conversion and chroma
+//! downsampling produce identical results to their scalar equivalents.
 
 #[cfg(all(target_arch = "aarch64", feature = "simd"))]
 mod tests {
     use crate::encode::color::rgb_to_ycbcr_row;
-    use crate::encode::fdct::fdct_islow;
     use crate::simd::aarch64::color_encode::neon_rgb_to_ycbcr_row;
     use crate::simd::aarch64::downsample::{neon_downsample_h2v1, neon_downsample_h2v2};
-    use crate::simd::aarch64::fdct::neon_fdct;
-
-    // -----------------------------------------------------------------------
-    // FDCT tests
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn neon_fdct_all_zeros() {
-        let input = [0i16; 64];
-        let mut neon_output = [0i16; 64];
-        neon_fdct(&input, &mut neon_output);
-        for (i, &v) in neon_output.iter().enumerate() {
-            assert_eq!(v, 0, "NEON FDCT: expected 0 at index {i}, got {v}");
-        }
-    }
-
-    #[test]
-    fn neon_fdct_matches_scalar_dc_block() {
-        // Uniform block: all values are -28 (pixel 100 level-shifted)
-        let input = [-28i16; 64];
-        let mut scalar_output = [0i32; 64];
-        let mut neon_output = [0i16; 64];
-
-        fdct_islow(&input, &mut scalar_output);
-        neon_fdct(&input, &mut neon_output);
-
-        for i in 0..64 {
-            let diff = (neon_output[i] as i32 - scalar_output[i]).abs();
-            assert!(
-                diff <= 1,
-                "FDCT DC block mismatch at index {i}: NEON={} scalar={} diff={diff}",
-                neon_output[i],
-                scalar_output[i]
-            );
-        }
-    }
-
-    #[test]
-    fn neon_fdct_matches_scalar_gradient() {
-        let mut input = [0i16; 64];
-        for row in 0..8 {
-            for col in 0..8 {
-                input[row * 8 + col] = (row * 8 + col) as i16 - 32;
-            }
-        }
-
-        let mut scalar_output = [0i32; 64];
-        let mut neon_output = [0i16; 64];
-
-        fdct_islow(&input, &mut scalar_output);
-        neon_fdct(&input, &mut neon_output);
-
-        for i in 0..64 {
-            let diff = (neon_output[i] as i32 - scalar_output[i]).abs();
-            assert!(
-                diff <= 1,
-                "FDCT gradient mismatch at index {i}: NEON={} scalar={} diff={diff}",
-                neon_output[i],
-                scalar_output[i]
-            );
-        }
-    }
-
-    #[test]
-    fn neon_fdct_matches_scalar_random_pattern() {
-        // A more diverse pattern with both positive and negative values
-        let mut input = [0i16; 64];
-        // Use a deterministic "pseudo-random" pattern
-        for i in 0..64 {
-            input[i] = ((i as i16 * 37 + 13) % 256) - 128;
-        }
-
-        let mut scalar_output = [0i32; 64];
-        let mut neon_output = [0i16; 64];
-
-        fdct_islow(&input, &mut scalar_output);
-        neon_fdct(&input, &mut neon_output);
-
-        for i in 0..64 {
-            let diff = (neon_output[i] as i32 - scalar_output[i]).abs();
-            assert!(
-                diff <= 1,
-                "FDCT random mismatch at index {i}: NEON={} scalar={} diff={diff}",
-                neon_output[i],
-                scalar_output[i]
-            );
-        }
-    }
-
-    #[test]
-    fn neon_fdct_symmetry() {
-        // Horizontally symmetric block should produce zero odd-column coefficients
-        let mut input = [0i16; 64];
-        for row in 0..8 {
-            for col in 0..4 {
-                let val = (col as i16 + 1) * 10;
-                input[row * 8 + col] = val;
-                input[row * 8 + (7 - col)] = val;
-            }
-        }
-        let mut neon_output = [0i16; 64];
-        neon_fdct(&input, &mut neon_output);
-
-        for row in 0..8 {
-            for &col in &[1, 3, 5, 7] {
-                assert_eq!(
-                    neon_output[row * 8 + col],
-                    0,
-                    "NEON FDCT symmetry: DCT[{row},{col}] should be 0, got {}",
-                    neon_output[row * 8 + col]
-                );
-            }
-        }
-    }
 
     // -----------------------------------------------------------------------
     // RGB->YCbCr color conversion tests

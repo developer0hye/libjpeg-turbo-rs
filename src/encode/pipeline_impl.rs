@@ -11,8 +11,6 @@ use crate::common::error::{JpegError, Result};
 use crate::common::layout::{checked_span, ImageLayout};
 use crate::common::types::{DctMethod, PixelFormat, SavedMarker, ScanScript, Subsampling};
 use crate::encode::color;
-#[cfg(all(target_arch = "x86_64", feature = "simd"))]
-use crate::encode::huffman_encode::AcTier;
 use crate::encode::huffman_encode::{
     build_huff_table, local_drain_bits, local_put_bits, BitWriter, HuffTable, HuffmanEncoder,
 };
@@ -29,11 +27,12 @@ mod arithmetic;
 mod baseline;
 #[cfg(all(target_arch = "aarch64", target_endian = "little", feature = "simd"))]
 mod batched;
+mod block_dct;
 mod custom_sampling;
 mod dispatch;
 mod grayscale;
 mod huffman_tables;
-#[cfg(all(test, target_arch = "x86_64", feature = "simd"))]
+#[cfg(all(test, feature = "simd"))]
 mod kernel_bounds_tests;
 mod lossless;
 mod mcu;
@@ -48,27 +47,19 @@ mod sampling;
 #[cfg(test)]
 mod tests;
 
-use dispatch::{may_use_islow_simd_kernel, resolve_quant_tables};
+use dispatch::resolve_quant_tables;
 pub(crate) use dispatch::{select_color_row, ColorConvertRowFn};
 use huffman_tables::ResolvedHuffman;
-use mcu::{encode_color_mcu, encode_color_mcu_with_dummies, encode_single_block, is_y_dummy};
 pub use params::CompressParams;
 pub use quant_divisors::compute_reciprocal;
-use quant_divisors::{scale_quant_for_fdct, scale_quant_for_ifast};
-#[cfg(all(target_arch = "x86_64", feature = "simd"))]
-use sampling::downsample_chroma_block_h2v1_ssse3;
 use sampling::{
     convert_to_ycbcr, convert_to_ycbcr_padded, downsample_chroma_block, extract_block,
     fullsize_smooth_plane, h2v2_smooth_downsample_plane, pad_plane_to_mcu_grid,
 };
 
 use baseline::compress_cmyk;
-use optimized::{gather_block, gather_downsampled_block};
 use progressive::CompLayout;
-use progressive_entropy::{
-    emit_buffered_bits, encode_progressive_dc_scan, progressive_fdct_chroma_block,
-    progressive_fdct_y_block,
-};
+use progressive_entropy::{emit_buffered_bits, encode_progressive_dc_scan};
 
 pub use arithmetic::{
     compress_arithmetic, compress_arithmetic_progressive,

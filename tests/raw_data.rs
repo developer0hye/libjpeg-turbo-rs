@@ -10,7 +10,8 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use libjpeg_turbo_rs::{
-    compress, compress_raw, decompress, decompress_raw, PixelFormat, RawImage, Subsampling,
+    compress, compress_raw, decompress, decompress_raw, read_coefficients, JpegCoefficients,
+    PixelFormat, RawImage, Subsampling,
 };
 
 /// Maximum per-pixel difference allowed in lossy roundtrip tests.
@@ -20,6 +21,77 @@ const MAX_DIFF: i16 = 8;
 // ---------------------------------------------------------------------------
 // Grayscale roundtrip
 // ---------------------------------------------------------------------------
+
+/// A gray plane need not have the size of the picture. Its last samples fill up
+/// the blocks at its edges. Those beyond them have no AC coefficients and the DC
+/// of the block before them in the scan, over any number of blocks and into the
+/// next rows. `cjpeg` confirms the blocks of the plane.
+#[test]
+fn blocks_beyond_a_gray_plane_repeat_the_dc_of_the_last_block() {
+    let cjpeg: Option<PathBuf> = helpers::optional_c_tool("cjpeg");
+    let blocks_of = |jpeg: &[u8]| -> Vec<[i16; 64]> {
+        let mut file: JpegCoefficients = read_coefficients(jpeg).expect("a valid file");
+        assert_eq!(file.components.len(), 1);
+        file.components.remove(0).blocks
+    };
+    let encode = |plane: &[u8], (plane_width, plane_height), (width, height)| {
+        let jpeg: Vec<u8> = compress_raw(
+            &[plane],
+            &[plane_width],
+            &[plane_height],
+            width,
+            height,
+            90,
+            Subsampling::S444,
+        )
+        .expect("a gray plane of any size");
+        blocks_of(&jpeg)
+    };
+    let (columns, rows): (usize, usize) = (200, 4);
+    // The encoder transforms 96 blocks at a time: 768 samples are one such run.
+    for (plane_width, plane_height) in [(397, 13), (768, 13), (1_151, 24)] {
+        let sample =
+            |x: usize, y: usize| (x.min(plane_width - 1) * 5 + y.min(plane_height - 1) * 3) as u8;
+        let samples = |width: usize, height: usize| -> Vec<u8> {
+            (0..width * height)
+                .map(|i| sample(i % width, i / width))
+                .collect()
+        };
+        let blocks: Vec<[i16; 64]> = encode(
+            &samples(plane_width, plane_height),
+            (plane_width, plane_height),
+            (8 * columns, 8 * rows),
+        );
+        assert_eq!(blocks.len(), columns * rows);
+
+        // The blocks of the plane, from one that ends with a block.
+        let (real_columns, real_rows) = (plane_width.div_ceil(8), plane_height.div_ceil(8));
+        let whole: (usize, usize) = (8 * real_columns, 8 * real_rows);
+        let picture: Vec<u8> = samples(whole.0, whole.1);
+        let real: Vec<[i16; 64]> = encode(&picture, whole, whole);
+        if let Some(cjpeg) = &cjpeg {
+            let name: String = format!("gray_plane_{plane_width}");
+            let pgm: Vec<u8> = helpers::build_pgm(&picture, whole.0, whole.1);
+            let theirs: Vec<u8> =
+                helpers::encode_with_c_cjpeg(cjpeg, &pgm, &["-quality", "90"], &name);
+            assert!(real == blocks_of(&theirs), "{name}: not C's coefficients");
+        }
+        let mut last_dc: i16 = 0;
+        for (index, block) in blocks.iter().enumerate() {
+            let (row, column): (usize, usize) = (index / columns, index % columns);
+            let mut wanted: [i16; 64] = [0; 64];
+            wanted[0] = last_dc;
+            if row < real_rows && column < real_columns {
+                wanted = real[row * real_columns + column];
+            }
+            assert_eq!(
+                *block, wanted,
+                "a plane of {plane_width} columns: row {row}, column {column}"
+            );
+            last_dc = block[0];
+        }
+    }
+}
 
 #[test]
 fn raw_grayscale_roundtrip() {

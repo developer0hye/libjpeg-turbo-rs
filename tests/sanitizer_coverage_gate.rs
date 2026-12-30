@@ -1,8 +1,8 @@
 //! P4-191 (#609): the sanitizer jobs really run the `kernel_bounds_tests`.
 //!
 //! Some SIMD kernels Miri never interprets — the strided islow IDCTs, the AVX2
-//! merged H2V2 wrapper and the encoder fdct helpers' AVX2 arms — have direct
-//! tests in modules named `kernel_bounds_tests`
+//! merged H2V2 wrapper and the encoder's kernels for rows of blocks — have
+//! direct tests in modules named `kernel_bounds_tests`
 //! (`src/simd/kernel_bounds_tests.rs`,
 //! `src/encode/pipeline_impl/kernel_bounds_tests.rs`). Each puts a kernel's
 //! footprint flush against the end of an exact-size allocation, which is worth
@@ -63,7 +63,7 @@ const COUNT_ENFORCEMENT: [&str; 4] = [
 ];
 const MODULE: &str = "kernel_bounds_tests";
 const EXPECTED_KEY: &str = "EXPECTED_KERNEL_BOUNDS_TESTS:";
-const AVX2_REQUIREMENT: &str = "grep -qw avx2 /proc/cpuinfo";
+const AVX2_REQUIREMENT: &str = "grep -qw avx2 /proc/cpuinfo && grep -qw fma /proc/cpuinfo";
 
 /// Pure-Rust C-ABI ASan integration suites in `.github/workflows/sanitizers.yml`
 /// (`asan` job): `yuv_decompress_overrun_guard` (P4-234, all 4 tests) and
@@ -273,7 +273,7 @@ fn problems(workflow: &str, declared: usize) -> Vec<String> {
         if !block.contains(AVX2_REQUIREMENT) {
             found.push(format!(
                 "{job}: no `{AVX2_REQUIREMENT}` step, so a runner without AVX2 \
-                 compares fallbacks and passes"
+                 or FMA compares fallbacks and passes"
             ));
         }
         let invocations: Vec<Vec<String>> = cargo_test_invocations(&block);

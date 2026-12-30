@@ -113,10 +113,10 @@ const SUBSAMPLINGS: &[(&str, Subsampling)] = &[
 /// The pad-byte formats (`rgbx` onward) are here for coverage, not variety.
 ///
 /// `Rgb`/`Rgba`/`Bgr`/`Bgra` take the fused single-pass path and `Cmyk` has its
-/// own; only these reach the full-plane fallback that contains `pad_plane` and
-/// `pad_chroma_plane`. Without them, mutation testing showed
-/// `pad_chroma_plane` could return `vec![]` with the whole encode suite green
-/// — the function was simply never called (#325).
+/// own; only these reach the full-plane fallback, which pads with
+/// `pad_plane_to_mcu_grid`. Without them, mutation testing showed that its
+/// predecessor `pad_chroma_plane` could return `vec![]` with the whole encode
+/// suite green: the function was simply never called (#325).
 const FORMATS: &[(&str, PixelFormat, usize)] = &[
     ("gray", PixelFormat::Grayscale, 1),
     ("rgb", PixelFormat::Rgb, 3),

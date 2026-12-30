@@ -1,10 +1,10 @@
+use super::block_dct::{BlockDct, Plane};
+use super::mcu::{frame_components, transform_planes};
 use super::{
     build_huff_table, convert_to_ycbcr, emit_buffered_bits, emit_eobrun, emit_eobrun_with_corr,
-    encode_progressive_dc_scan, format, inject_metadata, is_y_dummy, marker_writer,
-    progressive_fdct_chroma_block, progressive_fdct_y_block, resolve_quant_tables,
-    scale_quant_for_fdct, scale_quant_for_ifast, tables, vec, BitWriter, CompressParams, DctMethod,
-    HuffTable, ImageLayout, JpegError, PixelFormat, ProgressiveScan, QuantDivisors, Result,
-    ScanScript, Subsampling, ToString, Vec, MAX_CORR_BITS,
+    encode_progressive_dc_scan, format, inject_metadata, marker_writer, resolve_quant_tables,
+    tables, vec, BitWriter, CompressParams, DctMethod, HuffTable, ImageLayout, JpegError,
+    PixelFormat, ProgressiveScan, Result, ScanScript, Subsampling, ToString, Vec, MAX_CORR_BITS,
 };
 
 /// Per-component block layout for progressive encoding.
@@ -247,27 +247,12 @@ fn compress_progressive_with_scans(
     let is_grayscale = pixel_format == PixelFormat::Grayscale;
 
     let enc_simd = crate::simd::detect_encoder();
-    let fdct_quantize_fn: fn(&mut [i16; 64], &QuantDivisors, &mut [i16; 64]) = match dct_method {
-        DctMethod::IsLow => enc_simd.fdct_quantize,
-        DctMethod::IsFast => crate::simd::scalar::scalar_fdct_ifast_quantize,
-        DctMethod::Float => enc_simd.fdct_float_quantize,
-    };
-    let use_simd_fdct: bool = dct_method == DctMethod::IsLow;
-
     let (luma_quant, chroma_quant) = resolve_quant_tables(custom_quant, quality);
     // All three JCS_RGB components use quantization slot 0, so the second
     // table is the first one; the DQT for slot 1 is suppressed below.
     let chroma_quant: [u16; 64] = if direct_rgb { luma_quant } else { chroma_quant };
-    let luma_divisors = if dct_method == DctMethod::IsFast {
-        scale_quant_for_ifast(&luma_quant)
-    } else {
-        scale_quant_for_fdct(&luma_quant)
-    };
-    let chroma_divisors = if dct_method == DctMethod::IsFast {
-        scale_quant_for_ifast(&chroma_quant)
-    } else {
-        scale_quant_for_fdct(&chroma_quant)
-    };
+    let luma_dct: BlockDct = BlockDct::new(&enc_simd, dct_method, &luma_quant);
+    let chroma_dct: BlockDct = BlockDct::new(&enc_simd, dct_method, &chroma_quant);
 
     // `JCS_RGB` skips colour conversion entirely and encodes the three
     // channels as components (`jcparam.c:365-370`). Everything downstream is
@@ -295,30 +280,14 @@ fn compress_progressive_with_scans(
         )?
     };
 
-    let (mcu_w, mcu_h) = if is_grayscale {
-        (8, 8)
-    } else {
-        match subsampling {
-            Subsampling::S444 | Subsampling::Unknown => (8, 8),
-            Subsampling::S422 => (16, 8),
-            Subsampling::S420 => (16, 16),
-            Subsampling::S440 => (8, 16),
-            Subsampling::S411 => (32, 8),
-            Subsampling::S441 => (8, 32),
-            Subsampling::S410 => (32, 16),
-            Subsampling::S24 => (16, 32),
-        }
-    };
-
-    let mcus_x = width.div_ceil(mcu_w);
-    let mcus_y = height.div_ceil(mcu_h);
-
     let (h_samp, v_samp) = if is_grayscale {
         (1usize, 1usize)
     } else {
         let (h, v) = subsampling.sampling_factors();
         (h as usize, v as usize)
     };
+    let mcus_x = width.div_ceil(8 * h_samp);
+    let mcus_y = height.div_ceil(8 * v_samp);
 
     let comp_layouts: Vec<CompLayout> = if is_grayscale {
         vec![CompLayout {
@@ -350,12 +319,6 @@ fn compress_progressive_with_scans(
         ]
     };
 
-    // Buffer all quantized coefficients per component
-    let mut coeff_bufs: Vec<Vec<[i16; 64]>> = comp_layouts
-        .iter()
-        .map(|cl| vec![[0i16; 64]; cl.blocks_x * cl.blocks_y])
-        .collect();
-
     // Per-component actual block counts (width_in_blocks × height_in_blocks).
     // For non-interleaved AC scans, C libjpeg-turbo only encodes this many blocks,
     // not the MCU-padded count. Must match decoder expectations from SOF2 dimensions.
@@ -378,84 +341,18 @@ fn compress_progressive_with_scans(
         ]
     };
 
-    // FDCT + quantize all blocks into coefficient buffers.
-    // For blocks beyond width_in_blocks or height_in_blocks, C libjpeg-turbo
-    // creates "dummy" blocks (all AC=0, DC=previous block's DC) instead of
-    // FDCT'ing edge-replicated pixels (jccoefct.c lines 184-200).
-    let y_wib: usize = comp_wib[0];
-    let y_hib: usize = comp_hib[0];
-    let mut prev_dc_y_prog: i16 = 0;
-
-    for mcu_y in 0..mcus_y {
-        for mcu_x in 0..mcus_x {
-            let x0: usize = mcu_x * mcu_w;
-            let y0: usize = mcu_y * mcu_h;
-
-            if is_grayscale {
-                let bx: usize = mcu_x;
-                let by: usize = mcu_y;
-                if is_y_dummy(x0, y0, y_wib, y_hib) {
-                    coeff_bufs[0][by * mcus_x + bx][0] = prev_dc_y_prog;
-                } else {
-                    progressive_fdct_y_block(
-                        &y_plane,
-                        width,
-                        height,
-                        x0,
-                        y0,
-                        &luma_divisors,
-                        fdct_quantize_fn,
-                        &mut coeff_bufs[0][by * mcus_x + bx],
-                        use_simd_fdct,
-                    );
-                    prev_dc_y_prog = coeff_bufs[0][by * mcus_x + bx][0];
-                }
-            } else {
-                // Y blocks
-                let blocks_x: usize = comp_layouts[0].blocks_x;
-                for bv in 0..v_samp {
-                    for bh in 0..h_samp {
-                        let bx: usize = mcu_x * h_samp + bh;
-                        let by: usize = mcu_y * v_samp + bv;
-                        if is_y_dummy(x0 + bh * 8, y0 + bv * 8, y_wib, y_hib) {
-                            coeff_bufs[0][by * blocks_x + bx][0] = prev_dc_y_prog;
-                        } else {
-                            progressive_fdct_y_block(
-                                &y_plane,
-                                width,
-                                height,
-                                x0 + bh * 8,
-                                y0 + bv * 8,
-                                &luma_divisors,
-                                fdct_quantize_fn,
-                                &mut coeff_bufs[0][by * blocks_x + bx],
-                                use_simd_fdct,
-                            );
-                            prev_dc_y_prog = coeff_bufs[0][by * blocks_x + bx][0];
-                        }
-                    }
-                }
-                // Cb/Cr blocks
-                for (comp_idx, plane) in [(1usize, &cb_plane), (2usize, &cr_plane)] {
-                    let bx: usize = mcu_x;
-                    let by: usize = mcu_y;
-                    progressive_fdct_chroma_block(
-                        plane,
-                        width,
-                        height,
-                        x0,
-                        y0,
-                        h_samp,
-                        v_samp,
-                        &chroma_divisors,
-                        fdct_quantize_fn,
-                        &mut coeff_bufs[comp_idx][by * mcus_x + bx],
-                        use_simd_fdct,
-                    );
-                }
-            }
-        }
-    }
+    // All quantized coefficients of each component.
+    let coeff_bufs: Vec<Vec<[i16; 64]>> = transform_planes(
+        &frame_components(
+            &luma_dct,
+            (!is_grayscale).then_some(&chroma_dct),
+            (h_samp, v_samp),
+            (width, height),
+        ),
+        &[&y_plane, &cb_plane, &cr_plane].map(|samples| Plane::whole(samples, width, height)),
+        mcus_x,
+        mcus_y,
+    );
 
     // Assemble output
     let mut output = Vec::with_capacity(width * height * 2);

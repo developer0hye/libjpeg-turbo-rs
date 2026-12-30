@@ -12,8 +12,8 @@
 //! alone. Odd heights agreed by accident — their last group is incomplete, so
 //! both models replicate the same single row.
 //!
-//! Baseline was unaffected because it feeds already-padded planes (built by
-//! `pad_chroma_plane`, which implements the two phases), so the clamp never
+//! Baseline was unaffected because it fed already-padded planes (built by
+//! `pad_chroma_plane`, which implemented the two phases), so the clamp never
 //! engaged. Only the progressive path passed an unpadded plane and relied on
 //! it — which is why 1920x1080 progressive 4:2:0, the most common web
 //! configuration, silently differed from `cjpeg`.

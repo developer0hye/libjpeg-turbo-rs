@@ -16,7 +16,8 @@ pub mod upsample;
 #[cfg(target_arch = "wasm32")]
 use core::arch::wasm32::*;
 
-use crate::simd::{EncoderSimdRoutines, QuantDivisors, SimdRoutines};
+use crate::common::types::DctMethod;
+use crate::simd::{block_lines, BlockRowKernels, EncoderSimdRoutines, QuantDivisors, SimdRoutines};
 
 /// Return WASM simd128 decode routines.
 pub fn routines() -> SimdRoutines {
@@ -37,6 +38,77 @@ pub fn encoder_routines() -> EncoderSimdRoutines {
         rgb_to_ycbcr_row: color_encode::wasm_rgb_to_ycbcr_row,
         fdct_quantize: wasm_fdct_quantize,
         fdct_float_quantize: crate::simd::scalar::scalar_fdct_float_quantize,
+        fdct_ifast_quantize: crate::simd::scalar::scalar_fdct_ifast_quantize,
+        block_rows,
+    }
+}
+
+/// The kernels for blocks that lie side by side in a plane. Only the accurate
+/// transform has some.
+fn block_rows(method: DctMethod) -> BlockRowKernels {
+    match method {
+        DctMethod::IsLow => BlockRowKernels {
+            h1v1: Some(block_row::<1, 1>),
+            h2v1: Some(block_row::<2, 1>),
+            h2v2: Some(block_row::<2, 2>),
+        },
+        DctMethod::IsFast | DctMethod::Float => BlockRowKernels::default(),
+    }
+}
+
+/// A [`BlockRowKernel`](crate::simd::BlockRowKernel) with the accurate
+/// transform.
+fn block_row<const H: usize, const V: usize>(
+    samples: &[u8],
+    stride: usize,
+    quant: &QuantDivisors,
+    output: &mut [[i16; 64]],
+) {
+    for (index, coefficients) in output.iter_mut().enumerate() {
+        let rows: [v128; 8] = load_block::<H, V>(&samples[index * 8 * H..], stride);
+        let mut block: [i16; 64] = [0; 64];
+        for (row, words) in rows.into_iter().zip(block.chunks_exact_mut(8)) {
+            // SAFETY: writes the 8 words of the chunk; the store has no
+            // alignment need.
+            unsafe { v128_store(words.as_mut_ptr().cast(), row) };
+        }
+        wasm_fdct_quantize(&mut block, quant, coefficients);
+    }
+}
+
+/// The samples, less 128, of the block that begins with the first of
+/// `samples`. Each is the average of `H` by `V` samples of the plane, rounded
+/// as `jcsample.c` does: up in every second column, down in the others.
+#[inline]
+fn load_block<const H: usize, const V: usize>(samples: &[u8], stride: usize) -> [v128; 8] {
+    /// The sums of neighbours in a line.
+    #[inline]
+    fn pairs(line: &[u8; 16]) -> v128 {
+        // SAFETY: reads the 16 bytes of the array; the load has no alignment
+        // need.
+        u16x8_extadd_pairwise_u8x16(unsafe { v128_load(line.as_ptr().cast()) })
+    }
+    let less_middle = |row: v128| i16x8_sub(row, i16x8_splat(128));
+    match (H, V) {
+        (1, 1) => block_lines::<8, 8>(samples, stride).map(|line| {
+            // SAFETY: reads the 8 bytes of the array; the load has no
+            // alignment need.
+            less_middle(unsafe { u16x8_load_extend_u8x8(line.as_ptr()) })
+        }),
+        (2, 1) => {
+            let rounding: v128 = i16x8(0, 1, 0, 1, 0, 1, 0, 1);
+            block_lines::<16, 8>(samples, stride)
+                .map(|line| less_middle(u16x8_shr(i16x8_add(pairs(line), rounding), 1)))
+        }
+        (2, 2) => {
+            let rounding: v128 = i16x8(1, 2, 1, 2, 1, 2, 1, 2);
+            let lines: [&[u8; 16]; 16] = block_lines(samples, stride);
+            core::array::from_fn(|row| {
+                let sums: v128 = i16x8_add(pairs(lines[2 * row]), pairs(lines[2 * row + 1]));
+                less_middle(u16x8_shr(i16x8_add(sums, rounding), 2))
+            })
+        }
+        _ => unreachable!("no kernel for this sampling"),
     }
 }
 
@@ -82,127 +154,6 @@ fn wasm_fdct_quantize(input: &mut [i16; 64], quant: &QuantDivisors, output: &mut
     unsafe {
         wasm_quantize_zigzag(&dct_output, quant, output);
     }
-}
-
-/// Fused extract (u8→i16 level-shift) + FDCT + quantize + zigzag.
-///
-/// Loads 8 rows of 8 u8 pixels directly from a plane, widens to i16,
-/// level-shifts (-128), and feeds into FDCT+quantize. Eliminates the
-/// intermediate `[i16; 64]` extract_block buffer.
-///
-/// # Safety
-/// Requires simd128. `plane_ptr` must point to valid pixel data with at least
-/// `stride * 7 + 8` accessible bytes from the start.
-#[target_feature(enable = "simd128")]
-pub(crate) unsafe fn wasm_extract_fdct_quantize(
-    plane_ptr: *const u8,
-    stride: usize,
-    quant: &QuantDivisors,
-    output: &mut [i16; 64],
-) {
-    let level_shift: v128 = i16x8_splat(128);
-    let mut block = [0i16; 64];
-
-    for row in 0..8 {
-        let src_ptr: *const u8 = plane_ptr.add(row * stride);
-        let pixels: v128 = v128_load64_zero(src_ptr as *const u64);
-        let wide: v128 = u16x8_extend_low_u8x16(pixels);
-        let shifted: v128 = i16x8_sub(wide, level_shift);
-        v128_store(block.as_mut_ptr().add(row * 8) as *mut v128, shifted);
-    }
-
-    let mut dct_output = [0i16; 64];
-    fdct::wasm_fdct(&block, &mut dct_output);
-    wasm_quantize_zigzag(&dct_output, quant, output);
-}
-
-/// Fused H2V2 chroma downsample (16x16→8x8) + FDCT + quantize + zigzag.
-///
-/// Loads 16 rows of 16 u8 pixels, averages 2x2 blocks, level-shifts,
-/// feeds into FDCT, quantizes, and zigzag reorders.
-///
-/// # Safety
-/// Requires simd128. `plane_ptr` must point to valid pixel data with at least
-/// `stride * 15 + 16` accessible bytes.
-#[target_feature(enable = "simd128")]
-pub(crate) unsafe fn wasm_downsample_h2v2_fdct_quantize(
-    plane_ptr: *const u8,
-    stride: usize,
-    quant: &QuantDivisors,
-    output: &mut [i16; 64],
-) {
-    let level_shift: v128 = i16x8_splat(128);
-    let mut block = [0i16; 64];
-
-    for dy in 0..8 {
-        let sy: usize = dy * 2;
-        // Load two rows of 16 u8
-        let r0: v128 = v128_load(plane_ptr.add(sy * stride) as *const v128);
-        let r1: v128 = v128_load(plane_ptr.add((sy + 1) * stride) as *const v128);
-        // Widen to u16 and sum vertically
-        let r0_lo: v128 = u16x8_extend_low_u8x16(r0);
-        let r0_hi: v128 = u16x8_extend_high_u8x16(r0);
-        let r1_lo: v128 = u16x8_extend_low_u8x16(r1);
-        let r1_hi: v128 = u16x8_extend_high_u8x16(r1);
-        let sum_lo: v128 = i16x8_add(r0_lo, r1_lo); // [0+0, 1+1, 2+2, 3+3, 4+4, 5+5, 6+6, 7+7]
-        let sum_hi: v128 = i16x8_add(r0_hi, r1_hi); // [8+8, 9+9, ...]
-                                                    // Sum horizontal pairs: even + odd positions
-                                                    // Deinterleave even/odd u16 lanes, then add
-        let evens: v128 = i8x16_shuffle::<0, 1, 4, 5, 8, 9, 12, 13, 16, 17, 20, 21, 24, 25, 28, 29>(
-            sum_lo, sum_hi,
-        );
-        let odds: v128 = i8x16_shuffle::<2, 3, 6, 7, 10, 11, 14, 15, 18, 19, 22, 23, 26, 27, 30, 31>(
-            sum_lo, sum_hi,
-        );
-        // Average: (sum_of_4 + 2) >> 2
-        let total: v128 = i16x8_add(i16x8_add(evens, odds), i16x8_splat(2));
-        let avg: v128 = i16x8_shr(total, 2);
-        let shifted: v128 = i16x8_sub(avg, level_shift);
-        v128_store(block.as_mut_ptr().add(dy * 8) as *mut v128, shifted);
-    }
-
-    let mut dct_output = [0i16; 64];
-    fdct::wasm_fdct(&block, &mut dct_output);
-    wasm_quantize_zigzag(&dct_output, quant, output);
-}
-
-/// Fused H2V1 chroma downsample (16x8→8x8) + FDCT + quantize + zigzag.
-///
-/// Loads 8 rows of 16 u8 pixels, averages horizontal pairs, level-shifts,
-/// feeds into FDCT, quantizes, and zigzag reorders.
-///
-/// # Safety
-/// Requires simd128. `plane_ptr` must point to valid pixel data with at least
-/// `stride * 7 + 16` accessible bytes.
-#[target_feature(enable = "simd128")]
-pub(crate) unsafe fn wasm_downsample_h2v1_fdct_quantize(
-    plane_ptr: *const u8,
-    stride: usize,
-    quant: &QuantDivisors,
-    output: &mut [i16; 64],
-) {
-    let level_shift: v128 = i16x8_splat(128);
-    let mut block = [0i16; 64];
-
-    for row in 0..8 {
-        let r: v128 = v128_load(plane_ptr.add(row * stride) as *const v128);
-        let r_lo: v128 = u16x8_extend_low_u8x16(r);
-        let r_hi: v128 = u16x8_extend_high_u8x16(r);
-        // Deinterleave even/odd to sum horizontal pairs
-        let evens: v128 =
-            i8x16_shuffle::<0, 1, 4, 5, 8, 9, 12, 13, 16, 17, 20, 21, 24, 25, 28, 29>(r_lo, r_hi);
-        let odds: v128 =
-            i8x16_shuffle::<2, 3, 6, 7, 10, 11, 14, 15, 18, 19, 22, 23, 26, 27, 30, 31>(r_lo, r_hi);
-        // Average: (pair_sum + 1) >> 1
-        let sum: v128 = i16x8_add(i16x8_add(evens, odds), i16x8_splat(1));
-        let avg: v128 = i16x8_shr(sum, 1);
-        let shifted: v128 = i16x8_sub(avg, level_shift);
-        v128_store(block.as_mut_ptr().add(row * 8) as *mut v128, shifted);
-    }
-
-    let mut dct_output = [0i16; 64];
-    fdct::wasm_fdct(&block, &mut dct_output);
-    wasm_quantize_zigzag(&dct_output, quant, output);
 }
 
 /// SIMD quantize + zigzag reorder using reciprocal multiply.
