@@ -20210,3 +20210,21 @@ no byte differs.
 `p4_373_quality_above_100_gives_the_file_of_100` (`tests/quality_utils.rs`)
 cover 100, 101 and 255 in twelve ways, five of them against `cjpeg`, which
 accepts such a quality too.
+
+## P4-376. A Large Linear Scale Factor Overflowed — **CLOSED 2026-12-31**
+
+**GitHub:** none. Found on 2026-12-31 during the repair of P4-373. 0.10.2 has it
+too.
+
+**What it was.** `jpeg_add_quant_table` (`jcparam.c`) multiplies a step by the
+scale factor in `long`. `scale_quant_table_linear` (`src/api/quality.rs`)
+multiplied in `i32`. With a step of 255 the product does not fit from a factor of
+8,421,505 on, and with one of 121, the largest of the standard tables, from
+17,747,799 on. That is a panic in builds with overflow checks. In other builds it
+wrapped, and `Encoder::linear_quality(17_747_799)` had a step of 1 where the
+largest one belongs. `quality` never gives a factor above 5,000.
+
+**Repair.** The factor is limited to 3,276,700, which raises a step of 1 to
+32,767 and so gives the tables of every larger factor.
+`every_factor_gives_the_steps_of_a_wide_computation` (`src/api/quality.rs`)
+compares with a computation in 64 bits around every limit.

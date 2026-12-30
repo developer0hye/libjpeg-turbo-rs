@@ -91,6 +91,9 @@ and `git log` between tags.
   `jpeg_quality_scaling` does. `Encoder` calls it, so such a quality ended in a
   panic in builds with overflow checks, which debug builds have. The files of
   other builds are the same as before (P4-373).
+- `Encoder::linear_quality` gives the coarsest tables for every large factor.
+  From 17,747,799 on the products did not fit in 32 bits. That was a panic in
+  builds with overflow checks and arbitrary steps in others (P4-376).
 - `read_coefficients` and the lossless transforms refuse a lossless JPEG with
   `JpegError::Unsupported`, as `jpegtran` refuses it. The error was
   `CorruptData` with the text "missing AC Huffman table 0" before.
