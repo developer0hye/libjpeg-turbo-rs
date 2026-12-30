@@ -16,11 +16,13 @@ use libfuzzer_sys::fuzz_target;
 use libjpeg_turbo_rs::fuzzing::without_entropy_runs;
 use libjpeg_turbo_rs::{Decoder, PixelFormat, ScalingFactor};
 
-/// `cargo fuzz` sets `cfg(fuzzing)`. Without it, as in an editor, this file can
-/// be checked but not run: the library cannot switch the runs off then.
+/// `cargo fuzz` sets `cfg(fuzzing)`. Without it this file can be checked, as in
+/// an editor, but the library cannot switch the runs off: such a program ends
+/// at its first input, whatever that is.
 #[cfg(not(fuzzing))]
 fn without_entropy_runs<T>(_: impl FnOnce() -> T) -> T {
-    panic!("build this target with `cargo fuzz`, which sets `cfg(fuzzing)`")
+    eprintln!("build this target with `cargo fuzz`, which sets `cfg(fuzzing)`");
+    std::process::exit(1)
 }
 
 // See fuzz_decompress_lenient.rs for the rationale behind this cap.
@@ -54,6 +56,9 @@ fn compare(data: &[u8], what: &str, options: impl Fn(&mut Decoder<'_>)) {
 }
 
 fuzz_target!(|data: &[u8]| {
+    if cfg!(not(fuzzing)) {
+        without_entropy_runs(|| ());
+    }
     let Ok(decoder) = Decoder::new(data) else {
         return;
     };
