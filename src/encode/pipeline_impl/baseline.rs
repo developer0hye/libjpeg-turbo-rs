@@ -1,16 +1,13 @@
 #[cfg(all(target_arch = "aarch64", target_endian = "little", feature = "simd"))]
-use super::batched::{BatchedScan, McuRow};
-#[cfg(all(target_arch = "x86_64", feature = "simd"))]
-use super::may_use_islow_simd_kernel;
-#[cfg(all(target_arch = "x86_64", feature = "simd"))]
-use super::AcTier;
+use super::batched::BatchedScan;
+use super::block_dct::{BlockDct, Plane};
+use super::grayscale::{for_each_grayscale_run, MAX_RUN};
+use super::mcu::{frame_components, McuScan, ScanCoder, ScanComponent, SymbolCounter};
 use super::{
-    build_huff_table, compress_optimized_with_params, convert_to_ycbcr, encode_color_mcu,
-    encode_color_mcu_with_dummies, encode_single_block, format, fullsize_smooth_plane,
-    gather_block, gather_downsampled_block, h2v2_smooth_downsample_plane, marker_writer,
-    pad_plane_to_mcu_grid, scale_quant_for_fdct, scale_quant_for_ifast, select_color_row, tables,
-    vec, BitWriter, ColorConvertRowFn, CompressParams, DctMethod, HuffTable, HuffmanEncoder,
-    HuffmanTableDef, ImageLayout, JpegError, PixelFormat, QuantDivisors, ResolvedHuffman, Result,
+    build_huff_table, compress_optimized_with_params, convert_to_ycbcr, format,
+    fullsize_smooth_plane, h2v2_smooth_downsample_plane, marker_writer, pad_plane_to_mcu_grid,
+    select_color_row, tables, vec, BitWriter, ColorConvertRowFn, CompressParams, DctMethod,
+    HuffTable, HuffmanTableDef, ImageLayout, JpegError, PixelFormat, ResolvedHuffman, Result,
     Subsampling, ToString, Vec,
 };
 
@@ -90,19 +87,10 @@ pub fn compress_with_params(params: &CompressParams<'_>) -> Result<Vec<u8>> {
         None => tables::quality_scale_quant_table(&tables::STD_CHROMINANCE_QUANT_TABLE, quality),
     };
 
-    // Divisor tables scale quant values for the chosen FDCT method.
-    // IsLow: multiply by 8 (islow leaves factor-of-8 in output).
-    // IsFast: multiply by AA&N scale factors (ifast_raw leaves AA&N-scaled output).
-    let luma_divisors = if dct_method == DctMethod::IsFast {
-        scale_quant_for_ifast(&luma_quant)
-    } else {
-        scale_quant_for_fdct(&luma_quant)
-    };
-    let chroma_divisors = if dct_method == DctMethod::IsFast {
-        scale_quant_for_ifast(&chroma_quant)
-    } else {
-        scale_quant_for_fdct(&chroma_quant)
-    };
+    // SIMD dispatch, for both color conversion and the transform.
+    let enc_simd = crate::simd::detect_encoder();
+    let luma_dct: BlockDct = BlockDct::new(&enc_simd, dct_method, &luma_quant);
+    let chroma_dct: BlockDct = BlockDct::new(&enc_simd, dct_method, &chroma_quant);
 
     // Huffman tables: custom slots win, otherwise Annex K. Destructured so the
     // encoding tables keep the names the MCU loops already use, and so the
@@ -122,98 +110,27 @@ pub fn compress_with_params(params: &CompressParams<'_>) -> Result<Vec<u8>> {
         ac_chroma_values,
     } = ResolvedHuffman::resolve(custom_dc_huffman, custom_ac_huffman);
 
-    // SIMD dispatch — used for both color conversion and FDCT+quantize
-    let enc_simd = crate::simd::detect_encoder();
-
-    // Determine MCU dimensions based on subsampling
-    let (mcu_w, mcu_h) = if is_grayscale {
-        (8, 8)
+    // The sampling factors of the first component, whose blocks tile the MCU.
+    // The others have one block in it.
+    let (h, v): (usize, usize) = if is_grayscale {
+        (1, 1)
     } else {
-        match subsampling {
-            Subsampling::S444 | Subsampling::Unknown => (8, 8),
-            Subsampling::S422 => (16, 8),
-            Subsampling::S420 => (16, 16),
-            Subsampling::S440 => (8, 16),
-            Subsampling::S411 => (32, 8),
-            Subsampling::S441 => (8, 32),
-            Subsampling::S410 => (32, 16),
-            Subsampling::S24 => (16, 32),
-        }
+        let (h, v) = subsampling.sampling_factors();
+        (h.into(), v.into())
     };
-
+    let (mcu_w, mcu_h): (usize, usize) = (8 * h, 8 * v);
     let mcus_x: usize = width.div_ceil(mcu_w);
     let mcus_y: usize = height.div_ceil(mcu_h);
 
-    // Dispatch FDCT+quantize based on DCT method.
-    let fdct_quantize_fn: fn(&mut [i16; 64], &QuantDivisors, &mut [i16; 64]) = match dct_method {
-        DctMethod::IsLow => enc_simd.fdct_quantize,
-        DctMethod::IsFast => crate::simd::scalar::scalar_fdct_ifast_quantize,
-        DctMethod::Float => enc_simd.fdct_float_quantize,
-    };
-
     // Entropy encode all MCUs
     let mut bit_writer = BitWriter::for_frame(width, height);
-    let mut prev_dc_y: i16 = 0;
-    let mut prev_dc_cb: i16 = 0;
-    let mut prev_dc_cr: i16 = 0;
+    let luma_tables: [&HuffTable; 2] = [&dc_luma_table, &ac_luma_table];
+    let chroma_tables: [&HuffTable; 2] = [&dc_chroma_table, &ac_chroma_table];
 
     // Select format-specific color conversion function + BPP for the fast path.
     let fused_color_fn: Option<(ColorConvertRowFn, usize)> =
         select_color_row(pixel_format, &enc_simd)
             .map(|convert| (convert, pixel_format.bytes_per_pixel()));
-
-    // Codes the MCUs of the fused path many blocks at a time.
-    #[cfg(all(target_arch = "aarch64", target_endian = "little", feature = "simd"))]
-    let mut batched: Option<BatchedScan> = if BatchedScan::serves(
-        fused_color_fn.is_some(),
-        dct_method,
-        crate::simd::scalar_requested(),
-    ) {
-        let tables: BatchTables = if custom_dc_huffman.is_none() && custom_ac_huffman.is_none() {
-            BatchTables::Standard
-        } else {
-            BatchTables::custom(
-                [&dc_luma_table, &dc_chroma_table],
-                [&ac_luma_table, &ac_chroma_table],
-            )
-        };
-        BatchedScan::new(
-            tables,
-            &luma_divisors,
-            &chroma_divisors,
-            fdct_quantize_fn,
-            subsampling,
-        )
-    } else {
-        None
-    };
-
-    // Restart state shared by all single-pass paths. `mcu_count` runs
-    // across MCU rows, so a restart can fall anywhere inside a row.
-    let restart_mcu_interval: u32 = restart_interval as u32;
-    let mut mcu_count: u32 = 0;
-    let mut restart_marker_index: u8 = 0;
-
-    /// Emit an RST marker and reset the DC predictors when the MCU index lands
-    /// on an interval boundary. Never fires before the first MCU.
-    macro_rules! maybe_emit_restart {
-        ($($predictor:ident),+) => {
-            if restart_mcu_interval > 0
-                && mcu_count > 0
-                && mcu_count.is_multiple_of(restart_mcu_interval)
-            {
-                #[cfg(all(target_arch = "aarch64", target_endian = "little", feature = "simd"))]
-                if let Some(batched) = &mut batched {
-                    batched.flush(&mut bit_writer);
-                    batched.restart();
-                }
-                bit_writer.flush_restart();
-                bit_writer.write_restart_marker(restart_marker_index);
-                restart_marker_index = restart_marker_index.wrapping_add(1);
-                $($predictor = 0;)+
-            }
-        };
-    }
 
     // Single-pass fused approach: convert MCU rows on-the-fly instead
     // of pre-allocating full-size planes. Keeps data in L1/L2 cache between
@@ -227,31 +144,30 @@ pub fn compress_with_params(params: &CompressParams<'_>) -> Result<Vec<u8>> {
         let repeat_bits = dc_luma_table.ehufsi[0] + ac_luma_table.ehufsi[0];
         let standard_tables =
             custom_quant.is_none() && custom_dc_huffman.is_none() && custom_ac_huffman.is_none();
-        super::grayscale::for_each_grayscale_run(
+        let plane: Plane = Plane::whole(pixels, width, height);
+        let scan: McuScan = McuScan::new(
+            frame_components(&luma_dct, None, (h, v), (width, height)),
+            mcus_x,
+        );
+        let mut coder: ScanCoder = ScanCoder::new(vec![luma_tables], restart_interval);
+        let mut staging: [[i16; 64]; MAX_RUN] = [[0; 64]; MAX_RUN];
+        for_each_grayscale_run(
             pixels,
             width,
             height,
             restart_interval,
             standard_tables,
-            |block_x, block_y, count| {
-                maybe_emit_restart!(prev_dc_y);
-                encode_single_block(
-                    pixels,
-                    width,
-                    height,
-                    block_x,
-                    block_y,
-                    &luma_divisors,
-                    &dc_luma_table,
-                    &ac_luma_table,
-                    &mut bit_writer,
-                    &mut prev_dc_y,
-                    fdct_quantize_fn,
-                );
-                for _ in 1..count {
-                    bit_writer.put_bits(repeat_code, repeat_bits);
+            |x, y, count, is_constant| {
+                let transformed: usize = if is_constant { 1 } else { count };
+                let blocks: &mut [[i16; 64]] = &mut staging[..transformed];
+                luma_dct.row(plane, (1, 1), x, y, blocks);
+                coder.code(&mut bit_writer, &scan, blocks, transformed);
+                if is_constant {
+                    coder.start_mcus(&mut bit_writer, count as u32 - 1);
+                    for _ in 1..count {
+                        bit_writer.put_bits(repeat_code, repeat_bits);
+                    }
                 }
-                mcu_count += count as u32;
             },
         );
     } else if let Some((color_convert_fn, bpp)) = fused_color_fn {
@@ -262,39 +178,43 @@ pub fn compress_with_params(params: &CompressParams<'_>) -> Result<Vec<u8>> {
         let padded_w: usize = mcus_x * mcu_w;
         let padded_h: usize = mcu_h;
         let row_buf_size: usize = padded_w * padded_h;
-        let mut y_buf: Vec<u8> = vec![0u8; row_buf_size];
-        let mut cb_buf: Vec<u8> = vec![0u8; row_buf_size];
-        let mut cr_buf: Vec<u8> = vec![0u8; row_buf_size];
+        // At least as many samples as a line can lack.
+        const PADDING: usize = 32;
+        let mut y_buf: Vec<u8> = vec![0u8; row_buf_size + PADDING];
+        let mut cb_buf: Vec<u8> = vec![0u8; row_buf_size + PADDING];
+        let mut cr_buf: Vec<u8> = vec![0u8; row_buf_size + PADDING];
 
-        // For 420 on x86_64: pre-allocate half-resolution chroma buffers.
-        // After color conversion, we downsample full-res Cb/Cr into these compact
-        // buffers so that FDCT reads from stride=half_w instead of stride=padded_w.
-        //
-        // Both the downsample below and the encode fast path further down call
-        // `#[target_feature(enable = "avx2")]` helpers, so a single capability
-        // flag gates every step. Deriving the fast path's guard from buffer
-        // emptiness instead would let a non-AVX2 x86_64 CPU reach AVX2
-        // intrinsics with never-downsampled (all-zero) chroma — issue #315.
-        #[cfg(all(target_arch = "x86_64", feature = "simd"))]
-        // Also gated on the DCT method: this path calls the islow AVX2 kernels
-        // directly, while ifast/float carry divisors scaled for their own
-        // transforms (#330).
-        let use_avx2_420: bool = subsampling == Subsampling::S420
-            && crate::cpu_has!("avx2")
-            && may_use_islow_simd_kernel(fdct_quantize_fn);
-        #[cfg(all(target_arch = "x86_64", feature = "simd"))]
-        let half_w: usize = padded_w / 2;
-        #[cfg(all(target_arch = "x86_64", feature = "simd"))]
-        let half_h: usize = padded_h / 2;
-        #[cfg(all(target_arch = "x86_64", feature = "simd"))]
-        let mut cb_half: Vec<u8> = if use_avx2_420 {
-            vec![0u8; half_w * half_h]
-        } else {
-            Vec::new()
-        };
-        #[cfg(all(target_arch = "x86_64", feature = "simd"))]
-        let mut cr_half: Vec<u8> = if use_avx2_420 {
-            vec![0u8; half_w * half_h]
+        let mut scan: McuScan = McuScan::new(
+            frame_components(&luma_dct, Some(&chroma_dct), (h, v), (width, height)),
+            mcus_x,
+        );
+        // Codes many blocks at a time, where the build has kernels for that.
+        #[cfg(all(target_arch = "aarch64", target_endian = "little", feature = "simd"))]
+        let mut batched: Option<BatchedScan> = BatchedScan::new(
+            || {
+                if custom_dc_huffman.is_none() && custom_ac_huffman.is_none() {
+                    return BatchTables::Standard;
+                }
+                BatchTables::custom(
+                    [&dc_luma_table, &dc_chroma_table],
+                    [&ac_luma_table, &ac_chroma_table],
+                )
+            },
+            dct_method,
+            [&luma_dct, &chroma_dct],
+            restart_interval,
+            crate::simd::scalar_requested(),
+        );
+        let mut coder: ScanCoder = ScanCoder::new(
+            vec![luma_tables, chroma_tables, chroma_tables],
+            restart_interval,
+        );
+        #[cfg(all(target_arch = "aarch64", target_endian = "little", feature = "simd"))]
+        let needs_staging: bool = batched.as_ref().is_none_or(BatchedScan::needs_staging);
+        #[cfg(not(all(target_arch = "aarch64", target_endian = "little", feature = "simd")))]
+        let needs_staging: bool = true;
+        let mut staging: Vec<[i16; 64]> = if needs_staging {
+            scan.staging()
         } else {
             Vec::new()
         };
@@ -316,15 +236,14 @@ pub fn compress_with_params(params: &CompressParams<'_>) -> Result<Vec<u8>> {
                     width,
                 );
                 // Pad right edge by replicating last pixel to MCU-aligned width,
-                // matching C libjpeg-turbo's expand_right_edge behavior.
+                // matching C libjpeg-turbo's expand_right_edge behavior. The
+                // fixed length saves a loop. What goes beyond the padded line
+                // is the start of the next one, which is written after this.
                 if width < padded_w {
-                    let last_y: u8 = y_buf[dst_offset + width - 1];
-                    let last_cb: u8 = cb_buf[dst_offset + width - 1];
-                    let last_cr: u8 = cr_buf[dst_offset + width - 1];
-                    for x in width..padded_w {
-                        y_buf[dst_offset + x] = last_y;
-                        cb_buf[dst_offset + x] = last_cb;
-                        cr_buf[dst_offset + x] = last_cr;
+                    let end: usize = dst_offset + width;
+                    for plane in [&mut y_buf, &mut cb_buf, &mut cr_buf] {
+                        let last: u8 = plane[end - 1];
+                        plane[end..end + PADDING].fill(last);
                     }
                 }
             }
@@ -343,8 +262,7 @@ pub fn compress_with_params(params: &CompressParams<'_>) -> Result<Vec<u8>> {
             }
 
             // Cb/Cr: row-group replication for correct chroma downsampling
-            let max_v: usize = subsampling.sampling_factors().1 as usize;
-            let row_group_end: usize = rows_available.div_ceil(max_v).min(padded_h / max_v) * max_v;
+            let row_group_end: usize = rows_available.div_ceil(v).min(padded_h / v) * v;
 
             // Phase 1: complete the last row group (replicate last real row)
             for row in rows_available..row_group_end.min(padded_h) {
@@ -355,9 +273,9 @@ pub fn compress_with_params(params: &CompressParams<'_>) -> Result<Vec<u8>> {
 
             // Phase 2: replicate the last complete row group
             if row_group_end < padded_h {
-                let group_start: usize = row_group_end - max_v;
+                let group_start: usize = row_group_end - v;
                 for row in row_group_end..padded_h {
-                    let src_row: usize = group_start + (row - row_group_end) % max_v;
+                    let src_row: usize = group_start + (row - row_group_end) % v;
                     let dst_offset: usize = row * padded_w;
                     let src_offset: usize = src_row * padded_w;
                     cb_buf.copy_within(src_offset..src_offset + padded_w, dst_offset);
@@ -365,280 +283,28 @@ pub fn compress_with_params(params: &CompressParams<'_>) -> Result<Vec<u8>> {
                 }
             }
 
-            // For 420: downsample full-res Cb/Cr to compact half-res buffers.
-            // This allows FDCT to read from stride=half_w instead of fused
-            // downsample+FDCT from stride=padded_w, improving cache locality.
-            #[cfg(all(target_arch = "x86_64", feature = "simd"))]
-            if use_avx2_420 {
-                unsafe {
-                    crate::simd::x86_64::avx2_downsample_h2v2_plane(
-                        &cb_buf,
-                        padded_w,
-                        padded_h,
-                        &mut cb_half,
-                        half_w,
-                    );
-                    crate::simd::x86_64::avx2_downsample_h2v2_plane(
-                        &cr_buf,
-                        padded_w,
-                        padded_h,
-                        &mut cr_half,
-                        half_w,
-                    );
-                }
-            }
-
-            // Encode all MCUs in this row.
-            // For the last MCU column, C libjpeg-turbo creates "dummy" blocks
-            // for components that extend beyond width_in_blocks: all AC=0, DC
-            // copied from the previous block (jccoefct.c lines 184-191).
-            let (h_samp, v_samp) = subsampling.sampling_factors();
-            let y_width_in_blocks: usize = width.div_ceil(8);
-            let y_height_in_blocks: usize = height.div_ceil(8);
-            let y_mcu_width: usize = h_samp as usize;
-            let y_mcu_height: usize = v_samp as usize;
-            let y_last_col_width: usize = {
-                let rem: usize = y_width_in_blocks % y_mcu_width;
-                if rem == 0 {
-                    y_mcu_width
-                } else {
-                    rem
-                }
-            };
-            let y_last_row_height: usize = {
-                let rem: usize = y_height_in_blocks % y_mcu_height;
-                if rem == 0 {
-                    y_mcu_height
-                } else {
-                    rem
-                }
-            };
-            let is_last_mcu_row: bool = mcu_row == mcus_y - 1;
-            let eff_row_height: usize = if is_last_mcu_row {
-                y_last_row_height
-            } else {
-                y_mcu_height
-            };
-
-            // 420 fast path: row-level hoisted bit buffer + inline FDCT+Huffman.
-            // One begin_block/end_block per MCU row (not per MCU), eliminating
-            // ~120 ensure_capacity checks per row for 1920-wide images.
-            //
-            // It FDCTs every block of every MCU unconditionally, so it is only
-            // valid where no dummy blocks are needed: interior MCU rows
-            // (`eff_row_height == y_mcu_height`) *and* images whose last MCU
-            // column is full (`y_last_col_width == y_mcu_width`). C zeroes
-            // dummy blocks and copies the previous block's DC rather than
-            // transforming replicated edge pixels (jccoefct.c:292-312), so
-            // running this path over a partial last column produced output that
-            // diverged from cjpeg for every width with `ceil(width/8)` odd —
-            // issue #314. Partial geometries fall through to the generic path
-            // below, which handles dummies via `encode_color_mcu_with_dummies`.
-            // Where the generic loop below must pick up. The fast path covers
-            // the interior columns; a partial final column falls through.
-            // Only the x86_64 fast path below mutates this.
-            #[cfg_attr(not(all(target_arch = "x86_64", feature = "simd")), allow(unused_mut))]
-            let mut generic_start_col: usize = 0;
-
-            #[cfg(all(target_arch = "x86_64", feature = "simd"))]
-            // Restarts are excluded because this path hoists one bit-buffer
-            // region across the whole MCU row; an RST marker mid-row would have
-            // to break out of it. Restart encodes take the generic path below.
-            if use_avx2_420 && restart_mcu_interval == 0 && eff_row_height == y_mcu_height {
-                // Every block of every MCU is FDCT'd unconditionally here, so
-                // only columns with no dummy blocks qualify. When the last MCU
-                // column is partial it is excluded and handled generically
-                // rather than disqualifying the whole row — that costs one
-                // column instead of `mcus_x` of them (#317). C zeroes dummy
-                // blocks and copies the previous DC instead of transforming
-                // replicated edge pixels (jccoefct.c:292-312), which is what
-                // #314 got wrong.
-                let fast_cols: usize = if y_last_col_width == y_mcu_width {
-                    mcus_x
-                } else {
-                    mcus_x - 1
-                };
-
-                if fast_cols > 0 {
-                    unsafe {
-                        // The writer's AC tier, then the row's capacity
-                        // reservation — both hoisted out of the per-MCU loop.
-                        let ac_tier: AcTier = bit_writer.ac_tier();
-                        let (mut pb, mut fb, mut buf) = bit_writer.begin_block(3072 * fast_cols);
-
-                        for mcu_col in 0..fast_cols {
-                            let x0: usize = mcu_col * mcu_w;
-                            let cx0: usize = mcu_col * (mcu_w / 2);
-
-                            // FDCT + quantize 6 blocks (4Y + Cb + Cr)
-                            let mut q: [[i16; 64]; 6] = [[0i16; 64]; 6];
-                            let y_ptr: *const u8 = y_buf.as_ptr().add(x0);
-                            crate::simd::x86_64::avx2_extract_fdct_quantize(
-                                y_ptr,
-                                padded_w,
-                                &luma_divisors,
-                                &mut q[0],
-                            );
-                            crate::simd::x86_64::avx2_extract_fdct_quantize(
-                                y_ptr.add(8),
-                                padded_w,
-                                &luma_divisors,
-                                &mut q[1],
-                            );
-                            crate::simd::x86_64::avx2_extract_fdct_quantize(
-                                y_ptr.add(8 * padded_w),
-                                padded_w,
-                                &luma_divisors,
-                                &mut q[2],
-                            );
-                            crate::simd::x86_64::avx2_extract_fdct_quantize(
-                                y_ptr.add(8 * padded_w + 8),
-                                padded_w,
-                                &luma_divisors,
-                                &mut q[3],
-                            );
-                            crate::simd::x86_64::avx2_extract_fdct_quantize(
-                                cb_half.as_ptr().add(cx0),
-                                half_w,
-                                &chroma_divisors,
-                                &mut q[4],
-                            );
-                            crate::simd::x86_64::avx2_extract_fdct_quantize(
-                                cr_half.as_ptr().add(cx0),
-                                half_w,
-                                &chroma_divisors,
-                                &mut q[5],
-                            );
-
-                            // Huffman encode 6 blocks with row-hoisted state
-                            for block in q.iter().take(4) {
-                                HuffmanEncoder::encode_block_hoisted(
-                                    &mut pb,
-                                    &mut fb,
-                                    &mut buf,
-                                    ac_tier,
-                                    block,
-                                    &mut prev_dc_y,
-                                    &dc_luma_table,
-                                    &ac_luma_table,
-                                );
-                            }
-                            HuffmanEncoder::encode_block_hoisted(
-                                &mut pb,
-                                &mut fb,
-                                &mut buf,
-                                ac_tier,
-                                &q[4],
-                                &mut prev_dc_cb,
-                                &dc_chroma_table,
-                                &ac_chroma_table,
-                            );
-                            HuffmanEncoder::encode_block_hoisted(
-                                &mut pb,
-                                &mut fb,
-                                &mut buf,
-                                ac_tier,
-                                &q[5],
-                                &mut prev_dc_cr,
-                                &dc_chroma_table,
-                                &ac_chroma_table,
-                            );
-                        }
-
-                        bit_writer.end_block(pb, fb, buf);
-                    }
-                    // Only reachable with restarts disabled, but keep the counter
-                    // meaningful for every path.
-                    mcu_count += fast_cols as u32;
-                }
-
-                if fast_cols == mcus_x {
-                    continue; // whole row handled; skip the generic loop
-                }
-                generic_start_col = fast_cols;
-            }
-
-            // Generic path for non-420, edge MCU rows, restarts, non-x86_64,
-            // and the trailing partial column left by the fast path above.
-            for mcu_col in generic_start_col..mcus_x {
-                maybe_emit_restart!(prev_dc_y, prev_dc_cb, prev_dc_cr);
-
-                let x0: usize = mcu_col * mcu_w;
-                let is_last_mcu_col: bool = mcu_col == mcus_x - 1;
-                let eff_col_width: usize = if is_last_mcu_col {
-                    y_last_col_width
-                } else {
-                    y_mcu_width
-                };
-
+            let planes: [Plane; 3] = [&y_buf, &cb_buf, &cr_buf].map(|buffer| Plane {
+                samples: &buffer[..row_buf_size],
+                width: padded_w,
+                height: padded_h,
+                top: y0,
+            });
+            for mcus in scan.pieces() {
                 #[cfg(all(target_arch = "aarch64", target_endian = "little", feature = "simd"))]
                 if let Some(batched) = &mut batched {
-                    let row: McuRow = McuRow {
-                        y: &y_buf,
-                        cb: &cb_buf,
-                        cr: &cr_buf,
-                        width: padded_w,
-                        height: padded_h,
-                        real_block_rows: eff_row_height,
-                    };
-                    batched.push_mcu(&mut bit_writer, &row, x0, eff_col_width);
-                    mcu_count += 1;
+                    let staging: &mut [[i16; 64]] = &mut staging;
+                    batched.code(&mut bit_writer, &mut scan, &planes, mcu_row, mcus, staging);
                     continue;
                 }
-
-                let need_dummies: bool =
-                    eff_col_width < y_mcu_width || eff_row_height < y_mcu_height;
-
-                if need_dummies {
-                    encode_color_mcu_with_dummies(
-                        &y_buf,
-                        &cb_buf,
-                        &cr_buf,
-                        padded_w,
-                        padded_h,
-                        x0,
-                        0,
-                        subsampling,
-                        &luma_divisors,
-                        &chroma_divisors,
-                        &dc_luma_table,
-                        &ac_luma_table,
-                        &dc_chroma_table,
-                        &ac_chroma_table,
-                        &mut bit_writer,
-                        &mut prev_dc_y,
-                        &mut prev_dc_cb,
-                        &mut prev_dc_cr,
-                        fdct_quantize_fn,
-                        eff_col_width,
-                        eff_row_height,
-                    );
-                } else {
-                    encode_color_mcu(
-                        &y_buf,
-                        &cb_buf,
-                        &cr_buf,
-                        padded_w,
-                        padded_h,
-                        x0,
-                        0,
-                        subsampling,
-                        &luma_divisors,
-                        &chroma_divisors,
-                        &dc_luma_table,
-                        &ac_luma_table,
-                        &dc_chroma_table,
-                        &ac_chroma_table,
-                        &mut bit_writer,
-                        &mut prev_dc_y,
-                        &mut prev_dc_cb,
-                        &mut prev_dc_cr,
-                        fdct_quantize_fn,
-                    );
-                }
-
-                mcu_count += 1;
+                let count: usize = mcus.len();
+                let blocks: &mut [[i16; 64]] = &mut staging[..count * scan.blocks_per_mcu];
+                scan.transform(&planes, mcu_row, mcus, blocks);
+                coder.code(&mut bit_writer, &scan, blocks, count);
             }
+        }
+        #[cfg(all(target_arch = "aarch64", target_endian = "little", feature = "simd"))]
+        if let Some(batched) = &mut batched {
+            batched.flush(&mut bit_writer);
         }
     } else {
         // Fallback: full-plane conversion for the remaining color formats.
@@ -650,142 +316,31 @@ pub fn compress_with_params(params: &CompressParams<'_>) -> Result<Vec<u8>> {
             enc_simd.rgb_to_ycbcr_row,
         )?;
 
-        // Pad all planes to MCU-aligned dimensions so all blocks (including edge
-        // blocks) go through the NEON fused FDCT+quantize path instead of the
-        // scalar fallback.  Within the blocks that hold samples this matches C
-        // libjpeg-turbo's expand_right_edge.  Blocks wholly outside the picture
-        // do not match: C codes them without AC coefficients (P4-347).
+        // Pad all planes to whole MCUs. Within the blocks that hold samples this
+        // is what C libjpeg-turbo's expand_right_edge does. Blocks wholly
+        // outside the picture do not match: C codes them without AC
+        // coefficients (P4-347).
         let padded_w: usize = mcus_x * mcu_w;
         let padded_h: usize = mcus_y * mcu_h;
-
-        fn pad_plane(
-            plane: &[u8],
-            src_w: usize,
-            src_h: usize,
-            dst_w: usize,
-            dst_h: usize,
-        ) -> Vec<u8> {
-            if src_w == dst_w && src_h == dst_h {
-                return plane.to_vec();
-            }
-            let mut padded: Vec<u8> = vec![0u8; dst_w * dst_h];
-            for row in 0..src_h {
-                let src_start: usize = row * src_w;
-                let dst_start: usize = row * dst_w;
-                padded[dst_start..dst_start + src_w]
-                    .copy_from_slice(&plane[src_start..src_start + src_w]);
-                if src_w < dst_w {
-                    let last_val: u8 = plane[src_start + src_w - 1];
-                    for x in src_w..dst_w {
-                        padded[dst_start + x] = last_val;
-                    }
-                }
-            }
-            if src_h < dst_h {
-                let last_row: Vec<u8> = padded[(src_h - 1) * dst_w..src_h * dst_w].to_vec();
-                for row in src_h..dst_h {
-                    let dst_start: usize = row * dst_w;
-                    padded[dst_start..dst_start + dst_w].copy_from_slice(&last_row);
-                }
-            }
-            padded
-        }
-
-        /// Pad a chroma plane using row-group replication to match C libjpeg-turbo's
-        /// two-phase approach (jcprepct.c + jccoefct.c).
-        fn pad_chroma_plane(
-            plane: &[u8],
-            src_w: usize,
-            src_h: usize,
-            dst_w: usize,
-            dst_h: usize,
-            max_v: usize,
-        ) -> Vec<u8> {
-            if src_w == dst_w && src_h == dst_h {
-                return plane.to_vec();
-            }
-            let mut padded: Vec<u8> = vec![0u8; dst_w * dst_h];
-            for row in 0..src_h {
-                let src_start: usize = row * src_w;
-                let dst_start: usize = row * dst_w;
-                padded[dst_start..dst_start + src_w]
-                    .copy_from_slice(&plane[src_start..src_start + src_w]);
-                if src_w < dst_w {
-                    let last_val: u8 = plane[src_start + src_w - 1];
-                    for x in src_w..dst_w {
-                        padded[dst_start + x] = last_val;
-                    }
-                }
-            }
-            if src_h < dst_h {
-                let row_group_end: usize = src_h.div_ceil(max_v).min(dst_h / max_v) * max_v;
-                let last_row: Vec<u8> = padded[(src_h - 1) * dst_w..src_h * dst_w].to_vec();
-                // Phase 1: pad to row group boundary
-                for row in src_h..row_group_end.min(dst_h) {
-                    let dst_start: usize = row * dst_w;
-                    padded[dst_start..dst_start + dst_w].copy_from_slice(&last_row);
-                }
-                // Phase 2: replicate last complete row group
-                if row_group_end < dst_h {
-                    let group_start: usize = row_group_end - max_v;
-                    for row in row_group_end..dst_h {
-                        let src_row: usize = group_start + (row - row_group_end) % max_v;
-                        let dst_start: usize = row * dst_w;
-                        let src_start: usize = src_row * dst_w;
-                        let src_data: Vec<u8> = padded[src_start..src_start + dst_w].to_vec();
-                        padded[dst_start..dst_start + dst_w].copy_from_slice(&src_data);
-                    }
-                }
-            }
-            padded
-        }
-
-        let (_, v_samp) = subsampling.sampling_factors();
-        let fb_max_v: usize = v_samp as usize;
-        let y_plane_padded: Vec<u8> = pad_plane(&y_plane, width, height, padded_w, padded_h);
-        let cb_plane_padded: Vec<u8> =
-            pad_chroma_plane(&cb_plane, width, height, padded_w, padded_h, fb_max_v);
-        let cr_plane_padded: Vec<u8> =
-            pad_chroma_plane(&cr_plane, width, height, padded_w, padded_h, fb_max_v);
-
-        for mcu_row in 0..mcus_y {
-            for mcu_col in 0..mcus_x {
-                maybe_emit_restart!(prev_dc_y, prev_dc_cb, prev_dc_cr);
-
-                let x0: usize = mcu_col * mcu_w;
-                let y0: usize = mcu_row * mcu_h;
-
-                encode_color_mcu(
-                    &y_plane_padded,
-                    &cb_plane_padded,
-                    &cr_plane_padded,
-                    padded_w,
-                    padded_h,
-                    x0,
-                    y0,
-                    subsampling,
-                    &luma_divisors,
-                    &chroma_divisors,
-                    &dc_luma_table,
-                    &ac_luma_table,
-                    &dc_chroma_table,
-                    &ac_chroma_table,
-                    &mut bit_writer,
-                    &mut prev_dc_y,
-                    &mut prev_dc_cb,
-                    &mut prev_dc_cr,
-                    fdct_quantize_fn,
-                );
-
-                mcu_count += 1;
-            }
-        }
+        let padded: [Vec<u8>; 3] =
+            [(y_plane, 1), (cb_plane, v), (cr_plane, v)].map(|(plane, row_group_height)| {
+                pad_plane_to_mcu_grid(&plane, width, height, padded_w, padded_h, row_group_height)
+            });
+        let planes: [Plane; 3] = [&padded[0], &padded[1], &padded[2]]
+            .map(|samples| Plane::whole(samples, padded_w, padded_h));
+        let mut scan: McuScan = McuScan::new(
+            frame_components(&luma_dct, Some(&chroma_dct), (h, v), (padded_w, padded_h)),
+            mcus_x,
+        );
+        let mut coder: ScanCoder = ScanCoder::new(
+            vec![luma_tables, chroma_tables, chroma_tables],
+            restart_interval,
+        );
+        scan.transform_picture(&planes, mcus_y, |scan, blocks, mcus| {
+            coder.code(&mut bit_writer, scan, blocks, mcus)
+        });
     }
 
-    #[cfg(all(target_arch = "aarch64", target_endian = "little", feature = "simd"))]
-    if let Some(batched) = &mut batched {
-        batched.flush(&mut bit_writer);
-    }
     bit_writer.flush();
 
     // Assemble output: markers + entropy data + EOI
@@ -800,17 +355,12 @@ pub fn compress_with_params(params: &CompressParams<'_>) -> Result<Vec<u8>> {
         marker_writer::write_dqt(&mut output, 1, &chroma_quant);
     }
 
-    // Frame header. A quantization value above 255 needs 16-bit DQT entries,
-    // which baseline (SOF0) forbids, so those streams are extended sequential
-    // (SOF1). Only reachable through custom quant tables — the quality-scaled
-    // Annex K tables clamp at 255.
-    let needs_sof1: bool = luma_quant.iter().any(|&value| value > 255)
-        || (!is_grayscale && chroma_quant.iter().any(|&value| value > 255));
-    let write_frame_header = if needs_sof1 {
-        marker_writer::write_sof1
+    let quant_tables: &[&[u16; 64]] = if is_grayscale {
+        &[&luma_quant]
     } else {
-        marker_writer::write_sof0
+        &[&luma_quant, &chroma_quant]
     };
+    let write_frame_header = marker_writer::sequential_frame_header(quant_tables);
     if is_grayscale {
         let components = vec![(1, 1, 1, 0)];
         write_frame_header(&mut output, width as u16, height as u16, &components);
@@ -1015,152 +565,6 @@ impl DirectPlanarSpec {
     }
 }
 
-/// Geometry of a direct-planar scan: image and MCU-padded dimensions plus the
-/// MCU grid derived from the maximum sampling factors.
-struct PlanarLayout {
-    width: usize,
-    height: usize,
-    padded_width: usize,
-    padded_height: usize,
-    mcus_x: usize,
-    mcus_y: usize,
-    restart_interval: u16,
-}
-
-/// What [`scan_planar_blocks`] hands back to its caller, in scan order.
-enum PlanarScanEvent<'a> {
-    /// An MCU boundary where the restart interval elapsed. DC predictors reset
-    /// for every component; the single-pass caller also emits the marker.
-    Restart,
-    /// One quantized, zigzagged block belonging to `component`.
-    Block {
-        component: usize,
-        coefficients: &'a [i16; 64],
-    },
-}
-
-/// Walk the MCU grid, producing every block in scan order.
-///
-/// Both the direct-write path and the optimized-Huffman path drive this one
-/// walk, so their block streams cannot drift: the statistics that pick the
-/// optimal tables are gathered from exactly the blocks that will be written
-/// with them. Getting that wrong is silent — the file still decodes, just with
-/// tables fitted to a slightly different distribution.
-fn scan_planar_blocks(
-    planes: &[Vec<u8>],
-    smoothed_halved: &[Option<Vec<u8>>],
-    spec: &DirectPlanarSpec,
-    layout: &PlanarLayout,
-    divisors: &QuantDivisors,
-    fdct_quantize_fn: fn(&mut [i16; 64], &QuantDivisors, &mut [i16; 64]),
-    on_event: &mut dyn FnMut(PlanarScanEvent),
-) {
-    let PlanarLayout {
-        width,
-        height,
-        padded_width,
-        padded_height,
-        mcus_x,
-        mcus_y,
-        restart_interval,
-    } = *layout;
-    let (max_h, max_v) = spec.max_sampling();
-    let mcu_w: usize = max_h * 8;
-    let mcu_h: usize = max_v * 8;
-    let restart_mcu_interval: u32 = restart_interval as u32;
-
-    let mut prev_dc: Vec<i16> = vec![0i16; spec.components()];
-    let mut mcu_count: u32 = 0;
-
-    for mcu_row in 0..mcus_y {
-        for mcu_col in 0..mcus_x {
-            if restart_mcu_interval > 0
-                && mcu_count > 0
-                && mcu_count.is_multiple_of(restart_mcu_interval)
-            {
-                prev_dc.fill(0);
-                on_event(PlanarScanEvent::Restart);
-            }
-            mcu_count += 1;
-            let x0: usize = mcu_col * mcu_w;
-            let y0: usize = mcu_row * mcu_h;
-
-            for component in 0..spec.components() {
-                let (h_samp, v_samp) = spec.sampling[component];
-                let (h_factor, v_factor) = spec.downsample_factor(component);
-                // A component's blocks tile the MCU at its own resolution, so
-                // each covers `8 * factor` source samples.
-                let block_w: usize = 8 * h_factor;
-                let block_h: usize = 8 * v_factor;
-
-                for dy in 0..v_samp {
-                    for dx in 0..h_samp {
-                        let block_x: usize = x0 + dx * block_w;
-                        let block_y: usize = y0 + dy * block_h;
-
-                        // The dummy-block test uses the *original* dimensions
-                        // while the reads use the padded plane: a block past
-                        // the image edge is a dummy (`jccoefct.c:178-199`), but
-                        // one that merely straddles the edge is real and must
-                        // read the padding C generated, not a clamp.
-                        if block_x >= width || block_y >= height {
-                            let mut dummy = [0i16; 64];
-                            dummy[0] = prev_dc[component];
-                            on_event(PlanarScanEvent::Block {
-                                component,
-                                coefficients: &dummy,
-                            });
-                            continue;
-                        }
-
-                        let coefficients: [i16; 64] =
-                            if let Some(halved) = &smoothed_halved[component] {
-                                // Pre-smoothed at half resolution, so the block
-                                // is a plain gather at halved coordinates.
-                                gather_block(
-                                    halved,
-                                    padded_width / 2,
-                                    padded_height / 2,
-                                    block_x / 2,
-                                    block_y / 2,
-                                    divisors,
-                                    fdct_quantize_fn,
-                                )
-                            } else if h_factor == 1 && v_factor == 1 {
-                                gather_block(
-                                    &planes[component],
-                                    padded_width,
-                                    padded_height,
-                                    block_x,
-                                    block_y,
-                                    divisors,
-                                    fdct_quantize_fn,
-                                )
-                            } else {
-                                gather_downsampled_block(
-                                    &planes[component],
-                                    padded_width,
-                                    padded_height,
-                                    block_x,
-                                    block_y,
-                                    h_factor,
-                                    v_factor,
-                                    divisors,
-                                    fdct_quantize_fn,
-                                )
-                            };
-                        prev_dc[component] = coefficients[0];
-                        on_event(PlanarScanEvent::Block {
-                            component,
-                            coefficients: &coefficients,
-                        });
-                    }
-                }
-            }
-        }
-    }
-}
-
 /// Compress CMYK pixel data as a 4-component JPEG with Adobe APP14 marker.
 ///
 /// Honors `subsampling` by writing the SOF sampling factors that
@@ -1222,11 +626,7 @@ fn compress_direct_planar(params: &CompressParams<'_>, spec: &DirectPlanarSpec) 
         Some(table) => table,
         None => tables::quality_scale_quant_table(&tables::STD_LUMINANCE_QUANT_TABLE, quality),
     };
-    let divisors = if dct_method == DctMethod::IsFast {
-        scale_quant_for_ifast(&quant_table)
-    } else {
-        scale_quant_for_fdct(&quant_table)
-    };
+    let dct: BlockDct = BlockDct::new(&crate::simd::detect_encoder(), dct_method, &quant_table);
 
     let ResolvedHuffman {
         dc_luma: default_dc_table,
@@ -1313,22 +713,37 @@ fn compress_direct_planar(params: &CompressParams<'_>, spec: &DirectPlanarSpec) 
     }
     let planes: Vec<Vec<u8>> = prepared;
 
-    let enc_simd = crate::simd::detect_encoder();
-    let fdct_quantize_fn: fn(&mut [i16; 64], &QuantDivisors, &mut [i16; 64]) = match dct_method {
-        DctMethod::IsLow => enc_simd.fdct_quantize,
-        DctMethod::IsFast => crate::simd::scalar::scalar_fdct_ifast_quantize,
-        DctMethod::Float => enc_simd.fdct_float_quantize,
-    };
-
-    let layout = PlanarLayout {
-        width,
-        height,
-        padded_width: padded_w,
-        padded_height: padded_h,
-        mcus_x,
-        mcus_y,
-        restart_interval,
-    };
+    // A component's blocks tile the MCU at its own resolution. Its size decides
+    // which of them are dummies (`jccoefct.c`): one past the edge of the
+    // picture is, but one that merely straddles it is real and reads the
+    // padding above.
+    let scan_components = (0..components)
+        .map(|component| {
+            let (h, v) = spec.sampling[component];
+            ScanComponent {
+                dct: &dct,
+                // Pre-smoothed planes have the component's own resolution.
+                step: match smoothed_halved[component] {
+                    Some(_) => (1, 1),
+                    None => spec.downsample_factor(component),
+                },
+                factors: (h, v),
+                size: (
+                    (width * h).div_ceil(max_h * 8),
+                    (height * v).div_ceil(max_v * 8),
+                ),
+            }
+        })
+        .collect();
+    let mut scan: McuScan = McuScan::new(scan_components, mcus_x);
+    let scan_planes: Vec<Plane> = planes
+        .iter()
+        .zip(&smoothed_halved)
+        .map(|(plane, halved)| match halved {
+            Some(halved) => Plane::whole(halved, padded_w / 2, padded_h / 2),
+            None => Plane::whole(plane, padded_w, padded_h),
+        })
+        .collect();
 
     // Optimized Huffman runs the scan twice, as C's `optimize_coding` does
     // (`jcmaster.c`): once to count symbols, once to emit them. Re-deriving
@@ -1336,32 +751,14 @@ fn compress_direct_planar(params: &CompressParams<'_>, spec: &DirectPlanarSpec) 
     // matters more here — a four-component image buffers a third more blocks
     // than a three-component one.
     let optimized_tables: Option<(HuffmanTableSpec, HuffmanTableSpec)> = if optimize_huffman {
-        let mut dc_freq = [0u32; 257];
-        let mut ac_freq = [0u32; 257];
-        let mut prev_dc: Vec<i16> = vec![0i16; components];
-        scan_planar_blocks(
-            &planes,
-            &smoothed_halved,
-            spec,
-            &layout,
-            &divisors,
-            fdct_quantize_fn,
-            &mut |event| match event {
-                PlanarScanEvent::Restart => prev_dc.fill(0),
-                PlanarScanEvent::Block {
-                    component,
-                    coefficients,
-                } => {
-                    let diff: i16 = coefficients[0] - prev_dc[component];
-                    prev_dc[component] = coefficients[0];
-                    crate::encode::huff_opt::gather_dc_symbol(diff, &mut dc_freq);
-                    crate::encode::huff_opt::gather_ac_symbols(coefficients, &mut ac_freq);
-                }
-            },
-        );
+        let mut counter: SymbolCounter = SymbolCounter::new(vec![0; components], restart_interval);
+        scan.transform_picture(&scan_planes, mcus_y, |scan, blocks, mcus| {
+            counter.add(scan, blocks, mcus)
+        });
+        let [dc_counts, ac_counts] = &counter.counts[0];
         Some((
-            crate::encode::huff_opt::gen_optimal_table(&dc_freq),
-            crate::encode::huff_opt::gen_optimal_table(&ac_freq),
+            crate::encode::huff_opt::gen_optimal_table(dc_counts),
+            crate::encode::huff_opt::gen_optimal_table(ac_counts),
         ))
     } else {
         None
@@ -1391,35 +788,11 @@ fn compress_direct_planar(params: &CompressParams<'_>, spec: &DirectPlanarSpec) 
     };
 
     let mut bit_writer = BitWriter::for_frame(width, height);
-    let mut prev_dc: Vec<i16> = vec![0i16; components];
-    let mut restart_marker_index: u8 = 0;
-    scan_planar_blocks(
-        &planes,
-        &smoothed_halved,
-        spec,
-        &layout,
-        &divisors,
-        fdct_quantize_fn,
-        &mut |event| match event {
-            // Every component resets together at a restart, as C does.
-            PlanarScanEvent::Restart => {
-                bit_writer.flush_restart();
-                bit_writer.write_restart_marker(restart_marker_index);
-                restart_marker_index = restart_marker_index.wrapping_add(1);
-                prev_dc.fill(0);
-            }
-            PlanarScanEvent::Block {
-                component,
-                coefficients,
-            } => HuffmanEncoder::encode_block(
-                &mut bit_writer,
-                coefficients,
-                &mut prev_dc[component],
-                &dc_table,
-                &ac_table,
-            ),
-        },
-    );
+    let mut coder: ScanCoder =
+        ScanCoder::new(vec![[&dc_table, &ac_table]; components], restart_interval);
+    scan.transform_picture(&scan_planes, mcus_y, |scan, blocks, mcus| {
+        coder.code(&mut bit_writer, scan, blocks, mcus)
+    });
 
     bit_writer.flush();
 
@@ -1448,17 +821,7 @@ fn compress_direct_planar(params: &CompressParams<'_>, spec: &DirectPlanarSpec) 
         .zip(spec.sampling.iter())
         .map(|(&id, &(h, v))| (id, h as u8, v as u8, 0))
         .collect();
-    // A quantization value above 255 needs 16-bit DQT entries, which baseline
-    // (SOF0) forbids, so those streams are extended sequential (SOF1) — what
-    // `cjpeg -rgb -quality 1` writes, warning "quantization tables are too
-    // coarse for baseline JPEG" as it does. Reachable through custom tables or
-    // a low quality with `force_baseline` off.
-    let needs_sof1: bool = quant_table.iter().any(|&value| value > 255);
-    let write_frame_header = if needs_sof1 {
-        marker_writer::write_sof1
-    } else {
-        marker_writer::write_sof0
-    };
+    let write_frame_header = marker_writer::sequential_frame_header(&[&quant_table]);
     write_frame_header(&mut output, width as u16, height as u16, &sof_components);
 
     marker_writer::write_dht(&mut output, 0, 0, dc_bits, dc_values);

@@ -1223,7 +1223,8 @@ fn generate_seeds() {
     // fuzz_encode_roundtrip gets a small pool of raw-pixel header seeds so
     // libFuzzer starts from structurally meaningful inputs for the encode
     // path. Each is interpreted by the target as a 4-byte header + pixels.
-    let raw_seeds: [(&str, Vec<u8>); 3] = [
+    // Quality bytes from 100 on select the fast and the float transform.
+    let raw_seeds: [(&str, Vec<u8>); 5] = [
         ("encode_tiny_gradient.bin", {
             let mut v: Vec<u8> = vec![8, 8, 75, 0];
             v.extend_from_slice(&Content::Gradient.pixels_rgb(8, 8));
@@ -1237,6 +1238,16 @@ fn generate_seeds() {
         ("encode_16x16_checker.bin", {
             let mut v: Vec<u8> = vec![16, 16, 50, 2];
             v.extend_from_slice(&Content::Checker.pixels_rgb(16, 16));
+            v
+        }),
+        ("encode_33x18_photo_ifast.bin", {
+            let mut v: Vec<u8> = vec![33, 18, 175, 0];
+            v.extend_from_slice(&Content::SyntheticPhoto.pixels_rgb(33, 18));
+            v
+        }),
+        ("encode_33x18_photo_float.bin", {
+            let mut v: Vec<u8> = vec![33, 18, 250, 0];
+            v.extend_from_slice(&Content::SyntheticPhoto.pixels_rgb(33, 18));
             v
         }),
     ];

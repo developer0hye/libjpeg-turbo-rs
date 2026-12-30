@@ -1,10 +1,10 @@
+use super::block_dct::{BlockDct, Plane};
+use super::mcu::{frame_components, McuScan, ScanCoder, SymbolCounter};
 use super::{
-    build_huff_table, checked_span, compress_cmyk, convert_to_ycbcr_padded,
-    downsample_chroma_block, extract_block, format, fullsize_smooth_plane,
-    h2v2_smooth_downsample_plane, marker_writer, may_use_islow_simd_kernel, scale_quant_for_fdct,
-    scale_quant_for_ifast, tables, BitWriter, CompressParams, DctMethod, HuffmanEncoder,
-    ImageLayout, JpegError, PixelFormat, QuantDivisors, ResolvedHuffman, Result, Subsampling,
-    ToString, Vec,
+    build_huff_table, checked_span, compress_cmyk, convert_to_ycbcr_padded, format,
+    fullsize_smooth_plane, h2v2_smooth_downsample_plane, marker_writer, tables, vec, BitWriter,
+    CompressParams, DctMethod, ImageLayout, JpegError, PixelFormat, ResolvedHuffman, Result,
+    Subsampling, ToString, Vec,
 };
 use crate::encode::huffman_encode::HuffTable;
 
@@ -90,12 +90,7 @@ pub fn compress_optimized_with_params(params: &CompressParams<'_>) -> Result<Vec
 
     let is_grayscale = pixel_format == PixelFormat::Grayscale;
 
-    // Generate quantization tables. The divisor table layout depends on the
-    // chosen FDCT — ifast pre-applies AA&N scaling so its divisors fold the
-    // AA&N constants in (paired with `fdct_ifast_raw`); islow/float keep
-    // the simple `quant * 8` divisors, with the float path routing through
-    // the embedded `float_divisors` field via the plan's `fdct_float_quantize`
-    // kernel (scalar, or its FMA twin on x86_64 CPUs that have FMA).
+    // Generate quantization tables.
     let luma_quant: [u16; 64] = match custom_quant.and_then(|tables| tables[0]) {
         Some(table) => table,
         None => tables::quality_scale_quant_table(&tables::STD_LUMINANCE_QUANT_TABLE, quality),
@@ -104,46 +99,21 @@ pub fn compress_optimized_with_params(params: &CompressParams<'_>) -> Result<Vec
         Some(table) => table,
         None => tables::quality_scale_quant_table(&tables::STD_CHROMINANCE_QUANT_TABLE, quality),
     };
-    let luma_divisors = if dct_method == DctMethod::IsFast {
-        scale_quant_for_ifast(&luma_quant)
-    } else {
-        scale_quant_for_fdct(&luma_quant)
-    };
-    let chroma_divisors = if dct_method == DctMethod::IsFast {
-        scale_quant_for_ifast(&chroma_quant)
-    } else {
-        scale_quant_for_fdct(&chroma_quant)
-    };
 
-    // SIMD dispatch — used for both color conversion and FDCT+quantize
+    // SIMD dispatch, for both color conversion and the transform.
     let enc_simd = crate::simd::detect_encoder();
+    let luma_dct: BlockDct = BlockDct::new(&enc_simd, dct_method, &luma_quant);
+    let chroma_dct: BlockDct = BlockDct::new(&enc_simd, dct_method, &chroma_quant);
 
-    // FDCT dispatch: SIMD fused islow for the default path, scalar ifast/float
-    // for the legacy paths. Only the islow scalar form is byte-equivalent to
-    // the NEON/AVX2 fused kernels, so the per-block SIMD shortcuts inside
-    // `gather_block` must be skipped when `dct_method != IsLow`.
-    let fdct_quantize_fn: fn(&mut [i16; 64], &QuantDivisors, &mut [i16; 64]) = match dct_method {
-        DctMethod::IsLow => enc_simd.fdct_quantize,
-        DctMethod::IsFast => crate::simd::scalar::scalar_fdct_ifast_quantize,
-        DctMethod::Float => enc_simd.fdct_float_quantize,
-    };
-
-    // Determine MCU dimensions
-    let (mcu_w, mcu_h) = if is_grayscale {
-        (8, 8)
+    // The sampling factors of the first component, whose blocks tile the MCU.
+    // The others have one block in it.
+    let (h, v): (usize, usize) = if is_grayscale {
+        (1, 1)
     } else {
-        match subsampling {
-            Subsampling::S444 | Subsampling::Unknown => (8, 8),
-            Subsampling::S422 => (16, 8),
-            Subsampling::S420 => (16, 16),
-            Subsampling::S440 => (8, 16),
-            Subsampling::S411 => (32, 8),
-            Subsampling::S441 => (8, 32),
-            Subsampling::S410 => (32, 16),
-            Subsampling::S24 => (16, 32),
-        }
+        let (h, v) = subsampling.sampling_factors();
+        (h.into(), v.into())
     };
-
+    let (mcu_w, mcu_h): (usize, usize) = (8 * h, 8 * v);
     let mcus_x = width.div_ceil(mcu_w);
     let mcus_y = height.div_ceil(mcu_h);
     let padded_w: usize = mcus_x * mcu_w;
@@ -158,7 +128,7 @@ pub fn compress_optimized_with_params(params: &CompressParams<'_>) -> Result<Vec
         padded_h,
         pixel_format,
         enc_simd.rgb_to_ycbcr_row,
-        mcu_h / 8,
+        v,
     )?;
 
     // Apply smoothing to component planes when smoothing_factor > 0.
@@ -185,555 +155,58 @@ pub fn compress_optimized_with_params(params: &CompressParams<'_>) -> Result<Vec
         cr_smooth = Vec::new();
     }
 
-    // Shadow width/height with padded values so all encode loops use padded planes.
-    // The planes are already padded to padded_w × padded_h by convert_to_ycbcr_padded.
-    let original_width: usize = width;
-    let original_height: usize = height;
-    let width: usize = padded_w;
-    let height: usize = padded_h;
-
-    // Dummy block detection: C creates dummy blocks (AC=0, DC=prev) for Y blocks
-    // beyond width_in_blocks/height_in_blocks (jccoefct.c lines 184-199).
-    let y_width_in_blocks: usize = original_width.div_ceil(8);
-    let y_height_in_blocks: usize = original_height.div_ceil(8);
+    // The planes hold whole MCUs, but C codes the luma blocks beyond the
+    // picture as dummies (`jccoefct.c`), so the components have its real size.
+    let mut components = frame_components(
+        &luma_dct,
+        (!is_grayscale).then_some(&chroma_dct),
+        (h, v),
+        (width, height),
+    );
+    let planes: [Plane; 3] = if use_smooth_chroma {
+        // The filter has halved the chroma planes already.
+        for component in &mut components[1..] {
+            component.step = (1, 1);
+        }
+        [
+            Plane::whole(&y_plane, padded_w, padded_h),
+            Plane::whole(&cb_smooth, padded_w / 2, padded_h / 2),
+            Plane::whole(&cr_smooth, padded_w / 2, padded_h / 2),
+        ]
+    } else {
+        [&y_plane, &cb_plane, &cr_plane].map(|samples| Plane::whole(samples, padded_w, padded_h))
+    };
+    let mut scan: McuScan = McuScan::new(components, mcus_x);
 
     // === Pass 1: FDCT + quantize all blocks, gather symbol frequencies ===
     use crate::encode::huff_opt;
 
-    // Frequency arrays: DC lum, DC chr, AC lum, AC chr
-    let mut dc_luma_freq = [0u32; 257];
-    let mut dc_chroma_freq = [0u32; 257];
-    let mut ac_luma_freq = [0u32; 257];
-    let mut ac_chroma_freq = [0u32; 257];
-
-    // Pass 2 consumes a complete MCU grid, including dummy luma
-    // blocks. Each color MCU also has one block for each chroma plane.
-    let blocks_per_mcu = (mcu_w / 8) * (mcu_h / 8) + if is_grayscale { 0 } else { 2 };
-    let block_count = checked_span(&[mcus_x, mcus_y, blocks_per_mcu], "optimized coefficients")?;
+    // Pass 2 consumes the complete MCU grid, including dummy luma blocks.
+    let block_count = checked_span(
+        &[mcus_x, mcus_y, scan.blocks_per_mcu],
+        "optimized coefficients",
+    )?;
     let mut all_blocks: Vec<[i16; 64]> =
         crate::common::try_alloc::try_with_capacity(block_count, "optimized coefficients")?;
-
-    let mut prev_dc_y: i16 = 0;
-    let mut prev_dc_cb: i16 = 0;
-    let mut prev_dc_cr: i16 = 0;
-    let ri_gather: u32 = restart_interval as u32;
-    let mut mcu_count_gather: u32 = 0;
-
-    for mcu_row in 0..mcus_y {
-        for mcu_col in 0..mcus_x {
-            // Reset DC predictors at restart boundary so the gathered DC
-            // diff symbol categories match what pass 2 will actually emit.
-            // Without this the optimised Huffman tables would diverge from
-            // cjpeg whenever `-r N` is set.
-            if ri_gather > 0 && mcu_count_gather > 0 && mcu_count_gather.is_multiple_of(ri_gather) {
-                prev_dc_y = 0;
-                prev_dc_cb = 0;
-                prev_dc_cr = 0;
-            }
-            let x0 = mcu_col * mcu_w;
-            let y0 = mcu_row * mcu_h;
-
-            if is_grayscale {
-                let q = gather_block(
-                    &y_plane,
-                    width,
-                    height,
-                    x0,
-                    y0,
-                    &luma_divisors,
-                    fdct_quantize_fn,
-                );
-                let diff = q[0] - prev_dc_y;
-                prev_dc_y = q[0];
-                huff_opt::gather_dc_symbol(diff, &mut dc_luma_freq);
-                huff_opt::gather_ac_symbols(&q, &mut ac_luma_freq);
-                all_blocks.push(q);
-            } else {
-                match subsampling {
-                    Subsampling::S444 | Subsampling::Unknown => {
-                        // 1 Y + 1 Cb + 1 Cr
-                        let yq = gather_block(
-                            &y_plane,
-                            width,
-                            height,
-                            x0,
-                            y0,
-                            &luma_divisors,
-                            fdct_quantize_fn,
-                        );
-                        let diff = yq[0] - prev_dc_y;
-                        prev_dc_y = yq[0];
-                        huff_opt::gather_dc_symbol(diff, &mut dc_luma_freq);
-                        huff_opt::gather_ac_symbols(&yq, &mut ac_luma_freq);
-                        all_blocks.push(yq);
-
-                        let cbq = gather_block(
-                            &cb_plane,
-                            width,
-                            height,
-                            x0,
-                            y0,
-                            &chroma_divisors,
-                            fdct_quantize_fn,
-                        );
-                        let diff = cbq[0] - prev_dc_cb;
-                        prev_dc_cb = cbq[0];
-                        huff_opt::gather_dc_symbol(diff, &mut dc_chroma_freq);
-                        huff_opt::gather_ac_symbols(&cbq, &mut ac_chroma_freq);
-                        all_blocks.push(cbq);
-
-                        let crq = gather_block(
-                            &cr_plane,
-                            width,
-                            height,
-                            x0,
-                            y0,
-                            &chroma_divisors,
-                            fdct_quantize_fn,
-                        );
-                        let diff = crq[0] - prev_dc_cr;
-                        prev_dc_cr = crq[0];
-                        huff_opt::gather_dc_symbol(diff, &mut dc_chroma_freq);
-                        huff_opt::gather_ac_symbols(&crq, &mut ac_chroma_freq);
-                        all_blocks.push(crq);
-                    }
-                    Subsampling::S422 => {
-                        // 2 Y blocks + 1 Cb + 1 Cr
-                        // y_width_in_blocks = ceil(original_width / 8)
-                        let y_wib: usize = original_width.div_ceil(8);
-                        for dx in [0usize, 8] {
-                            let block_col: usize = (x0 + dx) / 8;
-                            let yq = if block_col >= y_wib {
-                                // Dummy block: AC=0, DC=prev (C jccoefct.c lines 184-191)
-                                let mut dummy = [0i16; 64];
-                                dummy[0] = prev_dc_y;
-                                dummy
-                            } else {
-                                gather_block(
-                                    &y_plane,
-                                    width,
-                                    height,
-                                    x0 + dx,
-                                    y0,
-                                    &luma_divisors,
-                                    fdct_quantize_fn,
-                                )
-                            };
-                            let diff = yq[0] - prev_dc_y;
-                            prev_dc_y = yq[0];
-                            huff_opt::gather_dc_symbol(diff, &mut dc_luma_freq);
-                            huff_opt::gather_ac_symbols(&yq, &mut ac_luma_freq);
-                            all_blocks.push(yq);
-                        }
-                        let cbq = gather_downsampled_block(
-                            &cb_plane,
-                            width,
-                            height,
-                            x0,
-                            y0,
-                            2,
-                            1,
-                            &chroma_divisors,
-                            fdct_quantize_fn,
-                        );
-                        let diff = cbq[0] - prev_dc_cb;
-                        prev_dc_cb = cbq[0];
-                        huff_opt::gather_dc_symbol(diff, &mut dc_chroma_freq);
-                        huff_opt::gather_ac_symbols(&cbq, &mut ac_chroma_freq);
-                        all_blocks.push(cbq);
-
-                        let crq = gather_downsampled_block(
-                            &cr_plane,
-                            width,
-                            height,
-                            x0,
-                            y0,
-                            2,
-                            1,
-                            &chroma_divisors,
-                            fdct_quantize_fn,
-                        );
-                        let diff = crq[0] - prev_dc_cr;
-                        prev_dc_cr = crq[0];
-                        huff_opt::gather_dc_symbol(diff, &mut dc_chroma_freq);
-                        huff_opt::gather_ac_symbols(&crq, &mut ac_chroma_freq);
-                        all_blocks.push(crq);
-                    }
-                    Subsampling::S420 => {
-                        // 4 Y blocks + 1 Cb + 1 Cr
-                        for (dx, dy) in [(0, 0), (8, 0), (0, 8), (8, 8)] {
-                            let block_col: usize = (x0 + dx) / 8;
-                            let block_row: usize = (y0 + dy) / 8;
-                            let yq = if block_col >= y_width_in_blocks
-                                || block_row >= y_height_in_blocks
-                            {
-                                let mut dummy = [0i16; 64];
-                                dummy[0] = prev_dc_y;
-                                dummy
-                            } else {
-                                gather_block(
-                                    &y_plane,
-                                    width,
-                                    height,
-                                    x0 + dx,
-                                    y0 + dy,
-                                    &luma_divisors,
-                                    fdct_quantize_fn,
-                                )
-                            };
-                            let diff = yq[0] - prev_dc_y;
-                            prev_dc_y = yq[0];
-                            huff_opt::gather_dc_symbol(diff, &mut dc_luma_freq);
-                            huff_opt::gather_ac_symbols(&yq, &mut ac_luma_freq);
-                            all_blocks.push(yq);
-                        }
-                        let cbq = if use_smooth_chroma {
-                            gather_block(
-                                &cb_smooth,
-                                width / 2,
-                                height / 2,
-                                x0 / 2,
-                                y0 / 2,
-                                &chroma_divisors,
-                                fdct_quantize_fn,
-                            )
-                        } else {
-                            gather_downsampled_block(
-                                &cb_plane,
-                                width,
-                                height,
-                                x0,
-                                y0,
-                                2,
-                                2,
-                                &chroma_divisors,
-                                fdct_quantize_fn,
-                            )
-                        };
-                        let diff = cbq[0] - prev_dc_cb;
-                        prev_dc_cb = cbq[0];
-                        huff_opt::gather_dc_symbol(diff, &mut dc_chroma_freq);
-                        huff_opt::gather_ac_symbols(&cbq, &mut ac_chroma_freq);
-                        all_blocks.push(cbq);
-
-                        let crq = if use_smooth_chroma {
-                            gather_block(
-                                &cr_smooth,
-                                width / 2,
-                                height / 2,
-                                x0 / 2,
-                                y0 / 2,
-                                &chroma_divisors,
-                                fdct_quantize_fn,
-                            )
-                        } else {
-                            gather_downsampled_block(
-                                &cr_plane,
-                                width,
-                                height,
-                                x0,
-                                y0,
-                                2,
-                                2,
-                                &chroma_divisors,
-                                fdct_quantize_fn,
-                            )
-                        };
-                        let diff = crq[0] - prev_dc_cr;
-                        prev_dc_cr = crq[0];
-                        huff_opt::gather_dc_symbol(diff, &mut dc_chroma_freq);
-                        huff_opt::gather_ac_symbols(&crq, &mut ac_chroma_freq);
-                        all_blocks.push(crq);
-                    }
-                    Subsampling::S440 => {
-                        for dy in [0usize, 8] {
-                            let yq = gather_block_or_dummy(
-                                &y_plane,
-                                width,
-                                height,
-                                x0,
-                                y0 + dy,
-                                original_width,
-                                original_height,
-                                prev_dc_y,
-                                &luma_divisors,
-                                fdct_quantize_fn,
-                            );
-                            let diff = yq[0] - prev_dc_y;
-                            prev_dc_y = yq[0];
-                            huff_opt::gather_dc_symbol(diff, &mut dc_luma_freq);
-                            huff_opt::gather_ac_symbols(&yq, &mut ac_luma_freq);
-                            all_blocks.push(yq);
-                        }
-                        let cbq = gather_downsampled_block(
-                            &cb_plane,
-                            width,
-                            height,
-                            x0,
-                            y0,
-                            1,
-                            2,
-                            &chroma_divisors,
-                            fdct_quantize_fn,
-                        );
-                        let diff = cbq[0] - prev_dc_cb;
-                        prev_dc_cb = cbq[0];
-                        huff_opt::gather_dc_symbol(diff, &mut dc_chroma_freq);
-                        huff_opt::gather_ac_symbols(&cbq, &mut ac_chroma_freq);
-                        all_blocks.push(cbq);
-
-                        let crq = gather_downsampled_block(
-                            &cr_plane,
-                            width,
-                            height,
-                            x0,
-                            y0,
-                            1,
-                            2,
-                            &chroma_divisors,
-                            fdct_quantize_fn,
-                        );
-                        let diff = crq[0] - prev_dc_cr;
-                        prev_dc_cr = crq[0];
-                        huff_opt::gather_dc_symbol(diff, &mut dc_chroma_freq);
-                        huff_opt::gather_ac_symbols(&crq, &mut ac_chroma_freq);
-                        all_blocks.push(crq);
-                    }
-                    Subsampling::S411 => {
-                        // 4 Y blocks horizontally
-                        for dx in [0usize, 8, 16, 24] {
-                            let yq = gather_block_or_dummy(
-                                &y_plane,
-                                width,
-                                height,
-                                x0 + dx,
-                                y0,
-                                original_width,
-                                original_height,
-                                prev_dc_y,
-                                &luma_divisors,
-                                fdct_quantize_fn,
-                            );
-                            let diff = yq[0] - prev_dc_y;
-                            prev_dc_y = yq[0];
-                            huff_opt::gather_dc_symbol(diff, &mut dc_luma_freq);
-                            huff_opt::gather_ac_symbols(&yq, &mut ac_luma_freq);
-                            all_blocks.push(yq);
-                        }
-                        let cbq = gather_downsampled_block(
-                            &cb_plane,
-                            width,
-                            height,
-                            x0,
-                            y0,
-                            4,
-                            1,
-                            &chroma_divisors,
-                            fdct_quantize_fn,
-                        );
-                        let diff = cbq[0] - prev_dc_cb;
-                        prev_dc_cb = cbq[0];
-                        huff_opt::gather_dc_symbol(diff, &mut dc_chroma_freq);
-                        huff_opt::gather_ac_symbols(&cbq, &mut ac_chroma_freq);
-                        all_blocks.push(cbq);
-
-                        let crq = gather_downsampled_block(
-                            &cr_plane,
-                            width,
-                            height,
-                            x0,
-                            y0,
-                            4,
-                            1,
-                            &chroma_divisors,
-                            fdct_quantize_fn,
-                        );
-                        let diff = crq[0] - prev_dc_cr;
-                        prev_dc_cr = crq[0];
-                        huff_opt::gather_dc_symbol(diff, &mut dc_chroma_freq);
-                        huff_opt::gather_ac_symbols(&crq, &mut ac_chroma_freq);
-                        all_blocks.push(crq);
-                    }
-                    Subsampling::S441 => {
-                        // 4 Y blocks vertically
-                        for dy in [0usize, 8, 16, 24] {
-                            let yq = gather_block_or_dummy(
-                                &y_plane,
-                                width,
-                                height,
-                                x0,
-                                y0 + dy,
-                                original_width,
-                                original_height,
-                                prev_dc_y,
-                                &luma_divisors,
-                                fdct_quantize_fn,
-                            );
-                            let diff = yq[0] - prev_dc_y;
-                            prev_dc_y = yq[0];
-                            huff_opt::gather_dc_symbol(diff, &mut dc_luma_freq);
-                            huff_opt::gather_ac_symbols(&yq, &mut ac_luma_freq);
-                            all_blocks.push(yq);
-                        }
-                        let cbq = gather_downsampled_block(
-                            &cb_plane,
-                            width,
-                            height,
-                            x0,
-                            y0,
-                            1,
-                            4,
-                            &chroma_divisors,
-                            fdct_quantize_fn,
-                        );
-                        let diff = cbq[0] - prev_dc_cb;
-                        prev_dc_cb = cbq[0];
-                        huff_opt::gather_dc_symbol(diff, &mut dc_chroma_freq);
-                        huff_opt::gather_ac_symbols(&cbq, &mut ac_chroma_freq);
-                        all_blocks.push(cbq);
-
-                        let crq = gather_downsampled_block(
-                            &cr_plane,
-                            width,
-                            height,
-                            x0,
-                            y0,
-                            1,
-                            4,
-                            &chroma_divisors,
-                            fdct_quantize_fn,
-                        );
-                        let diff = crq[0] - prev_dc_cr;
-                        prev_dc_cr = crq[0];
-                        huff_opt::gather_dc_symbol(diff, &mut dc_chroma_freq);
-                        huff_opt::gather_ac_symbols(&crq, &mut ac_chroma_freq);
-                        all_blocks.push(crq);
-                    }
-                    Subsampling::S410 => {
-                        // 4 Y horizontal × 2 vertical = 8 luma blocks per MCU
-                        for dy in [0usize, 8] {
-                            for dx in [0usize, 8, 16, 24] {
-                                let yq = gather_block_or_dummy(
-                                    &y_plane,
-                                    width,
-                                    height,
-                                    x0 + dx,
-                                    y0 + dy,
-                                    original_width,
-                                    original_height,
-                                    prev_dc_y,
-                                    &luma_divisors,
-                                    fdct_quantize_fn,
-                                );
-                                let diff = yq[0] - prev_dc_y;
-                                prev_dc_y = yq[0];
-                                huff_opt::gather_dc_symbol(diff, &mut dc_luma_freq);
-                                huff_opt::gather_ac_symbols(&yq, &mut ac_luma_freq);
-                                all_blocks.push(yq);
-                            }
-                        }
-                        let cbq = gather_downsampled_block(
-                            &cb_plane,
-                            width,
-                            height,
-                            x0,
-                            y0,
-                            4,
-                            2,
-                            &chroma_divisors,
-                            fdct_quantize_fn,
-                        );
-                        let diff = cbq[0] - prev_dc_cb;
-                        prev_dc_cb = cbq[0];
-                        huff_opt::gather_dc_symbol(diff, &mut dc_chroma_freq);
-                        huff_opt::gather_ac_symbols(&cbq, &mut ac_chroma_freq);
-                        all_blocks.push(cbq);
-
-                        let crq = gather_downsampled_block(
-                            &cr_plane,
-                            width,
-                            height,
-                            x0,
-                            y0,
-                            4,
-                            2,
-                            &chroma_divisors,
-                            fdct_quantize_fn,
-                        );
-                        let diff = crq[0] - prev_dc_cr;
-                        prev_dc_cr = crq[0];
-                        huff_opt::gather_dc_symbol(diff, &mut dc_chroma_freq);
-                        huff_opt::gather_ac_symbols(&crq, &mut ac_chroma_freq);
-                        all_blocks.push(crq);
-                    }
-                    Subsampling::S24 => {
-                        // 2 Y horizontal × 4 vertical = 8 luma blocks per MCU
-                        for dy in [0usize, 8, 16, 24] {
-                            for dx in [0usize, 8] {
-                                let yq = gather_block_or_dummy(
-                                    &y_plane,
-                                    width,
-                                    height,
-                                    x0 + dx,
-                                    y0 + dy,
-                                    original_width,
-                                    original_height,
-                                    prev_dc_y,
-                                    &luma_divisors,
-                                    fdct_quantize_fn,
-                                );
-                                let diff = yq[0] - prev_dc_y;
-                                prev_dc_y = yq[0];
-                                huff_opt::gather_dc_symbol(diff, &mut dc_luma_freq);
-                                huff_opt::gather_ac_symbols(&yq, &mut ac_luma_freq);
-                                all_blocks.push(yq);
-                            }
-                        }
-                        let cbq = gather_downsampled_block(
-                            &cb_plane,
-                            width,
-                            height,
-                            x0,
-                            y0,
-                            2,
-                            4,
-                            &chroma_divisors,
-                            fdct_quantize_fn,
-                        );
-                        let diff = cbq[0] - prev_dc_cb;
-                        prev_dc_cb = cbq[0];
-                        huff_opt::gather_dc_symbol(diff, &mut dc_chroma_freq);
-                        huff_opt::gather_ac_symbols(&cbq, &mut ac_chroma_freq);
-                        all_blocks.push(cbq);
-
-                        let crq = gather_downsampled_block(
-                            &cr_plane,
-                            width,
-                            height,
-                            x0,
-                            y0,
-                            2,
-                            4,
-                            &chroma_divisors,
-                            fdct_quantize_fn,
-                        );
-                        let diff = crq[0] - prev_dc_cr;
-                        prev_dc_cr = crq[0];
-                        huff_opt::gather_dc_symbol(diff, &mut dc_chroma_freq);
-                        huff_opt::gather_ac_symbols(&crq, &mut ac_chroma_freq);
-                        all_blocks.push(crq);
-                    }
-                }
-            }
-            mcu_count_gather = mcu_count_gather.wrapping_add(1);
+    // The counter resets its DC predictors at restart boundaries, as pass 2
+    // does, or the tables would diverge from cjpeg's whenever `-r N` is set.
+    let mut counter: SymbolCounter = SymbolCounter::new(
+        if is_grayscale { vec![0] } else { vec![0, 1, 1] },
+        restart_interval,
+    );
+    for row in 0..mcus_y {
+        for mcus in scan.pieces() {
+            let count: usize = mcus.len();
+            let done: usize = all_blocks.len();
+            all_blocks.resize(done + count * scan.blocks_per_mcu, [0; 64]);
+            let blocks: &mut [[i16; 64]] = &mut all_blocks[done..];
+            scan.transform(&planes, row, mcus, blocks);
+            counter.add(&scan, blocks, count);
         }
     }
-
-    // Add pseudo-symbol (required for optimal table generation)
-    dc_luma_freq[256] = 1;
-    ac_luma_freq[256] = 1;
-    dc_chroma_freq[256] = 1;
-    ac_chroma_freq[256] = 1;
+    let no_symbols: [[u32; 257]; 2] = [[0; 257]; 2];
+    let [dc_luma_freq, ac_luma_freq] = &counter.counts[0];
+    let [dc_chroma_freq, ac_chroma_freq] = counter.counts.get(1).unwrap_or(&no_symbols);
 
     // Huffman tables: derived from the gathered statistics when optimization
     // was asked for, otherwise the caller's custom tables (or Annex K).
@@ -744,10 +217,10 @@ pub fn compress_optimized_with_params(params: &CompressParams<'_>) -> Result<Vec
     // optimal tables would then silently override custom Huffman tables that
     // the caller supplied alongside smoothing (#322).
     let resolved: ResolvedHuffman = if optimize_huffman {
-        let (dc_luma_bits, dc_luma_values) = huff_opt::gen_optimal_table(&dc_luma_freq);
-        let (ac_luma_bits, ac_luma_values) = huff_opt::gen_optimal_table(&ac_luma_freq);
-        let (dc_chroma_bits, dc_chroma_values) = huff_opt::gen_optimal_table(&dc_chroma_freq);
-        let (ac_chroma_bits, ac_chroma_values) = huff_opt::gen_optimal_table(&ac_chroma_freq);
+        let (dc_luma_bits, dc_luma_values) = huff_opt::gen_optimal_table(dc_luma_freq);
+        let (ac_luma_bits, ac_luma_values) = huff_opt::gen_optimal_table(ac_luma_freq);
+        let (dc_chroma_bits, dc_chroma_values) = huff_opt::gen_optimal_table(dc_chroma_freq);
+        let (ac_chroma_bits, ac_chroma_values) = huff_opt::gen_optimal_table(ac_chroma_freq);
         ResolvedHuffman {
             dc_luma: build_huff_table(&dc_luma_bits, &dc_luma_values),
             ac_luma: build_huff_table(&ac_luma_bits, &ac_luma_values),
@@ -785,10 +258,10 @@ pub fn compress_optimized_with_params(params: &CompressParams<'_>) -> Result<Vec
     // Use its exact bit count before stuffing instead of reserving two
     // bytes per pixel. Allow one padding byte and two marker bytes per
     // restart plus 1/16 slack for stuffing. The writer can still grow.
-    let bits = entropy_bits(&dc_luma_freq, &dc_luma_table)
-        + entropy_bits(&ac_luma_freq, &ac_luma_table)
-        + entropy_bits(&dc_chroma_freq, &dc_chroma_table)
-        + entropy_bits(&ac_chroma_freq, &ac_chroma_table);
+    let bits = entropy_bits(dc_luma_freq, &dc_luma_table)
+        + entropy_bits(ac_luma_freq, &ac_luma_table)
+        + entropy_bits(dc_chroma_freq, &dc_chroma_table)
+        + entropy_bits(ac_chroma_freq, &ac_chroma_table);
     let bytes = bits.div_ceil(8);
     let restarts = (mcus_x as u64 * mcus_y as u64 - 1)
         .checked_div(u64::from(restart_interval))
@@ -827,22 +300,14 @@ pub fn compress_optimized_with_params(params: &CompressParams<'_>) -> Result<Vec
 
     // Frame header
     if is_grayscale {
+        let write_frame_header = marker_writer::sequential_frame_header(&[&luma_quant]);
         let components = [(1, 1, 1, 0)];
-        marker_writer::write_sof0(
-            &mut output,
-            original_width as u16,
-            original_height as u16,
-            &components,
-        );
+        write_frame_header(&mut output, width as u16, height as u16, &components);
     } else {
-        let (h_samp, v_samp) = subsampling.sampling_factors();
-        let components = [(1, h_samp, v_samp, 0), (2, 1, 1, 1), (3, 1, 1, 1)];
-        marker_writer::write_sof0(
-            &mut output,
-            original_width as u16,
-            original_height as u16,
-            &components,
-        );
+        let write_frame_header =
+            marker_writer::sequential_frame_header(&[&luma_quant, &chroma_quant]);
+        let components = [(1, h as u8, v as u8, 0), (2, 1, 1, 1), (3, 1, 1, 1)];
+        write_frame_header(&mut output, width as u16, height as u16, &components);
     }
 
     // Write the selected Huffman tables.
@@ -870,207 +335,17 @@ pub fn compress_optimized_with_params(params: &CompressParams<'_>) -> Result<Vec
 
     // === Pass 2: Append the scan to the final JPEG buffer ===
     let mut bit_writer = BitWriter::from_prefix(output);
-    let mut prev_dc_y: i16 = 0;
-    let mut prev_dc_cb: i16 = 0;
-    let mut prev_dc_cr: i16 = 0;
-    let mut block_idx = 0;
-    let ri_enc: u32 = restart_interval as u32;
-    let mut mcu_count_enc: u32 = 0;
-    let mut rst_count_enc: u8 = 0;
-
-    for _mcu_row in 0..mcus_y {
-        for _mcu_col in 0..mcus_x {
-            if ri_enc > 0 && mcu_count_enc > 0 && mcu_count_enc.is_multiple_of(ri_enc) {
-                // Insert RST marker, reset DC predictors per
-                // C jchuff.c::emit_restart.
-                bit_writer.flush_restart();
-                bit_writer.write_restart_marker(rst_count_enc);
-                rst_count_enc = (rst_count_enc + 1) & 7;
-                prev_dc_y = 0;
-                prev_dc_cb = 0;
-                prev_dc_cr = 0;
-            }
-            if is_grayscale {
-                HuffmanEncoder::encode_block(
-                    &mut bit_writer,
-                    &all_blocks[block_idx],
-                    &mut prev_dc_y,
-                    &dc_luma_table,
-                    &ac_luma_table,
-                );
-                block_idx += 1;
-            } else {
-                match subsampling {
-                    Subsampling::S444 | Subsampling::Unknown => {
-                        HuffmanEncoder::encode_block(
-                            &mut bit_writer,
-                            &all_blocks[block_idx],
-                            &mut prev_dc_y,
-                            &dc_luma_table,
-                            &ac_luma_table,
-                        );
-                        block_idx += 1;
-                        HuffmanEncoder::encode_block(
-                            &mut bit_writer,
-                            &all_blocks[block_idx],
-                            &mut prev_dc_cb,
-                            &dc_chroma_table,
-                            &ac_chroma_table,
-                        );
-                        block_idx += 1;
-                        HuffmanEncoder::encode_block(
-                            &mut bit_writer,
-                            &all_blocks[block_idx],
-                            &mut prev_dc_cr,
-                            &dc_chroma_table,
-                            &ac_chroma_table,
-                        );
-                        block_idx += 1;
-                    }
-                    Subsampling::S422 => {
-                        for _ in 0..2 {
-                            HuffmanEncoder::encode_block(
-                                &mut bit_writer,
-                                &all_blocks[block_idx],
-                                &mut prev_dc_y,
-                                &dc_luma_table,
-                                &ac_luma_table,
-                            );
-                            block_idx += 1;
-                        }
-                        HuffmanEncoder::encode_block(
-                            &mut bit_writer,
-                            &all_blocks[block_idx],
-                            &mut prev_dc_cb,
-                            &dc_chroma_table,
-                            &ac_chroma_table,
-                        );
-                        block_idx += 1;
-                        HuffmanEncoder::encode_block(
-                            &mut bit_writer,
-                            &all_blocks[block_idx],
-                            &mut prev_dc_cr,
-                            &dc_chroma_table,
-                            &ac_chroma_table,
-                        );
-                        block_idx += 1;
-                    }
-                    Subsampling::S420 => {
-                        for _ in 0..4 {
-                            HuffmanEncoder::encode_block(
-                                &mut bit_writer,
-                                &all_blocks[block_idx],
-                                &mut prev_dc_y,
-                                &dc_luma_table,
-                                &ac_luma_table,
-                            );
-                            block_idx += 1;
-                        }
-                        HuffmanEncoder::encode_block(
-                            &mut bit_writer,
-                            &all_blocks[block_idx],
-                            &mut prev_dc_cb,
-                            &dc_chroma_table,
-                            &ac_chroma_table,
-                        );
-                        block_idx += 1;
-                        HuffmanEncoder::encode_block(
-                            &mut bit_writer,
-                            &all_blocks[block_idx],
-                            &mut prev_dc_cr,
-                            &dc_chroma_table,
-                            &ac_chroma_table,
-                        );
-                        block_idx += 1;
-                    }
-                    Subsampling::S440 => {
-                        for _ in 0..2 {
-                            HuffmanEncoder::encode_block(
-                                &mut bit_writer,
-                                &all_blocks[block_idx],
-                                &mut prev_dc_y,
-                                &dc_luma_table,
-                                &ac_luma_table,
-                            );
-                            block_idx += 1;
-                        }
-                        HuffmanEncoder::encode_block(
-                            &mut bit_writer,
-                            &all_blocks[block_idx],
-                            &mut prev_dc_cb,
-                            &dc_chroma_table,
-                            &ac_chroma_table,
-                        );
-                        block_idx += 1;
-                        HuffmanEncoder::encode_block(
-                            &mut bit_writer,
-                            &all_blocks[block_idx],
-                            &mut prev_dc_cr,
-                            &dc_chroma_table,
-                            &ac_chroma_table,
-                        );
-                        block_idx += 1;
-                    }
-                    Subsampling::S411 | Subsampling::S441 => {
-                        for _ in 0..4 {
-                            HuffmanEncoder::encode_block(
-                                &mut bit_writer,
-                                &all_blocks[block_idx],
-                                &mut prev_dc_y,
-                                &dc_luma_table,
-                                &ac_luma_table,
-                            );
-                            block_idx += 1;
-                        }
-                        HuffmanEncoder::encode_block(
-                            &mut bit_writer,
-                            &all_blocks[block_idx],
-                            &mut prev_dc_cb,
-                            &dc_chroma_table,
-                            &ac_chroma_table,
-                        );
-                        block_idx += 1;
-                        HuffmanEncoder::encode_block(
-                            &mut bit_writer,
-                            &all_blocks[block_idx],
-                            &mut prev_dc_cr,
-                            &dc_chroma_table,
-                            &ac_chroma_table,
-                        );
-                        block_idx += 1;
-                    }
-                    Subsampling::S410 | Subsampling::S24 => {
-                        // 8 Y blocks + 1 Cb + 1 Cr per MCU (h*v = 4*2 or 2*4)
-                        for _ in 0..8 {
-                            HuffmanEncoder::encode_block(
-                                &mut bit_writer,
-                                &all_blocks[block_idx],
-                                &mut prev_dc_y,
-                                &dc_luma_table,
-                                &ac_luma_table,
-                            );
-                            block_idx += 1;
-                        }
-                        HuffmanEncoder::encode_block(
-                            &mut bit_writer,
-                            &all_blocks[block_idx],
-                            &mut prev_dc_cb,
-                            &dc_chroma_table,
-                            &ac_chroma_table,
-                        );
-                        block_idx += 1;
-                        HuffmanEncoder::encode_block(
-                            &mut bit_writer,
-                            &all_blocks[block_idx],
-                            &mut prev_dc_cr,
-                            &dc_chroma_table,
-                            &ac_chroma_table,
-                        );
-                        block_idx += 1;
-                    }
-                }
-            }
-            mcu_count_enc = mcu_count_enc.wrapping_add(1);
+    let mut tables: Vec<[&HuffTable; 2]> = vec![[&dc_luma_table, &ac_luma_table]];
+    if !is_grayscale {
+        tables.extend([[&dc_chroma_table, &ac_chroma_table]; 2]);
+    }
+    let mut coder: ScanCoder = ScanCoder::new(tables, restart_interval);
+    let mut rest: &[[i16; 64]] = &all_blocks;
+    for _ in 0..mcus_y {
+        for mcus in scan.pieces() {
+            let (blocks, others) = rest.split_at(mcus.len() * scan.blocks_per_mcu);
+            coder.code(&mut bit_writer, &scan, blocks, mcus.len());
+            rest = others;
         }
     }
 
@@ -1078,258 +353,6 @@ pub fn compress_optimized_with_params(params: &CompressParams<'_>) -> Result<Vec
     marker_writer::write_eoi(&mut output);
 
     Ok(output)
-}
-
-/// FDCT + quantize a single block, return the quantized coefficients.
-/// Like `gather_block` but emits a dummy block (DC = prev_dc, AC = 0) when
-/// the block is entirely outside the original (un-padded) image dimensions.
-///
-/// Mirrors C `jccoefct.c` lines 178-199: for the right- and bottom-edge MCUs
-/// of subsampled formats (samp422, 420, 440, 411, 441, 410, 24), some Y
-/// blocks may sit fully outside the image. C handles these by zeroing the AC
-/// coefficients and copying the previous block's DC into [0][0], producing a
-/// DC-diff of zero. Replicating this is essential for byte-parity with cjpeg
-/// since the dummy DC=0 entries change the optimised Huffman frequency
-/// distribution (and thus the resulting per-image DHT).
-#[allow(clippy::too_many_arguments)]
-fn gather_block_or_dummy(
-    plane: &[u8],
-    plane_width: usize,
-    plane_height: usize,
-    block_x: usize,
-    block_y: usize,
-    orig_width: usize,
-    orig_height: usize,
-    prev_dc: i16,
-    quant_table: &QuantDivisors,
-    fdct_quantize_fn: fn(&mut [i16; 64], &QuantDivisors, &mut [i16; 64]),
-) -> [i16; 64] {
-    if block_x >= orig_width || block_y >= orig_height {
-        let mut dummy = [0i16; 64];
-        dummy[0] = prev_dc;
-        return dummy;
-    }
-    gather_block(
-        plane,
-        plane_width,
-        plane_height,
-        block_x,
-        block_y,
-        quant_table,
-        fdct_quantize_fn,
-    )
-}
-
-#[inline]
-pub(super) fn gather_block(
-    plane: &[u8],
-    plane_width: usize,
-    plane_height: usize,
-    block_x: usize,
-    block_y: usize,
-    quant_table: &QuantDivisors,
-    fdct_quantize_fn: fn(&mut [i16; 64], &QuantDivisors, &mut [i16; 64]),
-) -> [i16; 64] {
-    let mut quantized = [0i16; 64];
-
-    // The fused NEON/AVX2 kernels here always run the islow FDCT internally.
-    // For ifast / float methods the caller supplies a scalar `fdct_quantize_fn`
-    // that pairs the matching FDCT with its method-specific divisors, so the
-    // SIMD shortcuts must be bypassed to avoid silently downgrading to islow.
-    let use_fused_simd: bool = may_use_islow_simd_kernel(fdct_quantize_fn);
-
-    // NEON/AVX2 fused path for interior blocks
-    if use_fused_simd && block_x + 8 <= plane_width && block_y + 8 <= plane_height {
-        #[cfg(all(target_arch = "aarch64", feature = "simd"))]
-        {
-            unsafe {
-                crate::simd::aarch64::neon_extract_fdct_quantize(
-                    plane.as_ptr().add(block_y * plane_width + block_x),
-                    plane_width,
-                    quant_table,
-                    &mut quantized,
-                );
-            }
-            return quantized;
-        }
-        #[cfg(all(target_arch = "x86_64", feature = "simd"))]
-        {
-            if crate::cpu_has!("avx2") {
-                unsafe {
-                    crate::simd::x86_64::avx2_extract_fdct_quantize(
-                        plane.as_ptr().add(block_y * plane_width + block_x),
-                        plane_width,
-                        quant_table,
-                        &mut quantized,
-                    );
-                }
-                return quantized;
-            }
-        }
-    }
-
-    // Edge blocks: pad to 8×8 then use NEON/AVX2
-    let is_edge: bool = block_x + 8 > plane_width || block_y + 8 > plane_height;
-    if use_fused_simd && is_edge {
-        let mut local_buf = [0u8; 64];
-        for row in 0..8usize {
-            let src_y = (block_y + row).min(plane_height - 1);
-            for col in 0..8usize {
-                let src_x = (block_x + col).min(plane_width - 1);
-                local_buf[row * 8 + col] = plane[src_y * plane_width + src_x];
-            }
-        }
-        #[cfg(all(target_arch = "aarch64", feature = "simd"))]
-        {
-            unsafe {
-                crate::simd::aarch64::neon_extract_fdct_quantize(
-                    local_buf.as_ptr(),
-                    8,
-                    quant_table,
-                    &mut quantized,
-                );
-            }
-            return quantized;
-        }
-        #[cfg(all(target_arch = "x86_64", feature = "simd"))]
-        {
-            if crate::cpu_has!("avx2") {
-                unsafe {
-                    crate::simd::x86_64::avx2_extract_fdct_quantize(
-                        local_buf.as_ptr(),
-                        8,
-                        quant_table,
-                        &mut quantized,
-                    );
-                }
-                return quantized;
-            }
-        }
-    }
-
-    // Fallback: extract_block (with SSE2 for interior) + fdct_quantize
-    let mut block = [0i16; 64];
-    extract_block(
-        plane,
-        plane_width,
-        plane_height,
-        block_x,
-        block_y,
-        &mut block,
-    );
-    fdct_quantize_fn(&mut block, quant_table, &mut quantized);
-    quantized
-}
-
-/// FDCT + quantize a downsampled chroma block, return the quantized coefficients.
-#[allow(clippy::too_many_arguments)]
-#[inline]
-pub(super) fn gather_downsampled_block(
-    plane: &[u8],
-    plane_width: usize,
-    plane_height: usize,
-    block_x: usize,
-    block_y: usize,
-    h_factor: usize,
-    v_factor: usize,
-    quant_table: &QuantDivisors,
-    fdct_quantize_fn: fn(&mut [i16; 64], &QuantDivisors, &mut [i16; 64]),
-) -> [i16; 64] {
-    let src_w: usize = 8 * h_factor;
-    let src_h: usize = 8 * v_factor;
-
-    // Baseline, optimized, arithmetic and planar callers all supply
-    // complete MCU rectangles, including the last row and column.
-    debug_assert!(block_x + src_w <= plane_width);
-    debug_assert!(block_y + src_h <= plane_height);
-
-    // The fused downsample+FDCT NEON/AVX2 kernels here use islow internally;
-    // bypass them when the caller asked for ifast/float so the supplied
-    // `fdct_quantize_fn` (with method-matching divisors) is used instead.
-    let use_fused_simd: bool = may_use_islow_simd_kernel(fdct_quantize_fn);
-
-    // NEON/AVX2 fused downsample+FDCT+quantize for interior blocks
-    if use_fused_simd && block_x + src_w <= plane_width && block_y + src_h <= plane_height {
-        #[cfg(all(target_arch = "aarch64", feature = "simd"))]
-        {
-            let mut quantized = [0i16; 64];
-            if h_factor == 2 && v_factor == 2 {
-                // SAFETY: NEON is mandatory on AArch64. The checked
-                // 16×16 rectangle lies inside the padded plane.
-                unsafe {
-                    crate::simd::aarch64::neon_downsample_h2v2_fdct_quantize(
-                        plane.as_ptr().add(block_y * plane_width + block_x),
-                        plane_width,
-                        quant_table,
-                        &mut quantized,
-                    );
-                }
-                return quantized;
-            }
-            if h_factor == 2 && v_factor == 1 {
-                // SAFETY: NEON is mandatory on AArch64. The checked
-                // 16×8 rectangle lies inside the padded plane.
-                unsafe {
-                    crate::simd::aarch64::neon_downsample_h2v1_fdct_quantize(
-                        plane.as_ptr().add(block_y * plane_width + block_x),
-                        plane_width,
-                        quant_table,
-                        &mut quantized,
-                    );
-                }
-                return quantized;
-            }
-        }
-        #[cfg(all(target_arch = "x86_64", feature = "simd"))]
-        {
-            if crate::cpu_has!("avx2") {
-                let mut quantized = [0i16; 64];
-                if h_factor == 2 && v_factor == 2 {
-                    // SAFETY: AVX2 was detected above. The checked
-                    // 16×16 rectangle lies inside the padded plane.
-                    unsafe {
-                        crate::simd::x86_64::avx2_downsample_h2v2_fdct_quantize(
-                            plane.as_ptr().add(block_y * plane_width + block_x),
-                            plane_width,
-                            quant_table,
-                            &mut quantized,
-                        );
-                    }
-                    return quantized;
-                }
-                if h_factor == 2 && v_factor == 1 {
-                    // SAFETY: AVX2 was detected above. The checked
-                    // 16×8 rectangle lies inside the padded plane.
-                    unsafe {
-                        crate::simd::x86_64::avx2_downsample_h2v1_fdct_quantize(
-                            plane.as_ptr().add(block_y * plane_width + block_x),
-                            plane_width,
-                            quant_table,
-                            &mut quantized,
-                        );
-                    }
-                    return quantized;
-                }
-            }
-        }
-    }
-
-    // The caller already replicated the edge samples on the MCU grid.
-    // Read the original stride for all sampling factors and DCT methods.
-    let mut block = [0i16; 64];
-    downsample_chroma_block(
-        plane,
-        plane_width,
-        plane_height,
-        block_x,
-        block_y,
-        h_factor,
-        v_factor,
-        &mut block,
-    );
-    let mut quantized = [0i16; 64];
-    fdct_quantize_fn(&mut block, quant_table, &mut quantized);
-    quantized
 }
 
 /// The low nibble gives the magnitude length for AC run/size symbols

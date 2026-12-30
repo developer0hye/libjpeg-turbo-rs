@@ -6876,7 +6876,8 @@ criterion 3 met for FMA, not yet for the Huffman tier.**
   sites in `src/encode/pipeline_impl/` now take the kernel from the plan
   instead of naming the scalar function. That is the mechanism P4-123
   workstream 2 asks for, not a parallel one. The islow-shortcut guard
-  (`dispatch::may_use_islow_simd_kernel`) compares function pointers, so the
+  (`dispatch::may_use_islow_simd_kernel`, removed 2026-12-30 by P4-189)
+  compared function pointers, so the
   twin had to be added to the float list or `-dct float` on an FMA CPU would
   have re-created #330; `mcu::can_use_fused_islow`, a second copy of the same
   pointer comparison, is deleted and its call sites now ask the one guard.
@@ -11650,6 +11651,15 @@ mechanical rather than reviewed.
 
 **GitHub:** [#600](https://github.com/developer0hye/libjpeg-turbo-rs/issues/600) — surfaced by the P4-133 measurement (PR #599).
 
+**Progress (2026-12-30, #603).** x86-64 with AVX2 and FMA has kernels for the
+float transform (`src/simd/x86_64/avx2_encode_float.rs`), which take blocks
+straight from the planes like those of the integer transforms. Their
+coefficients are those of the scalar kernel to the last bit
+(`float_transform_of_rows_of_blocks_matches_scalar_code`). On an Intel
+i5-10400 a whole encode takes 36 to 64% less time than in 0.10.2. What is
+left: a kernel for CPUs without AVX2 or FMA and one for aarch64
+(criterion 1), and the comparison with C's time (criterion 3).
+
 **Motivation.** The P4-133 A/B (`experiments/portable_vs_native_x86_64_2026-09-08.md`)
 timed `BENCH_DCT_METHOD=float` against `cjpeg`-equivalent C at `JDCT_FLOAT`
 on AMD EPYC 7763 and 9V74 runners, from 320×240 up: the portable build is **1.72–1.94×
@@ -11714,9 +11724,22 @@ that `f32::mul_add` cannot be on the hot path.
 **Why deferred.** Documentation only, no runtime effect; filed rather than
 fixed inside #599 because that PR is scoped to the P4-133 measurement.
 
-## P4-189. The islow-Shortcut Guard Infers the DCT Method From Function-Pointer Identity, Which the Language Does Not Guarantee — **OPEN**
+## P4-189. The islow-Shortcut Guard Infers the DCT Method From Function-Pointer Identity, Which the Language Does Not Guarantee — **CLOSED 2026-12-30**
 
 **GitHub:** [#603](https://github.com/developer0hye/libjpeg-turbo-rs/issues/603) — filed 2026-09-08 by the P4-133 second milestone (PR #602); coordinates with [P4-123](#p4-123-architecture-umbrella-codec-plans-c-abi-state-public-boundaries-simd-dispatch--open) workstream 2.
+
+**Closed (2026-12-30).** `BlockDct::new` (`src/encode/pipeline_impl/block_dct.rs`)
+takes the `DctMethod` and chooses the transform, its vector kernels and its
+divisors together. Every path that turns planes of 8-bit samples into blocks
+uses it. The batched coder on AArch64 has its own kernel for the accurate
+transform and asks for the method by name too (`BatchedScan::new`).
+`may_use_islow_simd_kernel` is gone, no code in `src/encode/pipeline_impl/`
+compares function pointers, and the test that Miri had to skip went with the
+function. In its place, `kernel_bounds_tests` compares the kernels of all three
+transforms with scalar code, and
+`issue_603_int_and_fast_match_cjpeg_in_every_mode` compares files with `cjpeg`
+in the sequential, optimized, progressive and arithmetic modes for all eight
+subsamplings.
 
 **Motivation.** `encode::pipeline_impl::dispatch::may_use_islow_simd_kernel`
 — the #330 fix, consulted at seventeen sites in `mcu.rs` / `baseline.rs` /
@@ -11809,6 +11832,16 @@ closed on 2026-09-09 (`tests/miri_once_init.rs` races the first initialisation
 and reaches the losing `compare_exchange` arm). That answer is the criterion's product,
 not a defect in it — a raw count could not have named one of them.
 
+**Progress (2026-12-30, #603).** Six of the root inventory's twenty
+`**none**` rows went with their functions: the three wasm32 kernels that joined
+the forward DCT with something else, `encode_mcu_420_x86_64`,
+`encode_mcu_420_half_chroma` and `encode_ac_sparse_lsb`. The kernels in their
+place name their tests. The fourteen rows left and the thirty-four of the C ABI
+make forty-eight in all. `fdct_quantize_block` and `fdct_quantize_chroma_h2v1`,
+which the note of 2026-10-07 below names, are gone too. Their tests now drive
+the kernels for rows of blocks, and both `kernel_bounds_tests` modules together
+have eleven tests on x86-64.
+
 **Progress (2026-12-05, P4-333).** Two C-ABI rows leave `**none**`:
 `jpeg_alloc_huff_table`'s allocation (criterion 8) and
 `alloc_through_memmgr_or_heap`'s zero-fill (criterion 10), both now asserted by
@@ -11872,7 +11905,7 @@ twins for legs without a sanitizer:
 
 `.github/workflows/sanitizers.yml`'s `asan` and `ubsan` jobs already ran every
 lib unit test; they now also fail on a runner without AVX2 (where these tests
-compare fallbacks) and re-run `-- kernel_bounds_tests`, requiring the six (seven since 2026-11-11, nine
+compare fallbacks) and re-run `-- kernel_bounds_tests`, requiring the six (seven since 2026-11-11, eleven
 since 2026-12-30) x86_64 tests to pass. `tests/sanitizer_coverage_gate.rs` holds that step's
 count to the modules' `#[test]`s and rejects, each driven over a mutation of
 the real workflow: a dropped `pull_request` trigger or an added `paths`
@@ -11898,9 +11931,7 @@ pre-fix failure (derived from the kernel's loop bounds) and the fdct helpers'
 AVX2 arms are evidenced by the CI x86_64 sanitizer jobs only.
 
 **Status (2026-10-07): partial.** Criteria 4 and 5 are met. Criteria 1, 2, 3
-and 6–11 are open, as are `encode_mcu_420_x86_64` sites 2–4 (no criterion
-names them; reaching them needs a `BitWriter` harness) and `local_drain_bits`
-(`--lib` has no test; Miri reaches it through `miri_public_api`).
+and 6–11 are open, as is `local_drain_bits` (`--lib` has no test; Miri reaches it through `miri_public_api`).
 
 Eight clusters are actionable; the rest are qualified `**none**`s (a named
 sub-invariant or a CI leg, not an untested site) and are context.
@@ -11919,12 +11950,17 @@ sub-invariant or a CI leg, not an untested site) and are context.
    `unsafe` can be audited only by reading, never by exercise. If
    `encode_mcu_420_half_chroma` goes, `tests/regression_dct_method_parity.rs`'s
    module doc — which names it as if it were live — is corrected with it.
+   **Two of three are done 2026-12-30:** `encode_ac_sparse_lsb` and
+   `encode_mcu_420_half_chroma` are deleted. `transpose_8x8_i16` is left.
 2. **The three wasm32 fused FDCT kernels** (`wasm_extract_fdct_quantize`,
    `wasm_downsample_h2v2_fdct_quantize`, `wasm_downsample_h2v1_fdct_quantize`
    in `src/simd/wasm32/mod.rs`) gain a `src/simd/simd_parity_tests.rs` entry
    each, against the scalar `fdct_quantize` on a padded plane including the
    stride-boundary window. Their AArch64 and x86_64 twins already have one;
    the two progressive ones have nothing that pins bytes today.
+   **Closed 2026-12-30:** the three kernels are deleted, and
+   `accurate_transform_of_rows_of_blocks_matches_scalar_code` covers the one in
+   their place.
 3. **The SSE2 progressive coefficient preparation's bound** is driven by a
    test: `prepare_ac_first_coeffs` / `prepare_ac_first_sse2` /
    `prepare_ac_refine_coeffs` / `prepare_ac_refine_sse2`
@@ -13348,7 +13384,7 @@ so plainly. **The parity documents do not**:
 callback for coefficient inspection/modification`, and
 `docs/C_API_REFERENCE.md` marks `tjtransform` ✅ with "(all fields incl.
 `custom_filter`)". Both are true of the *Rust* `TransformOptions::custom_filter`
-(`src/transform/mod.rs:166`, applied at `src/api/coefficient.rs:1313`) and false
+(`src/transform/mod.rs:166`, applied at `src/api/coefficient.rs:1319`) and false
 of the C ABI, which is the surface those two documents describe. The two
 sentences are corrected by the pull request that filed this item; the gap they
 were hiding is this one.
@@ -16799,6 +16835,12 @@ table. The following list describes the behavior at filing.
   before using these kernels. The JPEG pipelines still need this work.
   Wasm32 does not read this environment variable.
 
+**Progress (2026-12-30, #603).** The encoder's block transforms now follow the
+variable in every coding mode. Only its colour conversion and transforms of
+single blocks did before. The Huffman coder of single blocks still does not
+read it (the batched one on AArch64 is off with it), nor do the averaging and
+extraction of single blocks in `sampling.rs`.
+
 **Progress (2026-12-28).** Both merged JPEG upsampling routes now use the
 override captured by `decode_routines` when the decoder was constructed.
 The output stage selects the scalar H2V1 and H2V2 functions before entering
@@ -19836,10 +19878,30 @@ than they have to be.
    takes a caller's table. `tests/encode_pipeline_golden.rs` uses a DC table
    with a code of ones only and needs another one.
 
-## P4-349. Quantization Steps That Are Multiples of 8,192 Do Not Give C's File — **OPEN**
+## P4-349. Quantization Steps That Are Multiples of 8,192 Do Not Give C's File — **CLOSED 2026-12-30**
 
 **GitHub:** none. Found in the review of the batched Huffman encoder,
 2026-12-29. 0.10.2 wraps the same way; only `main` was compared.
+
+**Closed (2026-12-30), by another rule than C's.** C has no sound file for these
+steps. A test with black and white blocks and `cjpeg` 3.2.0 showed it: at 8,192
+and 16,384 the sequential file breaks off with "Corrupt JPEG data: bad Huffman
+code" in `djpeg`, `-optimize` and `-progressive` end with "DCT coefficient ...
+out of range", and only `-arithmetic` writes a file. The undivided coefficients
+have more bits than a Huffman code can stand for. So with the accurate
+transform a divisor of 0 now makes every coefficient 0, on every kernel and in
+every mode, which is the quotient by such a step
+(`quant_divisors` in `src/encode/pipeline_impl/quant_divisors.rs`).
+`p4_349_steps_that_are_multiples_of_8192_leave_no_coefficients` checks 8,192,
+16,384 and 24,576, and that 8,191 and 8,193 give C's coefficients. With the
+fast transform nothing changes: a divisor of 0 counts as 1, as in C.
+
+A step of 0, which no JPEG file may have, belongs to it. With the accurate
+transform its coefficients are 0 by the same rule. With the float transform the
+reciprocal was infinite. A build with overflow checks panicked in the quantizer,
+others gave -16,385 or -16,384, and the new AVX2 kernel 32,767. The reciprocal
+is 0 for such a step now (`compute_float_divisors`), and
+`p4_349_a_step_of_0_leaves_no_coefficient` checks both transforms in every mode.
 
 **What it is.** The accurate integer DCT divides by eight times the step, kept
 in 16 bits as in C, so these steps become a divisor of 0. C takes 0 as 1 and
@@ -19880,20 +19942,17 @@ is built with 1.101.0 instead of 1.98.0, all differences between the two
 compilers together.
 
 The AVX2 kernels for colour conversion, upsampling to colours, merged
-upsampling, gray rows and the inverse DCT of ordinary blocks are out of it
-since 2026-12-30: their packs and shuffles are functions of one `asm!`
+upsampling, gray rows, the integer forward DCTs and the inverse DCT of ordinary
+blocks are out of it since 2026-12-30: their packs and shuffles are functions of one `asm!`
 instruction each (`src/simd/x86_64/ymm.rs`).
 
 **What is left**, needless clamps with 1.98.0 by function: 24 in
-`idct_as_in_c`, the inverse DCT of damaged and other rare blocks, 24 in each
-forward DCT (`avx2_fdct_islow`, `avx2_extract_fdct_quantize`,
-`avx2_downsample_h2v1_fdct_quantize`, `avx2_downsample_h2v2_fdct_quantize`),
-12 in each colour conversion of the encoder
-(`avx2_color_encode.rs`), 16 to 24 in `sse2_idct_islow_core`, 6 in
+`idct_as_in_c`, the inverse DCT of damaged and other rare blocks, 12 in each
+colour conversion of the encoder (`avx2_color_encode.rs`), 16 to 24 in `sse2_idct_islow_core`, 6 in
 `sse2_ycbcr_to_rgb_row`, 2 in each SSE2 upsampling kernel. The AVX2
-upsampling rows, which RGB565 output still uses, and
-`avx2_downsample_h2v2_plane` have no clamps but use the same intrinsics. Not
-looked at: the narrowing intrinsics of WebAssembly and NEON.
+upsampling rows, which RGB565 output still uses, have no clamps but use the
+same intrinsics. Not looked at: the unpacks and shuffles of
+`avx2_encode_float.rs`, and the narrowing intrinsics of WebAssembly and NEON.
 
 **Acceptance criteria.**
 
@@ -20012,3 +20071,61 @@ well for the largest steps.
 **Acceptance criteria.** The six files decode like `djpeg` at all 16 scales, on
 x86-64 and AArch64, and in a build without vector kernels like `djpeg` with
 `JSIMD_FORCENONE=1`. Ordinary pictures take no more time at 1/8.
+
+## P4-367. Progressive 4:2:2 and 4:2:0 Files From WebAssembly Differed From Those of Other Targets — **CLOSED 2026-12-30**
+
+**GitHub:** none. Found on 2026-12-30 by a comparison of all encoder modes
+between NEON, AVX2, scalar code and WebAssembly with `simd128`.
+
+**What it was.** Progressive encodes average the chroma of 2x1 and 2x2 samples
+in the kernel that transforms it. The `simd128` kernels rounded every average
+the same way, where `h2v1_downsample` and `h2v2_downsample` (`jcsample.c`) round
+down in even columns and up in odd ones. So the coefficients differed, in files
+that every decoder reads. 13 of 318 groups of settings were concerned, all
+progressive with 4:2:2 or 4:2:0. By reading its tag, 0.10.2 does the same.
+
+**Repair.** The average is made as in C. In the same comparison none of 204,600
+encodes differs from NEON's now, and none of those with AVX2 or scalar code.
+`accurate_transform_of_rows_of_blocks_matches_scalar_code`
+(`src/encode/pipeline_impl/kernel_bounds_tests.rs`) covers the kernels, on
+wasm32 in the WASM workflow.
+
+## P4-369. libjpeg-turbo's SSE2 Code for the Fast Forward DCT Overflows in Black and White Blocks, and `DctMethod::IsFast` Does Not — **CLOSED 2026-12-30, a deliberate difference**
+
+**GitHub:** none. Found while the vector kernels of the fast transform were
+written (#603).
+
+**What it is.** `jfdctfst-sse2.asm` multiplies `v << 2` by a constant and keeps
+the upper half. In 16 bits that overflows for `v` from 8,192 on, which the
+second pass reaches in blocks of black and white samples. A gray picture of
+1024x1024 whose 16,384 blocks have signs of their own, coded by `cjpeg -dct
+fast` of libjpeg-turbo 3.2.0 for x86-64: 20 blocks break, their samples are off
+by up to 255, and at quality 95 the whole picture has 33.9 dB instead of
+43.9 dB. With `JSIMD_FORCENONE=1`, and on an Apple M2, `cjpeg` gets all blocks
+right.
+
+**Decision.** Every kernel here multiplies without the shift
+(`times` in `src/simd/x86_64/avx2_encode_blocks.rs`), so the file is the one of
+C's scalar code on every machine. 0.10.2 gave the same.
+`p4_369_fast_transform_does_not_overflow_in_black_and_white_blocks`
+(`tests/regression_dct_method_parity.rs`) compares that picture's file with
+`cjpeg` at two qualities. Decoding with the fast inverse DCT is another matter
+(P4-358).
+
+## P4-370. Optimized Files With Quantization Steps Above 255 Declared a Baseline Frame — **CLOSED 2026-12-30**
+
+**GitHub:** none. Found on 2026-12-30 in the review of the encoder's vector
+kernels (#603). 0.10.2 has it too.
+
+**What it was.** A baseline frame (SOF0) allows quantization tables of 8 bits.
+For a table with a step above 255 `cjpeg` declares an extended sequential frame
+(SOF1, `emit_sof` in `write_frame_header`, `jcmarker.c`), and so did
+`baseline.rs`. `optimized.rs` always wrote SOF0. The two files differ in that one
+byte. `djpeg` reads both without a warning, so the tests with `-strict` did not
+show it.
+
+**Repair.** Both modes ask `sequential_frame_header`
+(`src/encode/marker_writer.rs`), and
+`steps_above_255_give_the_file_of_cjpeg_in_every_mode`
+(`tests/regression_dct_method_parity.rs`) compares whole files with `cjpeg` in
+the sequential, optimized, progressive and arithmetic modes.

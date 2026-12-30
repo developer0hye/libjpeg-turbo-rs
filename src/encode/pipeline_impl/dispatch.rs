@@ -1,7 +1,7 @@
 // libjpeg-turbo-rs: alloc prelude (no_std support, issue #356)
 //! Shared encoder dispatch and option resolution.
 
-use super::{color, tables, QuantDivisors};
+use super::{color, tables};
 
 /// Resolves the luma/chroma quantization tables for a component pair.
 ///
@@ -20,51 +20,6 @@ pub(super) fn resolve_quant_tables(
         None => tables::quality_scale_quant_table(&tables::STD_CHROMINANCE_QUANT_TABLE, quality),
     };
     (luma, chroma)
-}
-
-/// Whether the fused SIMD extract+FDCT+quantize kernels may be used.
-///
-/// Those kernels hardcode the **islow** transform. The `ifast` and `float`
-/// methods come with divisor tables scaled for their own transforms, so
-/// feeding islow coefficients to them mis-scales every output by the AA&N
-/// factor — which is how `-dct fast` ended up both lower quality and larger
-/// than C's (#330). Callers that hold a `fdct_quantize_fn` must therefore ask
-/// this before taking a SIMD shortcut.
-///
-/// The float method has more than one kernel — the scalar reference and, on
-/// x86_64 with FMA, its `target_feature` twin (P4-133) — so this is the one
-/// place that enumerates them.
-#[inline]
-pub(super) fn may_use_islow_simd_kernel(
-    fdct_quantize_fn: fn(&mut [i16; 64], &QuantDivisors, &mut [i16; 64]),
-) -> bool {
-    let kernel: *const () = fdct_quantize_fn as *const ();
-    let is_ifast: bool = core::ptr::eq(
-        kernel,
-        crate::simd::scalar::scalar_fdct_ifast_quantize as *const (),
-    );
-    let is_float: bool = core::ptr::eq(
-        kernel,
-        crate::simd::scalar::scalar_fdct_float_quantize as *const (),
-    ) || is_fma_float_twin(kernel);
-    !is_ifast && !is_float
-}
-
-/// Whether `kernel` is the x86_64 FMA twin of the float FDCT kernel.
-#[cfg(all(target_arch = "x86_64", feature = "simd"))]
-#[inline]
-fn is_fma_float_twin(kernel: *const ()) -> bool {
-    core::ptr::eq(
-        kernel,
-        crate::simd::x86_64::fma_fdct::fma_fdct_float_quantize as *const (),
-    )
-}
-
-/// No FMA twin exists off x86_64; the scalar kernel is the only float kernel.
-#[cfg(not(all(target_arch = "x86_64", feature = "simd")))]
-#[inline]
-fn is_fma_float_twin(_kernel: *const ()) -> bool {
-    false
 }
 
 /// Color conversion function: (pixels, y, cb, cr, width).
@@ -146,51 +101,9 @@ fn select_bgra_to_ycbcr_fn() -> ColorConvertRowFn {
     color::bgra_to_ycbcr_row_scalar
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_arch = "x86_64", feature = "simd"))]
 mod tests {
     use super::*;
-
-    /// P4-133 (#464): the float-DCT kernel now has an FMA twin. The one guard
-    /// that decides "may the fused islow SIMD kernel replace the requested
-    /// transform?" compares function pointers, so the twin must be rejected
-    /// exactly like the scalar float kernel — otherwise `-dct float` on an
-    /// FMA CPU would silently get islow coefficients fed to float divisors,
-    /// the #330 defect all over again.
-    ///
-    /// Not run under Miri: it deliberately gives a function a fresh address
-    /// on each pointer cast, which the language permits, so a guard built on
-    /// `ptr::eq` of kernels cannot hold there. That the guard *is* built on
-    /// pointer identity is P4-189 (#603); this test stays live on every real
-    /// target until that lands.
-    #[cfg_attr(
-        miri,
-        ignore = "fn-pointer identity is non-unique under Miri by design; the guard's redesign is P4-189 / #603"
-    )]
-    #[test]
-    fn float_and_ifast_kernels_never_unlock_the_islow_simd_shortcut() {
-        let enc_simd = crate::simd::detect_encoder();
-        assert!(
-            may_use_islow_simd_kernel(enc_simd.fdct_quantize),
-            "the islow kernel the plan installs must keep the SIMD shortcut"
-        );
-        assert!(!may_use_islow_simd_kernel(
-            crate::simd::scalar::scalar_fdct_ifast_quantize
-        ));
-        assert!(!may_use_islow_simd_kernel(
-            crate::simd::scalar::scalar_fdct_float_quantize
-        ));
-        assert!(
-            !may_use_islow_simd_kernel(enc_simd.fdct_float_quantize),
-            "whatever float kernel the plan installed on this CPU must not \
-             unlock the islow shortcut"
-        );
-
-        #[cfg(all(target_arch = "x86_64", feature = "simd"))]
-        {
-            let fma_twin = crate::simd::x86_64::fma_fdct::fma_fdct_float_quantize;
-            assert!(!may_use_islow_simd_kernel(fma_twin));
-        }
-    }
 
     /// P4-133 (#464) criterion 2: the FMA twin of the float FDCT+quantise
     /// kernel must be bit-identical to the scalar reference on every block,
@@ -204,7 +117,6 @@ mod tests {
     /// Uses the encoder's real divisor builder over Annex K tables at five
     /// qualities, so the compared values are the ones `cjpeg -dct float`
     /// parity rests on.
-    #[cfg(all(target_arch = "x86_64", feature = "simd"))]
     #[test]
     fn fma_float_fdct_twin_is_bit_identical_to_the_scalar_kernel() {
         use crate::simd::scalar::scalar_fdct_float_quantize;
@@ -231,8 +143,8 @@ mod tests {
                 &tables::STD_CHROMINANCE_QUANT_TABLE,
             ] {
                 let scaled: [u16; 64] = tables::quality_scale_quant_table(table, quality);
-                let divisors: QuantDivisors =
-                    super::super::quant_divisors::scale_quant_for_fdct(&scaled);
+                let divisors: crate::simd::QuantDivisors =
+                    super::super::quant_divisors::quant_divisors(crate::DctMethod::Float, &scaled);
 
                 for block_index in 0..400usize {
                     let mut block: [i16; 64] = [0i16; 64];

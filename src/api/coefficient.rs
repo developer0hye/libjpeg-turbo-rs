@@ -294,6 +294,12 @@ pub fn read_coefficients(data: &[u8]) -> Result<JpegCoefficients> {
     )?;
 
     let frame = &metadata.frame;
+    // As in `jpeg_read_coefficients` (jdtrans.c:51-52).
+    if frame.is_lossless {
+        return Err(JpegError::Unsupported(
+            "a lossless JPEG has no DCT coefficients".into(),
+        ));
+    }
 
     let max_h = frame
         .components

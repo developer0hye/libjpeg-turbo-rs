@@ -1,7 +1,8 @@
+use super::block_dct::{BlockDct, Plane};
+use super::mcu::{McuScan, ScanCoder, ScanComponent};
 use super::{
-    build_huff_table, checked_span, encode_single_block, format, marker_writer,
-    scale_quant_for_fdct, tables, vec, BitWriter, HuffTable, JpegError, QuantDivisors, Result,
-    Subsampling, ToString, Vec,
+    build_huff_table, checked_span, format, marker_writer, tables, vec, BitWriter, DctMethod,
+    HuffTable, JpegError, Result, Subsampling, ToString, Vec,
 };
 
 /// Compress JPEG from raw downsampled component planes.
@@ -85,8 +86,9 @@ pub fn compress_raw(
         tables::quality_scale_quant_table(&tables::STD_LUMINANCE_QUANT_TABLE, quality);
     let chroma_quant: [u16; 64] =
         tables::quality_scale_quant_table(&tables::STD_CHROMINANCE_QUANT_TABLE, quality);
-    let luma_divisors: QuantDivisors = scale_quant_for_fdct(&luma_quant);
-    let chroma_divisors: QuantDivisors = scale_quant_for_fdct(&chroma_quant);
+    let enc_simd = crate::simd::detect_encoder();
+    let luma_dct: BlockDct = BlockDct::new(&enc_simd, DctMethod::IsLow, &luma_quant);
+    let chroma_dct: BlockDct = BlockDct::new(&enc_simd, DctMethod::IsLow, &chroma_quant);
     let dc_luma_table: HuffTable =
         build_huff_table(&tables::DC_LUMINANCE_BITS, &tables::DC_LUMINANCE_VALUES);
     let ac_luma_table: HuffTable =
@@ -95,97 +97,32 @@ pub fn compress_raw(
         build_huff_table(&tables::DC_CHROMINANCE_BITS, &tables::DC_CHROMINANCE_VALUES);
     let ac_chroma_table: HuffTable =
         build_huff_table(&tables::AC_CHROMINANCE_BITS, &tables::AC_CHROMINANCE_VALUES);
-    let (mcu_w, mcu_h): (usize, usize) = if is_grayscale {
-        (8, 8)
-    } else {
-        match subsampling {
-            Subsampling::S444 | Subsampling::Unknown => (8, 8),
-            Subsampling::S422 => (16, 8),
-            Subsampling::S420 => (16, 16),
-            Subsampling::S440 => (8, 16),
-            Subsampling::S411 => (32, 8),
-            Subsampling::S441 => (8, 32),
-            Subsampling::S410 => (32, 16),
-            Subsampling::S24 => (16, 32),
-        }
-    };
-    let mcus_x: usize = image_width.div_ceil(mcu_w);
-    let mcus_y: usize = image_height.div_ceil(mcu_h);
-    let enc_simd = crate::simd::detect_encoder();
-    let fdct_quantize_fn = enc_simd.fdct_quantize;
+    let (h, v): (usize, usize) = (h_samp.into(), v_samp.into());
+    let mcus_x: usize = image_width.div_ceil(8 * h);
+    let mcus_y: usize = image_height.div_ceil(8 * v);
+
+    let raw_planes: Vec<Plane> = (0..planes.len())
+        .map(|i| Plane::whole(planes[i], plane_widths[i], plane_heights[i]))
+        .collect();
+    let components: Vec<ScanComponent> = raw_planes
+        .iter()
+        .enumerate()
+        .map(|(i, plane)| ScanComponent {
+            dct: if i == 0 { &luma_dct } else { &chroma_dct },
+            step: (1, 1),
+            factors: if i == 0 { (h, v) } else { (1, 1) },
+            size: (plane.width.div_ceil(8), plane.height.div_ceil(8)),
+        })
+        .collect();
+    let mut tables: Vec<[&HuffTable; 2]> = vec![[&dc_chroma_table, &ac_chroma_table]; planes.len()];
+    tables[0] = [&dc_luma_table, &ac_luma_table];
     let mut bit_writer: BitWriter = BitWriter::for_frame(image_width, image_height);
-    let mut prev_dc_y: i16 = 0;
-    let mut prev_dc_cb: i16 = 0;
-    let mut prev_dc_cr: i16 = 0;
-    for mcu_row in 0..mcus_y {
-        for mcu_col in 0..mcus_x {
-            let x0: usize = mcu_col * mcu_w;
-            let y0: usize = mcu_row * mcu_h;
-            if is_grayscale {
-                encode_single_block(
-                    planes[0],
-                    plane_widths[0],
-                    plane_heights[0],
-                    x0,
-                    y0,
-                    &luma_divisors,
-                    &dc_luma_table,
-                    &ac_luma_table,
-                    &mut bit_writer,
-                    &mut prev_dc_y,
-                    fdct_quantize_fn,
-                );
-            } else {
-                let h: usize = h_samp as usize;
-                let v: usize = v_samp as usize;
-                for vy in 0..v {
-                    for hx in 0..h {
-                        encode_single_block(
-                            planes[0],
-                            plane_widths[0],
-                            plane_heights[0],
-                            x0 + hx * 8,
-                            y0 + vy * 8,
-                            &luma_divisors,
-                            &dc_luma_table,
-                            &ac_luma_table,
-                            &mut bit_writer,
-                            &mut prev_dc_y,
-                            fdct_quantize_fn,
-                        );
-                    }
-                }
-                let chroma_x: usize = x0 / h;
-                let chroma_y: usize = y0 / v;
-                encode_single_block(
-                    planes[1],
-                    plane_widths[1],
-                    plane_heights[1],
-                    chroma_x,
-                    chroma_y,
-                    &chroma_divisors,
-                    &dc_chroma_table,
-                    &ac_chroma_table,
-                    &mut bit_writer,
-                    &mut prev_dc_cb,
-                    fdct_quantize_fn,
-                );
-                encode_single_block(
-                    planes[2],
-                    plane_widths[2],
-                    plane_heights[2],
-                    chroma_x,
-                    chroma_y,
-                    &chroma_divisors,
-                    &dc_chroma_table,
-                    &ac_chroma_table,
-                    &mut bit_writer,
-                    &mut prev_dc_cr,
-                    fdct_quantize_fn,
-                );
-            }
-        }
-    }
+    let mut coder: ScanCoder = ScanCoder::new(tables, 0);
+    McuScan::new(components, mcus_x).transform_picture(
+        &raw_planes,
+        mcus_y,
+        |scan, blocks, mcus| coder.code(&mut bit_writer, scan, blocks, mcus),
+    );
     bit_writer.flush();
     let mut output: Vec<u8> = Vec::with_capacity(bit_writer.data().len() + 1024);
     marker_writer::write_soi(&mut output);

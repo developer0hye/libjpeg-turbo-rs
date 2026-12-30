@@ -195,9 +195,8 @@ impl BitWriter {
 
     /// The x86_64 AC tier this writer resolved when it was built.
     ///
-    /// The hoisted MCU paths read it once next to [`Self::begin_block`] —
-    /// per MCU in `mcu.rs`'s four `encode_mcu_*` paths, per MCU row in the
-    /// `baseline.rs` 4:2:0 fast path — and hand it to
+    /// `ScanCoder::code` in `pipeline_impl/mcu.rs` reads it next to
+    /// [`Self::begin_block`] and hands it to
     /// [`HuffmanEncoder::encode_block_hoisted`] alongside the other hoisted
     /// state.
     #[cfg(all(target_arch = "x86_64", feature = "simd"))]
@@ -220,6 +219,13 @@ impl BitWriter {
         unsafe {
             self.buf.set_len(self.pos);
         }
+    }
+
+    /// Bytes that fit into the buffer before it has to grow.
+    #[cfg(all(target_arch = "x86_64", feature = "simd"))]
+    #[inline]
+    pub(crate) fn spare_capacity(&self) -> usize {
+        self.buf.capacity() - self.pos
     }
 
     /// Ensure at least `additional` bytes of spare capacity, growing if needed.
@@ -782,9 +788,8 @@ impl HuffmanEncoder {
     /// Encode a block using already-hoisted BitWriter state.
     ///
     /// Avoids the begin_block/end_block overhead, allowing MCU-level hoisting
-    /// where one begin/end pair covers all blocks in the MCU (or, in the
-    /// `baseline.rs` 4:2:0 fast path, in the MCU row). `ac_tier` is part of
-    /// that hoisted state: the caller reads it from the same writer
+    /// where one begin/end pair covers all blocks in the MCU. `ac_tier` is part
+    /// of that hoisted state: the caller reads it from the same writer
     /// ([`BitWriter::ac_tier`]) once, next to `begin_block`, so the tier the
     /// writer resolved when the operation was planned is what every block
     /// under that begin/end pair takes.
@@ -1062,68 +1067,6 @@ unsafe fn encode_ac_x86_64_bmi1_lzcnt_bmi2(
     unsafe { encode_ac_x86_64_body(pb, fb, buf, coeffs_zigzag, ac_table) }
 }
 
-/// AC emit loop with pre-loaded table pointers and minimal live variables.
-///
-/// Superseded by `encode_ac_corrected_lsb` for the x86_64 path, which uses
-/// pre-computed sign-corrected coefficients. Kept for reference/fallback.
-///
-/// # Safety
-/// `pb`, `fb`, `buf` must be valid hoisted state.
-#[cfg(all(target_arch = "x86_64", feature = "simd"))]
-#[allow(dead_code)]
-unsafe fn encode_ac_sparse_lsb(
-    pb: &mut u64,
-    fb: &mut i32,
-    buf: &mut *mut u8,
-    coeffs_zigzag: &[i16; 64],
-    mut bitmap: u64,
-    ac_table: &HuffTable,
-) {
-    unsafe {
-        let ehufco: *const u16 = ac_table.ehufco.as_ptr();
-        let ehufsi: *const u8 = ac_table.ehufsi.as_ptr();
-        let coeffs: *const i16 = coeffs_zigzag.as_ptr();
-
-        let mut prev_pos: u32 = 0;
-        while bitmap != 0 {
-            let pos: u32 = bitmap.trailing_zeros();
-            let run: u32 = pos - prev_pos - 1;
-            prev_pos = pos;
-
-            // Emit ZRL for long runs
-            let mut r: u32 = run;
-            while r >= 16 {
-                local_put_bits(pb, fb, buf, *ehufco.add(0xF0) as u32, *ehufsi.add(0xF0));
-                r -= 16;
-            }
-
-            // Load coefficient, use NBITS table + branchless complement
-            let ac: i16 = *coeffs.add(pos as usize);
-            let nbits: u32 = *JPEG_NBITS.as_ptr().add(ac as u16 as usize) as u32;
-            let sign: i16 = ac >> 15;
-            let mag: u32 = (ac.wrapping_add(sign) as u16 as u32) & ((1u32 << nbits) - 1);
-
-            // Emit combined Huffman code + magnitude
-            let symbol: u32 = (r << 4) | nbits;
-            let huff_code: u32 = *ehufco.add(symbol as usize) as u32;
-            let huff_size: u32 = *ehufsi.add(symbol as usize) as u32;
-            local_put_bits(
-                pb,
-                fb,
-                buf,
-                (huff_code << nbits) | mag,
-                (huff_size + nbits) as u8,
-            );
-
-            bitmap &= bitmap - 1;
-        }
-
-        if prev_pos < 63 {
-            local_put_bits(pb, fb, buf, *ehufco.add(0x00) as u32, *ehufsi.add(0x00));
-        }
-    }
-}
-
 /// AC emit loop using pre-computed sign-corrected coefficients.
 ///
 /// Reads from the `t[64]` array (ones' complement for negatives) populated
@@ -1131,9 +1074,6 @@ unsafe fn encode_ac_sparse_lsb(
 /// Uses `JPEG_NBITS_CORRECTED` table which maps corrected values directly
 /// to bit categories, matching C libjpeg-turbo's negative-indexed
 /// `jpeg_nbits_table` semantics.
-///
-/// Compared to `encode_ac_sparse_lsb`, this eliminates 2 scalar ops per
-/// non-zero coefficient (arithmetic shift + wrapping_add for sign correction).
 ///
 /// # Safety
 /// `pb`, `fb`, `buf` must be valid hoisted state.

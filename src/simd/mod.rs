@@ -24,7 +24,7 @@
 // `SimdRoutines` for which fields that covers and why the rest are exempt.
 pub(crate) mod scalar;
 
-use crate::common::types::PixelFormat;
+use crate::common::types::{DctMethod, PixelFormat};
 
 #[cfg(test)]
 mod kernel_bounds_tests;
@@ -293,6 +293,52 @@ pub struct QuantDivisors {
     pub float_divisors_zigzag: [f32; 64],
 }
 
+/// Transforms and quantizes blocks that lie side by side in a plane.
+///
+/// `samples` is the plane from the first sample of the first block on and
+/// `stride` the distance of two rows. `output` gets the coefficients of each
+/// block in zigzag order. A kernel of this type checks the lengths itself and
+/// panics if the plane ends inside a block.
+pub(crate) type BlockRowKernel =
+    fn(samples: &[u8], stride: usize, quant: &QuantDivisors, output: &mut [[i16; 64]]);
+
+/// The [`BlockRowKernel`]s that this build and CPU have for one transform.
+///
+/// The names say how many columns and rows of the plane make one sample of a
+/// block. Their average is rounded as in `jcsample.c`.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct BlockRowKernels {
+    pub(crate) h1v1: Option<BlockRowKernel>,
+    pub(crate) h2v1: Option<BlockRowKernel>,
+    pub(crate) h2v2: Option<BlockRowKernel>,
+}
+
+/// The first `N` samples of `LINES` lines of a plane, `stride` apart.
+///
+/// # Panics
+///
+/// When `samples` ends before the last of them.
+#[allow(dead_code)] // Only vector kernels use it, and not every build has some.
+#[inline(always)]
+pub(crate) fn block_lines<const N: usize, const LINES: usize>(
+    samples: &[u8],
+    stride: usize,
+) -> [&[u8; N]; LINES] {
+    let end: Option<usize> = (LINES - 1)
+        .checked_mul(stride)
+        .and_then(|last| last.checked_add(N));
+    assert!(
+        end.is_some_and(|end| end <= samples.len()),
+        "the plane ends inside a block"
+    );
+    core::array::from_fn(|line| {
+        // SAFETY: `line` is below `LINES`, so the `N` samples from
+        // `line * stride` on end at `end` at the latest, which lies inside
+        // `samples` (checked above).
+        unsafe { &*samples.as_ptr().add(line * stride).cast::<[u8; N]>() }
+    })
+}
+
 /// Function-pointer dispatch table for SIMD-accelerated encode operations.
 ///
 /// Field visibility follows the same rule as [`SimdRoutines`]: `fdct_quantize`
@@ -321,11 +367,20 @@ pub struct EncoderSimdRoutines {
     /// but for the `cjpeg -dct float` transform, paired with
     /// [`QuantDivisors::float_divisors`].
     ///
-    /// Scalar on every backend today (P4-187 tracks the SIMD port). On x86_64
-    /// it is the FMA-compiled twin of the scalar kernel when the CPU has FMA,
-    /// chosen here once per kernel set rather than per block (P4-133, #464).
+    /// A vector kernel on x86_64 with AVX2 and FMA. With FMA alone it is the
+    /// FMA-compiled twin of the scalar kernel, chosen here once per kernel set
+    /// rather than per block (P4-133, #464), and elsewhere the scalar kernel
+    /// (P4-187).
     pub fdct_float_quantize:
         fn(input: &mut [i16; 64], quant: &QuantDivisors, output: &mut [i16; 64]),
+
+    /// [`Self::fdct_quantize`] with the fast transform (`DctMethod::IsFast`)
+    /// and divisors that were made for it.
+    pub(crate) fdct_ifast_quantize:
+        fn(input: &mut [i16; 64], quant: &QuantDivisors, output: &mut [i16; 64]),
+
+    /// The kernels that read blocks straight from a plane.
+    pub(crate) block_rows: fn(method: DctMethod) -> BlockRowKernels,
 }
 
 impl EncoderSimdRoutines {

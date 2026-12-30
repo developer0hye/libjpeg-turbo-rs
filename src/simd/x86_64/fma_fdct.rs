@@ -10,7 +10,9 @@
 //! turns each call into one `vfmadd`. The coefficients cannot change:
 //! `mul_add` is a single-rounding fused operation by contract whether libm
 //! emulates it or the CPU executes it, so the twin is bit-identical to the
-//! scalar kernel and the existing `cjpeg -dct float` parity suites prove it.
+//! scalar kernel, which
+//! `fma_float_fdct_twin_is_bit_identical_to_the_scalar_kernel` checks. A CPU
+//! that has AVX2 as well runs `avx2_encode_float.rs` instead.
 //! (On `no_std` the shim is an unfused `a * b + c` in both copies and
 //! `cpu_has!` answers from `target_feature`, so a `+fma` `no_std` build
 //! installs a twin that is still identical to its scalar sibling.)

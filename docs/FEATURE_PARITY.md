@@ -140,7 +140,7 @@
 
 ### DCT Method
 - [x] `JDCT_ISLOW` — Accurate integer DCT
-- [x] `JDCT_IFAST` — Fast integer DCT (`DctMethod::IsFast`)
+- [x] `JDCT_IFAST` — Fast integer DCT (`DctMethod::IsFast`); in blocks that overflow in upstream's x86-64 code the file is that of its scalar code (P4-369)
 - [x] `JDCT_FLOAT` — Floating-point DCT (`DctMethod::Float`)
 - [ ] Classic scanline `dct_method` forwarding — native methods are ready; classic lossy output remains P4-86
 

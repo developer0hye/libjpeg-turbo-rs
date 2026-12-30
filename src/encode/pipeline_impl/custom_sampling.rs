@@ -1,7 +1,8 @@
+use super::block_dct::{BlockDct, Plane};
+use super::mcu::ScanComponent;
 use super::{
-    convert_to_ycbcr, extract_block, format, resolve_quant_tables, scale_quant_for_fdct,
-    scale_quant_for_ifast, vec, DctMethod, ImageLayout, JpegError, PixelFormat, QuantDivisors,
-    Result, ToString, Vec,
+    convert_to_ycbcr, format, resolve_quant_tables, vec, DctMethod, ImageLayout, JpegError,
+    PixelFormat, Result, ToString, Vec,
 };
 use crate::api::coefficient::{
     write_coefficients_from_custom, CoefficientBlockSource, ComponentCoefficients, JpegCoefficients,
@@ -86,9 +87,8 @@ pub(crate) struct CustomSamplingFrame {
     components: Vec<ComponentGeometry>,
     luma_quant: [u16; 64],
     chroma_quant: [u16; 64],
-    luma_divisors: QuantDivisors,
-    chroma_divisors: QuantDivisors,
-    fdct_quantize_fn: fn(&mut [i16; 64], &QuantDivisors, &mut [i16; 64]),
+    luma_dct: BlockDct,
+    chroma_dct: BlockDct,
 }
 
 impl CustomSamplingFrame {
@@ -198,23 +198,9 @@ impl CustomSamplingFrame {
 
         let (luma_quant, chroma_quant): ([u16; 64], [u16; 64]) =
             resolve_quant_tables(custom_quant, quality);
-        let divisors_for = |table: &[u16; 64]| -> QuantDivisors {
-            if dct_method == DctMethod::IsFast {
-                scale_quant_for_ifast(table)
-            } else {
-                scale_quant_for_fdct(table)
-            }
-        };
-        let luma_divisors: QuantDivisors = divisors_for(&luma_quant);
-        let chroma_divisors: QuantDivisors = divisors_for(&chroma_quant);
-
         let enc_simd = crate::simd::detect_encoder();
-        let fdct_quantize_fn: fn(&mut [i16; 64], &QuantDivisors, &mut [i16; 64]) = match dct_method
-        {
-            DctMethod::IsLow => enc_simd.fdct_quantize,
-            DctMethod::IsFast => crate::simd::scalar::scalar_fdct_ifast_quantize,
-            DctMethod::Float => enc_simd.fdct_float_quantize,
-        };
+        let luma_dct: BlockDct = BlockDct::new(&enc_simd, dct_method, &luma_quant);
+        let chroma_dct: BlockDct = BlockDct::new(&enc_simd, dct_method, &chroma_quant);
 
         let planes: Vec<Vec<u8>> = if rgb_direct || cmyk {
             (0..num_components)
@@ -267,9 +253,8 @@ impl CustomSamplingFrame {
             components,
             luma_quant,
             chroma_quant,
-            luma_divisors,
-            chroma_divisors,
-            fdct_quantize_fn,
+            luma_dct,
+            chroma_dct,
         })
     }
 
@@ -365,38 +350,23 @@ impl CustomSamplingFrame {
             );
         }
 
-        let divisors: &QuantDivisors = if ci == 0 || self.rgb_direct || self.cmyk {
-            &self.luma_divisors
-        } else {
-            &self.chroma_divisors
+        let component: ScanComponent = ScanComponent {
+            dct: if ci == 0 || self.rgb_direct || self.cmyk {
+                &self.luma_dct
+            } else {
+                &self.chroma_dct
+            },
+            step: (1, 1),
+            factors: (h, v),
+            size: (geometry.width_in_blocks, geometry.height_in_blocks),
         };
-        let blocks_x: usize = self.mcus_x * h;
-        let mut previous_dc: i16 = 0;
-        for mcu_x in 0..self.mcus_x {
-            for block_row in 0..v {
-                for block_col in 0..h {
-                    let bx: usize = mcu_x * h + block_col;
-                    let by: usize = mcu_y * v + block_row;
-                    let block: &mut [i16; 64] = &mut blocks[block_row * blocks_x + bx];
-                    *block = [0i16; 64];
-                    if bx < geometry.width_in_blocks && by < geometry.height_in_blocks {
-                        let mut samples: [i16; 64] = [0i16; 64];
-                        extract_block(
-                            band,
-                            band_width,
-                            band_height,
-                            bx * 8,
-                            block_row * 8,
-                            &mut samples,
-                        );
-                        (self.fdct_quantize_fn)(&mut samples, divisors, block);
-                    } else {
-                        block[0] = previous_dc;
-                    }
-                    previous_dc = block[0];
-                }
-            }
-        }
+        let plane: Plane = Plane {
+            samples: band,
+            width: band_width,
+            height: band_height,
+            top: mcu_y * band_height,
+        };
+        component.transform(plane, mcu_y, 0..self.mcus_x, &mut 0, blocks);
     }
 
     /// Every component's quantized blocks for the whole frame, for the

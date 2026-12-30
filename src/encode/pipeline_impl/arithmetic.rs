@@ -1,9 +1,10 @@
+use super::block_dct::{BlockDct, Plane};
+use super::mcu::{frame_components, transform_planes, McuScan, Restarts};
 use super::{
-    convert_to_ycbcr, convert_to_ycbcr_padded, downsample_chroma_block, extract_block, format,
-    gather_block, gather_downsampled_block, inject_metadata, is_y_dummy, marker_writer,
-    pad_plane_to_mcu_grid, resolve_quant_tables, scale_quant_for_fdct, scale_quant_for_ifast, vec,
-    CompLayout, CompressParams, DctMethod, ImageLayout, JpegError, PixelFormat, ProgressiveScan,
-    QuantDivisors, Result, ScanScript, Subsampling, ToString, Vec,
+    convert_to_ycbcr, convert_to_ycbcr_padded, format, inject_metadata, marker_writer,
+    pad_plane_to_mcu_grid, resolve_quant_tables, vec, CompLayout, CompressParams, DctMethod,
+    ImageLayout, JpegError, PixelFormat, ProgressiveScan, Result, ScanScript, Subsampling,
+    ToString, Vec,
 };
 
 /// Compress with arithmetic entropy coding (SOF9).
@@ -106,41 +107,21 @@ fn compress_arithmetic_inner(
 
     let enc_simd = crate::simd::detect_encoder();
 
-    // Generate quantization tables. ifast pre-applies AA&N scaling so its
-    // divisors fold the AA&N constants in (paired with `fdct_ifast_raw`);
-    // islow/float keep the simple `quant * 8` divisors. Float routes the
-    // per-coefficient `1 / (q · aan_row · aan_col · 8)` value through
-    // `QuantDivisors::float_divisors`.
     let (luma_quant, chroma_quant) = resolve_quant_tables(custom_quant, quality);
     // All three JCS_RGB components use quantization slot 0.
     let chroma_quant: [u16; 64] = if direct_rgb { luma_quant } else { chroma_quant };
-    let luma_divisors = if dct_method == DctMethod::IsFast {
-        scale_quant_for_ifast(&luma_quant)
-    } else {
-        scale_quant_for_fdct(&luma_quant)
-    };
-    let chroma_divisors = if dct_method == DctMethod::IsFast {
-        scale_quant_for_ifast(&chroma_quant)
-    } else {
-        scale_quant_for_fdct(&chroma_quant)
-    };
+    let luma_dct: BlockDct = BlockDct::new(&enc_simd, dct_method, &luma_quant);
+    let chroma_dct: BlockDct = BlockDct::new(&enc_simd, dct_method, &chroma_quant);
 
-    // MCU dimensions
-    let (mcu_w, mcu_h) = if is_grayscale {
-        (8, 8)
+    // The sampling factors of the first component, whose blocks tile the MCU.
+    // The others have one block in it.
+    let (h, v): (usize, usize) = if is_grayscale {
+        (1, 1)
     } else {
-        match subsampling {
-            Subsampling::S444 | Subsampling::Unknown => (8, 8),
-            Subsampling::S422 => (16, 8),
-            Subsampling::S420 => (16, 16),
-            Subsampling::S440 => (8, 16),
-            Subsampling::S411 => (32, 8),
-            Subsampling::S441 => (8, 32),
-            Subsampling::S410 => (32, 16),
-            Subsampling::S24 => (16, 32),
-        }
+        let (h, v) = subsampling.sampling_factors();
+        (h.into(), v.into())
     };
-
+    let (mcu_w, mcu_h): (usize, usize) = (8 * h, 8 * v);
     let mcus_x = width.div_ceil(mcu_w);
     let mcus_y = height.div_ceil(mcu_h);
     let padded_w: usize = mcus_x * mcu_w;
@@ -161,28 +142,13 @@ fn compress_arithmetic_inner(
             }
         }
         let [red, green, blue] = &channels;
-        let (_, vertical_sampling) = subsampling.sampling_factors();
         // The first component is at the maximum sampling factor. Components
         // 1 and 2 are downsampled vertically, so their full-resolution
         // padding must preserve the last complete input row group.
         (
             pad_plane_to_mcu_grid(red, width, height, padded_w, padded_h, 1),
-            pad_plane_to_mcu_grid(
-                green,
-                width,
-                height,
-                padded_w,
-                padded_h,
-                vertical_sampling as usize,
-            ),
-            pad_plane_to_mcu_grid(
-                blue,
-                width,
-                height,
-                padded_w,
-                padded_h,
-                vertical_sampling as usize,
-            ),
+            pad_plane_to_mcu_grid(green, width, height, padded_w, padded_h, v),
+            pad_plane_to_mcu_grid(blue, width, height, padded_w, padded_h, v),
         )
     } else {
         convert_to_ycbcr_padded(
@@ -193,370 +159,41 @@ fn compress_arithmetic_inner(
             padded_h,
             pixel_format,
             enc_simd.rgb_to_ycbcr_row,
-            mcu_h / 8,
+            v,
         )?
     };
 
-    let original_width: usize = width;
-    let original_height: usize = height;
-    let width: usize = padded_w;
-    let height: usize = padded_h;
+    let planes: [Plane; 3] =
+        [&y_plane, &cb_plane, &cr_plane].map(|samples| Plane::whole(samples, padded_w, padded_h));
+    let mut scan: McuScan = McuScan::new(
+        frame_components(
+            &luma_dct,
+            (!is_grayscale).then_some(&chroma_dct),
+            (h, v),
+            (width, height),
+        ),
+        mcus_x,
+    );
 
-    // Dummy block detection
-    let y_width_in_blocks: usize = original_width.div_ceil(8);
-    let y_height_in_blocks: usize = original_height.div_ceil(8);
-
-    // FDCT + quantize all blocks. Dispatch on dct_method so `gather_block`
-    // routes through the matching scalar routine instead of always running
-    // the SIMD islow kernel internally — see the `is_ifast`/`is_float`
-    // pointer-compare bypass at the top of `gather_block`.
-    let fdct_quantize_fn: fn(&mut [i16; 64], &QuantDivisors, &mut [i16; 64]) = match dct_method {
-        DctMethod::IsLow => enc_simd.fdct_quantize,
-        DctMethod::IsFast => crate::simd::scalar::scalar_fdct_ifast_quantize,
-        DctMethod::Float => enc_simd.fdct_float_quantize,
-    };
-    let mut all_blocks: Vec<[i16; 64]> = Vec::new();
-    let mut prev_dc_y_gather: i16 = 0;
-
-    for mcu_row in 0..mcus_y {
-        for mcu_col in 0..mcus_x {
-            let x0 = mcu_col * mcu_w;
-            let y0 = mcu_row * mcu_h;
-
-            if is_grayscale {
-                let q = gather_block(
-                    &y_plane,
-                    width,
-                    height,
-                    x0,
-                    y0,
-                    &luma_divisors,
-                    fdct_quantize_fn,
-                );
-                all_blocks.push(q);
-            } else {
-                match subsampling {
-                    Subsampling::S444 | Subsampling::Unknown => {
-                        for (plane, divisors) in [
-                            (&y_plane, &luma_divisors),
-                            (&cb_plane, &chroma_divisors),
-                            (&cr_plane, &chroma_divisors),
-                        ] {
-                            let q = gather_block(
-                                plane,
-                                width,
-                                height,
-                                x0,
-                                y0,
-                                divisors,
-                                fdct_quantize_fn,
-                            );
-                            all_blocks.push(q);
-                        }
-                    }
-                    Subsampling::S422 => {
-                        for dx in [0usize, 8] {
-                            if is_y_dummy(x0 + dx, y0, y_width_in_blocks, y_height_in_blocks) {
-                                let mut dummy = [0i16; 64];
-                                dummy[0] = prev_dc_y_gather;
-                                all_blocks.push(dummy);
-                            } else {
-                                let q = gather_block(
-                                    &y_plane,
-                                    width,
-                                    height,
-                                    x0 + dx,
-                                    y0,
-                                    &luma_divisors,
-                                    fdct_quantize_fn,
-                                );
-                                prev_dc_y_gather = q[0];
-                                all_blocks.push(q);
-                            }
-                        }
-                        for plane in [&cb_plane, &cr_plane] {
-                            let q = gather_downsampled_block(
-                                plane,
-                                width,
-                                height,
-                                x0,
-                                y0,
-                                2,
-                                1,
-                                &chroma_divisors,
-                                fdct_quantize_fn,
-                            );
-                            all_blocks.push(q);
-                        }
-                    }
-                    Subsampling::S420 => {
-                        for (dx, dy) in [(0, 0), (8, 0), (0, 8), (8, 8)] {
-                            if is_y_dummy(x0 + dx, y0 + dy, y_width_in_blocks, y_height_in_blocks) {
-                                let mut dummy = [0i16; 64];
-                                dummy[0] = prev_dc_y_gather;
-                                all_blocks.push(dummy);
-                            } else {
-                                let q = gather_block(
-                                    &y_plane,
-                                    width,
-                                    height,
-                                    x0 + dx,
-                                    y0 + dy,
-                                    &luma_divisors,
-                                    fdct_quantize_fn,
-                                );
-                                prev_dc_y_gather = q[0];
-                                all_blocks.push(q);
-                            }
-                        }
-                        for plane in [&cb_plane, &cr_plane] {
-                            let q = gather_downsampled_block(
-                                plane,
-                                width,
-                                height,
-                                x0,
-                                y0,
-                                2,
-                                2,
-                                &chroma_divisors,
-                                fdct_quantize_fn,
-                            );
-                            all_blocks.push(q);
-                        }
-                    }
-                    Subsampling::S440 => {
-                        for dy in [0usize, 8] {
-                            if is_y_dummy(x0, y0 + dy, y_width_in_blocks, y_height_in_blocks) {
-                                let mut dummy = [0i16; 64];
-                                dummy[0] = prev_dc_y_gather;
-                                all_blocks.push(dummy);
-                            } else {
-                                let q = gather_block(
-                                    &y_plane,
-                                    width,
-                                    height,
-                                    x0,
-                                    y0 + dy,
-                                    &luma_divisors,
-                                    fdct_quantize_fn,
-                                );
-                                prev_dc_y_gather = q[0];
-                                all_blocks.push(q);
-                            }
-                        }
-                        for plane in [&cb_plane, &cr_plane] {
-                            let q = gather_downsampled_block(
-                                plane,
-                                width,
-                                height,
-                                x0,
-                                y0,
-                                1,
-                                2,
-                                &chroma_divisors,
-                                fdct_quantize_fn,
-                            );
-                            all_blocks.push(q);
-                        }
-                    }
-                    Subsampling::S411 => {
-                        for dx in [0usize, 8, 16, 24] {
-                            if is_y_dummy(x0 + dx, y0, y_width_in_blocks, y_height_in_blocks) {
-                                let mut dummy = [0i16; 64];
-                                dummy[0] = prev_dc_y_gather;
-                                all_blocks.push(dummy);
-                            } else {
-                                let q = gather_block(
-                                    &y_plane,
-                                    width,
-                                    height,
-                                    x0 + dx,
-                                    y0,
-                                    &luma_divisors,
-                                    fdct_quantize_fn,
-                                );
-                                prev_dc_y_gather = q[0];
-                                all_blocks.push(q);
-                            }
-                        }
-                        for plane in [&cb_plane, &cr_plane] {
-                            let q = gather_downsampled_block(
-                                plane,
-                                width,
-                                height,
-                                x0,
-                                y0,
-                                4,
-                                1,
-                                &chroma_divisors,
-                                fdct_quantize_fn,
-                            );
-                            all_blocks.push(q);
-                        }
-                    }
-                    Subsampling::S441 => {
-                        // 4 Y blocks vertically
-                        for dy in [0usize, 8, 16, 24] {
-                            if is_y_dummy(x0, y0 + dy, y_width_in_blocks, y_height_in_blocks) {
-                                let mut dummy = [0i16; 64];
-                                dummy[0] = prev_dc_y_gather;
-                                all_blocks.push(dummy);
-                                continue;
-                            }
-                            let mut block = [0i16; 64];
-                            extract_block(&y_plane, width, height, x0, y0 + dy, &mut block);
-                            let mut q = [0i16; 64];
-                            fdct_quantize_fn(&mut block, &luma_divisors, &mut q);
-                            prev_dc_y_gather = q[0];
-                            all_blocks.push(q);
-                        }
-                        for plane in [&cb_plane, &cr_plane] {
-                            let mut block = [0i16; 64];
-                            downsample_chroma_block(plane, width, height, x0, y0, 1, 4, &mut block);
-                            let mut q = [0i16; 64];
-                            fdct_quantize_fn(&mut block, &chroma_divisors, &mut q);
-                            all_blocks.push(q);
-                        }
-                    }
-                    Subsampling::S410 => {
-                        // 4 Y horizontal × 2 vertical = 8 luma blocks per MCU
-                        for dy in [0usize, 8] {
-                            for dx in [0usize, 8, 16, 24] {
-                                if is_y_dummy(
-                                    x0 + dx,
-                                    y0 + dy,
-                                    y_width_in_blocks,
-                                    y_height_in_blocks,
-                                ) {
-                                    let mut dummy = [0i16; 64];
-                                    dummy[0] = prev_dc_y_gather;
-                                    all_blocks.push(dummy);
-                                } else {
-                                    let q = gather_block(
-                                        &y_plane,
-                                        width,
-                                        height,
-                                        x0 + dx,
-                                        y0 + dy,
-                                        &luma_divisors,
-                                        fdct_quantize_fn,
-                                    );
-                                    prev_dc_y_gather = q[0];
-                                    all_blocks.push(q);
-                                }
-                            }
-                        }
-                        for plane in [&cb_plane, &cr_plane] {
-                            let q = gather_downsampled_block(
-                                plane,
-                                width,
-                                height,
-                                x0,
-                                y0,
-                                4,
-                                2,
-                                &chroma_divisors,
-                                fdct_quantize_fn,
-                            );
-                            all_blocks.push(q);
-                        }
-                    }
-                    Subsampling::S24 => {
-                        // 2 Y horizontal × 4 vertical = 8 luma blocks per MCU
-                        for dy in [0usize, 8, 16, 24] {
-                            for dx in [0usize, 8] {
-                                if is_y_dummy(
-                                    x0 + dx,
-                                    y0 + dy,
-                                    y_width_in_blocks,
-                                    y_height_in_blocks,
-                                ) {
-                                    let mut dummy = [0i16; 64];
-                                    dummy[0] = prev_dc_y_gather;
-                                    all_blocks.push(dummy);
-                                } else {
-                                    let q = gather_block(
-                                        &y_plane,
-                                        width,
-                                        height,
-                                        x0 + dx,
-                                        y0 + dy,
-                                        &luma_divisors,
-                                        fdct_quantize_fn,
-                                    );
-                                    prev_dc_y_gather = q[0];
-                                    all_blocks.push(q);
-                                }
-                            }
-                        }
-                        for plane in [&cb_plane, &cr_plane] {
-                            let q = gather_downsampled_block(
-                                plane,
-                                width,
-                                height,
-                                x0,
-                                y0,
-                                2,
-                                4,
-                                &chroma_divisors,
-                                fdct_quantize_fn,
-                            );
-                            all_blocks.push(q);
-                        }
-                    }
-                }
+    // The DC prediction is per component, but JCS_RGB puts every component on
+    // conditioning table 0 where YCbCr splits luma and chroma.
+    let chroma_table: usize = usize::from(!direct_rgb);
+    let mut arith_enc = ArithEncoder::new(padded_w * padded_h);
+    let mut restarts: Restarts = Restarts::new(restart_interval);
+    scan.transform_picture(&planes, mcus_y, |scan, blocks, mcus| {
+        for mcu in 0..mcus {
+            if let Some(marker) = restarts.advance(1) {
+                // Finishes the coder, writes the marker and starts again with
+                // fresh statistics, as jcarith.c::emit_restart does.
+                arith_enc.emit_restart(marker);
             }
+            scan.for_each_block(blocks, mcus, mcu, |component, block| {
+                let table: usize = if component == 0 { 0 } else { chroma_table };
+                arith_enc.encode_dc_sequential(block, component, table);
+                arith_enc.encode_ac_sequential(block, table);
+            });
         }
-    }
-
-    // Arithmetic encode all blocks
-    let mut arith_enc = ArithEncoder::new(width * height);
-    let mut block_idx = 0;
-    let ri_arith: u32 = restart_interval as u32;
-    let mut mcu_count_arith: u32 = 0;
-    let mut rst_count_arith: u8 = 0;
-
-    for _mcu_row in 0..mcus_y {
-        for _mcu_col in 0..mcus_x {
-            if ri_arith > 0 && mcu_count_arith > 0 && mcu_count_arith.is_multiple_of(ri_arith) {
-                // ArithEncoder::emit_restart finishes the coder, writes
-                // FF/RST0+n, then re-inits coder + DC/AC stats per
-                // jcarith.c::emit_restart.
-                arith_enc.emit_restart(rst_count_arith);
-                rst_count_arith = (rst_count_arith + 1) & 7;
-            }
-            if is_grayscale {
-                arith_enc.encode_dc_sequential(&all_blocks[block_idx], 0, 0);
-                arith_enc.encode_ac_sequential(&all_blocks[block_idx], 0);
-                block_idx += 1;
-            } else {
-                let y_blocks = match subsampling {
-                    Subsampling::S444 | Subsampling::Unknown => 1,
-                    Subsampling::S422 => 2,
-                    Subsampling::S420 => 4,
-                    Subsampling::S440 => 2,
-                    Subsampling::S411 | Subsampling::S441 => 4,
-                    Subsampling::S410 | Subsampling::S24 => 8,
-                };
-                for _ in 0..y_blocks {
-                    arith_enc.encode_dc_sequential(&all_blocks[block_idx], 0, 0);
-                    arith_enc.encode_ac_sequential(&all_blocks[block_idx], 0);
-                    block_idx += 1;
-                }
-                // Components 1 and 2. Their DC prediction state is still
-                // per component, but JCS_RGB puts every component on
-                // conditioning table 0 where YCbCr splits luma and chroma.
-                let chroma_table: usize = if direct_rgb { 0 } else { 1 };
-                arith_enc.encode_dc_sequential(&all_blocks[block_idx], 1, chroma_table);
-                arith_enc.encode_ac_sequential(&all_blocks[block_idx], chroma_table);
-                block_idx += 1;
-                arith_enc.encode_dc_sequential(&all_blocks[block_idx], 2, chroma_table);
-                arith_enc.encode_ac_sequential(&all_blocks[block_idx], chroma_table);
-                block_idx += 1;
-            }
-            mcu_count_arith = mcu_count_arith.wrapping_add(1);
-        }
-    }
+    });
 
     arith_enc.finish();
 
@@ -580,30 +217,17 @@ fn compress_arithmetic_inner(
     // SOF9 (arithmetic sequential)
     if is_grayscale {
         let components = vec![(1, 1, 1, 0)];
-        marker_writer::write_sof9(
-            &mut output,
-            original_width as u16,
-            original_height as u16,
-            &components,
-        );
+        marker_writer::write_sof9(&mut output, width as u16, height as u16, &components);
     } else if direct_rgb {
-        let (h_samp, v_samp) = subsampling.sampling_factors();
-        let components = vec![(b'R', h_samp, v_samp, 0), (b'G', 1, 1, 0), (b'B', 1, 1, 0)];
-        marker_writer::write_sof9(
-            &mut output,
-            original_width as u16,
-            original_height as u16,
-            &components,
-        );
+        let components = vec![
+            (b'R', h as u8, v as u8, 0),
+            (b'G', 1, 1, 0),
+            (b'B', 1, 1, 0),
+        ];
+        marker_writer::write_sof9(&mut output, width as u16, height as u16, &components);
     } else {
-        let (h_samp, v_samp) = subsampling.sampling_factors();
-        let components = vec![(1, h_samp, v_samp, 0), (2, 1, 1, 1), (3, 1, 1, 1)];
-        marker_writer::write_sof9(
-            &mut output,
-            original_width as u16,
-            original_height as u16,
-            &components,
-        );
+        let components = vec![(1, h as u8, v as u8, 0), (2, 1, 1, 1), (3, 1, 1, 1)];
+        marker_writer::write_sof9(&mut output, width as u16, height as u16, &components);
     }
 
     // DAC marker
@@ -800,16 +424,8 @@ fn compress_arithmetic_progressive_inner(
     let (luma_quant, chroma_quant) = resolve_quant_tables(custom_quant, quality);
     // All three JCS_RGB components use quantization slot 0.
     let chroma_quant: [u16; 64] = if direct_rgb { luma_quant } else { chroma_quant };
-    let luma_divisors: QuantDivisors = if dct_method == DctMethod::IsFast {
-        scale_quant_for_ifast(&luma_quant)
-    } else {
-        scale_quant_for_fdct(&luma_quant)
-    };
-    let chroma_divisors: QuantDivisors = if dct_method == DctMethod::IsFast {
-        scale_quant_for_ifast(&chroma_quant)
-    } else {
-        scale_quant_for_fdct(&chroma_quant)
-    };
+    let luma_dct: BlockDct = BlockDct::new(&enc_simd, dct_method, &luma_quant);
+    let chroma_dct: BlockDct = BlockDct::new(&enc_simd, dct_method, &chroma_quant);
 
     let (y_plane, cb_plane, cr_plane) = if direct_rgb {
         let num_pixels: usize = width * height;
@@ -834,24 +450,6 @@ fn compress_arithmetic_progressive_inner(
             enc_simd.rgb_to_ycbcr_row,
         )?
     };
-    let (mcu_w, mcu_h): (usize, usize) = if is_grayscale {
-        (8, 8)
-    } else {
-        match subsampling {
-            Subsampling::S444 | Subsampling::Unknown => (8, 8),
-            Subsampling::S422 => (16, 8),
-            Subsampling::S420 => (16, 16),
-            Subsampling::S440 => (8, 16),
-            Subsampling::S411 => (32, 8),
-            Subsampling::S441 => (8, 32),
-            Subsampling::S410 => (32, 16),
-            Subsampling::S24 => (16, 32),
-        }
-    };
-
-    let mcus_x: usize = width.div_ceil(mcu_w);
-    let mcus_y: usize = height.div_ceil(mcu_h);
-
     // Compute per-component block dimensions
     let (h_samp, v_samp): (usize, usize) = if is_grayscale {
         (1, 1)
@@ -859,6 +457,8 @@ fn compress_arithmetic_progressive_inner(
         let (h, v) = subsampling.sampling_factors();
         (h as usize, v as usize)
     };
+    let mcus_x: usize = width.div_ceil(8 * h_samp);
+    let mcus_y: usize = height.div_ceil(8 * v_samp);
 
     let comp_layouts: Vec<CompLayout> = if is_grayscale {
         vec![CompLayout {
@@ -890,31 +490,6 @@ fn compress_arithmetic_progressive_inner(
         ]
     };
 
-    // Buffer all quantized coefficients per component
-    let mut coeff_bufs: Vec<Vec<[i16; 64]>> = comp_layouts
-        .iter()
-        .map(|cl| vec![[0i16; 64]; cl.blocks_x * cl.blocks_y])
-        .collect();
-
-    // FDCT + quantize all blocks into coefficient buffers.
-    // Track per-component prev_dc to honor the C `jccoefct.c:178-199` dummy
-    // block rule: Y blocks whose 8×8 origin sits outside the original image
-    // must encode as DC=prev_dc, AC=0 (so the DC diff is zero) instead of
-    // the replicated-edge content `extract_block` would otherwise produce.
-    // Failing to do this drops a coefficient on the wrong side of every
-    // arithmetic conditioning bucket and breaks byte-parity with cjpeg for
-    // any subsampled MCU (samp422/420/440/411/441/410/24) on images whose
-    // dimensions don't divide evenly by the MCU stride.
-    // Dispatch on dct_method so the in-place FDCT routes through the matching
-    // scalar routine for IFAST/Float (instead of always running the SIMD islow
-    // kernel). Same pattern as compress_arithmetic / compress_optimized.
-    let fdct_quantize_fn: fn(&mut [i16; 64], &QuantDivisors, &mut [i16; 64]) = match dct_method {
-        DctMethod::IsLow => enc_simd.fdct_quantize,
-        DctMethod::IsFast => crate::simd::scalar::scalar_fdct_ifast_quantize,
-        DctMethod::Float => enc_simd.fdct_float_quantize,
-    };
-    let y_width_in_blocks: usize = width.div_ceil(8);
-    let y_height_in_blocks: usize = height.div_ceil(8);
     // Per-component actual block counts (`width_in_blocks * height_in_blocks`
     // in the libjpeg-turbo sense). Non-interleaved AC scans iterate this
     // count, NOT the MCU-padded `comp_layouts[*].blocks_x * blocks_y`.
@@ -940,98 +515,18 @@ fn compress_arithmetic_progressive_inner(
             height.div_ceil(v_samp * 8),
         ]
     };
-    let mut prev_dc_y_gather: i16 = 0;
-    for mcu_y in 0..mcus_y {
-        for mcu_x in 0..mcus_x {
-            let x0: usize = mcu_x * mcu_w;
-            let y0: usize = mcu_y * mcu_h;
-
-            if is_grayscale {
-                let bx: usize = mcu_x;
-                let by: usize = mcu_y;
-                let mut block = [0i16; 64];
-                extract_block(&y_plane, width, height, x0, y0, &mut block);
-                fdct_quantize_fn(
-                    &mut block,
-                    &luma_divisors,
-                    &mut coeff_bufs[0][by * mcus_x + bx],
-                );
-            } else {
-                // Y blocks
-                for bv in 0..v_samp {
-                    for bh in 0..h_samp {
-                        let bx: usize = mcu_x * h_samp + bh;
-                        let by: usize = mcu_y * v_samp + bv;
-                        let blocks_x: usize = comp_layouts[0].blocks_x;
-                        if is_y_dummy(
-                            x0 + bh * 8,
-                            y0 + bv * 8,
-                            y_width_in_blocks,
-                            y_height_in_blocks,
-                        ) {
-                            let mut dummy = [0i16; 64];
-                            dummy[0] = prev_dc_y_gather;
-                            coeff_bufs[0][by * blocks_x + bx] = dummy;
-                            continue;
-                        }
-                        let mut block = [0i16; 64];
-                        extract_block(
-                            &y_plane,
-                            width,
-                            height,
-                            x0 + bh * 8,
-                            y0 + bv * 8,
-                            &mut block,
-                        );
-                        fdct_quantize_fn(
-                            &mut block,
-                            &luma_divisors,
-                            &mut coeff_bufs[0][by * blocks_x + bx],
-                        );
-                        prev_dc_y_gather = coeff_bufs[0][by * blocks_x + bx][0];
-                    }
-                }
-                // Cb block — use real h_samp/v_samp; clamping to {1,2}
-                // would mismatch the SOF's 1/4-chroma claim for S411/S441/
-                // S410/S24 and corrupt the decoded image (P2-11).
-                {
-                    let bx: usize = mcu_x;
-                    let by: usize = mcu_y;
-                    let mut block = [0i16; 64];
-                    if h_samp == 1 && v_samp == 1 {
-                        extract_block(&cb_plane, width, height, x0, y0, &mut block);
-                    } else {
-                        downsample_chroma_block(
-                            &cb_plane, width, height, x0, y0, h_samp, v_samp, &mut block,
-                        );
-                    }
-                    fdct_quantize_fn(
-                        &mut block,
-                        &chroma_divisors,
-                        &mut coeff_bufs[1][by * mcus_x + bx],
-                    );
-                }
-                // Cr block — same fix as Cb above.
-                {
-                    let bx: usize = mcu_x;
-                    let by: usize = mcu_y;
-                    let mut block = [0i16; 64];
-                    if h_samp == 1 && v_samp == 1 {
-                        extract_block(&cr_plane, width, height, x0, y0, &mut block);
-                    } else {
-                        downsample_chroma_block(
-                            &cr_plane, width, height, x0, y0, h_samp, v_samp, &mut block,
-                        );
-                    }
-                    fdct_quantize_fn(
-                        &mut block,
-                        &chroma_divisors,
-                        &mut coeff_bufs[2][by * mcus_x + bx],
-                    );
-                }
-            }
-        }
-    }
+    // All quantized coefficients of each component.
+    let coeff_bufs: Vec<Vec<[i16; 64]>> = transform_planes(
+        &frame_components(
+            &luma_dct,
+            (!is_grayscale).then_some(&chroma_dct),
+            (h_samp, v_samp),
+            (width, height),
+        ),
+        &[&y_plane, &cb_plane, &cr_plane].map(|samples| Plane::whole(samples, width, height)),
+        mcus_x,
+        mcus_y,
+    );
 
     // The caller's script, or C's default: JCS_RGB is not YCbCr, so it takes
     // C's all-purpose scan script.

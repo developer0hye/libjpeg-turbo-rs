@@ -130,9 +130,10 @@ fn no_simd_feature_compiles_scalar() {
     assert!(output.iter().all(|&v| v == 128));
 }
 
-/// P4-133 (#464) criteria 2 and 3: the float FDCT's FMA twin is reached from
-/// a baseline build by runtime detection, and the choice is made once, where
-/// the encoder's kernel set is built — not per block.
+/// P4-133 (#464) criteria 2 and 3: the float FDCT's AVX2 kernel, or without
+/// AVX2 its FMA twin, is reached from a baseline build by runtime detection,
+/// and the choice is made once, where the encoder's kernel set is built — not
+/// per block.
 #[cfg(all(target_arch = "x86_64", feature = "simd"))]
 mod p4_133_float_fdct_dispatch {
     use crate::simd::{self, EncoderSimdRoutines};
@@ -142,15 +143,22 @@ mod p4_133_float_fdct_dispatch {
     }
 
     #[test]
-    fn encoder_kernel_set_installs_the_fma_float_fdct_only_when_the_cpu_has_it() {
+    fn encoder_kernel_set_installs_the_float_fdct_that_the_cpu_can_run() {
         let routines: EncoderSimdRoutines = simd::x86_64::encoder_routines();
         let selected: *const () = as_ptr(routines.fdct_float_quantize);
+        let avx2: *const () = as_ptr(simd::x86_64::avx2_encode_float::avx2_fdct_float_quantize);
         let fma_twin: *const () = as_ptr(simd::x86_64::fma_fdct::fma_fdct_float_quantize);
         let scalar: *const () = as_ptr(simd::scalar::scalar_fdct_float_quantize);
         let cpu_has_fma: bool = crate::cpu_has!("fma");
-        eprintln!("runtime dispatch: fma={cpu_has_fma}");
+        let cpu_has_avx2: bool = crate::cpu_has!("avx2");
+        eprintln!("runtime dispatch: fma={cpu_has_fma} avx2={cpu_has_avx2}");
 
-        if cpu_has_fma {
+        if cpu_has_fma && cpu_has_avx2 {
+            assert!(
+                core::ptr::eq(selected, avx2),
+                "CPU reports AVX2 and FMA but the plan's float FDCT kernel is not theirs"
+            );
+        } else if cpu_has_fma {
             assert!(
                 core::ptr::eq(selected, fma_twin),
                 "CPU reports FMA but the plan's float FDCT kernel is not the FMA twin"

@@ -12,13 +12,12 @@
 //! on every CI host. The byte-parity-against-cjpeg version lives in
 //! `tests/c_tjcomptest.rs` (gated on `--features full-c-parity`).
 //!
-//! TDD-verified: re-introducing the original `if h_samp > 1 { 2 } else { 1 }`
-//! clamp at all three sites in `src/encode/pipeline_impl/progressive_entropy.rs`
-//! and `src/encode/pipeline_impl/arithmetic.rs` makes all four `progressive_s*`
-//! tests below RED-fail with `max pixel diff 172-173`
-//! (greater than the `≤ 50` ceiling). Removing the clamp restores GREEN.
-//! That delta — not just the absolute pass — is what proves the test
-//! gates the regression.
+//! TDD-verified: clamping the chroma `step` to 2 in `frame_components`
+//! (`src/encode/pipeline_impl/mcu.rs`), where most modes of the encoder get
+//! their sampling ratio now, makes all four `progressive_s*` tests below
+//! RED-fail with `max pixel diff 80-152` (greater than the `≤ 50` ceiling).
+//! Removing the clamp restores GREEN. That delta — not just the absolute
+//! pass — is what proves the test gates the regression.
 
 use libjpeg_turbo_rs::{Decoder, Encoder, PixelFormat, Subsampling};
 

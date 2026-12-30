@@ -59,13 +59,12 @@
 #
 #   The lib tests do NOT cover every unsafe block. A site is sanitized only
 #   if some lib unit test executes it on this x86_64 AVX2 runner, and many
-#   do not: NEON and wasm kernels never compile here, SSE2 arms lose to the
-#   AVX2 dispatch, and several AVX2 arms are unreachable from the encoder's
-#   padded strips. `docs/UNSAFE_INVENTORY.md`'s *Tool coverage* column says,
-#   per item, whether this workflow executes it. Some SIMD kernels Miri never
-#   interprets — the strided islow IDCTs, the AVX2 merged H2V2 wrapper and
-#   the encoder fdct helpers' AVX2 arms — get direct tests in modules named
-#   `kernel_bounds_tests` (P4-191, #609), which put each footprint flush
+#   do not: NEON and wasm kernels never compile here, and SSE2 arms lose to
+#   the AVX2 dispatch. `docs/UNSAFE_INVENTORY.md`'s *Tool coverage* column
+#   says, per item, whether this workflow executes it. Some SIMD kernels Miri
+#   never interprets — the strided islow IDCTs, the AVX2 merged H2V2 wrapper
+#   and the encoder's kernels for rows of blocks — get direct tests in modules
+#   named `kernel_bounds_tests` (P4-191, #609), which put each footprint flush
 #   against the end of an exact-size allocation so a one-byte overrun is an
 #   ASan report (or, for the stores that the AVX2 color kernels make in
 #   `asm!`, which ASan does not see, a changed canary); the
@@ -130,13 +129,14 @@ jobs:
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
-      - name: Require AVX2 on the runner
+      - name: Require AVX2 and FMA on the runner
         # The x86_64 `kernel_bounds_tests` reach the AVX2 kernels only when
-        # the CPU reports AVX2, and on a host without it they print a NOTE and
-        # compare the fallback instead. That fallback comparison is not what
-        # this job is for, so a runner without AVX2 fails here rather than
-        # passing the step below without sanitizing an AVX2 store.
-        run: grep -qw avx2 /proc/cpuinfo
+        # the CPU reports AVX2 (and FMA for the float transform), and on a host
+        # without it they print a NOTE and compare the fallback instead. That
+        # fallback comparison is not what this job is for, so such a runner
+        # fails here rather than passing the step below without sanitizing an
+        # AVX2 store.
+        run: grep -qw avx2 /proc/cpuinfo && grep -qw fma /proc/cpuinfo
 
       - name: Run lib tests under AddressSanitizer
         # --lib: only unit tests compiled into the library — no external C
@@ -206,7 +206,7 @@ jobs:
         # which that step would not notice. `tests/sanitizer_coverage_gate.rs`
         # holds EXPECTED to the number of tests those modules declare.
         env:
-          EXPECTED_KERNEL_BOUNDS_TESTS: "10"
+          EXPECTED_KERNEL_BOUNDS_TESTS: "11"
         run: |
           set -o pipefail
           cargo +nightly test --locked \
@@ -244,10 +244,10 @@ jobs:
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
-      - name: Require AVX2 on the runner
-        # Same reason as the ASan job: without AVX2 the x86_64
+      - name: Require AVX2 and FMA on the runner
+        # Same reason as the ASan job: without them the x86_64
         # `kernel_bounds_tests` compare a fallback, not the AVX2 kernels.
-        run: grep -qw avx2 /proc/cpuinfo
+        run: grep -qw avx2 /proc/cpuinfo && grep -qw fma /proc/cpuinfo
 
       - name: Run lib tests under ub-checks
         # --lib: same rationale as ASan job — avoids un-instrumented C tools.
@@ -264,7 +264,7 @@ jobs:
       - name: Confirm the kernel_bounds_tests ran under ub-checks
         # Same check as the ASan job's twin step, against this job's build.
         env:
-          EXPECTED_KERNEL_BOUNDS_TESTS: "10"
+          EXPECTED_KERNEL_BOUNDS_TESTS: "11"
         run: |
           set -o pipefail
           cargo +nightly test --locked \

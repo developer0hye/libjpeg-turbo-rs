@@ -5,6 +5,9 @@ Optimize x86_64 AVX2/SSE2 decode/encode pipeline to match or beat C libjpeg-turb
 
 ## Current State
 
+(As of the plan. The forward DCT kernels named here were replaced on
+2026-12-30.)
+
 ### Implemented (AVX2)
 | Component | Function | Status |
 |-----------|----------|--------|

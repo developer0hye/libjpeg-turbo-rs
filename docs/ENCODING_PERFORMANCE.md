@@ -1,6 +1,78 @@
 # Encoding Performance Report
 
-Rust libjpeg-turbo-rs vs C libjpeg-turbo encoding performance on aarch64.
+Rust libjpeg-turbo-rs vs C libjpeg-turbo encoding performance on x86-64 and aarch64.
+
+## 2026-12-30: kernels for rows of blocks on x86-64, one loop for the sequential modes
+
+Every coding mode of 8-bit samples now takes its transform from one place,
+`src/encode/pipeline_impl/block_dct.rs`, and all but the progressive ones walk
+the MCUs with one loop, in `mcu.rs`. On 64-bit Arm the batched coder has a
+kernel of its own for the accurate transform.
+
+With AVX2 the kernels of `src/simd/x86_64/avx2_encode_blocks.rs` read two
+neighbouring blocks from the plane, average chroma, transform, quantize and put
+the coefficients in zigzag order without storing anything in between. A register
+holds one row of both blocks, so nothing crosses its halves. With the accurate
+transform a block without a neighbour has a kernel of its own in
+`avx2_encode_single.rs`. Blocks that the picture's edge cuts go through the same
+kernels from a small copy. `avx2_encode_float.rs` is for the float transform
+where the CPU has FMA as well. The fast transform had scalar code only and now
+has kernels on x86-64 and 64-bit Arm.
+
+The tables that a kernel reads begin at a multiple of 64 bytes. The one for the
+quantizer of the batched coder first lay 16 bytes behind such a place, so half
+of its 32-byte reads touched two cache lines. On an Apple M2 an encode with the
+default tables then took up to 3.7% more cycles than the code before, although
+it ran fewer instructions.
+
+- **Platform**: Intel i5-10400, Ubuntu 24.04, one core, rustc 1.101.0, stock
+  release profile
+- **C**: libjpeg-turbo 3.2.0 through the TurboJPEG API, which has no float
+  transform
+- **Settings**: 25. Two are not in the table, 4:2:0 at quality 50 and 4:4:4 at
+  quality 90 with a restart marker per row
+- **Method**: five rounds, in each of them every program once in a process of
+  its own, by turns; medians. The six pictures are a graphic, a checkerboard and
+  four photos from 64x64 to 1920x1080, the times those of the photo
+  1920x1080. glibc's allocator was told to keep freed memory, because progressive
+  encodes otherwise measure how the system hands out fresh pages.
+
+| Setting | 0.10.2 (µs) | Now (µs) | C (µs) | Change | Change, all six pictures | Now / C |
+|---|---|---|---|---|---|---|
+| 4:2:0, quality 75 | 6,697 | 5,780 | 6,663 | −14% | −22% to −7% | 0.87× |
+| 4:2:0, quality 90 | 9,064 | 8,091 | 8,887 | −11% | −22% to −6% | 0.91× |
+| 4:2:2, quality 90 | 10,635 | 9,147 | 10,341 | −14% | −28% to −8% | 0.88× |
+| 4:4:4, quality 90 | 13,489 | 11,190 | 13,206 | −17% | −32% to −13% | 0.85× |
+| 4:4:0, quality 75 | 24,264 | 7,526 | 25,191 | −69% | −80% to −65% | 0.30× |
+| 4:4:1, quality 75 | 19,366 | 6,301 | 18,790 | −67% | −79% to −61% | 0.34× |
+| 4:1:1, quality 75 | 17,247 | 7,253 | 14,974 | −58% | −69% to −51% | 0.48× |
+| 4:1:0, quality 75 | 14,312 | 6,716 | 10,996 | −53% | −65% to −46% | 0.61× |
+| 2:4, quality 75 | 15,311 | 5,630 | 12,306 | −63% | −77% to −57% | 0.46× |
+| gray, quality 75 | 4,766 | 4,098 | 4,693 | −14% | −19% to −11% | 0.87× |
+| 4:2:0, quality 75, a restart marker per row | 6,957 | 5,788 | 6,699 | −17% | −27% to −9% | 0.86× |
+| 4:2:0, quality 75, optimized tables | 14,312 | 8,618 | 17,645 | −40% | −46% to −30% | 0.49× |
+| 4:4:4, quality 90, optimized tables | 25,490 | 17,116 | 36,789 | −33% | −48% to −33% | 0.47× |
+| 4:2:0, quality 75, progressive | 44,881 | 42,366 | 42,319 | −6% | −20% to −6% | 1.00× |
+| 4:4:4, quality 90, progressive | 82,519 | 77,245 | 89,352 | −6% | −20% to −5% | 0.86× |
+| 4:2:0, quality 75, arithmetic coding | 73,442 | 53,468 | 57,719 | −27% | −51% to −26% | 0.93× |
+| 4:2:0, quality 75, fast transform | 21,838 | 5,635 | 6,688 | −74% | −75% to −59% | 0.84× |
+| 4:4:4, quality 90, fast transform | 43,309 | 10,855 | 13,267 | −75% | −79% to −68% | 0.82× |
+| 4:2:2, quality 75, fast transform, optimized tables | 42,028 | 9,855 | 20,725 | −77% | −79% to −71% | 0.48× |
+| 4:2:0, quality 75, fast transform, progressive | 57,817 | 42,135 | 42,379 | −27% | −34% to −25% | 0.99× |
+| 4:2:0, quality 75, fast transform, arithmetic coding | 92,094 | 53,303 | 57,615 | −42% | −71% to −40% | 0.93× |
+| 4:2:0, quality 75, float transform | 10,636 | 6,008 | — | −44% | −60% to −36% | — |
+| 4:4:4, quality 90, float transform | 20,853 | 11,635 | — | −44% | −64% to −36% | — |
+
+All 150 cases, 25 settings of six pictures, take 5 to 80% less time than with
+0.10.2, and 2 to 79% less when both are built with rustc 1.98.0. Another 104
+pictures are 1 to 64 pixels wide or no larger than 256x256, in eight settings.
+816 of these 832 cases take less time than with 0.10.2, by up to 80%. Strips of
+6 and 7 pixels in width take up to 1.4% more at 4:4:4, and 6 cases with
+pictures of 16x16 and 24x24 pixels take as long as before.
+
+C is faster in 7 of the 138 cases for which it has a time, all of them
+progressive encodes, by up to 5.7%, and in 41 of the 832 with the narrow and
+tiny pictures, those of 12, 14 and 28 pixels in width, by up to 18%.
 
 ## 2026-12-29: many blocks in one Huffman loop
 
@@ -18,12 +90,12 @@ same for every valid Huffman table. Three things changed:
   B − G. That leaves Y two 32-bit products instead of three, and Cb and Cr
   need only 16-bit lanes.
 
-This path serves RGB, RGBA, BGR and BGRA input with the accurate integer DCT
-and the default or caller-supplied Huffman tables, on little-endian aarch64
+This path serves RGB, RGBA, BGR and BGRA input with an integer DCT (the fast
+one since 2026-12-30) and the default or caller-supplied Huffman tables, on little-endian aarch64
 with the `simd` feature. Other pixel formats, grayscale, RGB stored without
 conversion, YUV planes, 12-bit samples, DCT coefficients, optimized Huffman
-tables, progressive and arithmetic coding, input smoothing, the fast and
-floating-point DCT, sampling factors that no `Subsampling` names, quantization
+tables, progressive and arithmetic coding, input smoothing, the floating-point
+DCT, sampling factors that no `Subsampling` names, quantization
 steps above 2,000 (with `Encoder`, qualities 1 to 3 have some),
 `JSIMD_FORCENONE=1` and the other architectures still code block by block.
 
@@ -184,7 +256,7 @@ See `experiments/encode.tsv` for full details. Notable failures:
 | Component | % of Total | Notes |
 |-----------|-----------|-------|
 | Huffman encode_block | 62.6% | DC + AC encode + bitmap loop + put_bits |
-| FDCT + quantize | 22.5% | neon_rows_fdct_quantize (fused paths) |
+| FDCT + quantize | 22.5% | fused NEON kernels |
 | Color convert | 13.7% | neon_rgb_to_ycbcr_row |
 | Other | 1.2% | MCU loop overhead |
 
