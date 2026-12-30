@@ -288,12 +288,11 @@ pub fn read_coefficients(data: &[u8]) -> Result<JpegCoefficients> {
     // `transdecode_master_selection` starts the same entropy decoder as a
     // decode to pixels, so the standard tables stand in here too (P4-360).
     crate::decode::pipeline::Decoder::fill_default_huffman_tables(&mut metadata);
-    // `jdtrans.c:51-52` (`JERR_NOTIMPL`, whose text this is). With the tables
-    // of a DCT file in front of it, the scan would decode as blocks (P4-353).
+    // As in `jpeg_read_coefficients` (jdtrans.c:51-52). With the tables of a
+    // DCT file in front of it, the scan would decode as blocks (P4-353).
     if metadata.frame.is_lossless {
         return Err(JpegError::Unsupported(
-            "Requested features are incompatible (a lossless frame has no DCT coefficients)"
-                .to_string(),
+            "a lossless JPEG has no DCT coefficients".into(),
         ));
     }
     // Default frame-dimension guard (issue #355 review HIGH-1): this

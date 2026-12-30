@@ -3360,8 +3360,8 @@ unsafe fn pull_more_from_source_mgr(
 /// suspension and be retried). Returns `Err` when the 256 MiB cap trips: the
 /// failure is recorded in `last_error`, and the `extern "C"` caller raises it
 /// once this frame has returned (P4-302). Shared by `jpeg_start_decompress`
-/// (non-buffered), `jpeg_read_coefficients`, and `jpeg_read_raw_data`, which all
-/// need the complete buffer before parsing.
+/// (non-buffered), `jpeg_read_coefficients`, `jpeg_read_raw_data` and
+/// `jpeg12_read_raw_data`, which all need the complete buffer before parsing.
 fn finish_body_drain(
     c: &mut JpegDecompressPublic,
     priv_state: &mut DecompressPrivate,
@@ -6146,8 +6146,14 @@ pub unsafe extern "C" fn jpeg_read_icc_profile(
                 *icc_data_ptr = std::ptr::null_mut();
                 *icc_data_len = 0;
             }
-            priv_state.last_error =
-                CString::new("jpeg_read_icc_profile: out of memory").unwrap_or_default();
+            // `jdicc.c:145`. FALSE without it says that there is no profile.
+            record_classic_error(
+                &mut priv_state.last_error,
+                "jpeg_read_icc_profile: out of memory",
+                JERR_OUT_OF_MEMORY,
+                Some(11),
+            )
+            .raise(cinfo);
             return 0;
         }
         unsafe {
@@ -6156,6 +6162,18 @@ pub unsafe extern "C" fn jpeg_read_icc_profile(
         }
         1
     })
+}
+
+/// The coefficients of the whole image for `jpeg_read_coefficients`, whose
+/// NULL without `error_exit` says that the source is suspended. `transupp`
+/// does not expect one from a complete file and reads through it.
+fn coefficients_of_source(
+    priv_state: &mut DecompressPrivate,
+) -> Result<libjpeg_turbo_rs::JpegCoefficients, ClassicRaise> {
+    const ENTRY_POINT: &str = "jpeg_read_coefficients";
+    let bytes: &[u8] = source_of_read(&priv_state.source, &mut priv_state.last_error, ENTRY_POINT)?;
+    libjpeg_turbo_rs::read_coefficients(bytes)
+        .map_err(|e| record_native_error(&mut priv_state.last_error, ENTRY_POINT, &e))
 }
 
 /// `jpeg_read_coefficients(cinfo) -> jvirt_barray_ptr *`.
@@ -6169,6 +6187,8 @@ pub unsafe extern "C" fn jpeg_read_icc_profile(
 /// `transupp` / `jtransform_*` helpers can iterate it via
 /// `cinfo->mem->access_virt_barray` exactly as they would with
 /// upstream libjpeg-turbo.
+///
+/// A read that fails is raised, and NULL says that the source is suspended.
 ///
 /// Storage lifetime is the cinfo's `JPOOL_IMAGE`: the array stays
 /// valid until `jpeg_destroy_decompress` (or `jpeg_finish_decompress`
@@ -6265,27 +6285,13 @@ pub unsafe extern "C" fn jpeg_read_coefficients(cinfo: *mut c_void) -> *mut c_vo
             }
         }
 
-        let bytes: Vec<u8> = match priv_state.source.as_bytes() {
-            Some(b) => b.to_vec(),
-            None => {
-                priv_state.last_error =
-                    CString::new("jpeg_read_coefficients: no source").unwrap_or_default();
+        let coeffs: libjpeg_turbo_rs::JpegCoefficients = match coefficients_of_source(priv_state) {
+            Ok(c) => c,
+            Err(failure) => {
+                failure.raise(cinfo);
                 return std::ptr::null_mut();
             }
         };
-        let coeffs: libjpeg_turbo_rs::JpegCoefficients =
-            match libjpeg_turbo_rs::read_coefficients(&bytes) {
-                Ok(c) => c,
-                Err(e) => {
-                    priv_state.last_error =
-                        CString::new(format!("jpeg_read_coefficients: {e}")).unwrap_or_default();
-                    return std::ptr::null_mut();
-                }
-            };
-        // A copy of the whole datastream: gone before the refusal and
-        // `realize_virt_arrays` below can raise, because an `error_exit` that
-        // `longjmp`s runs no destructor on this frame.
-        drop(bytes);
         if !coefficients_cover_header(&priv_state.comp_info_storage, &coeffs) {
             drop(coeffs);
             record_classic_error(
@@ -6858,15 +6864,36 @@ struct CropWindow {
     width: usize,
 }
 
-fn hp_take_or_init_12(
-    priv_state: &mut DecompressPrivate,
-    bytes: &[u8],
-) -> Result<(), libjpeg_turbo_rs::JpegError> {
+/// The bytes that a read decodes, or the failure to raise when there are none.
+fn source_of_read<'a>(
+    source: &'a JpegSource,
+    last_error: &mut CString,
+    entry_point: &'static str,
+) -> Result<&'a [u8], ClassicRaise> {
+    source
+        .as_bytes()
+        .ok_or_else(|| record_classic_error(last_error, entry_point, JERR_NO_IMAGE, None))
+}
+
+/// Decode the image for `jpeg12_read_scanlines`, unless an earlier read did.
+/// `Ok(false)` says that the source has not delivered the whole image yet
+/// (P4-13).
+///
+/// Every other failure is returned, and the entry point raises it. A read that
+/// returns 0 without `error_exit` says that the source is suspended, and
+/// `djpeg` would read again without end (P4-300).
+fn hp_take_or_init_12(priv_state: &mut DecompressPrivate) -> Result<bool, ClassicRaise> {
+    const ENTRY_POINT: &str = "jpeg12_read_scanlines";
     if priv_state.high_precision.dec12.is_some() {
-        return Ok(());
+        return Ok(true);
     }
+    if priv_state.body_incomplete {
+        return Ok(false);
+    }
+    let bytes: &[u8] = source_of_read(&priv_state.source, &mut priv_state.last_error, ENTRY_POINT)?;
     let img: libjpeg_turbo_rs::precision::Image12 =
-        libjpeg_turbo_rs::precision::decompress_12bit(bytes)?;
+        libjpeg_turbo_rs::precision::decompress_12bit(bytes)
+            .map_err(|e| record_native_error(&mut priv_state.last_error, ENTRY_POINT, &e))?;
     priv_state.high_precision.dec12 = Some(Decoded12 {
         data: img.data,
         width: img.width,
@@ -6874,18 +6901,22 @@ fn hp_take_or_init_12(
         num_components: img.num_components,
         cursor: 0,
     });
-    Ok(())
+    Ok(true)
 }
 
-fn hp_take_or_init_16(
-    priv_state: &mut DecompressPrivate,
-    bytes: &[u8],
-) -> Result<(), libjpeg_turbo_rs::JpegError> {
+/// As [`hp_take_or_init_12`], for `jpeg16_read_scanlines`.
+fn hp_take_or_init_16(priv_state: &mut DecompressPrivate) -> Result<bool, ClassicRaise> {
+    const ENTRY_POINT: &str = "jpeg16_read_scanlines";
     if priv_state.high_precision.dec16.is_some() {
-        return Ok(());
+        return Ok(true);
     }
+    if priv_state.body_incomplete {
+        return Ok(false);
+    }
+    let bytes: &[u8] = source_of_read(&priv_state.source, &mut priv_state.last_error, ENTRY_POINT)?;
     let img: libjpeg_turbo_rs::precision::Image16 =
-        libjpeg_turbo_rs::precision::decompress_16bit(bytes)?;
+        libjpeg_turbo_rs::precision::decompress_16bit(bytes)
+            .map_err(|e| record_native_error(&mut priv_state.last_error, ENTRY_POINT, &e))?;
     priv_state.high_precision.dec16 = Some(Decoded16 {
         data: img.data,
         width: img.width,
@@ -6893,7 +6924,7 @@ fn hp_take_or_init_16(
         num_components: img.num_components,
         cursor: 0,
     });
-    Ok(())
+    Ok(true)
 }
 
 /// `jpeg12_read_scanlines(cinfo, scanlines, max_lines) -> JDIMENSION`.
@@ -6909,8 +6940,10 @@ fn hp_take_or_init_16(
 /// refused with `JERR_BAD_PRECISION` and a read before a successful start with
 /// `JERR_BAD_STATE`, and no read copies more than the published row: a decode
 /// wider than it is refused with `JERR_BUFFER_SIZE` before any row is written
-/// (P4-267). A 9-12-bit lossless frame starts but is not decoded yet: the
-/// read returns 0 without `error_exit` (P4-300).
+/// (P4-267). A decode that fails is raised, and 0 says that the source is
+/// suspended. A 9-12-bit lossless frame, and a 12-bit frame that is
+/// progressive, arithmetic-coded or in several scans, starts but is not decoded
+/// here yet, so its first read raises (P4-300).
 ///
 /// # Safety
 ///
@@ -6949,20 +6982,11 @@ pub unsafe extern "C" fn jpeg12_read_scanlines(
         if scanlines.is_null() || max_lines == 0 {
             return 0;
         }
-        if priv_state.high_precision.dec12.is_none() {
-            // Cloned only to decode, and dropped here, before anything below
-            // can leave through a `longjmp` out of `error_exit`.
-            let bytes: Vec<u8> = match priv_state.source.as_bytes() {
-                Some(b) => b.to_vec(),
-                None => {
-                    priv_state.last_error =
-                        CString::new("jpeg12_read_scanlines: no source").unwrap_or_default();
-                    return 0;
-                }
-            };
-            if let Err(e) = hp_take_or_init_12(priv_state, &bytes) {
-                priv_state.last_error =
-                    CString::new(format!("jpeg12_read_scanlines: {e}")).unwrap_or_default();
+        match hp_take_or_init_12(priv_state) {
+            Ok(true) => {}
+            Ok(false) => return 0,
+            Err(failure) => {
+                failure.raise(cinfo);
                 return 0;
             }
         }
@@ -6971,7 +6995,7 @@ pub unsafe extern "C" fn jpeg12_read_scanlines(
             .high_precision
             .dec12
             .as_mut()
-            .expect("just inserted above");
+            .expect("decoded above");
         let window: CropWindow = crop_columns(crop, dec.width);
         if let Some(refusal) = published_row_refusal(
             c,
@@ -7288,8 +7312,8 @@ fn crop_refusal(
 /// from a YCCK-coded one, which return the stored samples where upstream
 /// refuses them (P4-64); the RGB layouts other than `JCS_RGB`/`JCS_EXT_RGB`,
 /// which upstream reorders into, are refused (P4-98). A 13-15-bit lossless
-/// frame starts but is not decoded yet: the read returns 0 without
-/// `error_exit` (P4-300).
+/// frame starts but is not decoded here yet, so its first read raises
+/// (P4-300).
 ///
 /// # Safety
 ///
@@ -7328,19 +7352,11 @@ pub unsafe extern "C" fn jpeg16_read_scanlines(
         if scanlines.is_null() || max_lines == 0 {
             return 0;
         }
-        if priv_state.high_precision.dec16.is_none() {
-            // As in `jpeg12_read_scanlines`: dropped before any `error_exit`.
-            let bytes: Vec<u8> = match priv_state.source.as_bytes() {
-                Some(b) => b.to_vec(),
-                None => {
-                    priv_state.last_error =
-                        CString::new("jpeg16_read_scanlines: no source").unwrap_or_default();
-                    return 0;
-                }
-            };
-            if let Err(e) = hp_take_or_init_16(priv_state, &bytes) {
-                priv_state.last_error =
-                    CString::new(format!("jpeg16_read_scanlines: {e}")).unwrap_or_default();
+        match hp_take_or_init_16(priv_state) {
+            Ok(true) => {}
+            Ok(false) => return 0,
+            Err(failure) => {
+                failure.raise(cinfo);
                 return 0;
             }
         }
@@ -7348,7 +7364,7 @@ pub unsafe extern "C" fn jpeg16_read_scanlines(
             .high_precision
             .dec16
             .as_mut()
-            .expect("just inserted above");
+            .expect("decoded above");
         let row_samples: usize = dec.width * dec.num_components;
         if let Some(refusal) = published_row_refusal(c, row_samples, "jpeg16_read_scanlines") {
             record_classic_error(
@@ -7568,16 +7584,47 @@ fn raw_extent_refusal(
     })
 }
 
+/// Decode the planes for `jpeg_read_raw_data`, unless an earlier read did. The
+/// entry point raises the failure, as after [`hp_take_or_init_12`].
+fn raw_take_or_init_8(priv_state: &mut DecompressPrivate) -> Result<(), ClassicRaise> {
+    const ENTRY_POINT: &str = "jpeg_read_raw_data";
+    if priv_state.raw_image_cache.is_some() {
+        return Ok(());
+    }
+    let bytes: &[u8] = source_of_read(&priv_state.source, &mut priv_state.last_error, ENTRY_POINT)?;
+    let raw: libjpeg_turbo_rs::RawImage = libjpeg_turbo_rs::decompress_raw(bytes)
+        .map_err(|e| record_native_error(&mut priv_state.last_error, ENTRY_POINT, &e))?;
+    priv_state.raw_rows_consumed = vec![0usize; raw.num_components];
+    priv_state.raw_image_cache = Some(raw);
+    Ok(())
+}
+
+/// As [`raw_take_or_init_8`], for `jpeg12_read_raw_data`.
+fn raw_take_or_init_12(priv_state: &mut DecompressPrivate) -> Result<(), ClassicRaise> {
+    const ENTRY_POINT: &str = "jpeg12_read_raw_data";
+    if priv_state.raw_image_cache_12.is_some() {
+        return Ok(());
+    }
+    let bytes: &[u8] = source_of_read(&priv_state.source, &mut priv_state.last_error, ENTRY_POINT)?;
+    let raw: libjpeg_turbo_rs::raw_data_12::RawImage12 =
+        libjpeg_turbo_rs::raw_data_12::decompress_raw_12(bytes)
+            .map_err(|e| record_native_error(&mut priv_state.last_error, ENTRY_POINT, &e))?;
+    priv_state.raw_rows_consumed = vec![0usize; raw.num_components];
+    priv_state.raw_image_cache_12 = Some(raw);
+    Ok(())
+}
+
 /// `jpeg_read_raw_data(cinfo, data, max_lines) -> JDIMENSION`.
 ///
 /// Delivers one iMCU row of raw component-plane data per call.
-/// Supports 8-bit baseline and progressive JPEGs only. Returns 0 and
-/// sets `last_error` for 12-bit streams, a missing source or data pointer,
-/// or a decode failure. These go to `error_exit`: a lossless frame and a
-/// scaled start with `JERR_NOTIMPL`, a read outside a raw-data output with
-/// `JERR_BAD_STATE` (see [`raw_read_refusal`]), and a `max_lines` too small
-/// for one full iMCU row, or planes larger than the header's (see
-/// [`raw_extent_refusal`]), with `JERR_BUFFER_SIZE`.
+/// Supports 8-bit baseline and progressive JPEGs only. Returns 0 while the
+/// source is suspended, behind the last row, and for a NULL `data`. Everything
+/// else goes to `error_exit`: a decode that fails, another precision with
+/// `JERR_BAD_PRECISION`, a lossless frame and a scaled start with
+/// `JERR_NOTIMPL`, a read outside a raw-data output with `JERR_BAD_STATE` (see
+/// [`raw_read_refusal`]), and a `max_lines` too small for one full iMCU row, or
+/// planes larger than the header's (see [`raw_extent_refusal`]), with
+/// `JERR_BUFFER_SIZE`.
 ///
 /// # Safety
 ///
@@ -7604,11 +7651,15 @@ pub unsafe extern "C" fn jpeg_read_raw_data(
             None => return 0,
         };
 
-        // Reject unsupported precision (12-bit, 16-bit).
+        // 8-bit gate: 12-bit callers should use `jpeg12_read_raw_data`.
         if c.data_precision > 8 {
-            priv_state.last_error = CString::new(
-            "jpeg_read_raw_data: only 8-bit precision is supported; use jpeg12_read_raw_data for 12-bit"
-        ).unwrap_or_default();
+            record_classic_error(
+                &mut priv_state.last_error,
+                "jpeg_read_raw_data",
+                JERR_BAD_PRECISION,
+                Some(c.data_precision),
+            )
+            .raise(cinfo);
             return 0;
         }
 
@@ -7678,32 +7729,13 @@ pub unsafe extern "C" fn jpeg_read_raw_data(
         }
 
         // Lazy materialisation: decode the whole stream on the first call.
-        if priv_state.raw_image_cache.is_none() {
-            let bytes: &[u8] = match priv_state.source.as_bytes() {
-                Some(b) => b,
-                None => {
-                    priv_state.last_error =
-                        CString::new("jpeg_read_raw_data: no source").unwrap_or_default();
-                    return 0;
-                }
-            };
-            match libjpeg_turbo_rs::decompress_raw(bytes) {
-                Ok(raw) => {
-                    let ncomp: usize = raw.num_components;
-                    priv_state.raw_rows_consumed = vec![0usize; ncomp];
-                    priv_state.raw_image_cache = Some(raw);
-                }
-                Err(e) => {
-                    priv_state.last_error =
-                        CString::new(format!("jpeg_read_raw_data: decompress_raw failed: {e}"))
-                            .unwrap_or_default();
-                    return 0;
-                }
-            }
+        if let Err(failure) = raw_take_or_init_8(priv_state) {
+            failure.raise(cinfo);
+            return 0;
         }
 
         let raw: &libjpeg_turbo_rs::RawImage =
-            priv_state.raw_image_cache.as_ref().expect("just set");
+            priv_state.raw_image_cache.as_ref().expect("decoded above");
         let num_components: usize = raw.num_components;
 
         // Build a local snapshot of plane sizes before the mutable borrow.
@@ -7800,14 +7832,12 @@ pub unsafe extern "C" fn jpeg_read_raw_data(
 /// on the first call and copies subsequent iMCU rows out of the
 /// cached planes.
 ///
-/// Returns 0 (and populates `priv_state.last_error`) on precondition
-/// failures: wrong precision, missing data pointer, `max_lines`
-/// smaller than one iMCU row, or a Rust-side decode error. A wrong
-/// precision, a lossless frame, a read outside a raw-data output, and a
-/// too-small `max_lines` or planes larger than the header's also go to
-/// `error_exit` (`JERR_BAD_PRECISION`, `JERR_NOTIMPL`, `JERR_BAD_STATE`,
-/// `JERR_BUFFER_SIZE`). Returns `max_v_samp_factor * DCT_v_scaled_size` rows
-/// on success.
+/// Returns `max_v_samp_factor * DCT_v_scaled_size` rows on success, and 0 as
+/// `jpeg_read_raw_data` does. Everything else goes to `error_exit`: a decode
+/// that fails, a wrong precision, a lossless frame, a read outside a raw-data
+/// output, and a too-small `max_lines` or planes larger than the header's
+/// (`JERR_BAD_PRECISION`, `JERR_NOTIMPL`, `JERR_BAD_STATE`,
+/// `JERR_BUFFER_SIZE`).
 ///
 /// # Safety
 ///
@@ -7859,6 +7889,16 @@ pub unsafe extern "C" fn jpeg12_read_raw_data(
             return 0;
         }
 
+        // As in `jpeg_read_raw_data`: 0 while the source is suspended.
+        match finish_body_drain(c, priv_state) {
+            Ok(true) => {}
+            Ok(false) => return 0,
+            Err(failure) => {
+                failure.raise(cinfo);
+                return 0;
+            }
+        }
+
         // EOF sentinel: output_scanline >= output_height → return 0
         // (matches libjpeg's JWRN_TOO_MUCH_DATA path).
         if c.output_scanline >= c.output_height {
@@ -7889,33 +7929,13 @@ pub unsafe extern "C" fn jpeg12_read_raw_data(
             return 0;
         }
 
-        if priv_state.raw_image_cache_12.is_none() {
-            let bytes: &[u8] = match priv_state.source.as_bytes() {
-                Some(b) => b,
-                None => {
-                    priv_state.last_error =
-                        CString::new("jpeg12_read_raw_data: no source").unwrap_or_default();
-                    return 0;
-                }
-            };
-            match libjpeg_turbo_rs::raw_data_12::decompress_raw_12(bytes) {
-                Ok(raw) => {
-                    let ncomp: usize = raw.num_components;
-                    priv_state.raw_rows_consumed = vec![0usize; ncomp];
-                    priv_state.raw_image_cache_12 = Some(raw);
-                }
-                Err(e) => {
-                    priv_state.last_error = CString::new(format!(
-                        "jpeg12_read_raw_data: decompress_raw_12 failed: {e}"
-                    ))
-                    .unwrap_or_default();
-                    return 0;
-                }
-            }
+        if let Err(failure) = raw_take_or_init_12(priv_state) {
+            failure.raise(cinfo);
+            return 0;
         }
 
         let raw: &libjpeg_turbo_rs::raw_data_12::RawImage12 =
-            priv_state.raw_image_cache_12.as_ref().expect("just set");
+            priv_state.raw_image_cache_12.as_ref().expect("decoded above");
         let num_components: usize = raw.num_components;
 
         let plane_widths: Vec<usize> = raw.plane_widths.clone();
