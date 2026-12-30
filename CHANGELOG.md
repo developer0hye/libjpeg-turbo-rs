@@ -65,7 +65,8 @@ and `git log` between tags.
   using this library as its libjpeg: libtiff asks for `JCS_UNKNOWN`. All
   sixteen libjpeg scales, `JCS_RGB565` and `JCS_UNKNOWN` are now decoded. With
   the default decompression options the rows equal libjpeg-turbo's, except for
-  some colours of dithered `JCS_RGB565` (P4-290). Still different are the
+  some colours of dithered `JCS_RGB565` (P4-290) and the chroma at the edges
+  of a cropped window (P4-103). Still different are the
   options that the decode ignores, `dct_method`, `do_fancy_upsampling` and
   `do_block_smoothing`, and two outputs of a YCbCr-coded file that return RGB
   samples: `JCS_YCbCr`, and `JCS_UNKNOWN` for both colour spaces (P4-99). A
@@ -87,7 +88,8 @@ and `git log` between tags.
   refuses a window outside the row instead of clamping it, and narrows
   `output_width`. Four requests that libjpeg-turbo supports are refused:
   `quantize_colors` (P4-96), raw data at another scale (P4-307), and `JCS_YCCK`
-  or `JCS_UNKNOWN` output of a YCCK-coded file (P4-99). ImageMagick sets
+  or `JCS_UNKNOWN` output of a YCCK-coded file (P4-99). A file of two
+  components is refused as before. ImageMagick sets
   `quantize_colors` for `-define jpeg:colors=N`, so that option now ends in an
   error where the image was read without the reduction before.
 - Not recorded as a security fix when it was released: until capi 0.1.2,
