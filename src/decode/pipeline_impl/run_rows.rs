@@ -12,13 +12,13 @@ use super::Decoder;
 use crate::common::error::Result;
 use crate::common::huffman_table::HuffmanTable;
 use crate::common::try_alloc::try_with_capacity;
+use crate::common::types::MAX_COMPONENTS;
 use crate::decode::bitstream::BitReader;
 use crate::decode::entropy::McuDecoder;
 use crate::decode::mcu_runs::{Decoded, McuRuns, RunBlock, TakeDecoded, MOST_BLOCKS};
 use crate::decode::pair_tables::PairTables;
 use crate::simd::{run_bit_work, BitWork};
 use alloc::vec::Vec;
-use core::ops::DerefMut;
 
 /// The entropy decoder of the runs is made for 64-bit registers.
 const IS_USED: bool = cfg!(any(target_pointer_width = "64", target_family = "wasm"));
@@ -62,11 +62,14 @@ enum Tables {
     Own(usize),
 }
 
+/// The DC and AC table of a component, if there is one.
+type Pair<'t> = Option<(&'t HuffmanTable, &'t HuffmanTable)>;
+
 /// What the runs of one scan need, all allocated once.
 pub(crate) struct ScanRuns {
     runs: McuRuns,
     own: Vec<PairTables>,
-    of_component: [Option<Tables>; 4],
+    of_component: [Option<Tables>; MAX_COMPONENTS],
 }
 
 /// What a row needs to know about one component of its scan.
@@ -104,43 +107,54 @@ pub(super) struct ScanCursor<'r, 'a> {
 }
 
 /// A row of MCUs whose first part a run may decode.
-pub(super) struct RowRun<'s, 'd, 'r, 'a, 't, P> {
+pub(super) struct RowRun<'s, 'd, 'r, 'a, 't> {
     pub(super) decoder: &'s Decoder<'d>,
     pub(super) scan: &'s mut ScanRuns,
     pub(super) cursor: ScanCursor<'r, 'a>,
     pub(super) mcus: usize,
-    /// Which row of MCUs of `planes` it is
+    /// Which row of MCUs of the planes it is
     pub(super) mcu_y: usize,
     /// Those of the scan, in its order
     pub(super) components: &'s [RunComponent<'t>],
-    /// Their samples, in the same order. Without planes nothing is transformed.
-    pub(super) planes: &'s mut [P],
 }
 
-impl<P: DerefMut<Target = [u8]>> RowRun<'_, '_, '_, '_, '_, P> {
+impl RowRun<'_, '_, '_, '_, '_> {
     /// Decodes MCUs from the start of the row on as long as they are nothing
-    /// out of the ordinary, and writes their samples. Returns how many: the
-    /// caller goes on with the next one, if there is one.
+    /// out of the ordinary, and writes their samples into `planes`, which come
+    /// in the order of the components. Without planes nothing is transformed.
+    /// Returns how many MCUs: the caller goes on with the next one, if there is
+    /// one.
+    pub(super) fn decode<'p>(self, planes: impl Iterator<Item = &'p mut [u8]>) -> Result<usize> {
+        let mut slices: [&mut [u8]; MAX_COMPONENTS] = Default::default();
+        let mut count: usize = 0;
+        for (slice, plane) in slices.iter_mut().zip(planes) {
+            *slice = plane;
+            count += 1;
+        }
+        self.decode_into(&mut slices[..count])
+    }
+
+    /// Apart from `decode`, so that it is compiled once for all kinds of planes.
     #[inline(never)]
-    pub(super) fn decode(self) -> Result<usize> {
-        run_bit_work(self)
+    fn decode_into(self, planes: &mut [&mut [u8]]) -> Result<usize> {
+        run_bit_work((self, planes))
     }
 }
 
-impl<P: DerefMut<Target = [u8]>> BitWork for RowRun<'_, '_, '_, '_, '_, P> {
+impl BitWork for (RowRun<'_, '_, '_, '_, '_>, &mut [&mut [u8]]) {
     type Output = Result<usize>;
 
     #[inline(always)]
     fn run(self) -> Result<usize> {
-        let Self {
+        let (row, planes) = self;
+        let RowRun {
             decoder,
             scan,
             cursor,
             mcus,
             mcu_y,
             components,
-            planes,
-        } = self;
+        } = row;
         let ScanCursor {
             reader,
             mcu_decoder,
@@ -248,15 +262,15 @@ impl<P: DerefMut<Target = [u8]>> BitWork for RowRun<'_, '_, '_, '_, '_, P> {
 }
 
 /// Makes the samples of a run's MCUs.
-struct RowSink<'s, 'd, 't, P> {
+struct RowSink<'s, 'd, 't, 'p> {
     decoder: &'s Decoder<'d>,
     placed: &'s [PlacedBlock<'t>],
     /// Where the run begins in the row
     first_mcu: usize,
-    planes: &'s mut [P],
+    planes: &'s mut [&'p mut [u8]],
 }
 
-impl<P: DerefMut<Target = [u8]>> TakeDecoded for RowSink<'_, '_, '_, P> {
+impl TakeDecoded for RowSink<'_, '_, '_, '_> {
     #[inline(always)]
     fn take(&mut self, first: usize, decoded: Decoded<'_>) -> Result<()> {
         let (decoder, placed) = (self.decoder, self.placed);
@@ -270,7 +284,7 @@ impl<P: DerefMut<Target = [u8]>> TakeDecoded for RowSink<'_, '_, '_, P> {
         for ((block, coeffs), &last) in placed.iter().zip(blocks).zip(lasts) {
             let offset: usize = block.first + mcu_x * block.step;
             let (quant, idct) = (block.quant, &block.idct);
-            let plane: &mut [u8] = &mut self.planes[block.plane];
+            let plane: &mut [u8] = self.planes[block.plane];
             if last == 0 {
                 decoder.idct_dc_with_layout(coeffs[0], quant, plane, offset, idct)?;
             } else {
@@ -282,15 +296,12 @@ impl<P: DerefMut<Target = [u8]>> TakeDecoded for RowSink<'_, '_, '_, P> {
 }
 
 impl ScanRuns {
-    fn new<'t>(
-        components: impl Iterator<Item = (&'t HuffmanTable, &'t HuffmanTable)>,
-        may_make: bool,
-    ) -> Option<Vec<Self>> {
+    fn new(components: &[Pair<'_>; MAX_COMPONENTS], may_make: bool) -> Option<Vec<Self>> {
         // Components often share their tables.
-        let mut pairs: [Option<(&HuffmanTable, &HuffmanTable)>; 4] = [None; 4];
+        let mut pairs: [Pair<'_>; MAX_COMPONENTS] = [None; MAX_COMPONENTS];
         let mut count: usize = 0;
-        let mut of_component: [Option<Tables>; 4] = [None; 4];
-        for (slot, (dc, ac)) in of_component.iter_mut().zip(components) {
+        let mut of_component: [Option<Tables>; MAX_COMPONENTS] = [None; MAX_COMPONENTS];
+        for (slot, &(dc, ac)) in of_component.iter_mut().zip(components.iter().flatten()) {
             if let Some(tables) = PairTables::of_annex_k(dc, ac) {
                 *slot = Some(Tables::AnnexK(tables));
                 continue;
@@ -298,7 +309,7 @@ impl ScanRuns {
             if !may_make {
                 return None;
             }
-            let is_same = |pair: &Option<(&HuffmanTable, &HuffmanTable)>| {
+            let is_same = |pair: &Pair<'_>| {
                 pair.is_some_and(|pair| core::ptr::eq(pair.0, dc) && core::ptr::eq(pair.1, ac))
             };
             let index: usize = pairs.iter().position(is_same).unwrap_or(count);
@@ -351,26 +362,30 @@ impl Decoder<'_> {
         if !is_possible || bytes < least[1] || is_narrow && least[1] > 0 {
             return None;
         }
-        ScanRuns::new(components, bytes >= least[0])
+        let mut tables: [Pair<'_>; MAX_COMPONENTS] = [None; MAX_COMPONENTS];
+        for (slot, pair) in tables.iter_mut().zip(components) {
+            *slot = Some(pair);
+        }
+        ScanRuns::new(&tables, bytes >= least[0])
     }
 
     /// Writes the samples of `count` MCUs from the one at `mcu_x` on, whose
     /// blocks have only the DC value of their component in `values`.
     #[inline(never)]
-    fn place_repeated<P: DerefMut<Target = [u8]>>(
+    fn place_repeated(
         &self,
         placed: &[PlacedBlock<'_>],
         mcu_x: usize,
         count: usize,
         values: &[i16; 4],
-        planes: &mut [P],
+        planes: &mut [&mut [u8]],
     ) -> Result<()> {
         for block in placed.iter().filter(|block| block.is_leftmost) {
             let begin: usize = block.first + mcu_x * block.step;
             self.idct_repeated_dc(
                 values[block.dc_predictor & 3],
                 block.quant,
-                &mut planes[block.plane],
+                planes[block.plane],
                 begin..begin + count * block.step,
                 &block.idct,
             )?;
@@ -491,7 +506,8 @@ mod tests {
         let (dc, ac, other) = (table(&[0, 1, 2]), table(&[0, 1, 2, 3]), table(&[0, 4]));
         let [annex_dc, _, annex_ac, _] = crate::common::huffman_table::std_huffman_tables();
         let scan = |pairs: &[(&HuffmanTable, &HuffmanTable)], may_make| {
-            let mut runs = ScanRuns::new(pairs.iter().map(|&(dc, ac)| (dc, ac)), may_make)?;
+            let tables: [Pair<'_>; 4] = core::array::from_fn(|index| pairs.get(index).copied());
+            let mut runs = ScanRuns::new(&tables, may_make)?;
             let ScanRuns {
                 own, of_component, ..
             } = runs.pop()?;

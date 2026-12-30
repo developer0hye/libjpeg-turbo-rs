@@ -262,9 +262,8 @@ impl<'a> Decoder<'a> {
                             mcus: mcus_x,
                             mcu_y: $mcu_y,
                             components: run_components,
-                            planes: $planes,
                         };
-                        row.decode()?
+                        row.decode($planes.iter_mut().map(Vec::as_mut_slice))?
                     }
                 }
             };
@@ -276,7 +275,7 @@ impl<'a> Decoder<'a> {
             let restart_interval: u32 = self.metadata.restart_interval as u32;
             let mut expected_rst: u8 = 0;
             for mcu_y in 0..mcus_y {
-                let first_mcu: usize = first_mcus!(mcu_y, &mut component_planes[..]);
+                let first_mcu: usize = first_mcus!(mcu_y, component_planes);
                 for mcu_x in first_mcu..mcus_x {
                     if restart_interval > 0
                         && mcu_count > 0
@@ -606,9 +605,9 @@ impl<'a> Decoder<'a> {
                         mcus: encoded_blocks_x,
                         mcu_y: by,
                         components: &[run_component],
-                        planes: core::slice::from_mut(&mut component_planes[comp_idx]),
                     };
-                    first_block = row.decode()?;
+                    let plane: &mut [u8] = &mut component_planes[comp_idx];
+                    first_block = row.decode(core::iter::once(plane))?;
                 }
                 for bx in first_block..encoded_blocks_x {
                     // Restart interval handling

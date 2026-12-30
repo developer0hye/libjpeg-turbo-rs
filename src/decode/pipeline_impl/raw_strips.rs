@@ -703,9 +703,8 @@ impl<'a> Decoder<'a> {
                 mcus: mcus_x,
                 mcu_y: 0,
                 components,
-                planes: &mut *scratch,
             };
-            first_mcu = row.decode()?;
+            first_mcu = row.decode(scratch.iter_mut().map(Vec::as_mut_slice))?;
             if first_mcu == mcus_x {
                 return Ok(());
             }
@@ -874,9 +873,8 @@ impl<'a> Decoder<'a> {
                         mcus: encoded_blocks_x,
                         mcu_y: v,
                         components: &[component],
-                        planes: &mut [&mut *scratch],
                     };
-                    first_block = row.decode()?;
+                    first_block = row.decode(core::iter::once(&mut *scratch))?;
                 }
                 for bx in first_block..encoded_blocks_x {
                     if restart_interval > 0

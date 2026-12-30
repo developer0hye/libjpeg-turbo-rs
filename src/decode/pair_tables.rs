@@ -480,12 +480,13 @@ pub(crate) struct PairTables {
 }
 
 impl PairTables {
-    /// The tables for no code at all.
-    const EMPTY: Self = Self {
-        order: ORDER,
-        dc: [NONE; 1 << DC_BITS],
-        ac: [NONE; 1 << AC_BITS],
-        long: [LEAVE; LONG_ENTRIES],
+    /// Nothing but zeros. With any other values in it, the program would hold
+    /// all 21 KB of this constant.
+    const ZEROS: Self = Self {
+        order: [Place::P0; 512],
+        dc: [Entry::new(0, 0, 0, 0); 1 << DC_BITS],
+        ac: [Entry::new(0, 0, 0, 0); 1 << AC_BITS],
+        long: [Entry::new(0, 0, 0, 0); LONG_ENTRIES],
         repeat: (0, 0),
     };
 
@@ -499,7 +500,7 @@ impl PairTables {
         if all.try_reserve_exact(1).is_err() {
             return false;
         }
-        all.push(Self::EMPTY);
+        all.push(Self::ZEROS);
         let is_made: bool = all
             .last_mut()
             .is_some_and(|tables| tables.enter(dc, ac).is_some());
@@ -510,6 +511,10 @@ impl PairTables {
     }
 
     fn enter(&mut self, dc: &HuffmanTable, ac: &HuffmanTable) -> Option<()> {
+        self.order = ORDER;
+        self.dc.fill(NONE);
+        self.ac.fill(NONE);
+        self.long.fill(LEAVE);
         let mut long = Long {
             entries: &mut self.long,
             used: 2, // for `NONE`
