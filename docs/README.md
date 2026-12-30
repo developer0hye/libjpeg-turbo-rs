@@ -34,6 +34,7 @@ One line per document. Status and readiness are stated in exactly one place,
 | [`TEST_PARITY.md`](TEST_PARITY.md), [`CORPUS_TEST_REPORT.md`](CORPUS_TEST_REPORT.md) | How behaviour is cross-validated against C |
 | [`UNSAFE_INVENTORY.md`](UNSAFE_INVENTORY.md), [`UNSAFE_INVENTORY_CAPI.md`](UNSAFE_INVENTORY_CAPI.md) | Every `unsafe` item, its invariant and its test |
 | [`oracle_versions.tsv`](oracle_versions.tsv) | The C oracle versions the gates pin |
+| [`PROVENANCE.md`](PROVENANCE.md) | Where the techniques behind the speed-ups come from, and under which licences |
 | [`ENCODING_PERFORMANCE.md`](ENCODING_PERFORMANCE.md), [`../experiments/`](../experiments/README.md) | Dated benchmark evidence |
 
 ## Maintaining

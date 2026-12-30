@@ -112,6 +112,17 @@ and `git log` between tags.
   follow ideas from
   [lamelle-jpeg](https://github.com/AzAvalon/lamelle-jpeg) and
   [Bun](https://github.com/oven-sh/bun/pull/49024).
+- Decoding 8-bit sequential JPEGs with Huffman codes is faster on every target.
+  One table lookup gives up to two symbols, the scan is read from a window
+  without its stuffed bytes, and blocks that only repeat the DC values before
+  them are filled together. Anything unusual in a scan goes to the decoder used
+  before, so errors, warnings and recovery are the same. On an Intel i5-10400,
+  with the kernels above, the 17 sequential files of the README's decode table
+  take 44 to 66% less time than in 0.10.2 (56% in the geometric mean) and the 8
+  progressive ones 2 to 22% less, built with Rust 1.101.0. A decode uses 5.5 KB
+  more working memory, and 21 KB for each pair of Huffman tables other than the
+  standard ones, at most four. The method follows ideas from lamelle-jpeg and
+  Bun; [`docs/PROVENANCE.md`](docs/PROVENANCE.md) names all sources.
 
 ## [0.10.2] - 2026-12-11
 
