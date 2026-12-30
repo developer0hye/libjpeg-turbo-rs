@@ -1,6 +1,6 @@
 /*
- * P4-362: what the first image of a `jpeg_compress_struct` leaves for the
- * second one.
+ * P4-362, P4-363: what the first image of a `jpeg_compress_struct` leaves for
+ * the second one.
  *
  * The first image is written with one setting or one marker, as scanlines, as
  * raw data or as coefficients, and is finished or aborted. The second image

@@ -11233,6 +11233,10 @@ pub unsafe extern "C" fn jpeg_finish_compress(cinfo: *mut c_void) {
         } else {
             run_encoder_and_flush(c, priv_state)
         };
+        // Markers belong to the image they were written for. Upstream sends
+        // them out as they are written; here they were queued for this call.
+        priv_state.pending_markers.clear();
+        priv_state.icc_profile = None;
 
         if let Err(failure) = flushed {
             // P4-100: report the failure — exactly once, since the helpers

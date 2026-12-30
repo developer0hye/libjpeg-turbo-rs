@@ -20276,3 +20276,27 @@ that the shim serves, without one. The 219 second images equal stock 3.2.0's.
 18 of them differed before the repair, and 6 or 3 differ if only one of the
 two functions has it (`tests/capi_p4_362_compressor_reuse.rs`). A second image
 that is started with `write_all_tables` false is P4-87.
+
+## P4-363. The Markers of One Image Were Written Into the Next — **CLOSED 2026-12-30**
+
+Found 2026-12-30 with P4-362. Upstream writes a marker to the destination at
+the call. The shim queues the markers of `jpeg_write_marker` and
+`jpeg_write_m_header`, and the profile of `jpeg_write_icc_profile`, and
+`jpeg_finish_compress` puts them behind the header of the encoded file. Only
+`jpeg_abort_compress` emptied the queue. An application that wrote a series of
+images with one compressor and finished each got the markers of all earlier
+images in every file, and the last profile in each file that had none of its
+own. The metadata of one photograph could reach the file of another. Every
+release since 0.6.0 does it.
+
+`jpeg_finish_compress` empties the queue once it has built the file, whether
+the destination took it or not. When the marker writers may be called, and
+whether the bytes match the declared length, is P4-105.
+
+**Status (2026-12-30): closed.** `examples/compressor_reuse_oracle.c` writes a
+comment, a marker byte by byte, or a profile into the first image, which is
+written as scanlines, raw data or coefficients and finished, aborted or reset,
+and none into the second. The 45 second images equal stock 3.2.0's. 15
+differed before the repair, all after a finished image
+(`the_markers_of_one_image_are_not_in_the_next` in
+`tests/capi_p4_362_compressor_reuse.rs`).

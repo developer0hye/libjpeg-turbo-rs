@@ -143,6 +143,11 @@ and `git log` between tags.
 - `jpeg_set_defaults` and `jpeg_simple_progression` leave lossless mode, as
   libjpeg-turbo's do (P4-362). A compressor that had written a lossless image
   wrote every later one lossless too.
+- `jpeg_finish_compress` drops the markers and the ICC profile it has written
+  (P4-363). They were written again into every later image of the same
+  compressor, unless `jpeg_abort_compress` was called in between, so the
+  comment, the Exif data or the profile of one photograph could end up in the
+  file of another.
 - The raw-data and coefficient readers of the Rust API (`decompress_raw`,
   `Decoder::decode_raw`, `Decoder::into_raw_strips`, `read_coefficients`), and
   with them the YUV decoders, the transforms and `tj3Transform`, refuse a
