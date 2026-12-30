@@ -77,10 +77,16 @@ and `git log` between tags.
   `cjpeg` does. With `DctMethod::Float` a step of 0 has the same effect now; it
   made arbitrary coefficients before, and a panic in builds with overflow
   checks. Only tables that a caller makes by hand have such steps (P4-349).
-- Files with optimized Huffman tables and a quantization step above 255 declare
-  an extended frame (SOF1), as `cjpeg` writes them and as the other sequential
-  modes already did. They declared a baseline frame (SOF0) before, which has no
-  room for such steps (P4-370).
+- Files with optimized Huffman tables or with input smoothing that have a
+  quantization step above 255 declare an extended frame (SOF1), as `cjpeg`
+  writes them and as the other sequential modes already did. They declared a
+  baseline frame (SOF0) before, which has no room for such steps (P4-370).
+- `Encoder::smoothing_factor` writes the files of `cjpeg -smooth` for YCbCr
+  pictures of every sampling and size. Before, the chroma of 4:4:4 was not
+  smoothed at all. With 4:2:0, 4:4:0, 4:4:1, 4:1:0 (4x2) and 2x4 the lines below
+  the picture that fill the last MCU row were chosen as without smoothing, which
+  gave other chroma there at many heights, for example at 1080 lines. Files
+  without smoothing are the same as before (P4-372).
 - `read_coefficients` and the lossless transforms refuse a lossless JPEG with
   `JpegError::Unsupported`, as `jpegtran` refuses it. The error was
   `CorruptData` with the text "missing AC Huffman table 0" before.

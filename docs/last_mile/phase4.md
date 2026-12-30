@@ -20112,7 +20112,7 @@ C's scalar code on every machine. 0.10.2 gave the same.
 `cjpeg` at two qualities. Decoding with the fast inverse DCT is another matter
 (P4-358).
 
-## P4-370. Optimized Files With Quantization Steps Above 255 Declared a Baseline Frame — **CLOSED 2026-12-30**
+## P4-370. Optimized and Smoothed Files With Quantization Steps Above 255 Declared a Baseline Frame — **CLOSED 2026-12-30**
 
 **GitHub:** none. Found on 2026-12-30 in the review of the encoder's vector
 kernels (#603). 0.10.2 has it too.
@@ -20120,12 +20120,67 @@ kernels (#603). 0.10.2 has it too.
 **What it was.** A baseline frame (SOF0) allows quantization tables of 8 bits.
 For a table with a step above 255 `cjpeg` declares an extended sequential frame
 (SOF1, `emit_sof` in `write_frame_header`, `jcmarker.c`), and so did
-`baseline.rs`. `optimized.rs` always wrote SOF0. The two files differ in that one
-byte. `djpeg` reads both without a warning, so the tests with `-strict` did not
-show it.
+`baseline.rs`. `optimized.rs` always wrote SOF0. It codes the files with
+optimized Huffman tables, and also all files with input smoothing, those with
+standard tables too. The two files differ in that one byte. `djpeg` reads both
+without a warning, so the tests with `-strict` did not show it.
 
-**Repair.** Both modes ask `sequential_frame_header`
+**Repair.** Both files ask `sequential_frame_header`
 (`src/encode/marker_writer.rs`), and
 `steps_above_255_give_the_file_of_cjpeg_in_every_mode`
 (`tests/regression_dct_method_parity.rs`) compares whole files with `cjpeg` in
-the sequential, optimized, progressive and arithmetic modes.
+the sequential, optimized, progressive and arithmetic modes, and with input
+smoothing and standard tables.
+
+## P4-372. Smoothed YCbCr Files Were Not Those of `cjpeg -smooth` — **CLOSED 2026-12-31**
+
+**GitHub:** none. Found on 2026-12-31 in the review of the vector kernels for
+the fast forward DCT (#603). 0.10.2 has it too.
+
+**C's rule.** `jinit_downsampler` (`jcsample.c:504-549`) chooses a function for
+each component. One of full size gets `fullsize_smooth_downsample`, one that is
+halved both ways `h2v2_smooth_downsample`, and any other ratio is averaged as
+without smoothing. If one component is smoothed, `need_context_rows` moves all
+of them to `pre_process_context` (`jcprepct.c:220-298`). That function repeats
+the last line of the picture down to the end of the last MCU row, before it
+averages. `pre_process_data` (`jcprepct.c:138-211`), the one without smoothing,
+completes the last group of lines only, and then repeats the last line of
+averages.
+
+**What it was.** `compress_optimized_with_params`
+(`src/encode/pipeline_impl/optimized.rs`), which codes the YCbCr and gray files
+with smoothing, broke the rule twice:
+
+1. It smoothed luma, and chroma with 4:2:0, but not the chroma of 4:4:4.
+2. It repeated the last group of lines for chroma, as `pre_process_data` does.
+   That differs if the group has two lines that are not the same and does not
+   end the MCU row. With 4:2:0, 4:4:0 and 4:1:0 (4x2) these are the even
+   heights that are no multiple of 16.
+
+Of 25,134 random settings with smoothing that both libraries code, 4,660 gave
+another file than libjpeg-turbo 3.2.0 on Apple M2:
+
+| Sampling | Other files | Settings |
+|---|---:|---:|
+| 4:4:4 | 1,625 | 2,466 |
+| 4:4:1 | 833 | 2,552 |
+| 2x4 | 754 | 2,522 |
+| 4:4:0 | 507 | 2,476 |
+| 4:2:0 | 475 | 2,436 |
+| 4:1:0 (4x2) | 466 | 2,439 |
+| 4:2:2, 4:1:1, gray | 0 | 10,243 |
+
+The paths for CMYK, RGB without conversion and `Encoder::sampling_factors`
+follow the rule and were right: of 146,750 random settings of theirs none gave
+another file.
+
+**Repair.** With smoothing, the planes repeat the last line of the picture, and
+chroma is smoothed by its ratio. All 25,134 files are those of C now. So are the
+9,360 smoothed files of `tests/fixtures/encode_pipeline_golden.txt`, of which
+1,344 had pinned the wrong bytes. All 2,856,484 settings without smoothing that
+were compared give the same bytes as before.
+`p4_372_smoothed_ycbcr_files_are_those_of_cjpeg`
+(`tests/regression_smoothing_c_parity.rs`) compares whole files with `cjpeg` for
+eight samplings and eleven sizes. `Encoder` still refuses smoothing for
+progressive and arithmetic files unless `sampling_factors` is set (P4-46,
+P4-84).

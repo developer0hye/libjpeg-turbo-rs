@@ -7,8 +7,7 @@
 //! image is the grayscale plane itself — so `cjpeg -grayscale -smooth 50`
 //! differs from `-smooth 0` while ours did not.
 //!
-//! Only the *luma* gate was wrong. The adjacent `use_smooth_chroma` gate keeps
-//! its `!is_grayscale` term correctly: a grayscale image has no chroma planes.
+//! `tests/regression_smoothing_c_parity.rs` compares the files with chroma.
 //!
 //! The bug was invisible until #322 was fixed. Before that, grayscale +
 //! smoothing routed through the optimized-Huffman path unconditionally, and

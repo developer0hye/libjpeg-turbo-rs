@@ -188,6 +188,7 @@ fn in_mode<'a>(encoder: Encoder<'a>, mode: &str) -> Encoder<'a> {
         "optimized" => encoder.optimize_huffman(true),
         "progressive" => encoder.progressive(true),
         "arithmetic" => encoder.arithmetic(true),
+        "smoothed" => encoder.smoothing_factor(50),
         _ => panic!("no such mode: {mode}"),
     }
 }
@@ -312,8 +313,9 @@ fn p4_349_steps_that_are_multiples_of_8192_leave_no_coefficients() {
 }
 
 /// A step above 255 takes 16 bits, which a baseline frame (SOF0) must not have.
-/// Files with optimized tables declared one all the same, and `djpeg` does not
-/// say so, hence the comparison with all of what `cjpeg` writes.
+/// Files with optimized tables and smoothed ones declared one all the same
+/// (P4-370), and `djpeg` does not say so, hence the comparison with all of what
+/// `cjpeg` writes.
 #[test]
 fn steps_above_255_give_the_file_of_cjpeg_in_every_mode() {
     let cjpeg = require_c_tool!("cjpeg");
@@ -332,7 +334,8 @@ fn steps_above_255_give_the_file_of_cjpeg_in_every_mode() {
         } else {
             (helpers::build_ppm(&raw, width, height), PixelFormat::Rgb)
         };
-        for (mode, switches) in MODES {
+        let smoothed: (&str, &[&str]) = ("smoothed", &["-smooth", "50"]);
+        for (mode, switches) in MODES.into_iter().chain([smoothed]) {
             let name = format!("steps_above_255_{mode}_{channels}_{luma}_{chroma}");
             let mut args: Vec<&str> = vec!["-qtables", table, "-sample", "1x1"];
             args.extend(switches);
