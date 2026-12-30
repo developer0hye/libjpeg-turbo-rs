@@ -389,9 +389,16 @@ impl<'a> Decoder<'a> {
                     tail.copy_from_slice(&scratch[..tail.len()]);
                 }
             } else {
+                // A memory limit was compared with the samples of the picture
+                // (`check_header_limits`), without the padding of its blocks.
+                let most: usize = match self.limits.max_memory {
+                    Some(_) => data_size / bpp / strip_bytes,
+                    None => layout.strip_count,
+                };
                 let mut at_once: usize = LEAST_GRAY_PLANE
                     .div_ceil(strip_bytes)
                     .min(layout.strip_count)
+                    .min(most)
                     .max(1);
                 let mut plane: Vec<u8> = try_filled_vec(at_once * strip_bytes, 128u8, "raw strip")
                     .or_else(|_| {

@@ -801,26 +801,32 @@ fn baseline_strip_matches_djpeg_for_non_uniform_chroma_and_gray_2x2() {
 
 /// A narrow gray picture decodes several strips at a time, and rows without
 /// padding are converted together. These pictures take more than one such
-/// step, and end with a whole or a cut strip.
+/// step, and end with a whole or a cut strip. Half of them have Huffman tables
+/// of their own.
 #[test]
 fn narrow_gray_pictures_match_djpeg() {
     let djpeg: Option<std::path::PathBuf> = find_djpeg("narrow_gray_pictures_match_djpeg");
     let djpeg_565: Option<&std::path::Path> = djpeg_with_rgb565(djpeg.as_deref());
-    for &(w, h, sampling) in &[
-        (1usize, 600usize, 1u8),
-        (7, 1025, 1),
-        (8, 512, 1),
-        (8, 1100, 1),
-        (16, 292, 2),
-        (24, 200, 1),
-        (40, 211, 2),
-        (64, 211, 1),
-        (120, 99, 1),
+    for &(w, h, sampling, is_optimized) in &[
+        (1usize, 600usize, (1u8, 1u8), false),
+        (3, 1500, (1, 2), true),
+        (7, 1025, (1, 1), true),
+        (8, 512, (1, 1), false),
+        (8, 1100, (1, 1), true),
+        (8, 1101, (1, 2), true),
+        (16, 292, (2, 2), false),
+        (24, 200, (1, 1), false),
+        (24, 203, (1, 2), true),
+        (40, 211, (2, 2), true),
+        (48, 97, (2, 1), true),
+        (64, 211, (1, 1), false),
+        (120, 99, (1, 1), true),
     ] {
         let gray: Vec<u8> = make_gray(w, h);
         let jpeg: Vec<u8> = Encoder::new(&gray, w, h, PixelFormat::Grayscale)
             .quality(85)
-            .sampling_factors(vec![(sampling, sampling)])
+            .sampling_factors(vec![sampling])
+            .optimize_huffman(is_optimized)
             .restart_blocks(17)
             .encode()
             .expect("encode narrow gray");
@@ -844,7 +850,7 @@ fn narrow_gray_pictures_match_djpeg() {
                 decoder.decode_image().expect("decode narrow gray").data
             };
             let strips: Vec<u8> = decode(false);
-            let what: String = format!("{w}x{h} {sampling} gray->{fmt:?} dither={dither_565}");
+            let what: String = format!("{w}x{h} {sampling:?} gray->{fmt:?} dither={dither_565}");
             assert!(strips == decode(true), "{what}: strips != whole frame");
             match (&c_gray, fmt) {
                 (_, PixelFormat::Rgb565) => {
