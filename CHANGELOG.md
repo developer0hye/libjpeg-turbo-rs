@@ -87,6 +87,10 @@ and `git log` between tags.
   the picture that fill the last MCU row were chosen as without smoothing, which
   gave other chroma there at many heights, for example at 1080 lines. Files
   without smoothing are the same as before (P4-372).
+- `quality_scaling` takes a quality above 100 for 100, as C's
+  `jpeg_quality_scaling` does. `Encoder` calls it, so such a quality ended in a
+  panic in builds with overflow checks, which debug builds have. The files of
+  other builds are the same as before (P4-373).
 - `read_coefficients` and the lossless transforms refuse a lossless JPEG with
   `JpegError::Unsupported`, as `jpegtran` refuses it. The error was
   `CorruptData` with the text "missing AC Huffman table 0" before.

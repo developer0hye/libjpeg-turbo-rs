@@ -20184,3 +20184,29 @@ were compared give the same bytes as before.
 eight samplings and eleven sizes. `Encoder` still refuses smoothing for
 progressive and arithmetic files unless `sampling_factors` is set (P4-46,
 P4-84).
+
+## P4-373. A Quality Above 100 Panicked in Builds With Overflow Checks — **CLOSED 2026-12-31**
+
+**GitHub:** none. Found on 2026-12-31 in the review of the vector kernels for
+the fast forward DCT (#603). 0.10.2 has it too.
+
+**What it was.** `jpeg_quality_scaling` (`jcparam.c:131-154`) takes a quality
+below 1 for 1 and one above 100 for 100. `quality_scaling`
+(`src/api/quality.rs`) had the lower limit only and computed `200 - q * 2` in
+`u32`. For 101 to 255 that is a panic in builds with overflow checks. In other
+builds it wrapped. The table code then read the result as a negative number and
+raised every step to 1, which is the table of quality 100.
+
+`Encoder` reaches the function through `quality` and `quality_factor`. The other
+ways to give a quality limit it themselves (`quality_scale_quant_table_ext` in
+`src/encode/tables.rs`, and the C interface) or refuse it (`tj3Set`).
+
+**Repair.** `quality_scaling` limits the quality to 1 to 100. The files of builds
+without overflow checks stay the same: for each of the 256 qualities, each base
+step from 0 to 255 and both limits (255 and 32,767) the old and the new code
+give the same step. In 34,816 files over all 256 qualities, coded in 17 ways,
+no byte differs.
+`p4_373_quality_scaling_above_100_is_that_of_100` and
+`p4_373_quality_above_100_gives_the_file_of_100` (`tests/quality_utils.rs`)
+cover 100, 101 and 255 in twelve ways, five of them against `cjpeg`, which
+accepts such a quality too.

@@ -2,7 +2,7 @@
 ///
 /// These functions convert between user-facing quality ratings (1-100)
 /// and the internal linear scale factors used to scale quantization tables.
-/// Convert a quality rating (0-100) to a linear scale factor.
+/// Convert a quality rating (1-100) to a linear scale factor.
 ///
 /// Matches libjpeg-turbo's `jpeg_quality_scaling()`. The returned scale factor
 /// is a percentage used to scale the standard quantization tables:
@@ -11,13 +11,13 @@
 /// - Quality above 50 decreases the scale factor (finer quantization)
 ///
 /// # Arguments
-/// * `quality` - Quality rating from 0 to 100. Values <= 0 are treated as 1.
+/// * `quality` - Quality rating from 1 to 100. A 0 counts as 1, and a value above
+///   100 as 100.
 ///
 /// # Returns
 /// Linear scale factor as a percentage (e.g., 100 means use tables unscaled).
 pub fn quality_scaling(quality: u8) -> u32 {
-    // Match libjpeg behavior: clamp to 1-100 range
-    let q: u32 = if quality == 0 { 1 } else { quality as u32 };
+    let q: u32 = u32::from(quality.clamp(1, 100));
 
     if q < 50 {
         5000 / q

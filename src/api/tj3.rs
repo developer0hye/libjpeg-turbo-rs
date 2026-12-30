@@ -747,8 +747,8 @@ impl TjHandle {
         // `-1` is the P4-155 unset sentinel. Lossy paths never reach here
         // with it — `require_lossy_params` refused already — so it flows only
         // where quality is not consulted (lossless), and the placeholder is
-        // unobservable. Casting the sentinel itself would wrap to 255 and
-        // underflow `quality_scaling`'s `200 - q * 2`.
+        // unobservable. Casting the sentinel itself would wrap to 255, which
+        // counts as quality 100.
         let effective_quality: u8 = if self.quality == -1 {
             75
         } else {
