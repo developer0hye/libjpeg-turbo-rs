@@ -96,7 +96,7 @@ mod tests {
     #[test]
     fn every_factor_gives_the_steps_of_a_wide_computation() {
         // 0 to 31 and 224 to 255.
-        let table: [u8; 64] = std::array::from_fn(|i: usize| (i + i / 32 * 192) as u8);
+        let table: [u8; 64] = core::array::from_fn(|i: usize| (i + i / 32 * 192) as u8);
         let limits: [u32; 7] = [
             2,
             5_000,

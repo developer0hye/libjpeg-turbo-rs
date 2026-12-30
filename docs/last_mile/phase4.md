@@ -20249,3 +20249,20 @@ largest one belongs. `quality` never gives a factor above 5,000.
 32,767 and so gives the tables of every larger factor.
 `every_factor_gives_the_steps_of_a_wide_computation` (`src/api/quality.rs`)
 compares with a computation in 64 bits around every limit.
+
+## P4-377. Without `std` the Float DCT Gives Another File in Rare Cases — **OPEN**
+
+**GitHub:** none. Found on 2026-12-31 in the review of P4-372. 0.10.2 has it too.
+
+`FloatCompat::__mul_add_compat` (`src/common/mod.rs`) is `f32::mul_add` in a
+build with `std`, which rounds once. Without `std` it is `a * b + c`, which
+rounds twice. The float forward DCT (`src/encode/fdct.rs`) uses it. With
+`--no-default-features` 1 of the 33,600 files of
+`tests/encode_pipeline_golden.rs` differs from the golden table,
+`compress|7x5|abgr|422|q100|float`, on Apple M2. The other two transforms use
+integers only. No CI job runs that test without `std`.
+
+**Done when** the test passes with `--no-default-features` and a CI job runs it
+so. `core` has no fused operation, but `f64` holds the product of two `f32`
+exactly, and a sum that is rounded to odd there can be rounded to `f32` without
+a second error.
