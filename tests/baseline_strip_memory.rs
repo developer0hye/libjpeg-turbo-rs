@@ -612,16 +612,30 @@ fn baseline_decompress_into_working_set_is_one_imcu_strip() {
     // A gray picture that is narrower than its blocks decodes several strips at
     // a time, 4,096 B together. Under a memory limit they hold no more than the
     // pixels that the limit was compared with, 1,024 B here.
+    const NARROW_LIMIT: usize = 2048;
     let narrow: Vec<u8> = Encoder::new(&gray_source[..1024], 1, 1024, PixelFormat::Grayscale)
         .encode()
         .expect("encode narrow gray");
-    let [peak_without, peak_with] = [None, Some(2048)].map(|limit| {
-        let mut decoder = Decoder::new(&narrow).expect("header");
-        if let Some(limit) = limit {
-            decoder.set_max_memory(limit);
-        }
-        peak_during(|| drop(decoder.decode_image().expect("narrow gray")))
-    });
+    let [(peak_without, pixels), (peak_with, limited_pixels)] =
+        [None, Some(NARROW_LIMIT)].map(|limit| {
+            let mut decoder = Decoder::new(&narrow).expect("header");
+            if let Some(limit) = limit {
+                decoder.set_max_memory(limit);
+            }
+            let mut pixels: Vec<u8> = Vec::new();
+            let peak: usize =
+                peak_during(|| pixels = decoder.decode_image().expect("narrow gray").data);
+            (peak, pixels)
+        });
     eprintln!("[narrow gray] peak={peak_without} B, with a limit {peak_with} B");
     assert_eq!(peak_without - peak_with, 4096 - 1024, "narrow gray strips");
+    assert!(
+        peak_with <= NARROW_LIMIT,
+        "narrow gray: peak {peak_with} B, limit {NARROW_LIMIT} B"
+    );
+    assert_eq!(limited_pixels, pixels, "narrow gray under a limit");
+    if let Some(djpeg_path) = djpeg.as_deref() {
+        let c_pixels: Vec<u8> = decode_with_djpeg(djpeg_path, &narrow, &[], false);
+        assert_eq!(limited_pixels, c_pixels, "narrow gray vs C djpeg");
+    }
 }
