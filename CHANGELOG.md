@@ -158,6 +158,10 @@ and `git log` between tags.
 - `jpeg_set_defaults` and `jpeg_simple_progression` leave lossless mode, as
   libjpeg-turbo's do (P4-362). A compressor that had written a lossless image
   wrote every later one lossless too.
+- Three more blocks that a C program reaches are as large as libjpeg-turbo's
+  (P4-365): the list that `jpeg_read_coefficients` returns has ten slots, NULL
+  behind the components of the image; a saved marker has zeros behind its data,
+  also when it has no data; and `jpeg_message_table` ends with a NULL.
 - `jpeg_finish_compress` drops the markers and the ICC profile it has written
   (P4-363). They were written again into every later image of the same
   compressor, unless `jpeg_abort_compress` was called in between, so the

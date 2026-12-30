@@ -641,10 +641,22 @@ fn coef_unregister_array(array_ptr: *const c_void) {
 /// keep `payload` here so the byte buffer outlives `public.data`.
 struct OwnedMarker {
     public: JpegMarkerStructPublic,
-    /// Backing storage for `public.data`. Held in a Box so its address
-    /// is stable across `marker_list_storage` Vec resizes.
+    /// Backing storage for `public.data`, with [`MARKER_PADDING`] zeros behind
+    /// the `data_length` bytes. Held in a Box so its address is stable across
+    /// `marker_list_storage` Vec resizes.
     payload: Box<[u8]>,
 }
+
+/// Zeros behind a saved marker's data.
+///
+/// Upstream keeps the data behind the list node in one block, whose size is
+/// rounded up to 32 bytes and has 31 to spare for the alignment
+/// (jdmarker.c:782-790, `alloc_large` in jmemmgr.c). That leaves 7 to 54 bytes
+/// behind the data where `malloc` aligns to 16. A program that takes a comment
+/// for a string, or looks for a signature before it looks at the length, reads
+/// them. Here the data is a block of its own, and an empty one was no memory
+/// at all (P4-365).
+const MARKER_PADDING: usize = 64;
 
 /// A heap value whose address the library publishes to C, as `cinfo->src`
 /// or `cinfo->dest`, owned through the one raw pointer `Box::leak` returned.
@@ -4121,6 +4133,7 @@ fn populate_marker_list(
         let truncated_len: usize = original_len.min(limit);
         let mut full: Vec<u8> = marker.data;
         full.truncate(truncated_len);
+        full.extend_from_slice(&[0; MARKER_PADDING]);
         let payload: Box<[u8]> = full.into_boxed_slice();
         priv_state.marker_list_storage.push(Box::new(OwnedMarker {
             public: JpegMarkerStructPublic {
@@ -6360,7 +6373,11 @@ pub unsafe extern "C" fn jpeg_read_coefficients(cinfo: *mut c_void) -> *mut c_vo
         }
 
         // Allocate the array of `jvirt_barray_ptr` slots from JPOOL_IMAGE.
-        let array_bytes: usize = n * std::mem::size_of::<*mut memmgr::JVirtBarrayControl>();
+        // Upstream returns `whole_image[MAX_COMPONENTS]` of a zeroed struct
+        // (jdcoefct.h:52, jdcoefct.c:878), so the slots without a component
+        // are there, and NULL (P4-365).
+        let slots: usize = n.max(MAX_COMPONENTS);
+        let array_bytes: usize = slots * std::mem::size_of::<*mut memmgr::JVirtBarrayControl>();
         let array_raw: *mut c_void =
             unsafe { alloc_small(cinfo, memmgr::JPOOL_IMAGE, array_bytes) };
         if array_raw.is_null() {
@@ -6371,6 +6388,8 @@ pub unsafe extern "C" fn jpeg_read_coefficients(cinfo: *mut c_void) -> *mut c_vo
         }
         let array_slot: *mut *mut memmgr::JVirtBarrayControl =
             array_raw as *mut *mut memmgr::JVirtBarrayControl;
+        // SAFETY: `array_slot` points at the `slots` pointers allocated above.
+        unsafe { array_slot.write_bytes(0, slots) };
 
         // Allocate per-component virt barrays. `comp.blocks_x / blocks_y`
         // are already iMCU-padded by the parser (see `read_coefficients`
@@ -6397,8 +6416,8 @@ pub unsafe extern "C" fn jpeg_read_coefficients(cinfo: *mut c_void) -> *mut c_vo
                 .unwrap_or_default();
                 return std::ptr::null_mut();
             }
-            // SAFETY: `array_slot` points at an `n`-element array allocated
-            // above; `ci < n`.
+            // SAFETY: `array_slot` points at `slots` pointers, allocated
+            // above; `ci < n <= slots`.
             unsafe {
                 *array_slot.add(ci) = barray;
             }

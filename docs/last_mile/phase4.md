@@ -20361,3 +20361,37 @@ abort, as scanlines and raw data: 60 files equal the ones without the writes.
 `examples/component_array_oracle.c` prints the same 28 lines on stock 3.2.0
 and on this library: files, own arrays with a canary behind them, `JCS_UNKNOWN`
 with 0 to 11 components, and the refusals.
+
+## P4-365. Three More Blocks That a C Program Reaches Were Smaller Than Upstream's — **CLOSED 2026-12-30**
+
+Found 2026-12-30 by going through every block that this library owns and a C
+program reaches through a public struct or a returned pointer, after P4-364.
+Three were smaller than libjpeg-turbo's:
+
+- **The list of coefficient arrays.** `jpeg_read_coefficients` returned a list
+  with a slot for each component of the image. Upstream returns
+  `whole_image[MAX_COMPONENTS]` of a struct that it has zeroed
+  (`jdcoefct.h:52`, `jdcoefct.c:878`, `:913`). A program that walks all ten, or
+  stops at the first NULL, read behind the block. It has ten slots now, NULL
+  behind the components.
+- **The data of a saved marker.** Upstream keeps it behind the list node in one
+  block, whose size `alloc_large` rounds up to 32 bytes and gives 31 more for
+  the alignment (`jdmarker.c:782-790`, `jmemmgr.c`). So 7 to 54 bytes behind the
+  data belong to the block, and a program that takes a comment for a string, or
+  compares a signature before it looks at `data_length`, mostly gets away with
+  it. The shim's block ended with the data, and a marker without data pointed at
+  address 1. Each has 64 zero bytes behind its data now.
+- **The table of messages.** `jpeg_std_message_table` ends with a NULL
+  (`jerror.c:49-52`); the shim's ended with the last message. It has the NULL
+  now. `last_jpeg_message` is what it was.
+
+No program that keeps to `libjpeg.txt` reads any of these places. The rest of
+the list is the same as upstream's, larger, or a NULL pointer where upstream has
+a block (the private structs behind `main`, `coef`, `marker` and the others, and
+the state of P4-101). How long a saved marker lives while a suspended source is
+read is P4-26, and the buffer of a TurboJPEG output is P4-366.
+
+**Status (2026-12-30): closed.** `tests/capi_p4_365_published_blocks.rs`
+measures the blocks with the allocator of the test process before it reads
+behind the used part, and fails for the first two without their repair. The
+unit test in `src/message_table.rs` counts the entries of the table.

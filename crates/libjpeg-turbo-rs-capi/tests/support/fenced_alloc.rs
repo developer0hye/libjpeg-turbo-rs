@@ -18,6 +18,9 @@
 //! static GLOBAL: fenced_alloc::FencedAllocator = fenced_alloc::FencedAllocator;
 //! ```
 
+// Not every test that includes this file asks both questions.
+#![allow(dead_code)]
+
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::UnsafeCell;
 use std::sync::atomic::{AtomicBool, Ordering};
