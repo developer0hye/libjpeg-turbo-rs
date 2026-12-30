@@ -234,6 +234,15 @@ and `git log` between tags.
   an application that keeps the default `error_exit` ends there. The function now
   reads the header of a file of several scans, a progressive one for example, as
   soon as the first SOS marker is there. That took the whole file before.
+- The lossless transforms write every block of a picture with `trim`
+  (`TransformOptions::trim`, `TJXOPT_TRIM`; P4-256, #718). If the chroma was
+  subsampled and a side that remains was no multiple of the MCU, they left out the
+  blocks that fill up the last MCU. Such a file ends too early: `djpeg` warns of a
+  "premature end of data segment" and makes up the end of the picture. Builds of
+  0.6.1, 0.8.0, 0.9.0 and 0.10.2 write such files. **Behaviour change:**
+  `progressive` takes effect together with `trim`. The files equal those of
+  `jpegtran -trim`, but for a sampling factor of 3: with it a transform still writes
+  a sequential file (P4-391).
 - The pointers that `request_virt_sarray` and `request_virt_barray` return keep
   their permission under Rust's aliasing rules when further arrays are requested
   and when they are realized (P4-380). Miri found it. No other effect is known.

@@ -971,10 +971,13 @@ pub fn transform_jpeg_with_options(data: &[u8], options: &TransformOptions) -> R
         coeffs.width = trimmed_w as u16;
         coeffs.height = trimmed_h as u16;
 
-        // Trim coefficient arrays for each component.
+        // Trim coefficient arrays for each component. A partial iMCU that stays
+        // keeps all its blocks, those behind the edge too (P4-256).
+        let mcus_x: usize = trimmed_w.div_ceil(max_h * 8);
+        let mcus_y: usize = trimmed_h.div_ceil(max_v * 8);
         for comp in &mut coeffs.components {
-            let new_bx: usize = trimmed_w.div_ceil(8) * comp.h_sampling as usize / max_h;
-            let new_by: usize = trimmed_h.div_ceil(8) * comp.v_sampling as usize / max_v;
+            let new_bx: usize = mcus_x * comp.h_sampling as usize;
+            let new_by: usize = mcus_y * comp.v_sampling as usize;
 
             // Only need to rebuild if we actually trimmed columns or rows.
             if new_bx < comp.blocks_x || new_by < comp.blocks_y {
@@ -1386,8 +1389,7 @@ pub fn transform_jpeg_with_options(data: &[u8], options: &TransformOptions) -> R
     // `tests/regression_progressive_4pixel_chroma_transform.rs` (P3-4 closure)
     // and the full `c_tjtrantest_full` matrix. Non-standard 3x sampling
     // (max_h or max_v = 3) is unverified against `jpegtran -progressive` and
-    // is tracked under P3-6; it falls back to optimized baseline until that
-    // entry closes.
+    // falls back to optimized baseline (P4-391).
     //
     // The `data_blocks_{x,y} ≤ comp.blocks_{x,y}` check guards malformed
     // coefficient buffers where the stored block grid is smaller than the

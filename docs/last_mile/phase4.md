@@ -11200,6 +11200,11 @@ those suites will meet the moment the 3.2.0 tools become their oracle.
 exactly what P4-130's second leg introduces; sequencing it after that leg is
 what keeps the diff readable.
 
+**Noted 2026-12-31:** with `TJXOPT_CROP` and `TJXOPT_TRIM`, stock cuts a region
+that fits the picture but not the trimmed one. From a 27x21 file at 4:4:4 a
+transverse with the region 17x9+0+0 gives 16x9 pixels. `tj3Transform` raises
+"Invalid crop request" here, and capi 0.3.2 does too.
+
 ## P4-174. PNG Interchange Parity for `tj3LoadImage*`/`tj3SaveImage*` Is Narrower Than 3.2 — **OPEN**
 
 **GitHub:** [#564](https://github.com/developer0hye/libjpeg-turbo-rs/issues/564) — filed 2026-08-17 by the P4-130 3.2 delta triage.
@@ -16205,7 +16210,7 @@ source; the repaired stream gives 37.91 dB in both decoders.
 Acceptance: lenient progressive decoding recovers from a bad code as libjpeg
 does, with a `DecodeWarning`, and matches djpeg on these inputs.
 
-## P4-256. Trimmed Transforms of Subsampled Images Write Too Few MCUs — **OPEN**
+## P4-256. Trimmed Transforms of Subsampled Images Write Too Few MCUs — **CLOSED 2026-12-31**
 
 With `trim`, `transform_jpeg_with_options` writes fewer MCUs than its output
 frame holds when it maps a partial edge MCU of a subsampled image. The SOF
@@ -16233,6 +16238,22 @@ to decode.
 Acceptance: those outputs decode in djpeg without a warning and match
 `jpegtran -trim`'s, and both lists are deleted. Whether `progressive` should
 apply with `trim` (jpegtran's does) is part of the fix.
+
+**Status (2026-12-31): closed (#718).** The number of blocks to keep was the
+trimmed width in blocks, times the sampling factor of the component, divided by
+the largest one. Where the last MCU is partial that rounds down, and the blocks
+that fill it up were cut away. It is the number of MCUs times the sampling factor
+now. `trim_matches_jpegtran_for_every_operation`
+(`tests/transform_perfect_c_parity.rs`) compares 840 transforms with `jpegtran
+-trim`: seven operations, eight samplings and five sizes, each as it is, with
+optimized tables and progressive. All are equal to the byte, so `progressive`
+works with `trim`. A sampling factor of 3 is the exception (P4-391). Both lists are
+deleted.
+
+`tj3Transform` with `TJXOPT_TRIM` had the defect too. Of 840 calls capi 0.3.2
+wrote 132 files that stock's `djpeg -strict` refuses with "premature end of data
+segment", and builds of `v0.6.1`, `v0.8.0` and `v0.9.0` wrote such files as well.
+All 840 equal stock's now.
 
 ## P4-257. A Multi-Scan Stream That Ends Without an EOI Fails in the Marker Walk — **OPEN**
 
@@ -20886,6 +20907,21 @@ stay without memory unless it realizes them itself. `access_virt_barray` on an
 array without memory returns NULL, where stock raises `JERR_BAD_VIRTUAL_ACCESS`.
 
 **Done when** both functions do what stock does, with a C program as the oracle.
+
+## P4-391. Progressive Transforms Write a Sequential File if a Sampling Factor Is 3 — **OPEN**
+
+**GitHub:** none. Found 2026-12-31 by the review of P4-256. The earlier versions
+do the same.
+
+If the largest sampling factor is 3, `transform_jpeg_with_options` and
+`tj3Transform` ignore `progressive` (`progressive_safe`, `src/api/coefficient.rs`)
+and write a sequential file, Huffman or arithmetic-coded, without saying so. The
+coefficients are those of `jpegtran`. A flip of a 54x39 file at 3x1 has 1,580
+bytes, and `jpegtran`'s 1,441. The comment there named P3-6, which is closed and is
+about decoding and encoding.
+
+**Done when** the files equal those of `jpegtran -progressive` for 3x1, 3x2 and
+2x3, with and without `trim` and arithmetic coding.
 
 ## P4-347. RGBX, BGRX, XRGB, XBGR, ARGB and ABGR Input Codes Blocks Outside the Picture Unlike C — **OPEN**
 
