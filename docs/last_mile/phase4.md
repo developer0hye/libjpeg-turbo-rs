@@ -20012,3 +20012,21 @@ well for the largest steps.
 **Acceptance criteria.** The six files decode like `djpeg` at all 16 scales, on
 x86-64 and AArch64, and in a build without vector kernels like `djpeg` with
 `JSIMD_FORCENONE=1`. Ordinary pictures take no more time at 1/8.
+
+## P4-370. Optimized Files With Quantization Steps Above 255 Declared a Baseline Frame — **CLOSED 2026-12-30**
+
+**GitHub:** none. Found on 2026-12-30 in the review of the encoder's vector
+kernels (#603). 0.10.2 has it too.
+
+**What it was.** A baseline frame (SOF0) allows quantization tables of 8 bits.
+For a table with a step above 255 `cjpeg` declares an extended sequential frame
+(SOF1, `emit_sof` in `write_frame_header`, `jcmarker.c`), and so did
+`baseline.rs`. `optimized.rs` always wrote SOF0. The two files differ in that one
+byte. `djpeg` reads both without a warning, so the tests with `-strict` did not
+show it.
+
+**Repair.** Both modes ask `sequential_frame_header`
+(`src/encode/marker_writer.rs`), and
+`steps_above_255_give_the_file_of_cjpeg_in_every_mode`
+(`tests/regression_dct_method_parity.rs`) compares whole files with `cjpeg` in
+the sequential, optimized, progressive and arithmetic modes.

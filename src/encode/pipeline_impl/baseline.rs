@@ -800,17 +800,13 @@ pub fn compress_with_params(params: &CompressParams<'_>) -> Result<Vec<u8>> {
         marker_writer::write_dqt(&mut output, 1, &chroma_quant);
     }
 
-    // Frame header. A quantization value above 255 needs 16-bit DQT entries,
-    // which baseline (SOF0) forbids, so those streams are extended sequential
-    // (SOF1). Only reachable through custom quant tables — the quality-scaled
-    // Annex K tables clamp at 255.
-    let needs_sof1: bool = luma_quant.iter().any(|&value| value > 255)
-        || (!is_grayscale && chroma_quant.iter().any(|&value| value > 255));
-    let write_frame_header = if needs_sof1 {
-        marker_writer::write_sof1
+    // Frame header
+    let quant_tables: &[&[u16; 64]] = if is_grayscale {
+        &[&luma_quant]
     } else {
-        marker_writer::write_sof0
+        &[&luma_quant, &chroma_quant]
     };
+    let write_frame_header = marker_writer::sequential_frame_header(quant_tables);
     if is_grayscale {
         let components = vec![(1, 1, 1, 0)];
         write_frame_header(&mut output, width as u16, height as u16, &components);
@@ -1448,17 +1444,7 @@ fn compress_direct_planar(params: &CompressParams<'_>, spec: &DirectPlanarSpec) 
         .zip(spec.sampling.iter())
         .map(|(&id, &(h, v))| (id, h as u8, v as u8, 0))
         .collect();
-    // A quantization value above 255 needs 16-bit DQT entries, which baseline
-    // (SOF0) forbids, so those streams are extended sequential (SOF1) — what
-    // `cjpeg -rgb -quality 1` writes, warning "quantization tables are too
-    // coarse for baseline JPEG" as it does. Reachable through custom tables or
-    // a low quality with `force_baseline` off.
-    let needs_sof1: bool = quant_table.iter().any(|&value| value > 255);
-    let write_frame_header = if needs_sof1 {
-        marker_writer::write_sof1
-    } else {
-        marker_writer::write_sof0
-    };
+    let write_frame_header = marker_writer::sequential_frame_header(&[&quant_table]);
     write_frame_header(&mut output, width as u16, height as u16, &sof_components);
 
     marker_writer::write_dht(&mut output, 0, 0, dc_bits, dc_values);

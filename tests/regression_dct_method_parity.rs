@@ -26,7 +26,7 @@
 mod helpers;
 
 use libjpeg_turbo_rs::encode::pipeline::{compress_with_params, CompressParams};
-use libjpeg_turbo_rs::{decompress_to, DctMethod, PixelFormat, Subsampling};
+use libjpeg_turbo_rs::{decompress_to, DctMethod, Encoder, PixelFormat, Subsampling};
 
 fn pixels(width: usize, height: usize, channels: usize) -> Vec<u8> {
     let mut buffer: Vec<u8> = vec![0u8; width * height * channels];
@@ -162,6 +162,62 @@ fn issue_330_int_and_fast_match_cjpeg_byte_for_byte() {
             .collect::<Vec<_>>()
             .join("\n")
     );
+}
+
+/// The ways to code a picture and `cjpeg`'s switches for them. Each has a path
+/// of its own that turns planes into blocks.
+const MODES: [(&str, &[&str]); 4] = [
+    ("sequential", &[]),
+    ("optimized", &["-optimize"]),
+    ("progressive", &["-progressive"]),
+    ("arithmetic", &["-arithmetic"]),
+];
+
+fn in_mode<'a>(encoder: Encoder<'a>, mode: &str) -> Encoder<'a> {
+    match mode {
+        "sequential" => encoder,
+        "optimized" => encoder.optimize_huffman(true),
+        "progressive" => encoder.progressive(true),
+        "arithmetic" => encoder.arithmetic(true),
+        _ => panic!("no such mode: {mode}"),
+    }
+}
+
+/// A step above 255 takes 16 bits, which a baseline frame (SOF0) must not have.
+/// Files with optimized tables declared one all the same, and `djpeg` does not
+/// say so, hence the comparison with all of what `cjpeg` writes.
+#[test]
+fn steps_above_255_give_the_file_of_cjpeg_in_every_mode() {
+    let cjpeg = require_c_tool!("cjpeg");
+    let (width, height) = (67, 45);
+    for (channels, luma, chroma) in [(1, 300, 99), (1, 99, 300), (3, 300, 99), (3, 99, 300)] {
+        let table = helpers::TempFile::new("steps_above_255.txt");
+        let steps: [String; 2] = [luma, chroma].map(|step| format!("{step} ").repeat(64));
+        table.write_bytes(steps.concat().as_bytes());
+        let table: &str = table.path().to_str().expect("a path in UTF-8");
+        let raw: Vec<u8> = pixels(width, height, channels);
+        let (picture, format) = if channels == 1 {
+            (
+                helpers::build_pgm(&raw, width, height),
+                PixelFormat::Grayscale,
+            )
+        } else {
+            (helpers::build_ppm(&raw, width, height), PixelFormat::Rgb)
+        };
+        for (mode, switches) in MODES {
+            let name = format!("steps_above_255_{mode}_{channels}_{luma}_{chroma}");
+            let mut args: Vec<&str> = vec!["-qtables", table, "-sample", "1x1"];
+            args.extend(switches);
+            let theirs: Vec<u8> = helpers::encode_with_c_cjpeg(&cjpeg, &picture, &args, &name);
+            let ours: Vec<u8> = in_mode(Encoder::new(&raw, width, height, format), mode)
+                .subsampling(Subsampling::S444)
+                .quant_table(0, [luma; 64])
+                .quant_table(1, [chroma; 64])
+                .encode()
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            helpers::assert_bytes_identical(&ours, &theirs, &name);
+        }
+    }
 }
 
 /// The defining symptom of #330: `fast` was *simultaneously* worse and bigger.

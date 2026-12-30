@@ -188,6 +188,29 @@ pub fn write_sof1(buf: &mut Vec<u8>, width: u16, height: u16, components: &[(u8,
     write_sof_generic(buf, 0xC1, width, height, components, 8);
 }
 
+/// The writer of the frame header of a sequential Huffman file with these
+/// quantization tables.
+///
+/// A step above 255 needs 16-bit DQT entries, which baseline (SOF0) forbids, so
+/// such a file is extended sequential (SOF1). `cjpeg -quality 1` writes one, and
+/// says "Caution: quantization tables are too coarse for baseline JPEG".
+/// Reachable through custom tables, or a low quality with `force_baseline` off.
+#[allow(clippy::type_complexity)]
+pub(crate) fn sequential_frame_header(
+    quant_tables: &[&[u16; 64]],
+) -> fn(&mut Vec<u8>, u16, u16, &[(u8, u8, u8, u8)]) {
+    if quant_tables
+        .iter()
+        .copied()
+        .flatten()
+        .any(|&step| step > 255)
+    {
+        write_sof1
+    } else {
+        write_sof0
+    }
+}
+
 /// Write SOF2 (Start Of Frame, Progressive DCT) marker, 8-bit precision.
 ///
 /// Same structure as SOF0 but uses marker code 0xC2.

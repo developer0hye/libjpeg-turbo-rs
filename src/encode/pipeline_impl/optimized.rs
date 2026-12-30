@@ -828,7 +828,8 @@ pub fn compress_optimized_with_params(params: &CompressParams<'_>) -> Result<Vec
     // Frame header
     if is_grayscale {
         let components = [(1, 1, 1, 0)];
-        marker_writer::write_sof0(
+        let write_frame_header = marker_writer::sequential_frame_header(&[&luma_quant]);
+        write_frame_header(
             &mut output,
             original_width as u16,
             original_height as u16,
@@ -837,7 +838,9 @@ pub fn compress_optimized_with_params(params: &CompressParams<'_>) -> Result<Vec
     } else {
         let (h_samp, v_samp) = subsampling.sampling_factors();
         let components = [(1, h_samp, v_samp, 0), (2, 1, 1, 1), (3, 1, 1, 1)];
-        marker_writer::write_sof0(
+        let write_frame_header =
+            marker_writer::sequential_frame_header(&[&luma_quant, &chroma_quant]);
+        write_frame_header(
             &mut output,
             original_width as u16,
             original_height as u16,

@@ -66,6 +66,10 @@ and `git log` between tags.
 - On x86-64 with AVX2, blocks whose coefficients lie in the first row alone
   and are far out of range, as in damaged files, decode to the same samples as
   with libjpeg-turbo's AVX2 code (P4-20, still open for SSE2).
+- Files with optimized Huffman tables and a quantization step above 255 declare
+  an extended frame (SOF1), as `cjpeg` writes them and as the other sequential
+  modes already did. They declared a baseline frame (SOF0) before, which has no
+  room for such steps (P4-370).
 
 ### Changed
 
