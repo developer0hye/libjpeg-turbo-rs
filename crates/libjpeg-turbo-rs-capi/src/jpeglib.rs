@@ -5449,8 +5449,16 @@ fn high_precision_row_refusal(c: &JpegDecompressPublic, source: c_int) -> Option
     }
     // Any fraction libjpeg answers with the unscaled 8/8 IDCT (15/16, for
     // instance) is the native decode. Lossless output is never scaled, and its
-    // start has reset the fraction to 1/1 (`master_selection`).
-    if idct_output_size(c.scale_num, c.scale_denom) != DCTSIZE {
+    // start has reset the fraction to 1/1 (`master_selection`). One pixel is
+    // the same at every smaller size too, but the samples of a larger image are
+    // not, even where it keeps its size (7x7 at 7/8).
+    let one_pixel: bool = [
+        c.image_width,
+        c.image_height,
+        c.output_width,
+        c.output_height,
+    ] == [1; 4];
+    if idct_output_size(c.scale_num, c.scale_denom) != DCTSIZE && !one_pixel {
         return Some(RowRefusal {
             code: JERR_NOTIMPL,
             parm: None,

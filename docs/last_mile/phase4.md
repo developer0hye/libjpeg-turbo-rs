@@ -20035,8 +20035,13 @@ region through the new `TjHandle::cropping_region`.
 `tests/capi_p4_352_high_precision_scaling.rs` sends nine streams (12-bit gray,
 4:4:4, 4:2:0 and 1x1; lossless at 8, 12 and 16 bits; 8-bit 4:2:0) through the
 three functions at the sixteen factors, cropped and not, at two pitches: 1,728
-calls. Before the fix 46 of them wrote past the buffer. Now none does; 1,354
-equal stock 3.2.0 to the byte, and 374 are the refusals listed in the test.
+calls. Before the fix 46 of them wrote past the buffer. Now none does; 1,382
+equal stock 3.2.0 to the byte, and 346 are the refusals listed in the test.
+(The first version refused an image of one pixel below 1/1 as well, in 28 of
+these calls. It is that pixel at every such factor, and is served since the
+review of 2026-12-30, through the classic API too. Larger images that keep
+their size, such as 7x7 at 7/8, stay refused: in all 236 cases tried, up to 7x7
+in four samplings, stock's samples are not those of the full-size decode.)
 
 ## P4-353. The Classic 8-bit Decompressor Served Other Rows Than It Published — **CLOSED 2026-12-30**
 

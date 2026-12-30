@@ -673,9 +673,14 @@ impl TjHandle {
     /// (P4-352). Upstream scales at 12 bits; the missing decode is P4-219's.
     ///
     /// A lossless frame takes no factor (`turbojpeg.h:2079-2098`), and a frame
-    /// of another precision keeps its own refusal.
+    /// of another precision keeps its own refusal. An image of one pixel is
+    /// that pixel at every factor up to 1/1: an encoder fills its block with
+    /// it. A larger image can keep its size too (7x7 at 7/8 does), but not its
+    /// samples, because the smaller inverse DCT makes others.
     fn refuse_unhonoured_scale(&self) -> Result<()> {
-        let scaled: bool = self.scaling_factor != ScalingFactor::default();
+        let one_pixel: bool =
+            (self.width, self.height) == (1, 1) && self.scaling_factor.scale_dim(1) == 1;
+        let scaled: bool = self.scaling_factor != ScalingFactor::default() && !one_pixel;
         if self.precision == 12 && self.lossless == 0 && scaled {
             return Err(JpegError::Unsupported(alloc::string::String::from(
                 "scaling is not implemented for 12-bit decompression (P4-219)",
@@ -686,8 +691,8 @@ impl TjHandle {
 
     /// The scaling factor set by [`Self::set_scaling_factor`] (1/1 by
     /// default), which the decompress and YUV-decompress paths apply. The
-    /// 12-bit decompress refuses any other than 1/1 for a lossy frame, and a
-    /// lossless frame is never scaled.
+    /// 12-bit decompress refuses any other than 1/1 for a lossy frame of more
+    /// than one pixel, and a lossless frame is never scaled.
     pub fn scaling_factor(&self) -> ScalingFactor {
         self.scaling_factor
     }
@@ -1563,7 +1568,8 @@ impl TjHandle {
     ///
     /// Unlike upstream, this neither scales nor crops yet (P4-219): a scaling
     /// factor other than 1/1 or a cropping region on the handle is refused
-    /// with [`JpegError::Unsupported`], never ignored.
+    /// with [`JpegError::Unsupported`], never ignored. A factor below 1/1 is
+    /// accepted for an image of one pixel, which it does not change.
     pub fn decompress_12bit(&mut self, data: &[u8]) -> Result<crate::api::precision::Image12> {
         let limits: crate::common::types::DecodeLimits = self.prepare_precision_decode(data)?;
         Self::refuse_unhonoured_crop(self.cropping_region, "12-bit")?;

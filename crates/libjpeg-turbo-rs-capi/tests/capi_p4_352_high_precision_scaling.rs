@@ -368,10 +368,11 @@ fn every_factor_does_what_stock_turbojpeg_does_or_is_a_known_refusal() {
     // the image uncropped.
     let known: BTreeMap<String, usize> = [
         // The four 12-bit streams at the 15 factors other than 1/1, and the
-        // 17 cells where their region was refused.
+        // 17 cells where their region was refused. The one of a single pixel
+        // is served at the 7 factors below 1/1, with a refused region too.
         (
             "scaling is not implemented for 12-bit decompression (P4-219)",
-            2 * (4 * 15 + 17),
+            2 * (4 * 15 + 17 - 2 * 7),
         ),
         // Three 12-bit streams and the 8-bit one at 16 factors, less the two
         // that do not fit.

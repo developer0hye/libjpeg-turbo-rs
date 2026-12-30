@@ -1680,6 +1680,36 @@ fn a_twelve_bit_image_is_served_at_every_fraction_that_means_full_size() {
     }
 }
 
+/// An image of one pixel is that pixel at every fraction up to the full size.
+/// The first version of P4-353 refused it with the larger ones.
+#[test]
+fn a_twelve_bit_pixel_is_served_at_every_smaller_fraction() {
+    let jpeg: Vec<u8> = twelve_bit_file(1, 1, Subsampling::S420);
+    let mut first: Option<Vec<u8>> = None;
+    for (num, denom) in [(1, 1), (7, 8), (5, 8), (1, 2), (1, 8), (1, 1000)] {
+        let mut dec: Decompressor = Decompressor::open(&jpeg);
+        dec.cinfo.scale_num = num;
+        dec.cinfo.scale_denom = denom;
+        assert!(dec.start(), "{num}/{denom}: {:?}", raised());
+        assert_eq!(dec.size(), (1, 1, 3), "{num}/{denom}");
+        let mut row: Rows = Rows::new(3 * 2, 1);
+        assert_eq!(dec.read_twelve_bit_row(&mut row), 1);
+        assert_eq!((raised(), row.past()), (None, 0));
+        let row: Vec<u8> = row.bytes()[..3 * 2].to_vec();
+        assert_eq!(*first.get_or_insert_with(|| row.clone()), row);
+    }
+    // Two pixels to a side, and an image that keeps its size but not its
+    // samples.
+    let seven: Vec<u8> = twelve_bit_file(7, 7, Subsampling::S420);
+    for (jpeg, num) in [(&jpeg, 9), (&seven, 7)] {
+        let mut dec: Decompressor = Decompressor::open(jpeg);
+        dec.cinfo.scale_num = num;
+        dec.cinfo.scale_denom = 8;
+        assert!(!dec.start(), "{num}/8");
+        assert_eq!(raised().map(|error| error.0), Some(JERR_NOTIMPL));
+    }
+}
+
 /// The planes are the ones the header described, or none: `jpeg_mem_src` can
 /// install another file at any time. Stock decodes its bytes as if they were
 /// the rest of the first one, so it stays inside the planes of that one.

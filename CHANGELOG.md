@@ -47,7 +47,8 @@ and `git log` between tags.
   buffer of the documented scaled size was overrun, with a success code. A
   factor above 1/1 left the buffer partly filled. The library has no scaled
   12-bit decode yet (P4-219), so a lossy 12-bit JPEG at any factor but 1/1 is
-  now refused before the first write. `tj3Decompress8`, `tj3Decompress12` and
+  now refused before the first write, unless it is a single pixel and the
+  factor does not enlarge it. `tj3Decompress8`, `tj3Decompress12` and
   `tj3Decompress16` also compare the size they decoded with the size the
   handle asks for right before they write. **Behaviour change:** the safe
   `TjHandle::decompress_12bit` refuses such a factor too; it returned the
