@@ -66,6 +66,10 @@ and `git log` between tags.
 - On x86-64 with AVX2, blocks whose coefficients lie in the first row alone
   and are far out of range, as in damaged files, decode to the same samples as
   with libjpeg-turbo's AVX2 code (P4-20, still open for SSE2).
+- `DctMethod::IsFast` decodes blocks whose values do not fit into 16 bits, as
+  in damaged files, to the same samples as `djpeg -dct fast` on the same x86-64
+  or 64-bit Arm processor, with and without vector code (P4-358). For such
+  blocks `decode::idct::idct_ifast_8x8` returns other values than before.
 - Progressive encodes with 4:2:2 or 4:2:0 chroma gave other files on
   WebAssembly with `simd128` than on every other target, because the average of
   two or four chroma samples was not rounded as libjpeg-turbo rounds it. Every
@@ -144,7 +148,13 @@ and `git log` between tags.
   Huffman tables, at most four; those for the two standard pairs are made once
   per process and kept. The method follows ideas from lamelle-jpeg and Bun;
   [`docs/PROVENANCE.md`](docs/PROVENANCE.md) names all sources.
-
+- Decoding with `DctMethod::IsFast` is faster on 64-bit Arm and x86-64, where its
+  inverse DCT now has vector kernels, ports of libjpeg-turbo's with a shorter way
+  for blocks whose coefficients lie in the first four rows and columns. On an
+  Intel i5-10400 the 25 files of the README's decode table take 15 to 84% less
+  time than in 0.10.2 (60% in the geometric mean), with all changes above, built
+  with Rust 1.101.0. The default method, `DctMethod::IsLow`, is more accurate and
+  there not slower: the fast one takes 6% more time in the mean.
 - Encoding is faster on x86-64 with AVX2, and `DctMethod::IsFast` is now fast on
   64-bit Arm too. The forward DCT, the quantizer and the zigzag order have new
   kernels that read blocks straight from the planes, for the accurate, the fast

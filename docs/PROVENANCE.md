@@ -64,6 +64,17 @@ not mean that nobody did it before. Patents were not checked.
 | Even and odd pixels in separate registers | libjpeg-turbo, `jdmrgext-avx2.asm` | idea |
 | Packs and shuffles as single `asm!` instructions | own | |
 
+## Fast inverse DCT
+
+`src/simd/{aarch64,x86_64}/idct_fast.rs`
+
+| Technique | Source | Use |
+| --- | --- | --- |
+| The transform in 16-bit words | libjpeg-turbo, `jidctfst-neon.c`, `jidctfst-sse2.asm` | port |
+| Multipliers made from the quantization table | libjpeg-turbo, `jddctmgr.c` | port |
+| A form for blocks with coefficients in the first four rows and columns | AzHicham | idea |
+| Two rows of samples stored from one register | own | |
+
 ## Inverse DCT at reduced scales
 
 `src/simd/{aarch64,x86_64,wasm32}/idct_scaled.rs`

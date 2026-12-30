@@ -529,6 +529,23 @@ impl<'a> Decoder<'a> {
         Some((((dc + 4) >> 3) + 128).min(255) as u8)
     }
 
+    /// [`Self::sample_of_lone_dc`] for the fast method and blocks of `size` by
+    /// `size`. Out of line, and only functions out of line ask for it, so that
+    /// the default method keeps its small loops.
+    #[cold]
+    #[inline(never)]
+    fn fast_sample_of_lone_dc(&self, dc: i16, quant: u16, size: usize) -> Option<u8> {
+        if !matches!(self.dct_method, DctMethod::IsFast) || size != 8 {
+            return None;
+        }
+        // Both passes of the fast method hand on the product, of which 16 bits
+        // count. Beyond this range the scalar kernel wraps and the others
+        // saturate.
+        let sample: i16 = dc.wrapping_mul((quant << 2) as i16) >> 5;
+        let sample: Option<i16> = (-512..=511).contains(&sample).then_some(sample);
+        sample.map(|sample| (sample.clamp(-128, 127) + 128) as u8)
+    }
+
     /// [`Self::idct_block_with_layout`] for a block whose only coefficient is
     /// `dc`.
     #[inline(always)]
@@ -559,7 +576,10 @@ impl<'a> Decoder<'a> {
         samples: core::ops::Range<usize>,
         layout: &IdctLayout,
     ) -> Result<()> {
-        if let Some(value) = self.sample_of_lone_dc(dc, quant[0]) {
+        let sample: Option<u8> = self
+            .sample_of_lone_dc(dc, quant[0])
+            .or_else(|| self.fast_sample_of_lone_dc(dc, quant[0], layout.size));
+        if let Some(value) = sample {
             for row in 0..layout.size {
                 let begin: usize = row * layout.stride;
                 plane
@@ -586,13 +606,16 @@ impl<'a> Decoder<'a> {
         offset: usize,
         layout: &IdctLayout,
     ) -> Result<()> {
+        if let Some(value) = self.fast_sample_of_lone_dc(dc, quant[0], layout.size) {
+            return fill_8x8(plane, offset, layout.stride, value);
+        }
         let mut coeffs: [i16; 64] = [0; 64];
         coeffs[0] = dc;
         self.idct_block_with_layout(&coeffs, quant, plane, offset, layout, true)
     }
 
     /// Every write fits in the checked span of `(size - 1) * stride + size`
-    /// bytes. The 8x8 ISLOW SIMD kernel also guards its own raw store.
+    /// bytes. The 8x8 SIMD kernels also guard their own raw stores.
     /// `dc_only` is true only when the entropy decoder proved all AC terms
     /// are zero and the integer IDCT can be considered for a uniform fill.
     #[inline(always)]
@@ -639,11 +662,13 @@ impl<'a> Decoder<'a> {
             {
                 return Ok(());
             }
-            // IFAST, Float, or no strided kernel (wasm32, a non-SIMD build):
-            // still the common size there, so kept inline.
-            let mut block: [u8; 64] = [0u8; 64];
-            (self.idct_fn())(coeffs, quant, &mut block);
-            copy_block_rows::<8>(dst, stride, &block);
+            if cfg!(any(target_arch = "aarch64", target_arch = "x86_64")) {
+                self.idct_8x8_otherwise(coeffs, quant, dst, stride);
+            } else {
+                // No strided kernel (wasm32): the common size there, so kept
+                // inline.
+                self.idct_8x8_through_stack(coeffs, quant, dst, stride);
+            }
             return Ok(());
         }
         // libjpeg's standard reduced scales (1/2, 1/4, 1/8) are the ones
@@ -671,6 +696,37 @@ impl<'a> Decoder<'a> {
             }
             _ => self.idct_block_through_stack(coeffs, quant, dst, stride, n),
         }
+    }
+
+    /// An 8x8 block of the fast or the float method, or of any without vector
+    /// code. Out of line, so that the loops of the accurate method stay small.
+    #[inline(never)]
+    fn idct_8x8_otherwise(
+        &self,
+        coeffs: &[i16; 64],
+        quant: &[u16; 64],
+        dst: &mut [u8],
+        stride: usize,
+    ) {
+        let is_done: bool = matches!(self.dct_method, DctMethod::IsFast)
+            && !self.force_scalar
+            && crate::simd::idct_ifast_8x8_strided(coeffs, quant, dst, stride);
+        if !is_done {
+            self.idct_8x8_through_stack(coeffs, quant, dst, stride);
+        }
+    }
+
+    #[inline(always)]
+    fn idct_8x8_through_stack(
+        &self,
+        coeffs: &[i16; 64],
+        quant: &[u16; 64],
+        dst: &mut [u8],
+        stride: usize,
+    ) {
+        let mut block: [u8; 64] = [0u8; 64];
+        (self.idct_fn())(coeffs, quant, &mut block);
+        copy_block_rows::<8>(dst, stride, &block);
     }
 
     /// `idct_block_with_layout` handles sizes 8, 4, 2 and 1 directly.
@@ -1937,11 +1993,11 @@ mod idct_block_into_tests {
             i16::MAX,
         ];
         for &dc in values.iter().step_by(if cfg!(miri) { 5 } else { 1 }) {
-            for step in [1, 3, 255, 65535] {
+            for step in [1, 3, 4, 255, 65535] {
                 check(dc, step);
             }
         }
-        if method == DctMethod::IsLow && !cfg!(miri) {
+        if method != DctMethod::Float && !cfg!(miri) {
             for dc in -1024..=1023 {
                 check(dc, 1);
             }
@@ -1953,8 +2009,17 @@ mod idct_block_into_tests {
     #[test]
     fn lone_dc_values_match_the_ordinary_idct() {
         let jpeg = decoder_bytes();
-        let mut decoder = Decoder::new(&jpeg).expect("header");
-        for method in [DctMethod::IsLow, DctMethod::IsFast, DctMethod::Float] {
+        for (method, is_scalar) in [
+            (DctMethod::IsLow, false),
+            (DctMethod::IsFast, false),
+            (DctMethod::IsFast, true),
+            (DctMethod::Float, false),
+        ] {
+            let mut decoder = Decoder::new(&jpeg).expect("header");
+            if is_scalar {
+                decoder.routines = crate::simd::scalar::routines();
+                decoder.force_scalar = true;
+            }
             decoder.set_dct_method(method);
             for n in 1..=16 {
                 if cfg!(miri) && !matches!(n, 1 | 2 | 5 | 8 | 9) {
@@ -2051,8 +2116,8 @@ mod idct_block_into_tests {
 
     /// Every block size lands its `n` rows of `n` samples at `offset`,
     /// `stride` apart, equal to the safe kernel, and touches nothing else:
-    /// for each DCT method (8x8 ISLOW pins the strided SIMD kernel against
-    /// the safe one; IFAST and Float take the stack block), at the tight
+    /// for each DCT method (8x8 ISLOW and IFAST pin the strided SIMD kernels
+    /// against the safe ones; Float takes the stack block), at the tight
     /// stride `n` and a padded one, each under two canaries so a stray store
     /// of the canary's own value cannot hide.
     #[test]

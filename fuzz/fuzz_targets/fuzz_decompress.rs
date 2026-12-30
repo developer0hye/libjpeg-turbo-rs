@@ -40,6 +40,13 @@ fuzz_target!(|data: &[u8]| {
         6 => decoder.set_output_format(libjpeg_turbo_rs::PixelFormat::Grayscale),
         _ => {}
     }
+    // The fast inverse DCT has kernels of its own, which also store through raw
+    // pointers.
+    decoder.set_dct_method(match data.len() / 7 % 4 {
+        0 => libjpeg_turbo_rs::DctMethod::IsFast,
+        1 => libjpeg_turbo_rs::DctMethod::Float,
+        _ => libjpeg_turbo_rs::DctMethod::IsLow,
+    });
     let owned = decoder.decode_image();
 
     // Caller-buffer path (#354): must never panic or write past `out`,

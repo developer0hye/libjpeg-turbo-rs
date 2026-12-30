@@ -18,6 +18,7 @@ pub(crate) mod bit_ops;
 pub mod color;
 pub(crate) mod fma_fdct;
 pub mod idct;
+pub(crate) mod idct_fast;
 pub(crate) mod idct_scaled;
 pub(crate) mod magnitudes;
 pub mod upsample;
@@ -32,7 +33,7 @@ pub fn routines() -> SimdRoutines {
     if crate::cpu_has!("avx2") {
         return SimdRoutines {
             idct_islow: avx2_idct::avx2_idct_islow,
-            idct_ifast: crate::simd::scalar::scalar_idct_ifast,
+            idct_ifast: idct_fast::idct_ifast,
             idct_float: crate::simd::scalar::scalar_idct_float,
             ycbcr_to_rgb_row: avx2_color::avx2_ycbcr_to_rgb_row,
             fancy_upsample_h2v1: avx2_upsample::avx2_fancy_upsample_h2v1,
@@ -44,7 +45,7 @@ pub fn routines() -> SimdRoutines {
     if crate::cpu_has!("sse2") {
         return SimdRoutines {
             idct_islow: idct::sse2_idct_islow,
-            idct_ifast: crate::simd::scalar::scalar_idct_ifast,
+            idct_ifast: idct_fast::idct_ifast,
             idct_float: crate::simd::scalar::scalar_idct_float,
             ycbcr_to_rgb_row: color::sse2_ycbcr_to_rgb_row,
             fancy_upsample_h2v1: upsample::sse2_fancy_upsample_h2v1,

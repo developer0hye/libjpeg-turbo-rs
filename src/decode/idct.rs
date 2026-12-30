@@ -152,7 +152,7 @@ pub fn idct_8x8_12bit(coeffs: &[i16; 64]) -> [i16; 64] {
 // =========================================================================
 /// AA&N scaling factors (CONST_BITS=14) from jddctmgr.c, used to build
 /// IFAST-scaled quantization tables.
-const AANSCALES: [i32; 64] = [
+pub(crate) const AANSCALES: [i32; 64] = [
     16384, 22725, 21407, 19266, 16384, 12873, 8867, 4520, 22725, 31521, 29692, 26722, 22725, 17855,
     12299, 6270, 21407, 29692, 27969, 25172, 21407, 16819, 11585, 5906, 19266, 26722, 25172, 22654,
     19266, 15137, 10426, 5315, 16384, 22725, 21407, 19266, 16384, 12873, 8867, 4520, 12873, 17855,
@@ -166,21 +166,21 @@ const IFAST_FIX_1_414: i32 = 362;
 const IFAST_FIX_1_848: i32 = 473;
 const IFAST_FIX_2_613: i32 = 669;
 
-/// One AA&N pass. Preserve the 16-bit wrapping points of the previous
-/// Rust kernel, including its multiply inputs. The final sums are wide.
+/// One AA&N pass. It wraps to 16 bits where `jidctfst.c` assigns to a
+/// `DCTELEM`, which three of the products' inputs and the final sums are not.
 /// Narrow the column results when storing the workspace and the row
 /// results only after shifting.
 #[inline(always)]
 fn ifast_1d([s0, s1, s2, s3, s4, s5, s6, s7]: [i16; 8]) -> [i32; 8] {
     #[inline(always)]
-    fn multiply(value: i16, scale: i32) -> i16 {
-        ((i32::from(value) * scale) >> 8) as i16
+    fn multiply(value: impl Into<i32>, scale: i32) -> i16 {
+        ((value.into() * scale) >> 8) as i16
     }
 
     let tmp10 = s0.wrapping_add(s4);
     let tmp11 = s0.wrapping_sub(s4);
     let tmp13 = s2.wrapping_add(s6);
-    let tmp12 = multiply(s2.wrapping_sub(s6), IFAST_FIX_1_414).wrapping_sub(tmp13);
+    let tmp12 = multiply(i32::from(s2) - i32::from(s6), IFAST_FIX_1_414).wrapping_sub(tmp13);
     let e0 = i32::from(tmp10.wrapping_add(tmp13));
     let e3 = i32::from(tmp10.wrapping_sub(tmp13));
     let e1 = i32::from(tmp11.wrapping_add(tmp12));
@@ -191,8 +191,8 @@ fn ifast_1d([s0, s1, s2, s3, s4, s5, s6, s7]: [i16; 8]) -> [i32; 8] {
     let z11 = s1.wrapping_add(s7);
     let z12 = s1.wrapping_sub(s7);
     let o7 = z11.wrapping_add(z13);
-    let o11 = multiply(z11.wrapping_sub(z13), IFAST_FIX_1_414);
-    let z5 = multiply(z10.wrapping_add(z12), IFAST_FIX_1_848);
+    let o11 = multiply(i32::from(z11) - i32::from(z13), IFAST_FIX_1_414);
+    let z5 = multiply(i32::from(z10) + i32::from(z12), IFAST_FIX_1_848);
     let o10 = multiply(z12, IFAST_FIX_1_082).wrapping_sub(z5);
     let o12 = multiply(z10, -IFAST_FIX_2_613).wrapping_add(z5);
     let o6 = o12.wrapping_sub(o7);

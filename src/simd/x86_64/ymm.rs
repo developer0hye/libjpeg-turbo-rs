@@ -335,6 +335,12 @@ two_registers! {
     pack_words = "vpacksswb {r}, {a}, {b}";
     /// Words to unsigned bytes with saturation, in each half `a` before `b`.
     pack_words_unsigned = "vpackuswb {r}, {a}, {b}";
+    /// The upper halves of the products of unsigned words. (From these and the
+    /// lower halves LLVM makes products of double words, eight instructions
+    /// for two.)
+    high_products = "vpmulhuw {r}, {a}, {b}";
+    /// `(a + b + 1) / 2` for unsigned words.
+    averages = "vpavgw {r}, {a}, {b}";
     low_bytes = "vpunpcklbw {r}, {a}, {b}";
     high_bytes = "vpunpckhbw {r}, {a}, {b}";
     low_words = "vpunpcklwd {r}, {a}, {b}";
@@ -351,6 +357,25 @@ two_registers! {
     inner_halves = "vperm2i128 {r}, {a}, {b}, 0x21";
     /// The lower half of `a` and the upper of `b`.
     outer_halves = "vpblendd {r}, {a}, {b}, 0xF0";
+}
+
+/// [`pack_words`] for registers of 16 bytes.
+#[inline]
+#[target_feature(enable = "avx2")]
+pub(super) fn pack_eight_words(a: __m128i, b: __m128i) -> __m128i {
+    let r: __m128i;
+    // SAFETY: one AVX instruction that reads two registers and writes one; no
+    // memory, no flags.
+    unsafe {
+        asm!(
+            "vpacksswb {r}, {a}, {b}",
+            r = lateout(xmm_reg) r,
+            a = in(xmm_reg) a,
+            b = in(xmm_reg) b,
+            options(pure, nomem, nostack, preserves_flags),
+        );
+    }
+    r
 }
 
 macro_rules! one_register {

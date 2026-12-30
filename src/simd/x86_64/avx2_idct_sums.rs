@@ -166,7 +166,7 @@ impl BlockRows {
 
     /// Stores the lower 8 bytes of `v` in row `y0` and the upper ones in `y1`.
     #[inline]
-    fn store(self, v: __m128i, [y0, y1]: [usize; 2]) {
+    pub(super) fn store(self, v: __m128i, [y0, y1]: [usize; 2]) {
         let row = |y: usize| self.first.wrapping_add(y % 8 * self.stride);
         // SAFETY: SSE2 is baseline on x86-64. `% 8` leaves one of the eight rows
         // that whoever made the value vouched for. Neither store asks for

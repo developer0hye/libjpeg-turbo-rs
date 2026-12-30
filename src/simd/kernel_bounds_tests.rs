@@ -25,6 +25,8 @@
 
 #![cfg(all(feature = "simd", any(target_arch = "aarch64", target_arch = "x86_64")))]
 
+use core::num::Wrapping;
+
 #[cfg(target_arch = "x86_64")]
 use crate::common::types::PixelFormat;
 use crate::decode::idct_scaled::{idct_2x2, idct_4x4};
@@ -67,15 +69,79 @@ fn scalar_block(size: usize, coeffs: &[i16; 64], quant: &[u16; 64]) -> Vec<u8> {
     block
 }
 
+/// The samples that the fast inverse DCT of this architecture gives,
+/// `jidctfst-sse2.asm` or `jidctfst-neon.c`, one word at a time.
+fn fast_block(coeffs: &[i16; 64], quant: &[u16; 64]) -> Vec<u8> {
+    const IS_X86: bool = cfg!(target_arch = "x86_64");
+    /// `x` times `times_256 / 256`, rounded down. `pmulhw` takes `x` shifted by
+    /// 2, which leaves 14 bits of it.
+    fn product(x: Wrapping<i16>, times_256: i32) -> Wrapping<i16> {
+        let x: i32 = if IS_X86 {
+            i32::from(x.0 << 2) >> 2
+        } else {
+            i32::from(x.0)
+        };
+        Wrapping(((x * times_256) >> 8) as i16)
+    }
+    /// The same for 1 to 2 times `x`. `sqdmulh` multiplies by the fraction.
+    fn times(x: Wrapping<i16>, times_256: i32) -> Wrapping<i16> {
+        if IS_X86 {
+            product(x, times_256)
+        } else {
+            product(x, times_256 - 256) + x
+        }
+    }
+    fn times_minus_2_613(x: Wrapping<i16>) -> Wrapping<i16> {
+        if IS_X86 {
+            product(x, 256 - 669) - x
+        } else {
+            product(-x, 669 - 512) - x - x
+        }
+    }
+    fn pass([s0, s1, s2, s3, s4, s5, s6, s7]: [Wrapping<i16>; 8]) -> [Wrapping<i16>; 8] {
+        let tmp13 = s2 + s6;
+        let tmp12 = times(s2 - s6, 362) - tmp13;
+        let (e0, e3) = (s0 + s4 + tmp13, s0 + s4 - tmp13);
+        let (e1, e2) = (s0 - s4 + tmp12, s0 - s4 - tmp12);
+        let (z13, z10, z11, z12) = (s5 + s3, s5 - s3, s1 + s7, s1 - s7);
+        let z5 = times(z10 + z12, 473);
+        let o7 = z11 + z13;
+        let o6 = times_minus_2_613(z10) + z5 - o7;
+        let o5 = times(z11 - z13, 362) - o6;
+        let o4 = times(z12, 277) - z5 + o5;
+        [
+            e0 + o7,
+            e1 + o6,
+            e2 + o5,
+            e3 - o4,
+            e3 + o4,
+            e2 - o5,
+            e1 - o6,
+            e0 - o7,
+        ]
+    }
+    let input: [Wrapping<i16>; 64] = core::array::from_fn(|i| {
+        let step: i32 = (i32::from(quant[i]) * crate::decode::idct::AANSCALES[i] + (1 << 11)) >> 12;
+        Wrapping(coeffs[i]) * Wrapping(step as i16)
+    });
+    let columns: [[Wrapping<i16>; 8]; 8] =
+        core::array::from_fn(|column| pass(core::array::from_fn(|row| input[8 * row + column])));
+    (0..8)
+        .flat_map(|row| pass(core::array::from_fn(|column| columns[column][row])))
+        .map(|word| ((word.0 >> 5).clamp(-128, 127) + 128) as u8)
+        .collect()
+}
+
 /// Run one strided kernel twice — into an allocation of exactly the footprint
-/// and into a canary-padded buffer — and assert its pixels equal the scalar
-/// reference while every byte outside them is untouched.
+/// and into a canary-padded buffer — and assert its pixels are the `expected`
+/// ones while every byte outside them is untouched.
 ///
 /// The exact allocation goes first so that, under ASan, a store past the last
 /// row is reported as the heap-buffer-overflow it is rather than pre-empted by
 /// the padded buffer's canary assertion; without ASan such a store is invisible
 /// there, and the padded buffer's trailing canaries report it instead.
-fn assert_strided_idct_matches_scalar(
+fn assert_strided_idct_writes(
+    expected: &[u8],
     kernel_name: &str,
     kernel: StridedIdct,
     size: usize,
@@ -84,7 +150,6 @@ fn assert_strided_idct_matches_scalar(
     stride: usize,
     case: &str,
 ) {
-    let expected: Vec<u8> = scalar_block(size, coeffs, quant);
     let footprint: usize = strided_footprint(size, stride);
     // The pixel a footprint offset must hold, or `None` for an inter-row gap.
     let pixel_at = |offset: usize| -> Option<u8> {
@@ -136,7 +201,8 @@ fn sweep_strided_idct(kernel_name: &str, kernel: StridedIdct, size: usize, seed:
             let coeffs: [i16; 64] = random_coeffs(&mut rng);
             let quant: [u16; 64] = random_quant(&mut rng);
             let case: String = format!("random#{iteration}");
-            assert_strided_idct_matches_scalar(
+            assert_strided_idct_writes(
+                &scalar_block(size, &coeffs, &quant),
                 kernel_name,
                 kernel,
                 size,
@@ -151,7 +217,8 @@ fn sweep_strided_idct(kernel_name: &str, kernel: StridedIdct, size: usize, seed:
             coeffs[0] = dc;
             let quant: [u16; 64] = [8u16; 64];
             let case: String = format!("dc-only {dc}");
-            assert_strided_idct_matches_scalar(
+            assert_strided_idct_writes(
+                &scalar_block(size, &coeffs, &quant),
                 kernel_name,
                 kernel,
                 size,
@@ -271,29 +338,105 @@ fn strided_reduced_idct_writes_exactly_its_footprint() {
     }
 }
 
+/// The fast kernels give the samples of [`fast_block`] in place, for blocks that
+/// take each of their ways and for values of every size, also where words wrap.
+///
+/// `cross_check_fast_idct.rs` compares the same with `djpeg`, but on a processor
+/// with AVX2 it does not reach the SSE2 form.
+#[test]
+fn strided_fast_idct_writes_exactly_its_footprint() {
+    #[cfg(target_arch = "aarch64")]
+    use crate::simd::aarch64::idct_fast;
+    #[cfg(target_arch = "x86_64")]
+    use crate::simd::x86_64::idct_fast;
+    let kernels: &[(&str, StridedIdct)] = &[
+        ("this processor's", idct_fast::idct_ifast_strided),
+        #[cfg(target_arch = "x86_64")]
+        ("SSE2", idct_fast::sse2_idct_ifast_strided),
+    ];
+
+    let is_corner = |at: usize| at / 8 < 4 && at % 8 < 4;
+    type Places<'a> = Box<dyn Fn(usize) -> bool + 'a>;
+    let mut rng: Mulberry32 = Mulberry32::new(0xB0B0_0011);
+    let strides: [usize; 7] = strides(8);
+    for one in 0..64 {
+        let kinds: [(&str, i16, Places); 5] = [
+            ("one coefficient", 1, Box::new(|at| at == one)),
+            // Whoever looks for zeros has to look at both bytes.
+            ("one multiple of 256", 256, Box::new(|at| at == one)),
+            ("the DC and one", 1, Box::new(|at| at == 0 || at == one)),
+            (
+                "the corner and one",
+                1,
+                Box::new(|at| is_corner(at) || at == one),
+            ),
+            ("all", 1, Box::new(|_| true)),
+        ];
+        for (kind, unit, is_set) in kinds {
+            let magnitude: u32 = rng.next_u32() % 16;
+            let largest_step: u32 = [8, 255, 65_535][rng.next_u32() as usize % 3];
+            let coeffs: [i16; 64] = core::array::from_fn(|at| {
+                let value: i16 = (rng.next_u32() as i16 >> magnitude) / unit * unit;
+                // 0 for one of 32 values that should be there would hide its way.
+                [0, if value == 0 { unit } else { value }][usize::from(is_set(at))]
+            });
+            let quant: [u16; 64] =
+                core::array::from_fn(|_| (1 + rng.next_u32() % largest_step) as u16);
+            let expected: Vec<u8> = fast_block(&coeffs, &quant);
+            let case: String = format!("{kind} at {one}: {coeffs:?} times {quant:?}");
+            let stride: usize = strides[one % strides.len()];
+            for &(name, kernel) in kernels {
+                assert_strided_idct_writes(
+                    &expected, name, kernel, 8, &coeffs, &quant, stride, &case,
+                );
+            }
+            let mut block: [u8; 64] = [0; 64];
+            idct_fast::idct_ifast(&coeffs, &quant, &mut block);
+            assert_eq!(block[..], expected[..], "safe form, {case}");
+        }
+    }
+}
+
 /// The signature of the safe entry points for strided SIMD stores.
 type StridedDispatch = fn(&[i16; 64], &[u16; 64], &mut [u8], usize) -> bool;
 
-/// `simd::idct_islow_8x8_strided`, `idct_4x4_strided` and `idct_2x2_strided`,
-/// the safe entry points for strided SIMD stores, write the same block as the
-/// scalar kernel into a destination of exactly the footprint, and refuse
-/// (returning `false`, writing nothing) a destination one byte short, a stride
-/// below the block size, or a stride whose footprint overflows `usize`, so no
-/// safe caller can hand a strided kernel less than its documented footprint.
+/// The samples that an entry point has to store.
+type Reference = fn(&[i16; 64], &[u16; 64]) -> Vec<u8>;
+
+/// `simd::idct_islow_8x8_strided`, `idct_ifast_8x8_strided`, `idct_4x4_strided`
+/// and `idct_2x2_strided`, the safe entry points for strided SIMD stores, write
+/// the same block as their reference into a destination of exactly the
+/// footprint, and refuse (returning `false`, writing nothing) a destination one
+/// byte short, a stride below the block size, or a stride whose footprint
+/// overflows `usize`, so no safe caller can hand a strided kernel less than its
+/// documented footprint.
 #[test]
 fn strided_islow_dispatch_checks_the_footprint_before_any_kernel() {
-    let entry_points: [(usize, StridedDispatch); 3] = [
-        (8, |c, q, d, s| {
-            crate::simd::idct_islow_8x8_strided(c, q, d, s)
+    let entry_points: [(usize, Reference, StridedDispatch); 4] = [
+        (
+            8,
+            |c, q| scalar_block(8, c, q),
+            |c, q, d, s| crate::simd::idct_islow_8x8_strided(c, q, d, s),
+        ),
+        (8, fast_block, |c, q, d, s| {
+            crate::simd::idct_ifast_8x8_strided(c, q, d, s)
         }),
-        (4, |c, q, d, s| crate::simd::idct_4x4_strided(c, q, d, s)),
-        (2, |c, q, d, s| crate::simd::idct_2x2_strided(c, q, d, s)),
+        (
+            4,
+            |c, q| scalar_block(4, c, q),
+            |c, q, d, s| crate::simd::idct_4x4_strided(c, q, d, s),
+        ),
+        (
+            2,
+            |c, q| scalar_block(2, c, q),
+            |c, q, d, s| crate::simd::idct_2x2_strided(c, q, d, s),
+        ),
     ];
     let mut rng: Mulberry32 = Mulberry32::new(0xB0B0_0004);
-    for (size, idct) in entry_points {
+    for (size, reference, idct) in entry_points {
         let coeffs: [i16; 64] = random_coeffs(&mut rng);
         let quant: [u16; 64] = random_quant(&mut rng);
-        let expected: Vec<u8> = scalar_block(size, &coeffs, &quant);
+        let expected: Vec<u8> = reference(&coeffs, &quant);
         for stride in strides(size) {
             let footprint: usize = strided_footprint(size, stride);
             for canary in CANARIES {

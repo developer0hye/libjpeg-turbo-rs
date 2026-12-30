@@ -517,6 +517,36 @@ pub(crate) fn idct_islow_8x8_strided(
     }
 }
 
+/// [`idct_islow_8x8_strided`] for the fast method (`DctMethod::IsFast`).
+#[inline(always)]
+pub(crate) fn idct_ifast_8x8_strided(
+    coeffs: &[i16; 64],
+    quant: &[u16; 64],
+    dst: &mut [u8],
+    stride: usize,
+) -> bool {
+    let span: Option<usize> = stride.checked_mul(7).and_then(|bytes| bytes.checked_add(8));
+    if stride < 8 || span.is_none_or(|span| dst.len() < span) {
+        return false;
+    }
+    #[cfg(all(feature = "simd", any(target_arch = "aarch64", target_arch = "x86_64")))]
+    {
+        #[cfg(target_arch = "aarch64")]
+        use aarch64::idct_fast::idct_ifast_strided;
+        #[cfg(target_arch = "x86_64")]
+        use x86_64::idct_fast::idct_ifast_strided;
+        // SAFETY: `dst` holds at least `7 * stride + 8` writable bytes (checked
+        // above), and `stride` is at least 8.
+        unsafe { idct_ifast_strided(coeffs, quant, dst.as_mut_ptr(), stride) };
+        return true;
+    }
+    #[allow(unreachable_code)]
+    {
+        let _ = (coeffs, quant, dst);
+        false
+    }
+}
+
 /// IDCT one block at half size (4x4) straight into `dst`, rows `stride`
 /// apart, with the build's kernel. Returns `false`, having written nothing,
 /// when there is none, when `stride` is below 4, or when `dst` is shorter than

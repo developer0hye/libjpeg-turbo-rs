@@ -20,6 +20,7 @@ pub mod fdct;
 #[cfg(target_endian = "little")]
 pub(crate) mod huffman_batch;
 pub mod idct;
+pub(crate) mod idct_fast;
 pub(crate) mod idct_scaled;
 #[cfg(target_endian = "little")]
 pub(crate) mod magnitudes;
@@ -37,7 +38,7 @@ use fdct::Rows;
 pub fn routines() -> SimdRoutines {
     SimdRoutines {
         idct_islow: idct::neon_idct_islow,
-        idct_ifast: crate::simd::scalar::scalar_idct_ifast,
+        idct_ifast: idct_fast::idct_ifast,
         idct_float: crate::simd::scalar::scalar_idct_float,
         ycbcr_to_rgb_row: color::neon_ycbcr_to_rgb_row,
         fancy_upsample_h2v1: upsample::neon_fancy_upsample_h2v1,

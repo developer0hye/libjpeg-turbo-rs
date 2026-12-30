@@ -40,7 +40,7 @@ Multi-ISA SIMD optimization specialist for the libjpeg-turbo-rs project. Guides 
 | Operation | NEON | AVX2 | SSE2 | WASM128 | Scalar |
 |-----------|------|------|------|---------|--------|
 | IDCT (islow) | Y | Y | Y | Y | Y |
-| IDCT (ifast) | - | - | - | - | Y |
+| IDCT (ifast) | Y | Y | Y | - | Y |
 | IDCT (float) | - | - | - | - | Y |
 | Scaled IDCT (4x4/2x2) | Y | Y (4x4) | Y | Y | Y |
 | FDCT (islow) | Y | Y | - | Y | Y |
@@ -55,7 +55,7 @@ Multi-ISA SIMD optimization specialist for the libjpeg-turbo-rs project. Guides 
 | Fused FDCT+Quantize | Y | Y | - | Y | - |
 
 ### Missing SIMD (opportunities)
-1. **IDCT ifast/float** — scalar-only across all ISAs
+1. **IDCT float** — scalar-only across all ISAs; ifast has no WASM128 kernel
 2. **SSE2**: missing FDCT, Quantize, RGB->YCbCr, Downsample, Merged
 3. **NEON**: missing FDCT float
 4. **WASM128**: missing FDCT ifast/float
