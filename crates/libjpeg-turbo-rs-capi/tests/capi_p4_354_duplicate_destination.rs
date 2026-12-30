@@ -32,6 +32,10 @@ use libjpeg_turbo_rs_capi::{
     tj3Alloc, tj3Destroy, tj3Free, tj3GetErrorCode, tj3GetErrorStr, tj3Init, tj3Set, TjRegion,
 };
 
+#[path = "support/unsigned_long.rs"]
+mod unsigned_long;
+use unsigned_long::ULong;
+
 const TJINIT_TRANSFORM: c_int = 2;
 const TJPARAM_NOREALLOC: c_int = 2;
 const TJFLAG_NOREALLOC: c_int = 1024;
@@ -363,14 +367,14 @@ fn the_legacy_entry_point_refuses_a_repeated_destination_too() {
         let buffer: Buffer = Buffer::new();
         let handle: Handle = Handle::new(false);
         let mut slots: [*mut u8; 2] = [buffer.0; 2];
-        let mut sizes: [usize; 2] = [ROOMY; 2];
+        let mut sizes: [ULong; 2] = [ROOMY as ULong; 2];
         let batch: [TjTransform; 2] = [transform(TJXOP_NONE, 0), transform(TJXOP_HFLIP, 0)];
         // SAFETY: a live handle and three arrays of two entries.
         let rc: c_int = unsafe {
             tjTransform(
                 handle.0,
                 jpeg.as_ptr(),
-                jpeg.len(),
+                jpeg.len() as ULong,
                 2,
                 slots.as_mut_ptr(),
                 sizes.as_mut_ptr(),

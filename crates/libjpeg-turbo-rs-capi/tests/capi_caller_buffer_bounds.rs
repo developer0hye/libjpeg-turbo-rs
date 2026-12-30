@@ -32,6 +32,10 @@ use libjpeg_turbo_rs_capi::{
     tj3YUVBufSize, tj3YUVPlaneSize, tj3YUVPlaneWidth, TjRegion, TjScalingFactor, TjTransform,
 };
 
+#[path = "support/unsigned_long.rs"]
+mod unsigned_long;
+use unsigned_long::ULong;
+
 const TJINIT_COMPRESS: c_int = 0;
 const TJINIT_DECOMPRESS: c_int = 1;
 const TJINIT_TRANSFORM: c_int = 2;
@@ -480,7 +484,7 @@ fn compressors_and_transforms_write_only_what_the_buffer_holds() {
         // The legacy functions take the documented bound for the capacity,
         // whatever `*jpegSize` holds.
         let mut out: Guarded = Guarded::new(&[bound]);
-        let (mut buffer, mut size): (*mut u8, usize) = (out.pointers()[0], 1);
+        let (mut buffer, mut size): (*mut u8, ULong) = (out.pointers()[0], 1);
         // SAFETY: as above, with a buffer of the documented bound.
         let rc: c_int = unsafe {
             let from: *const u8 = pixels.as_ptr();
@@ -504,10 +508,10 @@ fn compressors_and_transforms_write_only_what_the_buffer_holds() {
         for op in [TJXOP_NONE, TJXOP_HFLIP, TJXOP_ROT90] {
             let transform: TjTransform = transform(op);
             let mut out: Guarded = Guarded::new(&[bound]);
-            let (mut buffer, mut size): (*mut u8, usize) = (out.pointers()[0], 0);
+            let (mut buffer, mut size): (*mut u8, ULong) = (out.pointers()[0], 0);
             // SAFETY: as above.
             let rc: c_int = unsafe {
-                let (from, len): (*const u8, usize) = (source.as_ptr(), source.len());
+                let (from, len): (*const u8, ULong) = (source.as_ptr(), source.len() as ULong);
                 let flags: c_int = TJFLAG_NOREALLOC;
                 tjTransform(
                     transformer.0,

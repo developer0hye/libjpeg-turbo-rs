@@ -21,6 +21,10 @@ use libjpeg_turbo_rs_capi::{
     tj3Init, tj3SetCroppingRegion, tjDecompress2, TjRegion, TjScalingFactor,
 };
 
+#[path = "support/unsigned_long.rs"]
+mod unsigned_long;
+use unsigned_long::ULong;
+
 const TJINIT_DECOMPRESS: c_int = 1;
 const TJPF_RGB: c_int = 0;
 const TJPF_GRAY: c_int = 6;
@@ -238,7 +242,7 @@ fn nothing_is_written_outside_the_size_the_caller_gave() {
                         tjDecompress2(
                             handle,
                             stream.jpeg.as_ptr(),
-                            stream.jpeg.len(),
+                            stream.jpeg.len() as ULong,
                             block.as_mut_ptr(),
                             width,
                             pitch as c_int,
@@ -327,7 +331,7 @@ fn our_trace(streams: &[Stream]) -> String {
                             let rc: c_int = tjDecompress2(
                                 handle,
                                 jpeg,
-                                size,
+                                size as ULong,
                                 block.as_mut_ptr(),
                                 width,
                                 pitch,

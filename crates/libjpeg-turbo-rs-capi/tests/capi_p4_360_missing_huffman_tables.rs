@@ -17,6 +17,10 @@ use libjpeg_turbo_rs_capi::{
     tj3Transform, tj3YUVBufSize, tjDecompress2, TjTransform,
 };
 
+#[path = "support/unsigned_long.rs"]
+mod unsigned_long;
+use unsigned_long::ULong;
+
 const TJINIT_TRANSFORM: c_int = 2;
 const TJPARAM_SAVEMARKERS: c_int = 25;
 const TJPF_RGB: c_int = 0;
@@ -112,6 +116,7 @@ fn results(samp: c_int, jpeg: &[u8]) -> Vec<(String, Result<Vec<u8>, String>)> {
     results.push((
         "tjDecompress2".to_string(),
         written(pixels, |handle, block| unsafe {
+            let size: ULong = size as ULong;
             tjDecompress2(handle, data, size, block, width, 0, height, TJPF_RGB, 0)
         }),
     ));
