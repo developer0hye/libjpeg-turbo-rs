@@ -19993,9 +19993,9 @@ touched or not.
 
 **The other 2.x functions** were checked for a dropped size by reading:
 `tjCompress2`, `tjTransform`, `tjEncodeYUV3`, `tjDecodeYUV` and `tjSaveImage`
-pass theirs on. `tjCompress2` still ignores `TJFLAG_BOTTOMUP`,
+pass theirs on. `tjCompress2` ignored `TJFLAG_BOTTOMUP`,
 `TJFLAG_PROGRESSIVE` and the DCT flags, which changes the file and not a
-size; its documentation says so.
+size, until P4-361.
 
 ## P4-352. `tj3Decompress12` Ignored the Scaling Factor and Wrote the Whole Image — **CLOSED 2026-12-29**
 
@@ -20205,3 +20205,38 @@ transforms of the whole file: through the Rust API with every
 one call, skipped, scaled, in buffered-image mode and from a suspending
 source, equal to stock libjpeg (`capi_p4_353_classic_scaled_rows.rs`). Without
 the repair all of these tests fail.
+
+## P4-361. The Flags of One TurboJPEG 2.x Call Acted on the Next — **CLOSED 2026-12-30**
+
+Found 2026-12-30 by an independent review of the P4-351 change. In the
+TurboJPEG 2.x API the `flags` argument is the whole state: `processFlags`
+(`turbojpeg.c:539-566`) sets the parameter of every flag that is given and
+clears that of every flag that is not, in all functions that take flags.
+P4-351 gave `tjDecompress2` that rule, and it leaves the parameters on the
+handle, as upstream's does. `tjCompress2` and `tjTransform` still read
+`TJFLAG_NOREALLOC` alone, and `tjEncodeYUV3` three of the flags. So after a
+`tjDecompress2` with `TJFLAG_BOTTOMUP`, a `tjCompress2` without flags on the
+same handle wrote the image upside down, and one after `TJFLAG_PROGRESSIVE`
+wrote a progressive file. Before P4-351 the flags were ignored on both sides.
+
+One function, `process_flags` (`legacy.rs`), now serves `tjCompress2`,
+`tjDecompress2`, `tjTransform`, `tjEncodeYUV3`, `tjDecodeYUV`, `tjLoadImage`
+and `tjSaveImage`, with upstream's two rules for the DCT: decompression uses
+the fast one if `TJFLAG_FASTDCT` is given, compression uses it below quality
+96 unless `TJFLAG_ACCURATEDCT` is given. The bytes of `tjCompress2` change
+with that for most callers, to those of libjpeg-turbo. The crate has no
+vector code for the fast forward DCT.
+
+The other legacy functions with flags (`tjCompressFromYUV*`,
+`tjDecompressToYUV*`, `tjEncodeYUVPlanes`, `tjDecodeYUVPlanes` and the 1.x
+ones) are not exported.
+
+**Status (2026-12-30): closed.** `examples/legacy_flags_oracle.c` runs on
+stock 3.2.0 and on this crate's library, and prints the same 510 lines: each
+function with each flag alone, with none and with all, on a handle that has
+every parameter off and on one that has them on (`tjCompress2` at qualities
+30, 95, 96 and 100); each function after each other one; and the image files.
+A line holds the results, a digest of the output and all seven parameters.
+Before the repair 241 lines differed, and the review's sequence
+(`a_decompression_does_not_turn_the_next_file_upside_down`) failed
+(`tests/capi_p4_361_legacy_flags.rs`).

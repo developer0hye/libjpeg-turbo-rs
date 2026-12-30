@@ -123,6 +123,16 @@ and `git log` between tags.
   `Decoder::new_with_tables` did not for a slot that neither datastream
   defines. A second marker processor no longer drops the segments of the
   first.
+- `tjCompress2`, `tjTransform`, `tjEncodeYUV3` and `tjLoadImage` honour all
+  their flags, and clear the parameters of the flags that are not given
+  (P4-361). They read some only, so the flags of an earlier call on the same
+  handle took effect: after a `tjDecompress2` with `TJFLAG_BOTTOMUP`,
+  `tjCompress2` wrote the image upside down. **Behaviour change:** the bytes
+  that `tjCompress2` writes change, and equal libjpeg-turbo's now. That holds
+  for `TJFLAG_BOTTOMUP` and `TJFLAG_PROGRESSIVE`, and for every quality below
+  96 unless `TJFLAG_ACCURATEDCT` is given, because TurboJPEG 2.x uses the fast
+  DCT there. This library has no vector code for that forward DCT yet;
+  `TJFLAG_ACCURATEDCT` selects the one used so far.
 - The raw-data and coefficient readers of the Rust API (`decompress_raw`,
   `Decoder::decode_raw`, `Decoder::into_raw_strips`, `read_coefficients`), and
   with them the YUV decoders, the transforms and `tj3Transform`, refuse a
