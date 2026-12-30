@@ -58,6 +58,7 @@ cargo +nightly fuzz run fuzz_decompress -- -dict=fuzz/jpeg.dict -max_total_time=
 | `fuzz_encode_roundtrip` | Structured header + raw pixels → encode → decode assertion | ~294 |
 | `fuzz_transform_options` | `transform_jpeg_with_options` with all TransformOp × option combos | ~117 |
 | `fuzz_api_sequence` | Ordered `TjHandle` lifecycles — configure/probe/decode/reset/transform on one handle, each result compared against a handle built fresh from the same configuration (P4-141 criterion 3) | 189 |
+| `fuzz_entropy_runs_diff` | The Huffman decoder of whole runs of MCUs (`src/decode/mcu_runs.rs`) against the one of single symbols: the same pixels, warnings and errors, strict, lenient and with one more option an input | generated |
 | `fuzz_decode_diff_c` | Differential decode against a subprocess `djpeg` (P2-7) | 330 |
 | `fuzz_encode_diff_c` | Differential encode round-trip against subprocess `cjpeg`/`djpeg` (P2-7) | 299 |
 | `fuzz_transform_diff_c` | Differential transform against a subprocess `jpegtran` (P2-7) | 10 |

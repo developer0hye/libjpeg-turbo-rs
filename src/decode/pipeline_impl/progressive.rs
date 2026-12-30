@@ -7,6 +7,7 @@ use crate::common::quant_table::QuantTable;
 use crate::common::try_alloc::{try_filled_vec, try_zeroed_bytes};
 use crate::common::types::{FrameHeader, ScanComponentSelector};
 use crate::decode::bitstream::{check_segment_end, progressive_block_result, BitReader};
+use crate::decode::huffman::check_dc_tables;
 use crate::decode::marker::ScanInfo;
 use crate::decode::progressive as progressive_codec;
 use alloc::{format, vec, vec::Vec};
@@ -234,6 +235,9 @@ impl<'a> Decoder<'a> {
         let ah = scan.succ_high;
         let al = scan.succ_low;
         let is_dc = ss == 0 && se == 0;
+        if is_dc && ah == 0 {
+            check_dc_tables(scan, &scan_info.dc_huffman_tables, false)?;
+        }
 
         let entropy_data = &self.raw_data[scan_info.data_offset..];
         let mut bit_reader = BitReader::new(entropy_data);

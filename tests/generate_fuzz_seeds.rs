@@ -47,6 +47,9 @@ const DECODER_TARGETS: &[&str] = &[
     "fuzz_read_coefficients",
     "fuzz_transform",
     "fuzz_progressive_decoder",
+    // Two Huffman decoders of this library against each other. Its seeds are
+    // these alone, and .gitignore keeps them out of the repository.
+    "fuzz_entropy_runs_diff",
     // P2-7: differential decode-vs-djpeg target. Same input shape as
     // the other decoder targets (raw JPEG bytes, no header), so it
     // benefits from the same seed corpus.

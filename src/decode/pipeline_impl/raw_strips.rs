@@ -17,6 +17,7 @@
 
 use super::baseline::WarningLog;
 use super::color::IdctLayout;
+use super::run_rows::{RowRun, RunComponent, ScanCursor, ScanRuns};
 use super::Decoder;
 use crate::api::raw_strips::{RawComponentGeometry, RawGeometry};
 use crate::common::error::{DecodeWarning, JpegError, Result};
@@ -26,9 +27,10 @@ use crate::common::try_alloc::try_filled_vec;
 use crate::common::types::{ComponentInfo, FrameHeader, ScanComponentSelector};
 use crate::decode::bitstream::{short_segment_error, BitReader};
 use crate::decode::entropy::{self, McuComponentPlan, McuDecoder};
-use crate::decode::huffman::DcOnlyTable;
+use crate::decode::huffman::{check_dc_tables, DcOnlyTable};
 use crate::decode::marker::ScanInfo;
 use alloc::{format, string::String, vec::Vec};
+use core::ops::Range;
 
 /// The two single-scan layouts the strip loop decodes directly.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -61,8 +63,11 @@ pub(crate) struct RawStreamState<'a> {
     /// four, P4-56).
     plan: [ComponentPlan; 4],
     /// Lookups for blocks without AC terms, as in `decode_baseline_planes`
-    /// (#793). Only large, sparse scans of a strict decode have them.
+    /// (#793). Only large, sparse scans of a strict decode have them, and only
+    /// where there are no `runs`.
     short_blocks: [Option<DcOnlyTable>; 4],
+    /// For the MCUs that are nothing out of the ordinary (one item or none).
+    runs: Vec<ScanRuns>,
     /// Destination geometry of each component's blocks inside its strip.
     idct: [IdctLayout; 4],
     bit_reader: BitReader<'a>,
@@ -125,15 +130,25 @@ const EMPTY_COMP_GEOMETRY: RawComponentGeometry = RawComponentGeometry {
 };
 
 /// Verify that a component's strip geometry matches `mcus_x` and that its
-/// destination slice holds `padded_width * rows_per_strip` bytes.
-fn comp_strip_matches(comp: &RawComponentGeometry, mcus_x: usize, dst_len: usize) -> bool {
+/// destination slice holds `strips` times `padded_width * rows_per_strip`
+/// bytes.
+fn comp_strips_match(
+    comp: &RawComponentGeometry,
+    mcus_x: usize,
+    strips: usize,
+    dst_len: usize,
+) -> bool {
     Some(comp.rows_per_strip) == comp.vertical_sampling.checked_mul(8)
         && comp
             .horizontal_sampling
             .checked_mul(8)
             .and_then(|row| row.checked_mul(mcus_x))
             == Some(comp.padded_width)
-        && comp.padded_width.checked_mul(comp.rows_per_strip) == Some(dst_len)
+        && comp
+            .padded_width
+            .checked_mul(comp.rows_per_strip)
+            .and_then(|strip| strip.checked_mul(strips))
+            == Some(dst_len)
 }
 
 impl<'a> Decoder<'a> {
@@ -312,6 +327,7 @@ impl<'a> Decoder<'a> {
                     JpegError::CorruptData(String::from("scan selects no component"))
                 })?;
             // Resolved now so a missing table fails before any strip.
+            check_dc_tables(&scan_info.header, &scan_info.dc_huffman_tables, false)?;
             let dc_table: &HuffmanTable =
                 Self::resolve_table(&scan_info.dc_huffman_tables, scan_comp.dc_table_index, "DC")?;
             let ac_table: &HuffmanTable =
@@ -327,12 +343,22 @@ impl<'a> Decoder<'a> {
             let entropy: &'a [u8] = raw_data.get(scan_info.data_offset..).ok_or_else(|| {
                 JpegError::CorruptData(String::from("scan data offset past the end"))
             })?;
-            short_blocks[0] = DcOnlyTable::for_scan(
-                dc_table,
-                ac_table,
-                encoded_blocks_x * encoded_blocks_y,
-                entropy.len(),
-            );
+            let runs: Vec<ScanRuns> = self
+                .scan_runs(
+                    core::iter::once((dc_table, ac_table)),
+                    1,
+                    encoded_blocks_x,
+                    entropy.len(),
+                )
+                .unwrap_or_default();
+            if runs.is_empty() {
+                short_blocks[0] = DcOnlyTable::for_scan(
+                    dc_table,
+                    ac_table,
+                    encoded_blocks_x * encoded_blocks_y,
+                    entropy.len(),
+                );
+            }
             return Ok(Some(RawStreamState {
                 layout: StreamLayout::SingleComponent {
                     encoded_blocks_x,
@@ -340,6 +366,7 @@ impl<'a> Decoder<'a> {
                 },
                 plan,
                 short_blocks,
+                runs,
                 idct,
                 bit_reader: BitReader::new(entropy),
                 mcu_decoder: McuDecoder::new(1),
@@ -382,10 +409,16 @@ impl<'a> Decoder<'a> {
                 .ok_or_else(|| {
                     JpegError::CorruptData(String::from("scan data offset past the end"))
                 })?;
+            let blocks_per_mcu: usize = mcu_plan.iter().map(|entry| entry.num_blocks).sum();
+            let tables = mcu_plan
+                .iter()
+                .map(|entry| (entry.dc_table, entry.ac_table));
+            let runs: Vec<ScanRuns> = self
+                .scan_runs(tables, blocks_per_mcu, mcus_x, entropy.len())
+                .unwrap_or_default();
             // Lenient recovery stays on the general block decoder, as in
             // `decode_baseline_planes`.
-            if !self.lenient {
-                let blocks_per_mcu: usize = mcu_plan.iter().map(|entry| entry.num_blocks).sum();
+            if !self.lenient && runs.is_empty() {
                 let total_blocks: usize = mcus_x * strip_count * blocks_per_mcu;
                 for (slot, entry) in short_blocks.iter_mut().zip(&mcu_plan) {
                     *slot = DcOnlyTable::for_scan(
@@ -400,6 +433,7 @@ impl<'a> Decoder<'a> {
                 layout: StreamLayout::Interleaved,
                 plan,
                 short_blocks,
+                runs,
                 idct,
                 bit_reader: BitReader::new(entropy),
                 mcu_decoder: McuDecoder::new(frame.components.len()),
@@ -510,7 +544,7 @@ impl<'a> Decoder<'a> {
             && components
                 .iter()
                 .zip(scratch.iter())
-                .all(|(c, buf)| comp_strip_matches(c, state.mcus_x, buf.len()))
+                .all(|(c, buf)| comp_strips_match(c, state.mcus_x, 1, buf.len()))
             && match state.layout {
                 StreamLayout::SingleComponent {
                     encoded_blocks_x, ..
@@ -545,7 +579,7 @@ impl<'a> Decoder<'a> {
             } => self.raw_stream_single_component_row(
                 state,
                 &components[0],
-                strip,
+                strip..strip + 1,
                 &mut scratch[0],
                 tables,
                 encoded_blocks_x,
@@ -554,16 +588,16 @@ impl<'a> Decoder<'a> {
         }
     }
 
-    /// Decode one strip of a single-component scan directly into a caller
-    /// destination slice (`padded_width * rows_per_strip`) using scan tables
-    /// resolved once per scan, avoiding both an intermediate strip allocation
-    /// and a strip-to-output copy on aligned grayscale images.
+    /// Decode `strips` of a single-component scan directly into a caller
+    /// destination slice (`padded_width * rows_per_strip` for each of them)
+    /// using scan tables resolved once per scan, avoiding both an intermediate
+    /// strip allocation and a strip-to-output copy on aligned grayscale images.
     pub(super) fn raw_stream_single_component_into_with_tables(
         &self,
         state: &mut RawStreamState<'a>,
         comp: &RawComponentGeometry,
         tables: &ResolvedStripTables<'_>,
-        strip: usize,
+        strips: Range<usize>,
         dst: &mut [u8],
     ) -> Result<()> {
         let StreamLayout::SingleComponent {
@@ -575,10 +609,11 @@ impl<'a> Decoder<'a> {
                 "raw_stream_single_component_into_with_tables requires a single-component scan",
             )));
         };
-        let is_geometry_consistent: bool = comp_strip_matches(comp, state.mcus_x, dst.len())
-            && encoded_blocks_x
-                .checked_mul(8)
-                .is_some_and(|w| w <= comp.padded_width);
+        let is_geometry_consistent: bool =
+            comp_strips_match(comp, state.mcus_x, strips.len(), dst.len())
+                && encoded_blocks_x
+                    .checked_mul(8)
+                    .is_some_and(|w| w <= comp.padded_width);
         if !is_geometry_consistent {
             return Err(JpegError::Unsupported(String::from(
                 "raw strip destination does not match the frame geometry",
@@ -587,7 +622,7 @@ impl<'a> Decoder<'a> {
         self.raw_stream_single_component_row(
             state,
             comp,
-            strip,
+            strips,
             dst,
             tables,
             encoded_blocks_x,
@@ -644,7 +679,37 @@ impl<'a> Decoder<'a> {
                 short_blocks: short_blocks[index].as_ref(),
             }
         });
-        let blocks: &[ComponentBlocks<'_>] = &blocks[..components.len().min(4)];
+        let count: usize = components.len().min(4);
+        let mut first_mcu: usize = 0;
+        if let Some(runs) = state.runs.first_mut() {
+            let components: [RunComponent<'_>; 4] = blocks.map(|component| RunComponent {
+                horizontal: component.horizontal,
+                vertical: component.vertical,
+                dc_predictor: component.dc_predictor,
+                quant: component.quant,
+                idct: component.idct,
+            });
+            let cursor = ScanCursor {
+                reader: &mut state.bit_reader,
+                mcu_decoder: &mut state.mcu_decoder,
+                mcu_count: &mut state.mcu_count,
+                restart_interval,
+            };
+            let components: &[RunComponent<'_>] = &components[..count];
+            let row = RowRun {
+                decoder: self,
+                scan: runs,
+                cursor,
+                mcus: mcus_x,
+                mcu_y: 0,
+                components,
+            };
+            first_mcu = row.decode(scratch.iter_mut().map(Vec::as_mut_slice))?;
+            if first_mcu == mcus_x {
+                return Ok(());
+            }
+        }
+        let blocks: &[ComponentBlocks<'_>] = &blocks[..count];
         let warnings: &mut WarningLog = &mut state.warnings;
         let expected_rst: &mut u8 = &mut state.expected_rst;
 
@@ -659,7 +724,7 @@ impl<'a> Decoder<'a> {
 
         let mut decode_row = || -> Result<()> {
             let mut coeffs: [i16; 64] = [0i16; 64];
-            for mcu_x in 0..mcus_x {
+            for mcu_x in first_mcu..mcus_x {
                 if restart_interval > 0
                     && mcu_count > 0
                     && mcu_count.is_multiple_of(restart_interval)
@@ -743,14 +808,14 @@ impl<'a> Decoder<'a> {
         result
     }
 
-    /// The block rows of iMCU row `strip` of a single-component scan, as
+    /// The block rows of iMCU rows `strips` of a single-component scan, as
     /// `decode_non_interleaved_baseline_planes` walks them.
     #[allow(clippy::too_many_arguments)]
     fn raw_stream_single_component_row(
         &self,
         state: &mut RawStreamState<'a>,
         comp: &RawComponentGeometry,
-        strip: usize,
+        strips: Range<usize>,
         scratch: &mut [u8],
         tables: &ResolvedStripTables<'_>,
         encoded_blocks_x: usize,
@@ -764,6 +829,14 @@ impl<'a> Decoder<'a> {
         let idct: IdctLayout = state.idct[0];
         let total_units: usize = state.total_units;
         let short_blocks: Option<&DcOnlyTable> = state.short_blocks[0].as_ref();
+        let mut runs: Option<&mut ScanRuns> = state.runs.first_mut();
+        let component = RunComponent {
+            horizontal: 1,
+            vertical: 1,
+            dc_predictor: 0,
+            quant: qt_values,
+            idct,
+        };
         let warnings: &mut WarningLog = &mut state.warnings;
         let expected_rst: &mut u8 = &mut state.expected_rst;
         let scan_error: &mut bool = &mut state.scan_error;
@@ -776,8 +849,8 @@ impl<'a> Decoder<'a> {
 
         let mut decode_rows = || -> Result<()> {
             let mut coeffs: [i16; 64] = [0i16; 64];
-            for v in 0..comp.vertical_sampling {
-                let by: usize = strip * comp.vertical_sampling + v;
+            for v in 0..strips.len() * comp.vertical_sampling {
+                let by: usize = strips.start * comp.vertical_sampling + v;
                 if by >= encoded_blocks_y {
                     // Past the last encoded block row (MCU padding): the 128
                     // `decode_raw` pre-fills. An earlier strip left its samples
@@ -785,7 +858,25 @@ impl<'a> Decoder<'a> {
                     scratch[v * bs * stride..(v + 1) * bs * stride].fill(128);
                     continue;
                 }
-                for bx in 0..encoded_blocks_x {
+                let mut first_block: usize = 0;
+                if let Some(runs) = runs.as_deref_mut() {
+                    let cursor = ScanCursor {
+                        reader: &mut bit_reader,
+                        mcu_decoder: &mut mcu_decoder,
+                        mcu_count: &mut mcu_count,
+                        restart_interval,
+                    };
+                    let row = RowRun {
+                        decoder: self,
+                        scan: runs,
+                        cursor,
+                        mcus: encoded_blocks_x,
+                        mcu_y: v,
+                        components: &[component],
+                    };
+                    first_block = row.decode(core::iter::once(&mut *scratch))?;
+                }
+                for bx in first_block..encoded_blocks_x {
                     if restart_interval > 0
                         && mcu_count > 0
                         && mcu_count.is_multiple_of(restart_interval)

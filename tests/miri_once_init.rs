@@ -2,12 +2,13 @@
 //! process where it has not happened yet.
 //!
 //! `common::huffman_table::std_huffman_tables` is a leaked-`Box` once-cell over
-//! an `AtomicPtr` — six of the `unsafe` sites criterion 6 is blocked on, and the
-//! only one-time initialisation Miri can see at all (the SIMD dispatch caches
-//! are `feature = "simd"`, which the Miri legs build without). Its claim is that
-//! racing initialisers each build a value, exactly one `compare_exchange`
-//! publishes, and the losers drop theirs — so every reader in the process
-//! observes the same `&'static`.
+//! an `AtomicPtr` — six of the `unsafe` sites criterion 6 is blocked on. Miri can
+//! see one other one-time initialisation, the tables of `decode::pair_tables`,
+//! which publish through the same cell type and which no test races (the SIMD
+//! dispatch caches are `feature = "simd"`, which the Miri legs build without).
+//! Its claim is that racing initialisers each build a value, exactly one
+//! `compare_exchange` publishes, and the losers drop theirs — so every reader in
+//! the process observes the same `&'static`.
 //!
 //! Nothing tested that. `tests/concurrency.rs` decodes on ten threads, but it
 //! computes a single-threaded reference decode *first*, which initialises the
@@ -31,13 +32,13 @@
 //!
 //! **The decode fixture carries no DHT segments, and that is the mechanism.**
 //! `fill_default_huffman_tables` only writes slots that marker parsing left
-//! `None`, so a decode of an ordinary `compress` output *calls* the cell and
-//! then clones nothing — the tables it decodes with are the ones it parsed.
+//! `None`. An ordinary `compress` output leaves none: its segments are those of
+//! Annex K, and `HuffmanTable::for_segment` takes the cell's tables for them.
 //! Stripping every DHT leaves all four slots unset, so the published `Arc`s are
 //! what the entropy decoder actually reads. And the stripped stream still
-//! decodes to bytes identical to the unstripped one, which is the assertion
-//! that pins it: that equality holds only because the tables the file omits are
-//! the Annex K tables the cell publishes.
+//! decodes to bytes identical to the unstripped one, which pins that each table
+//! was filled into its slot. Both decodes read the cell's tables, so that these
+//! are the tables of Annex K is shown by the `djpeg` test alone.
 //!
 //! The assertions are what makes this more than a smoke test:
 //!
@@ -140,8 +141,8 @@ fn racing_initialisers_publish_exactly_one_set_of_standard_tables() {
     let jpeg: Arc<Vec<u8>> = Arc::new(strip_huffman_tables(&with_tables));
     assert!(
         jpeg.len() < with_tables.len(),
-        "the fixture kept its DHT segments, so the decode threads would parse \
-         their own tables instead of reading the published ones"
+        "the fixture kept its DHT segments, so the decode threads would get their \
+         tables from the marker parser, not from `fill_default_huffman_tables`"
     );
     let barrier: Arc<Barrier> = Arc::new(Barrier::new(DIRECT_THREADS + DECODE_THREADS));
 
@@ -194,10 +195,10 @@ fn racing_initialisers_publish_exactly_one_set_of_standard_tables() {
         );
     }
 
-    // The *unstripped* stream, decoded after the race: it carries the tables the
-    // stripped one omits, so agreement means the auto-filled tables were the
-    // Annex K tables the cell published, not merely that the threads agreed
-    // with each other.
+    // The *unstripped* stream, decoded after the race: its segments say which
+    // slot has which table, so agreement means that the published tables were
+    // filled into the right ones, not merely that the threads agreed with each
+    // other.
     let reference: Image = decompress(&with_tables).expect("post-join reference decode");
     for (index, data) in decoded.iter().enumerate() {
         assert_eq!(

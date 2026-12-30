@@ -59,7 +59,7 @@ use unsafe_scan::unsafe_token_lines;
 
 /// Parser and control-plane sources that must stay free of `unsafe`
 /// (P4-141 criterion 5). Repository-relative, forward slashes.
-const PARSER_FILES: [&str; 35] = [
+const PARSER_FILES: [&str; 39] = [
     "src/api/coefficient.rs",
     "src/api/encoder.rs",
     "src/common/quant_table.rs",
@@ -72,7 +72,9 @@ const PARSER_FILES: [&str; 35] = [
     "src/decode/huffman.rs",
     "src/decode/lossless.rs",
     "src/decode/marker.rs",
+    "src/decode/mcu_runs.rs",
     "src/decode/mod.rs",
+    "src/decode/pair_tables.rs",
     "src/decode/pipeline.rs",
     "src/decode/pipeline_impl/api.rs",
     "src/decode/pipeline_impl/arithmetic.rs",
@@ -85,11 +87,13 @@ const PARSER_FILES: [&str; 35] = [
     "src/decode/pipeline_impl/progressive.rs",
     "src/decode/pipeline_impl/raw.rs",
     "src/decode/pipeline_impl/raw_strips.rs",
+    "src/decode/pipeline_impl/run_rows.rs",
     "src/decode/pipeline_impl/scan.rs",
     "src/decode/pipeline_impl/streaming.rs",
     "src/decode/pipeline_impl/strip_output.rs",
     "src/decode/precision12.rs",
     "src/decode/progressive.rs",
+    "src/decode/random_scan_tests.rs",
     "src/decode/resync.rs",
     "src/decode/toggles.rs",
     "src/encode/arithmetic.rs",

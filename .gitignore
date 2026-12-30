@@ -4,6 +4,9 @@
 fuzz/target
 fuzz/artifacts
 fuzz/repro
+# Seeds that `tests/generate_fuzz_seeds.rs` writes and that are the same files as
+# those of `fuzz_decode_diff_c`
+/fuzz/corpus/fuzz_entropy_runs_diff/
 .DS_Store
 bench_c_decode_linux
 crates/libjpeg-turbo-rs-wasm/pkg/

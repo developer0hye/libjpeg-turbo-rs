@@ -9,6 +9,7 @@ use crate::common::quant_table::NATURAL_ORDER;
 use crate::common::try_alloc::try_filled_vec;
 use crate::common::types::{ColorSpace, CropRegion, MarkerSaveConfig, SavedMarker};
 use crate::decode::bitstream::short_segment_error;
+use crate::decode::huffman::check_dc_tables;
 use crate::decode::marker::{JpegMetadata, MarkerReader};
 use crate::encode::huffman_encode::{build_huff_table, BitWriter, HuffTable, HuffmanEncoder};
 use crate::encode::marker_writer;
@@ -3607,6 +3608,9 @@ fn decode_progressive_coefficients(
         let ah = scan.succ_high;
         let al = scan.succ_low;
         let is_dc = ss == 0 && se == 0;
+        if is_dc && ah == 0 {
+            check_dc_tables(scan, &scan_info.dc_huffman_tables, false)?;
+        }
 
         let entropy_data = &data[scan_info.data_offset..];
         let mut bit_reader = BitReader::new(entropy_data);

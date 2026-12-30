@@ -40,16 +40,17 @@ pub fn output_buffer_size(data: &[u8], format: PixelFormat) -> Result<usize> {
 /// On sequential 8-bit single-scan Huffman grayscale and YCbCr streams (the
 /// standard baseline/extended paths with integral sampling factors and uniform
 /// chroma upsampling), decoding runs one iMCU strip at a time directly into
-/// `out`, so heap working memory is `O(width * strip_height)` (grayscale
-/// frames whose width and height are multiples of the strip geometry, e.g.
-/// 8×8 for 1×1 sampling, decoded to [`PixelFormat::Grayscale`] allocate no
-/// pixel strip scratch at all; a non-multiple tail allocates one strip
-/// scratch). Other direct-output paths (progressive, arithmetic, multi-scan
+/// `out`, so heap working memory is `O(width * strip_height)` (grayscale frames
+/// whose width and height are multiples of the strip geometry, e.g. 8×8 for 1×1
+/// sampling, decoded to [`PixelFormat::Grayscale`] allocate no pixel strip
+/// scratch at all; a non-multiple tail allocates one strip scratch; grayscale
+/// strips of less than 4 KB are decoded several at a time, in at most 4 KB
+/// more). Other direct-output paths (progressive, arithmetic, multi-scan
 /// sequential, direct-RGB, inverted or non-integral sampling, and mixed
 /// fancy/nearest chroma) still avoid an output-sized allocation while holding
 /// whole-image component planes (and coefficient buffers for progressive
-/// streams). 12-bit input writes its 8-bit output into `out` from a few rows
-/// of working memory. CMYK/YCCK, lossless, and
+/// streams). 12-bit input writes its 8-bit output into `out` from a few rows of
+/// working memory. CMYK/YCCK, lossless, and
 /// colour-to-[`PixelFormat::Grayscale`] conversions stage through an owned
 /// buffer and copy into `out` (P4-213).
 ///

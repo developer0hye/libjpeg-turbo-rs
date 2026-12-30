@@ -154,7 +154,7 @@ with what the allocator reports. Each decode path estimates its own buffers:
 
 | path | counted |
 |---|---|
-| 8-bit `Decoder` / `decompress*` / `TjHandle::decompress` | the output buffer (width × height × output bytes per pixel, owned or caller-supplied); one byte per pixel per component for the component planes (conservative: sequential 8-bit single-scan Huffman grayscale and YCbCr streams allocate one iMCU strip of working memory rather than whole-image planes, P4-218); one more full-size plane per subsampled component of an RGB-colour-space frame or of a YCbCr frame decoded to YCbCr, or for a subsampled luma plane when YCbCr is decoded to grayscale; for a progressive frame, the coefficient buffer (two bytes per pixel per component plus one byte per 8×8 block) |
+| 8-bit `Decoder` / `decompress*` / `TjHandle::decompress` | the output buffer (width × height × output bytes per pixel, owned or caller-supplied); one byte per pixel per component for the component planes (conservative: sequential 8-bit single-scan Huffman grayscale and YCbCr streams allocate one iMCU strip of working memory rather than whole-image planes, P4-218; for grayscale the fewest strips that hold 4 KB, together less than 8 KB, if one is smaller; if they are several under a `max_memory`, they have no more bytes than the picture has pixels); one more full-size plane per subsampled component of an RGB-colour-space frame or of a YCbCr frame decoded to YCbCr, or for a subsampled luma plane when YCbCr is decoded to grayscale; for a progressive frame, the coefficient buffer (two bytes per pixel per component plus one byte per 8×8 block) |
 | `decompress_12bit_with_limits`, `TjHandle::decompress_12bit` | one padded iMCU row per component, two when vertical filtering needs a neighbor, capped at the number of iMCU rows. Add one full-width row per expanded component and the interleaved result. Each sample occupies two bytes. |
 | 12-bit DCT to 8-bit `Decoder` / `decompress*` | the same padded and expanded rows, one full-width interleaved 12-bit conversion row, the byte output (owned or caller-supplied) and one grayscale byte row for dithered RGB565 |
 | `decompress_16bit_with_limits`, `TjHandle::decompress_16bit` | one interleaved output image, two bytes per sample. Reconstruction uses the output itself for the previous row |
@@ -172,6 +172,9 @@ Not counted anywhere:
   when given a caller buffer (P4-213), a vertical crop's copy of the output,
   and `TjHandle`'s `TJPARAM_BOTTOMUP` row flip;
 - any row or block scratch beyond the buffers above;
+- the tables and the window of the Huffman decoder: at most 90 KiB per decode,
+  whatever the size of the picture (the tables for the codes of Annex K, 42,000
+  bytes of it, are made once and kept for the life of the process);
 - the warning strings a lenient decode collects, at most
   `MAX_DECODE_WARNINGS` (64) of them per decode plus one count of the rest
   (P4-215);

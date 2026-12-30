@@ -107,7 +107,8 @@ pub struct BitReader<'a> {
 /// and store and kept the cursor in a stack slot, which cost `decode_raw`
 /// about 13% on aarch64 while it decoded through `HotBits`. The general
 /// sequential Huffman path uses this cursor in `McuDecoder::decode_block`
-/// (P4-282). Short DC + EOB hits can bypass that call (#793).
+/// (P4-282), for the MCUs that `mcu_runs` leaves to it. Short DC + EOB hits
+/// can bypass that call (#793).
 /// The assertion below pins the order `pos`,
 /// `bits_left`, `bit_buffer`, so a reordering or a new field cannot undo
 /// that silently.
@@ -137,6 +138,16 @@ pub struct BitReaderState {
     pub bits_left: u8,
     pub stuffed_bits: u32,
     pub insufficient: bool,
+}
+
+/// Where a [`BitReader`] stands that has read nothing but data so far: the bits
+/// it holds, `valid` of them at the top of `word` and zeros below, and the
+/// position of the byte behind them. For [`super::mcu_runs`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ReaderPlace {
+    pub(crate) word: u64,
+    pub(crate) valid: u32,
+    pub(crate) pos: usize,
 }
 
 impl<'a> BitReader<'a> {
@@ -190,6 +201,53 @@ impl<'a> BitReader<'a> {
             stuffed_bits: self.stuffed_bits,
             insufficient: self.insufficient,
         }
+    }
+
+    /// The data that the reader's positions refer to.
+    pub(crate) fn data(&self) -> &'a [u8] {
+        self.data
+    }
+
+    /// Where the reader stands, or `None` if it cannot be said by the bits it
+    /// holds alone: the segment has run out and zeros were stuffed, or the data
+    /// is a window that may grow.
+    pub(crate) fn place(&self) -> Option<ReaderPlace> {
+        let BitCursor {
+            pos,
+            bits_left,
+            bit_buffer,
+        } = self.cur;
+        if !self.is_final || self.insufficient || self.stuffed_bits > 0 {
+            return None;
+        }
+        // No refill goes on from 56 bits.
+        debug_assert!(bits_left < 64);
+        // Bits above the valid ones are those of earlier reads.
+        let word: u64 = if bits_left == 0 {
+            0
+        } else {
+            bit_buffer << (64 - bits_left)
+        };
+        Some(ReaderPlace {
+            word,
+            valid: u32::from(bits_left),
+            pos,
+        })
+    }
+
+    /// Goes on at `place`, which lies in the same data, from a reader that has
+    /// a place itself.
+    pub(crate) fn go_on_at(&mut self, place: ReaderPlace) {
+        debug_assert!(self.place().is_some() && place.valid < 64);
+        self.cur = BitCursor {
+            pos: place.pos,
+            bits_left: place.valid as u8,
+            bit_buffer: if place.valid == 0 {
+                0
+            } else {
+                place.word >> (64 - place.valid)
+            },
+        };
     }
 
     /// True when a window-bounded read ran out of buffered bytes; the
@@ -494,9 +552,14 @@ impl<'a> BitReader<'a> {
                 _ => return,               // other marker: restart marker absent
             }
         }
-        // Ran off the end of the buffered bytes without classifying a
-        // marker — only meaningful for a partial window (P4-58).
-        if !self.is_final {
+        // Ran off the end of the buffered bytes without classifying a marker.
+        if self.is_final {
+            // `next_marker` has discarded all of them, so none is data of the
+            // interval that follows. The loop can stop in front of the last
+            // one, if the reader has not taken it ahead of time (P4-356).
+            self.cur.pos = self.data.len();
+        } else {
+            // A partial window (P4-58)
             self.starved = true;
         }
     }
@@ -1159,7 +1222,70 @@ mod tests {
         let data = [0x12u8, 0xFF];
         let mut br = BitReader::new(&data);
         br.reset();
-        assert_eq!(br.position(), 1, "reset() halts on a dangling final 0xFF");
+        assert_eq!(br.position(), 2, "reset() passes a dangling final 0xFF");
+    }
+
+    /// A reader that goes on at the place of another one reads what that one
+    /// reads. Where bits were stuffed there is no place, and none behind a
+    /// segment that ran short, until a restart marker follows.
+    #[test]
+    fn a_reader_goes_on_at_the_place_of_another() {
+        let mut data: Vec<u8> = Vec::new();
+        for i in 0..40u8 {
+            data.push(if i % 7 == 3 { 0xFF } else { i.wrapping_mul(37) });
+            if data.ends_with(&[0xFF]) {
+                data.push(0);
+            }
+        }
+        let bits: usize = 40 * 8;
+        data.extend([0xFF, 0xD9]);
+        // (Safe code: Miri only needs a sample.)
+        for step in if cfg!(miri) { 15..=16u8 } else { 1..=16 } {
+            for steps in 0..=bits / usize::from(step) {
+                let mut first = BitReader::new(&data);
+                for _ in 0..steps {
+                    first.read_bits(step);
+                }
+                let read: usize = steps * usize::from(step);
+                let Some(place) = first.place() else {
+                    assert!(read + 56 >= bits - 7, "{read} bits read");
+                    continue;
+                };
+                assert!(read + place.valid as usize <= bits);
+                let mut second = BitReader::new(&data);
+                second.go_on_at(place);
+                while !first.insufficient_data() {
+                    assert_eq!(first.read_bits(3), second.read_bits(3));
+                    assert_eq!(first.insufficient_data(), second.insufficient_data());
+                }
+                first.reset();
+                assert_eq!((first.place(), first.cur.bits_left), (None, 0));
+            }
+        }
+        let state = BitReader::new(&data).state();
+        let part = BitReader::resume_windowed(&data, state, false);
+        assert_eq!(part.place(), None);
+    }
+
+    /// Where no marker follows, the reader stands at the end of the data, from
+    /// wherever it began to look (P4-356).
+    #[test]
+    fn reset_without_a_marker_leaves_no_data() {
+        let data = [0x5Au8; 20];
+        for bits in 0..8 {
+            for position in 0..=data.len() {
+                let mut br = BitReader::new(&data);
+                br.set_position(position);
+                if position < data.len() {
+                    br.read_bits(bits); // fills the buffer from further on
+                }
+                br.reset();
+                assert_eq!(br.position(), data.len());
+                assert!(!br.insufficient_data());
+                assert_eq!(br.read_bits(8), 0);
+                assert!(br.insufficient_data());
+            }
+        }
     }
 
     // P4-254: `insufficient_data` is libjpeg's `nbits > bits_left` test

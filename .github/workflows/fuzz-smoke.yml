@@ -69,6 +69,7 @@ jobs:
           # one operation reads what an earlier one left behind is unreachable
           # from all of them.
           - fuzz_api_sequence
+          - fuzz_entropy_runs_diff  # two Huffman decoders of this library, exact
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 

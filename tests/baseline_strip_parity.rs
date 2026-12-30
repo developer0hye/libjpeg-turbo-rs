@@ -799,6 +799,96 @@ fn baseline_strip_matches_djpeg_for_non_uniform_chroma_and_gray_2x2() {
     }
 }
 
+/// A narrow gray picture decodes several strips at a time, and rows without
+/// padding are converted together. These pictures take more than one such
+/// step, and end with a whole or a cut strip. Half of them have Huffman tables
+/// of their own.
+#[test]
+fn narrow_gray_pictures_match_djpeg() {
+    let djpeg: Option<std::path::PathBuf> = find_djpeg("narrow_gray_pictures_match_djpeg");
+    let djpeg_565: Option<&std::path::Path> = djpeg_with_rgb565(djpeg.as_deref());
+    for &(w, h, sampling, is_optimized) in &[
+        (1usize, 600usize, (1u8, 1u8), false),
+        (3, 1500, (1, 2), true),
+        (7, 1025, (1, 1), true),
+        (8, 512, (1, 1), false),
+        (8, 1100, (1, 1), true),
+        (8, 1101, (1, 2), true),
+        (16, 292, (2, 2), false),
+        (24, 200, (1, 1), false),
+        (24, 203, (1, 2), true),
+        (40, 211, (2, 2), true),
+        (48, 97, (2, 1), true),
+        (64, 211, (1, 1), false),
+        (120, 99, (1, 1), true),
+    ] {
+        let gray: Vec<u8> = make_gray(w, h);
+        let jpeg: Vec<u8> = Encoder::new(&gray, w, h, PixelFormat::Grayscale)
+            .quality(85)
+            .sampling_factors(vec![sampling])
+            .optimize_huffman(is_optimized)
+            .restart_blocks(17)
+            .encode()
+            .expect("encode narrow gray");
+        let c_gray: Option<Vec<u8>> = djpeg
+            .as_deref()
+            .map(|path| decode_with_djpeg(path, &jpeg, &[]).2);
+        for &(fmt, dither_565) in &[
+            (PixelFormat::Grayscale, false),
+            (PixelFormat::Rgb, false),
+            (PixelFormat::Bgra, false),
+            (PixelFormat::Rgb565, false),
+            (PixelFormat::Rgb565, true),
+        ] {
+            let decode = |is_whole_frame: bool| -> Vec<u8> {
+                let mut decoder = Decoder::new(&jpeg).expect("header");
+                decoder.set_output_format(fmt);
+                decoder.set_dither_565(dither_565);
+                if is_whole_frame {
+                    decoder.set_crop_region(0, 0, w, h);
+                }
+                decoder.decode_image().expect("decode narrow gray").data
+            };
+            let strips: Vec<u8> = decode(false);
+            let what: String = format!("{w}x{h} {sampling:?} gray->{fmt:?} dither={dither_565}");
+            assert!(strips == decode(true), "{what}: strips != whole frame");
+            match (&c_gray, fmt) {
+                (_, PixelFormat::Rgb565) => {
+                    // C's ordered dithering differs for gray pictures (P4-290).
+                    if let Some(path) = djpeg_565.filter(|_| !dither_565) {
+                        let c = decode_with_djpeg_rgb565_bmp(path, &jpeg, "none", &[]).2;
+                        assert!(unpack_rgb565_le_to_rgb8(&strips) == c, "{what}: != djpeg");
+                    }
+                }
+                (None, _) => {}
+                (Some(c), PixelFormat::Grayscale) => assert!(strips == *c, "{what}: != djpeg"),
+                (Some(c), _) => assert!(
+                    strips == expand_gray_reference(c, w, h, fmt),
+                    "{what}: != djpeg"
+                ),
+            }
+        }
+        // A crop leaves samples between the rows.
+        if w >= 24 {
+            for &fmt in &[PixelFormat::Grayscale, PixelFormat::Rgb] {
+                let decode = |rows: Option<usize>| -> Vec<u8> {
+                    let mut decoder = Decoder::new(&jpeg).expect("header");
+                    decoder.set_output_format(fmt);
+                    match rows {
+                        Some(rows) => decoder.set_crop_region(16, 0, w - 16, rows),
+                        None => decoder.set_crop(16, w - 16),
+                    }
+                    decoder.decode_image().expect("decode cropped gray").data
+                };
+                assert!(
+                    decode(None) == decode(Some(h)),
+                    "{w}x{h} cropped to {fmt:?}"
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn baseline_strip_lenient_truncation_matches_djpeg() {
     let w: usize = 64;

@@ -283,6 +283,35 @@ fn short_restart_interval_resumes_at_the_next_marker_like_djpeg() {
     assert_restart_resumes_like_djpeg(&djpeg, &complete, "4:2:0 restart per row", false);
 }
 
+/// The last restart marker is missing, and data goes on to the end of the
+/// file. C looks for the marker up to there (`next_marker`, jdmarker.c:890-934)
+/// and leaves none of these bytes to the interval that follows, whatever their
+/// number (P4-356). Files of several scans without an EOI never get here
+/// (P4-257).
+#[test]
+fn data_without_its_restart_marker_is_skipped_like_djpeg() {
+    let djpeg: PathBuf = require_c_tool!("djpeg");
+    let cjpeg: PathBuf = require_c_tool!("cjpeg");
+    let testorig: PathBuf = require_c_testimage_path("testorig.ppm");
+    let ways: [(&str, &[&str]); 3] = [
+        ("gray", &["-grayscale", "-restart", "1"]),
+        ("colour", &["-restart", "1"]),
+        ("optimized", &["-optimize", "-restart", "1"]),
+    ];
+    for (label, args) in ways {
+        let complete: Vec<u8> = cjpeg_encode(&cjpeg, &testorig, args, label);
+        let last: usize = *restart_markers(&complete).last().expect("restart markers");
+        let variants: Vec<(String, Vec<u8>)> = (1..=12)
+            .map(|count| {
+                let mut jpeg: Vec<u8> = complete[..last].to_vec();
+                jpeg.resize(last + count, 0x5A);
+                (format!("{count} bytes behind the last interval"), jpeg)
+            })
+            .collect();
+        assert_decoder_matches_djpeg_on(&djpeg, variants, label);
+    }
+}
+
 #[test]
 fn twelve_bit_short_segment_matches_djpeg() {
     let djpeg: PathBuf = require_c_tool!("djpeg");

@@ -1281,7 +1281,7 @@ impl<'a> MarkerReader<'a> {
             let values = &self.data[self.pos..self.pos + total];
             self.pos += total;
 
-            let table = Arc::new(HuffmanTable::build(&bits, values)?);
+            let table = HuffmanTable::for_segment(&bits, values)?;
 
             if table_class == 0 {
                 dc_tables[table_id] = Some(table);

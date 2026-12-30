@@ -39,7 +39,7 @@ Measured with the in-repo harnesses (methodology: [#361](https://github.com/deve
 | vs | Result (decode) |
 | --- | --- |
 | **zune-jpeg** (the `image` crate's default) | **31 wins / 3 losses** of 34 scored cases (±2% threshold) across subsampling × progressive × 16×16→8K, quiet aarch64, 2026-07-28; e.g. 4K progressive **0.65×**, 4K 4:2:0 **0.74×** of zune's time. Through the `image`-crate bridge: **1.31× faster** at 1080p. Two losses are 16×16 fixed-cost cases (1.20×, 1.08×); the third is a 64×64 non-interleaved 4:4:0 image (1.78×) on the multi-scan path. Full output: [`experiments/zune_matrix_aarch64_2026-07-28.md`](experiments/zune_matrix_aarch64_2026-07-28.md). |
-| **C libjpeg-turbo** | **Decode** (stock `cargo build --release`): faster than C 3.2.0 in 23 of 25 benchmark files on x86_64/AVX2 (i5-10400, 2026-12-30), slower at 64x64 and below, within a few % on aarch64/NEON (M1 Pro). **Encode**: on aarch64/NEON (M2) photos take 0.61–0.66× the time of C 3.2.0; the x86_64 *portable* table below is a stock `cargo build --release` (1.05–1.10× C 3.2.0 at 1080p on Zen 3 and Zen 4 runners); the i5-10400 table is a `target-cpu=native` build and supplementary — see [Portable vs native builds](#portable-vs-native-builds) before quoting either. Dated per-platform tables below. |
+| **C libjpeg-turbo** | **Decode** (stock `cargo build --release`): on x86_64/AVX2 (i5-10400, 2026-12-30) 17 baseline files take 0.34–0.55× the time of C 3.2.0, and 8 progressive ones 0.39–1.07×; the aarch64 table below is older than the current Huffman decoder. **Encode**: on aarch64/NEON (M2) photos take 0.61–0.66× the time of C 3.2.0; the x86_64 *portable* table below is a stock `cargo build --release` (1.05–1.10× C 3.2.0 at 1080p on Zen 3 and Zen 4 runners); the i5-10400 table is a `target-cpu=native` build and supplementary — see [Portable vs native builds](#portable-vs-native-builds) before quoting either. Dated per-platform tables below. |
 
 ## Performance
 
@@ -57,36 +57,38 @@ all 25 files.
 
 | Image | Subsampling | Content | Rust (µs) | C (µs) | Ratio |
 |-------|-------------|---------|-----------|--------|-------|
-| 64x64 | 4:2:0 | photo, baseline | 33 | 31 | 1.04x |
-| 320x240 | 4:2:0 | photo, baseline | 444 | 504 | **0.88x** |
-| 320x240 | 4:2:0 | photo, baseline, restart markers | 445 | 546 | **0.81x** |
-| 320x240 | 4:2:2 | photo, baseline | 564 | 637 | **0.89x** |
-| 320x240 | 4:4:4 | photo, baseline | 850 | 961 | **0.88x** |
-| 640x480 | 4:2:0 | photo, baseline | 934 | 1,081 | **0.86x** |
-| 640x480 | 4:2:2 | photo, baseline | 1,922 | 2,223 | **0.86x** |
-| 640x480 | 4:4:4 | photo, baseline | 2,923 | 3,357 | **0.87x** |
-| 1280x720 | 4:2:0 | photo, baseline | 5,125 | 5,950 | **0.86x** |
-| 1920x1080 | 4:2:0 | photo, baseline | 11,523 | 13,413 | **0.86x** |
-| 1920x1080 | 4:2:2 | photo, baseline | 14,832 | 16,963 | **0.87x** |
-| 1920x1080 | 4:4:4 | photo, baseline | 22,576 | 25,693 | **0.88x** |
-| 2560x1440 | 4:2:0 | photo, baseline | 20,534 | 23,806 | **0.86x** |
-| 3840x2160 | 4:2:0 | photo, baseline | 46,622 | 53,729 | **0.87x** |
-| 640x480 | 4:2:0 | graphic, baseline | 400 | 501 | **0.80x** |
-| 1920x1080 | 4:2:0 | graphic, baseline | 1,503 | 2,574 | **0.58x** |
-| 640x480 | 4:2:0 | checkerboard, baseline | 922 | 1,125 | **0.82x** |
-| 64x64 | 4:2:0 | photo, progressive | 101 | 79 | 1.27x |
-| 320x240 | 4:2:0 | photo, progressive | 1,393 | 1,404 | **0.99x** |
-| 640x480 | 4:2:2 | photo, progressive | 6,129 | 6,156 | 1.00x |
-| 1920x1080 | 4:2:0 | photo, progressive | 36,496 | 39,196 | **0.93x** |
-| 1920x1080 | 4:4:4 | photo, progressive | 70,356 | 70,710 | **0.99x** |
-| 3840x2160 | 4:2:0 | photo, progressive | 149,194 | 159,750 | **0.93x** |
-| 640x480 | 4:2:0 | graphic, progressive | 596 | 1,503 | **0.40x** |
-| 640x480 | 4:2:0 | checkerboard, progressive | 1,192 | 1,854 | **0.64x** |
+| 64x64 | 4:2:0 | photo, baseline | 15 | 31 | **0.47x** |
+| 320x240 | 4:2:0 | photo, baseline | 222 | 504 | **0.44x** |
+| 320x240 | 4:2:0 | photo, baseline, restart markers | 222 | 547 | **0.41x** |
+| 320x240 | 4:2:2 | photo, baseline | 282 | 638 | **0.44x** |
+| 320x240 | 4:4:4 | photo, baseline | 410 | 959 | **0.43x** |
+| 640x480 | 4:2:0 | photo, baseline | 539 | 1,080 | **0.50x** |
+| 640x480 | 4:2:2 | photo, baseline | 1,004 | 2,216 | **0.45x** |
+| 640x480 | 4:4:4 | photo, baseline | 1,464 | 3,353 | **0.44x** |
+| 1280x720 | 4:2:0 | photo, baseline | 2,549 | 5,945 | **0.43x** |
+| 1920x1080 | 4:2:0 | photo, baseline | 5,730 | 13,397 | **0.43x** |
+| 1920x1080 | 4:2:2 | photo, baseline | 7,320 | 16,992 | **0.43x** |
+| 1920x1080 | 4:4:4 | photo, baseline | 10,819 | 25,694 | **0.42x** |
+| 2560x1440 | 4:2:0 | photo, baseline | 10,261 | 23,845 | **0.43x** |
+| 3840x2160 | 4:2:0 | photo, baseline | 23,460 | 53,865 | **0.44x** |
+| 640x480 | 4:2:0 | graphic, baseline | 221 | 498 | **0.44x** |
+| 1920x1080 | 4:2:0 | graphic, baseline | 883 | 2,590 | **0.34x** |
+| 640x480 | 4:2:0 | checkerboard, baseline | 615 | 1,126 | **0.55x** |
+| 64x64 | 4:2:0 | photo, progressive | 85 | 79 | 1.07x |
+| 320x240 | 4:2:0 | photo, progressive | 1,375 | 1,404 | **0.98x** |
+| 640x480 | 4:2:2 | photo, progressive | 6,140 | 6,125 | 1.00x |
+| 1920x1080 | 4:2:0 | photo, progressive | 36,479 | 39,225 | **0.93x** |
+| 1920x1080 | 4:4:4 | photo, progressive | 70,217 | 70,613 | **0.99x** |
+| 3840x2160 | 4:2:0 | photo, progressive | 149,038 | 159,756 | **0.93x** |
+| 640x480 | 4:2:0 | graphic, progressive | 590 | 1,504 | **0.39x** |
+| 640x480 | 4:2:0 | checkerboard, progressive | 1,257 | 1,852 | **0.68x** |
 
-The crate is faster in 23 of the 25 files, built with Rust 1.101.0 and with
-1.98.0. C is faster in the two files of 64x64. Smaller images are further
-behind: at 16x16, where building the Huffman tables is most of the work, a
-decode takes more than twice as long as C's.
+The crate is faster in 23 of the 25 files. C is 7 % faster in the progressive
+photo of 64x64, and the progressive one of 640x480 4:2:2 is level (0.2 %).
+Built with Rust 1.98.0, C is 9 % and 1 % faster in these two, and 0.7 % in the
+progressive photo of 1920x1080 4:4:4. A photo of 16x16 pixels takes 2.4 µs
+against C's 5.2 with the standard Huffman tables, and 4.9 µs against 4.2 with
+tables of its own.
 
 #### Encoding — portable build (stock `cargo build --release`)
 
@@ -139,7 +141,8 @@ built on the machine it runs on.
 
 #### Decoding (1920x1080)
 
-Apple M1 Pro, C libjpeg-turbo 3.1.0, quality 75:
+Apple M1 Pro, C libjpeg-turbo 3.1.0, quality 75. Measured before the Huffman
+decoder of the x86_64 table above, which runs on aarch64 too:
 
 | Subsampling | Rust (µs) | C (µs) | Ratio |
 |-------------|-----------|--------|-------|
@@ -157,9 +160,9 @@ Apple M2, C libjpeg-turbo 3.2.0, quality 75, 2026-12-29:
 | 4:2:2 | 3,789 | 6,248 | **0.61x** |
 | 4:4:4 | 5,006 | 8,256 | **0.61x** |
 
-**aarch64**: Decoding matches or beats C for 4:2:2 and 4:4:4; 4:2:0 has a 7% gap. Encoding RGB with one Huffman pass beats C in all 30 measured cases, by 34–39% for photos and 13–29% for graphics and a checkerboard, and RGBA, BGR and BGRA photos gain as much; [`docs/ENCODING_PERFORMANCE.md`](docs/ENCODING_PERFORMANCE.md) has the full table and says which settings still use the older block-by-block coder.
+**aarch64**: Decoding matched or beat C for 4:2:2 and 4:4:4 and had a 7% gap for 4:2:0 when the table was measured. Encoding RGB with one Huffman pass beats C in all 30 measured cases, by 34–39% for photos and 13–29% for graphics and a checkerboard, and RGBA, BGR and BGRA photos gain as much; [`docs/ENCODING_PERFORMANCE.md`](docs/ENCODING_PERFORMANCE.md) has the full table and says which settings still use the older block-by-block coder.
 
-**x86_64**: Decoding beats C 3.2.0 from 320x240 up in the 2026-12-30 table; C is ahead at 64x64. The portable encoder trails C 3.2.0 by 0–14 % (5–10 % at 1080p) on Zen 3 and Zen 4 runners; the 2026-05 native i5-10400 build beat C 3.1.2 by 2–7 %. The encoder runs SSE2 Huffman + AVX2 FDCT/quantize/color/downsample, and the Huffman bitmap-iteration hot path dispatches at runtime on `bmi1 && lzcnt` (P4-8, `src/encode/huffman_encode.rs`), so a stock build already lights up TZCNT/BLSR/LZCNT. What `target-cpu=native` still adds was measured feature by feature in 2026-09 (P4-133 / [#464](https://github.com/developer0hye/libjpeg-turbo-rs/issues/464)): on the default integer DCT, BMI2 (`SHLX`-family shifts in the bit packer) is worth 1.3–2.9 % at 1080p and FMA is noise (≤ 1.7 %); on the non-default float DCT, FMA is worth 18–23 % because `f32::mul_add` is a libm call on a baseline build. Nothing in this port uses PEXT/PDEP. Both are now behind `cpu_has!` — a third BMI2 compilation of the Huffman AC loop, chosen once per encode on the operation's bit writer, and an FMA twin of the float FDCT installed once per encode in the kernel set — so a portable build reaches them. Measured on the branch (Zen 4 runner, C 3.2.0): the float-DCT portable build now sits at 1.39–1.41× C at 1080p where it was 1.72–1.94×, with compile-time `+fma` adding only 1–2 % more; on the integer DCT the remaining `+bmi2` margin over portable is 0.4–2.2 % against a 0.4–0.6 % noise bracket, which is inside cross-run variance; the same-run `main` column added to the A/B afterwards settled the float side (`main` 12–27 % slower than the branch on every case) and landed on a host too noisy to settle a 1–3 % BMI2 effect. A later run on a quiet Zen 3 host (2026-09-08, run 7 in the same file, after the tier moved onto the per-encode bit writer) put compile-time `+bmi2` over the dispatched portable build at 0.99–1.01 — noise — on the CPU model where it had been worth 1.3–2.9 % before the tier existed, and put the writer-carried tier 3–4 % ahead of the process-cached one on every 4:2:0 case.
+**x86_64**: Decoding a baseline file takes less than 0.56 times as long as with C 3.2.0 in the 2026-12-30 table. Progressive photos from 320x240 up take 0.93 to 1.00 times as long; C is ahead at 64x64. The portable encoder trails C 3.2.0 by 0–14 % (5–10 % at 1080p) on Zen 3 and Zen 4 runners; the 2026-05 native i5-10400 build beat C 3.1.2 by 2–7 %. The encoder runs SSE2 Huffman + AVX2 FDCT/quantize/color/downsample, and the Huffman bitmap-iteration hot path dispatches at runtime on `bmi1 && lzcnt` (P4-8, `src/encode/huffman_encode.rs`), so a stock build already lights up TZCNT/BLSR/LZCNT. What `target-cpu=native` still adds was measured feature by feature in 2026-09 (P4-133 / [#464](https://github.com/developer0hye/libjpeg-turbo-rs/issues/464)): on the default integer DCT, BMI2 (`SHLX`-family shifts in the bit packer) is worth 1.3–2.9 % at 1080p and FMA is noise (≤ 1.7 %); on the non-default float DCT, FMA is worth 18–23 % because `f32::mul_add` is a libm call on a baseline build. Nothing in this port uses PEXT/PDEP. Both are now behind `cpu_has!` — a third BMI2 compilation of the Huffman AC loop, chosen once per encode on the operation's bit writer, and an FMA twin of the float FDCT installed once per encode in the kernel set — so a portable build reaches them. Measured on the branch (Zen 4 runner, C 3.2.0): the float-DCT portable build now sits at 1.39–1.41× C at 1080p where it was 1.72–1.94×, with compile-time `+fma` adding only 1–2 % more; on the integer DCT the remaining `+bmi2` margin over portable is 0.4–2.2 % against a 0.4–0.6 % noise bracket, which is inside cross-run variance; the same-run `main` column added to the A/B afterwards settled the float side (`main` 12–27 % slower than the branch on every case) and landed on a host too noisy to settle a 1–3 % BMI2 effect. A later run on a quiet Zen 3 host (2026-09-08, run 7 in the same file, after the tier moved onto the per-encode bit writer) put compile-time `+bmi2` over the dispatched portable build at 0.99–1.01 — noise — on the CPU model where it had been worth 1.3–2.9 % before the tier existed, and put the writer-carried tier 3–4 % ahead of the process-cached one on every 4:2:0 case.
 
 ## Quick Start
 
@@ -588,3 +591,5 @@ This software is based in part on the work of the Independent JPEG Group.
 endorsed by the libjpeg-turbo project or the IJG.
 
 Algorithms and implementation techniques referenced from [libjpeg-turbo](https://github.com/libjpeg-turbo/libjpeg-turbo) (IJG License / Modified BSD License) and [zune-jpeg](https://github.com/etemesi254/zune-image).
+[`docs/PROVENANCE.md`](docs/PROVENANCE.md) names the source of each newer technique, among them
+[lamelle-jpeg](https://github.com/AzAvalon/lamelle-jpeg) and [Bun](https://github.com/oven-sh/bun/pull/49024).

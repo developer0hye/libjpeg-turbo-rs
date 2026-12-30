@@ -264,6 +264,7 @@
 - [x] Fuzz transform — `fuzz/fuzz_targets/fuzz_transform.rs`
 - [x] Fuzz transform options — `fuzz/fuzz_targets/fuzz_transform_options.rs`
 - [x] Fuzz progressive decoder — `fuzz/fuzz_targets/fuzz_progressive_decoder.rs`
+- [x] The Huffman decoder of runs vs the one of single symbols, exact — `fuzz/fuzz_targets/fuzz_entropy_runs_diff.rs`
 - [x] Differential decode vs djpeg — `fuzz/fuzz_targets/fuzz_decode_diff_c.rs`
 - [x] Differential encode vs cjpeg/djpeg — `fuzz/fuzz_targets/fuzz_encode_diff_c.rs`
 - [x] Differential transform vs jpegtran — `fuzz/fuzz_targets/fuzz_transform_diff_c.rs`

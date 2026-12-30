@@ -8612,8 +8612,9 @@ the harness first would only pin current behaviour.
   IDCT store left is the safe `pub(crate) fn simd::idct_islow_8x8_strided`
   (`src/simd/mod.rs`, one site, inventoried there). The gate held
   thirty-two parser files as of 2026-11-11 (the five scan drivers and `color.rs` in
-  `pipeline_impl/` joined; now thirty-five with `packed_rows.rs`,
-  `precision12.rs` and `strip_output.rs`) and seven unsafe-free kernels (`idct_extended.rs`,
+  `pipeline_impl/` joined; now thirty-nine with `packed_rows.rs`,
+  `precision12.rs`, `strip_output.rs` and the four files of the row decoder)
+  and seven unsafe-free kernels (`idct_extended.rs`,
   `idct_scaled.rs`); `INVENTORY_OWNED` is empty. The inventory lost 31 sites
   and gained 1. Cost: within noise on every decode path and scale (aarch64,
   `experiments/pipeline.tsv`, `idct.tsv`, `progressive.tsv`).
@@ -9168,7 +9169,11 @@ the harness first would only pin current behaviour.
     nothing — `codex review` found that, and the assertion that pins the fix is
     that the stripped stream still decodes to bytes identical to the unstripped
     one, which holds only because the omitted tables are the Annex K tables the
-    cell publishes (`djpeg` agrees on the same stream, diff = 0).
+    cell publishes (`djpeg` agrees on the same stream, diff = 0). Since
+    2026-12-30 the unstripped stream takes the cell's tables too, in the marker
+    parser, so only the `djpeg` test shows which tables they are. The pair
+    tables (`PairTables::of_annex_k`) publish through the same cell type since
+    then, and no test races them: a picture of 16x16 decodes without them.
     `-Zmiri-many-seeds` is the search: instrumenting the `compare_exchange`
     loser branch and counting on macOS aarch64, the default seed takes it 5
     times and the eight seeds the step passes take it 40. The figures are
@@ -11202,8 +11207,8 @@ can repoint, and nothing checks what arrived:
 - **twelve** deb downloads —
   `curl -fL .../releases/download/${VERSION}/libjpeg-turbo-official_${VERSION}_${ARCH}.deb`,
   installed with no digest: `ci.yml:70,460,794,1325`,
-  `cross-arch.yml:50,92,137,177,224,268`, `fuzz-smoke.yml:103`,
-  `full-c-parity.yml:103`. (`fuzz-smoke.yml:217` prints the same command as
+  `cross-arch.yml:50,92,137,177,224,268`, `fuzz-smoke.yml:106`,
+  `full-c-parity.yml:103`. (`fuzz-smoke.yml:218` prints the same command as
   reproduction instructions and does not fetch.) Three of the `cross-arch.yml`
   sites arrived on 2026-08-18 with P4-130's `-current-oracle` twins, which is
   the point: every leg this repository pairs adds a fetch, so the inventory
@@ -13343,7 +13348,7 @@ so plainly. **The parity documents do not**:
 callback for coefficient inspection/modification`, and
 `docs/C_API_REFERENCE.md` marks `tjtransform` ✅ with "(all fields incl.
 `custom_filter`)". Both are true of the *Rust* `TransformOptions::custom_filter`
-(`src/transform/mod.rs:157`, applied at `src/api/coefficient.rs:1157`) and false
+(`src/transform/mod.rs:166`, applied at `src/api/coefficient.rs:1313`) and false
 of the C ABI, which is the surface those two documents describe. The two
 sentences are corrected by the pull request that filed this item; the gap they
 were hiding is this one.
@@ -17269,7 +17274,7 @@ JSON work again.
   (`cdylib.rs:100`), so the tests fail loudly rather than load another
   unit's library.
 
-## P4-277. Lossy Decodes Accept DC Huffman Symbols Above 15 Where libjpeg Raises `JERR_BAD_HUFF_TABLE` — **OPEN**
+## P4-277. Lossy Decodes Accept DC Huffman Symbols Above 15 Where libjpeg Raises `JERR_BAD_HUFF_TABLE` — **CLOSED 2026-12-30**
 
 Found 2026-11-12 by reading the code during the P4-271 review; not yet
 reproduced with a crafted stream. libjpeg-turbo validates a DC table's
@@ -17291,6 +17296,20 @@ the strict and lenient paths and in the C ABI with `JERR_BAD_HUFF_TABLE`'s
 behavior; a regression test builds such a stream and cross-checks djpeg's
 refusal. Decode throughput is unchanged, because the check runs once per
 table and not per symbol.
+
+**Status (2026-12-30): closed.** One file could even give two pictures:
+`read_bits` takes no more than the reader holds, so the value of a symbol
+above 56, and the place behind it, depended on how far the reader had read
+ahead. `fuzz_entropy_runs_diff` found such a file, as a difference between two
+decoders of this library. `huffman::check_dc_tables` now refuses the table when
+a scan starts, strict or lenient, for whole planes, strips, rows, separate
+scans, the first DC scan of progressive files, 12-bit and lossless files,
+`read_coefficients`, `ProgressiveDecoder` and the incremental reader. As in C, a
+table that no scan reads values with is not looked at.
+`tests/cross_check_p4_277_dc_symbol_range.rs` compares each of these paths with
+`djpeg` 3.2.0 for seven symbols. The C ABI leaves `jpeg_start_decompress`
+through `error_exit`, but with the code it has for all corrupt streams,
+`JERR_BAD_DCT_COEF`; exact codes are P4-100's matter.
 
 ## P4-278. Strict Decodes Pass a Restart-Marker Desync Silently, and `ResyncAction::Continue` Realigns Where libjpeg Does Not — **OPEN**
 
@@ -17331,7 +17350,9 @@ Huffman decoding onto `bitstream::HotBits`, a register copy of the
 only the 8-bit strip loops used it (`decode_block_hot`). P4-282 restored
 the out-of-line `decode_block` for general 8-bit sequential Huffman on
 2026-11-18. This measurement concerns the general path, independently
-of the short DC + EOB shortcut investigated in #793.
+of the short DC + EOB shortcut investigated in #793. Since 2026-12-30
+the whole-frame and strip loops call it only for the MCUs that `mcu_runs`
+leaves and for scans in which `scan_runs` (`run_rows.rs`) uses no runs.
 
 At filing, both 12-bit output paths (packed and raw) used the
 `BitReader` wrappers `huffman::decode_dc_coefficient` and
@@ -17918,10 +17939,13 @@ length is longer, skips the remainder (`self.pos = start + length - 2`).
 Upstream `get_sof` (`jdmarker.c`) raises `JERR_BAD_LENGTH` unless
 `length - 8 == num_components * 3`. The P4-291 seed declares an SOF2 length
 of 61 for four components (20 needed). Stock `djpeg` stops on it with
-`Bogus marker length`, while every Rust entry point parses on. By reading
-only, not run: `read_sos` ignores its length field entirely (`_length`),
-where `get_sos` refuses `length != n * 2 + 6`. The other length checks in
-`jdmarker.c` (DAC, DHT, DQT, DRI) were not audited.
+`Bogus marker length`, while every Rust entry point parses on. `read_sos` and
+`read_dri` ignore their length fields entirely (`_length`), where `get_sos`
+refuses `length != n * 2 + 6` and `get_dri` refuses `length != 4`. Run on
+2026-12-30 with a `cjpeg -restart 1` file: `djpeg` 3.2.0 stops when the SOS
+length is one too large and when the DRI length is 3, 5 or 0x0506, and this
+library decodes all four. The other length checks in `jdmarker.c` (DAC, DHT,
+DQT) were not audited.
 
 Acceptance: an SOF or SOS segment whose declared length disagrees with its
 component count is refused with `CorruptData`, as libjpeg refuses it, through
@@ -19878,6 +19902,28 @@ looked at: the narrowing intrinsics of WebAssembly and NEON.
    supported Rust version; the faster form stays. SSE2 kernels need the
    non-VEX forms of the instructions.
 2. A note in `experiments/` for what was tried and dropped.
+
+## P4-356. The Last Byte Behind a Missing Restart Marker Was Read as Data — **CLOSED 2026-12-30**
+
+**GitHub:** none; found on 2026-12-30 by comparing the decoder that reads whole
+rows with the one that reads single symbols on damaged files.
+
+**What it was.** Where a restart marker is due and the data ends without one,
+`next_marker` (`jdmarker.c:890-934`) discards all bytes that are left, so
+`djpeg` leaves the blocks of the following interval grey. The search in
+`BitReader::reset` looks at pairs of bytes and stopped in front of the last
+one. That byte was then read as entropy-coded data, unless the reader had taken
+it into its bit buffer earlier. Whether it had depended on how far the refills
+had come, not on the file. Only damaged files are concerned.
+
+**Status (2026-12-30): closed.** The search now ends behind the last byte.
+`data_without_its_restart_marker_is_skipped_like_djpeg` in
+`tests/cross_check_p4_254_short_entropy_segment.rs` compares lenient decodes of
+grey, colour and optimized files with 1 to 12 bytes behind the last interval
+with `djpeg` 3.2.0; it fails without the change.
+`reset_without_a_marker_leaves_no_data` covers the reader alone. A progressive
+file of this kind has no end marker either and is refused before its scans are
+read (P4-257).
 
 ## P4-357. Float Decoding Differs From `djpeg -dct float` in Some Samples — **OPEN**
 

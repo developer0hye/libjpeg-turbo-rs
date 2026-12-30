@@ -469,7 +469,7 @@ fn parse_dht(
         let values = &data[*pos..*pos + total];
         *pos += total;
 
-        let table = Arc::new(HuffmanTable::build(&bits, values)?);
+        let table = HuffmanTable::for_segment(&bits, values)?;
         if table_class == 0 {
             dc_tables[table_id] = Some(table);
         } else {

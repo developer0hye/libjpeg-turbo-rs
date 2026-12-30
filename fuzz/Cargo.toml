@@ -26,6 +26,10 @@ members = ["."]
 [profile.release]
 debug = 1
 
+# `cargo fuzz` sets `cfg(fuzzing)`.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(fuzzing)'] }
+
 [[bin]]
 name = "fuzz_decompress"
 path = "fuzz_targets/fuzz_decompress.rs"
@@ -101,6 +105,13 @@ doc = false
 [[bin]]
 name = "fuzz_api_sequence"
 path = "fuzz_targets/fuzz_api_sequence.rs"
+doc = false
+
+# The Huffman decoder of whole runs of MCUs against the one of single symbols,
+# both in this library.
+[[bin]]
+name = "fuzz_entropy_runs_diff"
+path = "fuzz_targets/fuzz_entropy_runs_diff.rs"
 doc = false
 
 # Differential targets against C oracle programs (`examples/*_c_oracle.c`)

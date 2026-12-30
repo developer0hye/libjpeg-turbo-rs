@@ -22,6 +22,7 @@ use crate::common::try_alloc::{
 };
 use crate::common::types::*;
 use crate::decode::bitstream::{progressive_block_result, BitReader};
+use crate::decode::huffman::check_dc_tables;
 use crate::decode::marker::{JpegMetadata, MarkerReader, ScanInfo};
 use crate::decode::pipeline::{upsample_generic_nearest, Image};
 use crate::decode::progressive;
@@ -432,6 +433,9 @@ impl ProgressiveDecoder {
         let ah: u8 = scan_info.header.succ_high;
         let al: u8 = scan_info.header.succ_low;
         let is_dc: bool = ss == 0 && se == 0;
+        if is_dc && ah == 0 {
+            check_dc_tables(&scan_info.header, &scan_info.dc_huffman_tables, false)?;
+        }
         let data_offset: usize = scan_info.data_offset;
         let restart_interval: u16 = scan_info.restart_interval;
         let num_scan_components: usize = scan_info.header.components.len();

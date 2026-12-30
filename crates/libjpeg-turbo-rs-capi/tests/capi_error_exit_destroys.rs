@@ -41,7 +41,8 @@
 //! compress cases before any encode. The flush case needs a real 1x1 encode,
 //! and encodes lossless, which reaches no SIMD kernel (aarch64 Miri cannot
 //! interpret the NEON DCT). All six interpret on x86_64 (the CI Miri job) and
-//! on aarch64; no other Miri target has been tried.
+//! on aarch64; no other Miri target has been tried. (A seventh, for P4-277,
+//! raises where the native decode failure does.)
 
 use std::ffi::{c_int, c_void};
 use std::os::raw::c_ulong;
@@ -247,7 +248,6 @@ fn bad_state_raise_survives_an_error_exit_that_destroys_the_decompressor() {
 /// `record_native_error`, and the count that it left through `error_exit` once.
 #[test]
 fn native_decode_raise_survives_an_error_exit_that_destroys_the_decompressor() {
-    let _guard: MutexGuard<'static, ()> = serial();
     let mut stream: Vec<u8> = ONE_BY_ONE.to_vec();
     assert_eq!(
         &stream[SOS_FIRST_SELECTOR - 6..SOS_FIRST_SELECTOR + 1],
@@ -255,7 +255,27 @@ fn native_decode_raise_survives_an_error_exit_that_destroys_the_decompressor() {
         "the fixture's SOS moved"
     );
     stream[SOS_FIRST_SELECTOR] = 0x22;
+    start_decompress_raises_once(&stream);
+}
 
+/// The same for a DC table with the symbol 255, which stock refuses with
+/// `JERR_BAD_HUFF_TABLE` (`jdhuff.c:248-260`, P4-277).
+#[test]
+fn a_dc_table_with_a_symbol_above_15_raises_from_start_decompress() {
+    let mut stream: Vec<u8> = ONE_BY_ONE.to_vec();
+    // DC table 0 anew: one code, of 16 bits
+    let mut table: Vec<u8> = vec![0xFF, 0xC4, 0, 20, 0];
+    table.extend([0; 15]);
+    table.extend([1, 255]);
+    let scan: usize = SOS_FIRST_SELECTOR - 6;
+    stream.splice(scan..scan, table);
+    start_decompress_raises_once(&stream);
+}
+
+/// The header of `stream` is accepted, and `jpeg_start_decompress` refuses it
+/// through `error_exit`, once.
+fn start_decompress_raises_once(stream: &[u8]) {
+    let _guard: MutexGuard<'static, ()> = serial();
     let live_before: usize = live_decompress_private_count_for_tests();
     let mut err: Box<DestroyingErrorMgr> = DestroyingErrorMgr::boxed();
     let mut cinfo: Box<JpegDecompressPublic> = Box::new(unsafe { std::mem::zeroed() });

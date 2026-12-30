@@ -1,7 +1,36 @@
-use crate::common::error::Result;
+use alloc::format;
+use alloc::sync::Arc;
+
+use crate::common::error::{JpegError, Result};
 use crate::common::huffman_table::HuffmanTable;
 use crate::common::quant_table::ZIGZAG_ORDER;
+use crate::common::types::ScanHeader;
 use crate::decode::bitstream::{BitReader, BitSource};
+
+/// Refuses a scan that reads DC values with a table that C refuses when the
+/// scan starts (`JERR_BAD_HUFF_TABLE`, jdhuff.c:248-260): symbols go up to 15,
+/// in lossless frames up to 16. A larger one can ask for more bits than the
+/// reader may hold, so its value could depend on how far the reader has read
+/// ahead (P4-277). A missing table is reported where it is used.
+pub(crate) fn check_dc_tables(
+    scan: &ScanHeader,
+    tables: &[Option<Arc<HuffmanTable>>; 4],
+    is_lossless: bool,
+) -> Result<()> {
+    let largest: u8 = if is_lossless { 16 } else { 15 };
+    for component in &scan.components {
+        let index = usize::from(component.dc_table_index);
+        let Some(table) = tables.get(index).and_then(|table| table.as_deref()) else {
+            continue;
+        };
+        if let Some(symbol) = table.symbols().iter().find(|&&symbol| symbol > largest) {
+            return Err(JpegError::CorruptData(format!(
+                "DC Huffman table {index} has the symbol {symbol}, above {largest}"
+            )));
+        }
+    }
+    Ok(())
+}
 
 /// Sign-extend a Huffman extra-bits value (JPEG Figure F.12).
 /// Uses the same branchless formula as C libjpeg-turbo's HUFF_EXTEND:
@@ -33,8 +62,8 @@ pub fn decode_dc_coefficient(reader: &mut BitReader, table: &HuffmanTable) -> Re
 /// [`decode_dc_coefficient`] over any [`BitSource`], so one body serves both
 /// a [`BitReader`] and a register-resident
 /// [`crate::decode::bitstream::HotBits`] cursor (the latter in
-/// `McuDecoder::decode_block`; the 12-bit, lossless and progressive DC paths
-/// use the `BitReader` wrappers).
+/// `McuDecoder::decode_block`; the 12-bit and progressive DC paths use the
+/// `BitReader` wrappers).
 #[inline(always)]
 pub(crate) fn decode_dc_from<R: BitSource>(reader: &mut R, table: &HuffmanTable) -> Result<i16> {
     let peek = reader.peek_bits(16);
