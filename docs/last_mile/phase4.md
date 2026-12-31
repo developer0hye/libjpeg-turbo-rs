@@ -20451,7 +20451,9 @@ transforms of the whole file: through the Rust API with every
 (`capi_p4_360_missing_huffman_tables.rs`); and through the classic reads, in
 one call, skipped, scaled, in buffered-image mode and from a suspending
 source, equal to stock libjpeg (`capi_p4_353_classic_scaled_rows.rs`). Without
-the repair all of these tests fail.
+the repair all of these tests fail. The corpus harness
+(`examples/corpus_test.rs`) listed the seven transforms of
+`zune_mjpeg_huffman_1280x720.jpg` as refusals and now requires them to pass.
 
 ## P4-361. The Flags of One TurboJPEG 2.x Call Acted on the Next — **CLOSED 2026-12-30**
 

@@ -361,12 +361,16 @@ fn required_expected_outcomes() -> BTreeSet<String> {
         "fixtures/real_world/zune_non_interleaved_440_64x64.jpg",
         "fixtures/real_world/zune_non_interleaved_444_64x64.jpg",
         "fixtures/real_world/zune_tiny_non_interleaved_444_16x16.jpg",
-        "fixtures/real_world/zune_mjpeg_huffman_1280x720.jpg",
     ] {
         for operation in TRANSFORMS {
             add(path, operation, "expected-reject");
         }
     }
+    // zune_mjpeg_huffman transforms were expected-reject until P4-360: a
+    // Motion-JPEG frame leaves its Huffman tables out, and the transforms did
+    // not supply the standard ones. They equal jpegtran's now and must
+    // plain-pass, as the CMYK files below.
+    //
     // pil_cmyk / zune_ycck* transforms were known-mismatch (max_diff
     // 152-255) until the issue #308 marker fix: `transform()` used to
     // strip Adobe APP14, so djpeg mis-interpreted the 4-component
@@ -707,17 +711,6 @@ fn apply_expected_reject(path: &Path, operation: &str, result: TestResult) -> Te
         {
             TestResult::ExpectedReject {
                 notes: "known non-interleaved transform limitation".to_string(),
-            }
-        }
-        result
-            if known_transform_gap(
-                &["fixtures/real_world/zune_mjpeg_huffman_1280x720.jpg"],
-                &result,
-                "missing DC Huffman table 0",
-            ) =>
-        {
-            TestResult::ExpectedReject {
-                notes: "known MJPEG implicit-Huffman transform limitation".to_string(),
             }
         }
         other => other,
@@ -1547,7 +1540,29 @@ mod tests {
 
     #[test]
     fn transform_expected_rejects_require_exact_fixture_and_reason_class() {
-        let known = apply_expected_reject(
+        const GAP: &str =
+            "Rust transform error: corrupt data: baseline SOS covers 1 components but frame has 3";
+        let classify = |file: &str, operation: &str| {
+            apply_expected_reject(
+                &PathBuf::from("tests/corpus/fixtures/real_world").join(file),
+                operation,
+                TestResult::Crash {
+                    notes: GAP.to_string(),
+                },
+            )
+        };
+        let known = classify("zune_non_interleaved_420_64x64.jpg", "transform_rotate90");
+        let wrong_operation = classify("zune_non_interleaved_420_64x64.jpg", "decode");
+        let wrong_file = classify("zune_mjpeg_huffman_1280x720.jpg", "transform_rotate90");
+
+        assert!(matches!(known, TestResult::ExpectedReject { .. }));
+        assert!(matches!(wrong_operation, TestResult::Crash { .. }));
+        assert!(matches!(wrong_file, TestResult::Crash { .. }));
+    }
+
+    #[test]
+    fn transforms_of_a_motion_jpeg_frame_are_not_expected_rejects() {
+        let result = apply_expected_reject(
             PathBuf::from("tests/corpus/fixtures/real_world/zune_mjpeg_huffman_1280x720.jpg")
                 .as_path(),
             "transform_rotate90",
@@ -1555,17 +1570,8 @@ mod tests {
                 notes: "Rust transform error: corrupt data: missing DC Huffman table 0".to_string(),
             },
         );
-        let wrong_operation = apply_expected_reject(
-            PathBuf::from("tests/corpus/fixtures/real_world/zune_mjpeg_huffman_1280x720.jpg")
-                .as_path(),
-            "decode",
-            TestResult::Crash {
-                notes: "Rust transform error: corrupt data: missing DC Huffman table 0".to_string(),
-            },
-        );
 
-        assert!(matches!(known, TestResult::ExpectedReject { .. }));
-        assert!(matches!(wrong_operation, TestResult::Crash { .. }));
+        assert!(matches!(result, TestResult::Crash { .. }));
     }
 
     #[test]
