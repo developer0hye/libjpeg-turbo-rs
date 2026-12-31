@@ -606,6 +606,8 @@ impl<'a> MarkerReader<'a> {
                     }
                     self.skip_marker_segment()?;
                 }
+                // TEM and RSTn have no length (jdmarker.c `read_markers`).
+                0x01 | 0xD0..=0xD7 => {}
                 // Skip other markers with length
                 m if m != 0x00 && m != 0xFF => {
                     self.skip_marker_segment()?;

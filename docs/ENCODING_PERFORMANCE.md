@@ -31,11 +31,11 @@ of the next section.
 | gray, quality 75, progressive | 38,576 | 9,430 | 37,979 | −76% | −79% to −72% | 0.25× |
 | 4:2:0, quality 95, progressive | 64,332 | 17,764 | 72,424 | −72% | −78% to −72% | 0.25× |
 
-All 60 cases, ten settings of six pictures, take 68 to 83% less time than with
-0.10.2 and 65 to 80% less than with C. With an allocator that keeps its memory,
-as in the next section, the progressive encodes take 63 to 80% less than with
-0.10.2 (60 to 78% with rustc 1.98.0). In a process that makes sequential files
-in between, the photo takes 14.4 ms at 4:2:0, 0.10.2 52.6 and C 44.0 ms.
+All 60 cases, ten settings of six pictures, take 68.0 to 82.7% less time than
+with 0.10.2 and 64.8 to 80.4% less than with C. With an allocator that keeps its
+memory, as in the next section, the progressive encodes take 63 to 80% less than
+with 0.10.2 (60 to 78% with rustc 1.98.0). In a process that makes sequential
+files in between, the photo takes 14.4 ms at 4:2:0, 0.10.2 52.6 and C 44.0 ms.
 
 The highest heap use of an encode of the photo, without its pixels and on an
 Apple M2, fell from 34.9 to 20.8 MB at 4:2:0 and quality 75, and from 41.0 to
@@ -103,7 +103,7 @@ it ran fewer instructions.
 | 4:4:4, quality 90, float transform | 20,926 | 11,702 | — | −44% | −64% to −35% | — |
 
 All 150 cases, 25 settings of six pictures, take 5 to 80% less time than with
-0.10.2, and 11 to 79% less when both are built with rustc 1.98.0. Another 104
+0.10.2, and 10.6 to 78.6% less when both are built with rustc 1.98.0. Another 104
 pictures are 1 to 64 pixels wide or no larger than 256x256, in eight settings.
 816 of these 832 cases take less time than with 0.10.2, by up to 81%. The
 others take up to 2.9% more, which is 3.3 µs or less.

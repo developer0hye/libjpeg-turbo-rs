@@ -39,7 +39,7 @@ Measured with the in-repo harnesses (methodology: [#361](https://github.com/deve
 | vs | Result (decode) |
 | --- | --- |
 | **zune-jpeg** (the `image` crate's default) | **31 wins / 3 losses** of 34 scored cases (±2% threshold) across subsampling × progressive × 16×16→8K, quiet aarch64, 2026-07-28; e.g. 4K progressive **0.65×**, 4K 4:2:0 **0.74×** of zune's time. Through the `image`-crate bridge: **1.31× faster** at 1080p. Two losses are 16×16 fixed-cost cases (1.20×, 1.08×); the third is a 64×64 non-interleaved 4:4:0 image (1.78×) on the multi-scan path. Full output: [`experiments/zune_matrix_aarch64_2026-07-28.md`](experiments/zune_matrix_aarch64_2026-07-28.md). |
-| **C libjpeg-turbo** | **Decode** (stock `cargo build --release`): on x86_64/AVX2 (i5-10400, 2026-12-30) 17 baseline files take 0.34–0.55× the time of C 3.2.0, and 8 progressive ones 0.39–1.07×; the aarch64 table below is older than the current Huffman decoder. **Encode**: on aarch64/NEON (M2) photos take 0.61–0.66× the time of C 3.2.0; the x86_64 *portable* table below is a stock `cargo build --release` (1.05–1.10× C 3.2.0 at 1080p on Zen 3 and Zen 4 runners); the i5-10400 table is a `target-cpu=native` build and supplementary — see [Portable vs native builds](#portable-vs-native-builds) before quoting either. Dated per-platform tables below. |
+| **C libjpeg-turbo** | **Decode** (stock `cargo build --release`): on x86_64/AVX2 (i5-10400, 2026-12-31) 17 baseline files take 0.34–0.54× the time of C 3.2.0, and 8 progressive ones 0.39–1.07×; the aarch64 table below is older than the current Huffman decoder. **Encode**: on the i5-10400 (2026-12-31) the table's pictures take 0.77–0.87× the time of C 3.2.0 with the standard Huffman tables, 0.47–0.71× with optimized ones and 0.33–0.50× as progressive files; on aarch64/NEON (M2) photos take 0.61–0.66×. Dated per-platform tables below. |
 
 ## Performance
 
@@ -48,7 +48,7 @@ Measured with the in-repo harnesses (methodology: [#361](https://github.com/deve
 #### Decoding
 
 Intel Core i5-10400 (AVX2), one pinned thread, governor `powersave`, turbo on,
-2026-12-30: this crate built with Rust 1.101.0 (stock `cargo build --release`)
+2026-12-31: this crate built with Rust 1.101.0 (stock `cargo build --release`)
 against C libjpeg-turbo 3.2.0 (`tj3Decompress8`), from the bytes of a file to
 RGB in a new buffer. The files are in `tests/fixtures`; they have quality 90, the
 baseline 640x480 4:2:0 photo 75. Each time is the median over eight processes,
@@ -58,86 +58,66 @@ all 25 files.
 | Image | Subsampling | Content | Rust (µs) | C (µs) | Ratio |
 |-------|-------------|---------|-----------|--------|-------|
 | 64x64 | 4:2:0 | photo, baseline | 15 | 31 | **0.47x** |
-| 320x240 | 4:2:0 | photo, baseline | 222 | 504 | **0.44x** |
-| 320x240 | 4:2:0 | photo, baseline, restart markers | 222 | 547 | **0.41x** |
-| 320x240 | 4:2:2 | photo, baseline | 282 | 638 | **0.44x** |
-| 320x240 | 4:4:4 | photo, baseline | 410 | 959 | **0.43x** |
-| 640x480 | 4:2:0 | photo, baseline | 539 | 1,080 | **0.50x** |
-| 640x480 | 4:2:2 | photo, baseline | 1,004 | 2,216 | **0.45x** |
-| 640x480 | 4:4:4 | photo, baseline | 1,464 | 3,353 | **0.44x** |
-| 1280x720 | 4:2:0 | photo, baseline | 2,549 | 5,945 | **0.43x** |
-| 1920x1080 | 4:2:0 | photo, baseline | 5,730 | 13,397 | **0.43x** |
-| 1920x1080 | 4:2:2 | photo, baseline | 7,320 | 16,992 | **0.43x** |
-| 1920x1080 | 4:4:4 | photo, baseline | 10,819 | 25,694 | **0.42x** |
-| 2560x1440 | 4:2:0 | photo, baseline | 10,261 | 23,845 | **0.43x** |
-| 3840x2160 | 4:2:0 | photo, baseline | 23,460 | 53,865 | **0.44x** |
-| 640x480 | 4:2:0 | graphic, baseline | 221 | 498 | **0.44x** |
-| 1920x1080 | 4:2:0 | graphic, baseline | 883 | 2,590 | **0.34x** |
-| 640x480 | 4:2:0 | checkerboard, baseline | 615 | 1,126 | **0.55x** |
-| 64x64 | 4:2:0 | photo, progressive | 85 | 79 | 1.07x |
-| 320x240 | 4:2:0 | photo, progressive | 1,375 | 1,404 | **0.98x** |
-| 640x480 | 4:2:2 | photo, progressive | 6,140 | 6,125 | 1.00x |
-| 1920x1080 | 4:2:0 | photo, progressive | 36,479 | 39,225 | **0.93x** |
-| 1920x1080 | 4:4:4 | photo, progressive | 70,217 | 70,613 | **0.99x** |
-| 3840x2160 | 4:2:0 | photo, progressive | 149,038 | 159,756 | **0.93x** |
-| 640x480 | 4:2:0 | graphic, progressive | 590 | 1,504 | **0.39x** |
-| 640x480 | 4:2:0 | checkerboard, progressive | 1,257 | 1,852 | **0.68x** |
+| 320x240 | 4:2:0 | photo, baseline | 221 | 505 | **0.44x** |
+| 320x240 | 4:2:0 | photo, baseline, restart markers | 221 | 546 | **0.40x** |
+| 320x240 | 4:2:2 | photo, baseline | 281 | 637 | **0.44x** |
+| 320x240 | 4:4:4 | photo, baseline | 409 | 959 | **0.43x** |
+| 640x480 | 4:2:0 | photo, baseline | 537 | 1,083 | **0.50x** |
+| 640x480 | 4:2:2 | photo, baseline | 1,001 | 2,215 | **0.45x** |
+| 640x480 | 4:4:4 | photo, baseline | 1,461 | 3,355 | **0.44x** |
+| 1280x720 | 4:2:0 | photo, baseline | 2,541 | 5,945 | **0.43x** |
+| 1920x1080 | 4:2:0 | photo, baseline | 5,708 | 13,420 | **0.43x** |
+| 1920x1080 | 4:2:2 | photo, baseline | 7,307 | 16,973 | **0.43x** |
+| 1920x1080 | 4:4:4 | photo, baseline | 10,804 | 25,686 | **0.42x** |
+| 2560x1440 | 4:2:0 | photo, baseline | 10,236 | 23,791 | **0.43x** |
+| 3840x2160 | 4:2:0 | photo, baseline | 23,428 | 53,811 | **0.44x** |
+| 640x480 | 4:2:0 | graphic, baseline | 222 | 500 | **0.44x** |
+| 1920x1080 | 4:2:0 | graphic, baseline | 884 | 2,568 | **0.34x** |
+| 640x480 | 4:2:0 | checkerboard, baseline | 614 | 1,129 | **0.54x** |
+| 64x64 | 4:2:0 | photo, progressive | 84 | 79 | 1.07x |
+| 320x240 | 4:2:0 | photo, progressive | 1,379 | 1,403 | **0.98x** |
+| 640x480 | 4:2:2 | photo, progressive | 6,127 | 6,144 | 1.00x |
+| 1920x1080 | 4:2:0 | photo, progressive | 36,429 | 39,220 | **0.93x** |
+| 1920x1080 | 4:4:4 | photo, progressive | 70,599 | 70,572 | 1.00x |
+| 3840x2160 | 4:2:0 | photo, progressive | 149,388 | 159,712 | **0.94x** |
+| 640x480 | 4:2:0 | graphic, progressive | 592 | 1,504 | **0.39x** |
+| 640x480 | 4:2:0 | checkerboard, progressive | 1,213 | 1,855 | **0.65x** |
 
-The crate is faster in 23 of the 25 files. C is 7 % faster in the progressive
-photo of 64x64, and the progressive one of 640x480 4:2:2 is level (0.2 %).
-Built with Rust 1.98.0, C is 9 % and 1 % faster in these two, and 0.7 % in the
-progressive photo of 1920x1080 4:4:4. A photo of 16x16 pixels takes 2.4 µs
-against C's 5.2 with the standard Huffman tables, and 4.9 µs against 4.2 with
-tables of its own.
+The crate is faster in 23 of the 25 files. In the progressive photo of 64x64 it
+takes 6.7 % longer than C, and the progressive one of 1920x1080 4:4:4 is level.
+Built with Rust 1.98.0 it takes 6.8 % longer in the first, 0.8 % in the second and
+1.0 % in the progressive photo of 640x480 4:2:2. A photo of 16x16 pixels takes
+2.4 µs against C's 5.2 with the standard Huffman tables, and 4.9 µs against
+4.2 with tables of its own.
 
-#### Encoding — portable build (stock `cargo build --release`)
+#### Encoding
 
-The number a packager should judge: no `RUSTFLAGS`, AVX2/SSE2 kernels, the
-BMI1/LZCNT/BMI2 Huffman loop and the AVX2 and FMA kernels of the float FDCT all
-reached by runtime detection. Measured 2026-09-08 by
-[`perf-portable-vs-native.yml`](.github/workflows/perf-portable-vs-native.yml)
-on a GitHub-hosted AMD EPYC 7763 (Zen 3) runner against upstream's official
-libjpeg-turbo 3.2.0 package, quality 75, on the build as it stood before the
-BMI2 tier, the FMA twin and the kernels for rows of blocks (2026-12-30) existed
-([`docs/ENCODING_PERFORMANCE.md`](docs/ENCODING_PERFORMANCE.md) has later times);
-shared runner, governor not
-pinnable, run-to-run noise 0–2.5 % (full tables and the per-feature A/B in
-[`experiments/portable_vs_native_x86_64_2026-09-08.md`](experiments/portable_vs_native_x86_64_2026-09-08.md)).
+The same machine, compiler and method, 2026-12-31: from RGB pixels to a file in
+memory, quality 75, against C libjpeg-turbo 3.2.0 (`tj3Compress8`). The files of
+both are the same. The memory allocator is used as it comes.
 
-| Image | Subsampling | Rust (µs) | C (µs) | Ratio |
-|-------|-------------|-----------|--------|-------|
-| 320x240 | 4:2:0 | 303 | 287 | 1.05x |
-| 320x240 | 4:2:2 | 382 | 361 | 1.06x |
-| 320x240 | 4:4:4 | 566 | 566 | 1.00x |
-| 640x480 | 4:2:0 | 1,065 | 1,037 | 1.03x |
-| 640x480 | 4:2:2 | 1,343 | 1,275 | 1.05x |
-| 640x480 | 4:4:4 | 1,920 | 1,890 | 1.02x |
-| 1280x720 | 4:2:0 | 3,619 | 3,501 | 1.03x |
-| 1920x1080 | 4:2:0 | 8,171 | 7,643 | 1.07x |
-| 1920x1080 | 4:2:2 | 10,471 | 9,685 | 1.08x |
-| 1920x1080 | 4:4:4 | 15,496 | 14,806 | 1.05x |
+| Image | Subsampling | Content | Huffman tables | Rust (µs) | C (µs) | Ratio |
+|-------|-------------|---------|----------------|-----------|--------|-------|
+| 320x240 | 4:2:0 | photo | standard | 220 | 254 | **0.87x** |
+| 640x480 | 4:2:0 | photo | standard | 749 | 914 | **0.82x** |
+| 1280x720 | 4:2:0 | photo | standard | 2,584 | 3,133 | **0.82x** |
+| 1920x1080 | 4:2:0 | photo | standard | 5,832 | 7,133 | **0.82x** |
+| 1920x1080 | 4:2:2 | photo | standard | 6,770 | 8,492 | **0.80x** |
+| 1920x1080 | 4:4:4 | photo | standard | 8,650 | 11,234 | **0.77x** |
+| 3840x2160 | 4:2:0 | photo | standard | 23,736 | 28,940 | **0.82x** |
+| 640x480 | 4:2:0 | graphic | standard | 460 | 587 | **0.78x** |
+| 1920x1080 | 4:2:0 | graphic | standard | 2,832 | 3,695 | **0.77x** |
+| 640x480 | 4:2:0 | checkerboard | standard | 662 | 832 | **0.80x** |
+| 640x480 | 4:2:0 | photo | optimized | 1,059 | 2,120 | **0.50x** |
+| 1920x1080 | 4:2:0 | photo | optimized | 8,708 | 18,694 | **0.47x** |
+| 1920x1080 | 4:2:0 | graphic | optimized | 3,805 | 5,394 | **0.71x** |
+| 640x480 | 4:2:0 | photo | optimized, progressive | 1,763 | 4,897 | **0.36x** |
+| 1920x1080 | 4:2:0 | photo | optimized, progressive | 14,355 | 44,164 | **0.33x** |
+| 1920x1080 | 4:2:0 | graphic | optimized, progressive | 6,500 | 13,010 | **0.50x** |
 
-On the same runner `-C target-cpu=native` moved these by 0.7–2.0 % at 1080p
-(1.03–1.07× C). A second sample on an AMD EPYC 9V74 (Zen 4) runner put the
-portable build at 1.09–1.10× C at 1080p and native 2.2–3.5 % faster than
-portable. That was the whole native-only gap for the default integer DCT —
-most of it BMI2, which the portable build now reaches by detection.
-
-#### Encoding — native build (`RUSTFLAGS="-C target-cpu=native"`, supplementary)
-
-Intel Core i5-10400, C libjpeg-turbo 3.1.2, 2026-05; valid only for a binary
-built on the machine it runs on.
-
-| Image | Subsampling | Rust (µs) | C (µs) | Ratio |
-|-------|-------------|-----------|--------|-------|
-| 320x240 | 4:2:0 | 381 | 403 | **0.94x** |
-| 320x240 | 4:2:2 | 474 | 508 | **0.93x** |
-| 320x240 | 4:4:4 | 709 | 764 | **0.93x** |
-| 640x480 | 4:2:2 | 1,653 | 1,731 | **0.96x** |
-| 640x480 | 4:4:4 | 2,397 | 2,558 | **0.94x** |
-| 1920x1080 | 4:2:0 | 10,273 | 10,474 | **0.98x** |
-| 1920x1080 | 4:2:2 | 12,783 | 13,082 | **0.98x** |
-| 1920x1080 | 4:4:4 | 19,057 | 19,873 | **0.96x** |
+[`docs/ENCODING_PERFORMANCE.md`](docs/ENCODING_PERFORMANCE.md) has 25 settings,
+and [`experiments/portable_vs_native_x86_64_2026-09-08.md`](experiments/portable_vs_native_x86_64_2026-09-08.md)
+the times of September on AMD runners, before the kernels of 2026-12-30.
 
 ### aarch64 (NEON)
 
@@ -164,7 +144,7 @@ Apple M2, C libjpeg-turbo 3.2.0, quality 75, 2026-12-29:
 
 **aarch64**: Decoding matched or beat C for 4:2:2 and 4:4:4 and had a 7% gap for 4:2:0 when the table was measured. Encoding RGB with one Huffman pass beats C in all 30 measured cases, by 34–39% for photos and 13–29% for graphics and a checkerboard, and RGBA, BGR and BGRA photos gain as much; [`docs/ENCODING_PERFORMANCE.md`](docs/ENCODING_PERFORMANCE.md) has the full table and says which settings still use the older block-by-block coder.
 
-**x86_64**: Decoding a baseline file takes less than 0.56 times as long as with C 3.2.0 in the 2026-12-30 table. Progressive photos from 320x240 up take 0.93 to 1.00 times as long; C is ahead at 64x64. Before the kernels of 2026-12-30 the portable encoder was 0–14 % behind C 3.2.0 (5–10 % at 1080p) on Zen 3 and Zen 4 runners; [`docs/ENCODING_PERFORMANCE.md`](docs/ENCODING_PERFORMANCE.md) has the times since. The 2026-05 native i5-10400 build beat C 3.1.2 by 2–7 %. The encoder runs SSE2 Huffman + AVX2 FDCT/quantize/color/downsample, and the Huffman bitmap-iteration hot path dispatches at runtime on `bmi1 && lzcnt` (P4-8, `src/encode/huffman_encode.rs`), so a stock build already lights up TZCNT/BLSR/LZCNT. What `target-cpu=native` still adds was measured feature by feature in 2026-09 (P4-133 / [#464](https://github.com/developer0hye/libjpeg-turbo-rs/issues/464)): on the default integer DCT, BMI2 (`SHLX`-family shifts in the bit packer) is worth 1.3–2.9 % at 1080p and FMA is noise (≤ 1.7 %); on the non-default float DCT, FMA is worth 18–23 % because `f32::mul_add` is a libm call on a baseline build. Nothing in this port uses PEXT/PDEP. Both are now behind `cpu_has!` — a third BMI2 compilation of the Huffman AC loop, chosen once per encode on the operation's bit writer, and an FMA twin of the float FDCT installed once per encode in the kernel set — so a portable build reaches them. Measured on the branch (Zen 4 runner, C 3.2.0): the float-DCT portable build now sits at 1.39–1.41× C at 1080p where it was 1.72–1.94×, with compile-time `+fma` adding only 1–2 % more (before the AVX2 kernel of 2026-12-30, which CPUs with AVX2 and FMA use in place of the twin); on the integer DCT the remaining `+bmi2` margin over portable is 0.4–2.2 % against a 0.4–0.6 % noise bracket, which is inside cross-run variance; the same-run `main` column added to the A/B afterwards settled the float side (`main` 12–27 % slower than the branch on every case) and landed on a host too noisy to settle a 1–3 % BMI2 effect. A later run on a quiet Zen 3 host (2026-09-08, run 7 in the same file, after the tier moved onto the per-encode bit writer) put compile-time `+bmi2` over the dispatched portable build at 0.99–1.01 — noise — on the CPU model where it had been worth 1.3–2.9 % before the tier existed, and put the writer-carried tier 3–4 % ahead of the process-cached one on every 4:2:0 case.
+**x86_64**: Decoding a baseline file takes at most 0.55 times as long as with C 3.2.0 in the 2026-12-31 table. Progressive photos from 320x240 up take 0.93 to 1.00 times as long; C is ahead at 64x64. Encoding takes 0.77 to 0.87 times as long with the standard Huffman tables and 0.33 to 0.50 times as a progressive file. The encoder runs SSE2 Huffman + AVX2 FDCT/quantize/color/downsample, and the Huffman bitmap-iteration hot path dispatches at runtime on `bmi1 && lzcnt` (P4-8, `src/encode/huffman_encode.rs`), so a stock build already lights up TZCNT/BLSR/LZCNT. What `target-cpu=native` still adds was measured feature by feature in 2026-09 (P4-133 / [#464](https://github.com/developer0hye/libjpeg-turbo-rs/issues/464)): on the default integer DCT, BMI2 (`SHLX`-family shifts in the bit packer) is worth 1.3–2.9 % at 1080p and FMA is noise (≤ 1.7 %); on the non-default float DCT, FMA is worth 18–23 % because `f32::mul_add` is a libm call on a baseline build. Nothing in this port uses PEXT/PDEP. Both are now behind `cpu_has!` — a third BMI2 compilation of the Huffman AC loop, chosen once per encode on the operation's bit writer, and an FMA twin of the float FDCT installed once per encode in the kernel set — so a portable build reaches them. Measured on the branch (Zen 4 runner, C 3.2.0): the float-DCT portable build now sits at 1.39–1.41× C at 1080p where it was 1.72–1.94×, with compile-time `+fma` adding only 1–2 % more (before the AVX2 kernel of 2026-12-30, which CPUs with AVX2 and FMA use in place of the twin); on the integer DCT the remaining `+bmi2` margin over portable is 0.4–2.2 % against a 0.4–0.6 % noise bracket, which is inside cross-run variance; the same-run `main` column added to the A/B afterwards settled the float side (`main` 12–27 % slower than the branch on every case) and landed on a host too noisy to settle a 1–3 % BMI2 effect. A later run on a quiet Zen 3 host (2026-09-08, run 7 in the same file, after the tier moved onto the per-encode bit writer) put compile-time `+bmi2` over the dispatched portable build at 0.99–1.01 — noise — on the CPU model where it had been worth 1.3–2.9 % before the tier existed, and put the writer-carried tier 3–4 % ahead of the process-cached one on every 4:2:0 case.
 
 ## Quick Start
 

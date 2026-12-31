@@ -23,7 +23,7 @@
 
 use std::ffi::{c_int, c_long, c_short, c_uint, c_void, CString};
 
-use libjpeg_turbo_rs::{decompress, PixelFormat};
+use libjpeg_turbo_rs::PixelFormat;
 
 use crate::alloc::libc_from_slice;
 use crate::memmgr;
@@ -120,7 +120,9 @@ const NUM_QUANT_TBLS: usize = 4;
 const NUM_HUFF_TBLS: usize = 4;
 const NUM_ARITH_TBLS: usize = 16;
 const MAX_COMPS_IN_SCAN: usize = 4;
+const C_MAX_BLOCKS_IN_MCU: c_int = 10;
 const D_MAX_BLOCKS_IN_MCU: usize = 10;
+const MAX_SAMP_FACTOR: c_int = 4;
 
 /// `JQUANT_TBL` from `jpeglib.h`. 64 `UINT16` quant values + a
 /// `boolean sent_table` flag. Total size: 132 bytes on most targets.
@@ -551,6 +553,13 @@ const JCS_YCBCR: c_int = 3;
 const JCS_CMYK: c_int = 4;
 const JCS_YCCK: c_int = 5;
 const JCS_EXT_RGB: c_int = 6;
+/// Rows of two bytes a pixel, although upstream reports three components for
+/// them (`jdmaster.c` `jpeg_calc_output_dimensions`): only the colour space
+/// says how wide the row is.
+const JCS_RGB565: c_int = 16;
+
+/// `J_DITHER_MODE`'s "no dithering" (`jpeglib.h`).
+const JDITHER_NONE: c_int = 0;
 
 /// Per-marker save configuration set by `jpeg_save_markers`.
 ///
@@ -634,10 +643,22 @@ fn coef_unregister_array(array_ptr: *const c_void) {
 /// keep `payload` here so the byte buffer outlives `public.data`.
 struct OwnedMarker {
     public: JpegMarkerStructPublic,
-    /// Backing storage for `public.data`. Held in a Box so its address
-    /// is stable across `marker_list_storage` Vec resizes.
+    /// Backing storage for `public.data`, with [`MARKER_PADDING`] zeros behind
+    /// the `data_length` bytes. Held in a Box so its address is stable across
+    /// `marker_list_storage` Vec resizes.
     payload: Box<[u8]>,
 }
+
+/// Zeros behind a saved marker's data.
+///
+/// Upstream keeps the data behind the list node in one block, whose size is
+/// rounded up to 32 bytes and has 31 to spare for the alignment
+/// (jdmarker.c:782-790, `alloc_large` in jmemmgr.c). That leaves 7 to 54 bytes
+/// behind the data where `malloc` aligns to 16. A program that takes a comment
+/// for a string, or looks for a signature before it looks at the length, reads
+/// them. Here the data is a block of its own, and an empty one was no memory
+/// at all (P4-365).
+const MARKER_PADDING: usize = 64;
 
 /// A heap value whose address the library publishes to C, as `cinfo->src`
 /// or `cinfo->dest`, owned through the one raw pointer `Box::leak` returned.
@@ -662,12 +683,12 @@ struct OwnedMarker {
 /// needs either.
 ///
 /// [`as_ptr`]: PublishedBox::as_ptr
-struct PublishedBox<T> {
+pub(crate) struct PublishedBox<T> {
     value: std::ptr::NonNull<T>,
 }
 
 impl<T> PublishedBox<T> {
-    fn new(value: T) -> Self {
+    pub(crate) fn new(value: T) -> Self {
         Self {
             value: std::ptr::NonNull::from(Box::leak(Box::new(value))),
         }
@@ -675,7 +696,7 @@ impl<T> PublishedBox<T> {
 
     /// The value's address, the same for its whole life: what the library
     /// publishes, and the only path it uses to the value.
-    fn as_ptr(&self) -> *mut T {
+    pub(crate) fn as_ptr(&self) -> *mut T {
         self.value.as_ptr()
     }
 }
@@ -721,12 +742,21 @@ struct DecompressPrivate {
     /// Keyed by marker code; invoked after the marker bytes are buffered.
     #[allow(clippy::type_complexity)]
     marker_processors: std::collections::HashMap<u8, MarkerParserFn>,
-    /// Horizontal crop x-offset requested via `jpeg_crop_scanline`.
-    crop_xoffset: u32,
-    /// Horizontal crop width requested via `jpeg_crop_scanline`.
-    crop_width: u32,
-    /// TRUE if a crop was requested via `jpeg_crop_scanline`.
-    crop_active: bool,
+    /// The 8-bit rows `jpeg_start_decompress` accepted and published
+    /// (P4-353). The decode runs on this and not on the public fields: the
+    /// caller sized its rows from what the start published, and can have
+    /// changed the fields since, above all when a suspending source postpones
+    /// the decode to the first read.
+    row_request: Option<RowRequest>,
+    /// Whether the start accepted raw-data output, and so published no row.
+    /// The state does not say so in buffered-image mode (P4-13), and
+    /// `raw_data_out` is the application's to change (P4-353).
+    raw_accepted: bool,
+    /// The window `jpeg_crop_scanline` or `jpeg12_crop_scanline` cut from the
+    /// rows, applied when they are copied. libjpeg allows the crop only
+    /// *before* the first read, when nothing may have been decoded yet, so it
+    /// is kept apart from the decoded samples (P4-267).
+    crop: Option<CropWindow>,
     /// Upstream's `has_multiple_scans` bit, recorded at `jpeg_read_header`:
     /// `(comps_in_scan < num_components) || progressive_mode`
     /// (`jdinput.c:153-156`). TRUE for non-interleaved *sequential* streams
@@ -864,7 +894,8 @@ struct DecompressPrivate {
     /// Offset into `source` from which `scan_next_boundary` resumes looking for
     /// the next scan / EOI. Starts at the first byte of entropy data (one past
     /// the first SOS header) and advances past each boundary `consume_input`
-    /// reports.
+    /// reports. While the header arrives, the same for the walk to that SOS
+    /// through `bridge_partial`.
     body_scan_cursor: usize,
     /// Mirror of upstream's `cinfo->marker->discarded_bytes`
     /// (`jpegint.h:395`), accumulated by the resync scan-forward so a scan
@@ -895,9 +926,9 @@ impl Default for DecompressPrivate {
             coef_array_ptr: std::ptr::null_mut(),
             marker_save: MarkerSaveSettings::default(),
             marker_processors: std::collections::HashMap::new(),
-            crop_xoffset: 0,
-            crop_width: 0,
-            crop_active: false,
+            row_request: None,
+            raw_accepted: false,
+            crop: None,
             has_multiple_scans: false,
             is_lossless: false,
             frame_color_space: JCS_UNKNOWN,
@@ -921,6 +952,28 @@ impl Default for DecompressPrivate {
             eoi_seen: false,
             high_precision: HighPrecisionSlot::default(),
         }
+    }
+}
+
+impl DecompressPrivate {
+    /// Drop everything the reads serve rows from: the decoded samples and the
+    /// raw planes of every precision, the crop window, and the request they
+    /// were decoded for.
+    ///
+    /// All of it belongs to one start of one image. What outlived its image
+    /// was copied into rows the caller had sized for the next one: the
+    /// 12/16-bit samples after an abort (P4-267), the 8-bit crop window after
+    /// a finish (P4-353). The header, the start, finish and abort all call
+    /// this, so a new field of that kind has one list to be on.
+    fn drop_rows(&mut self) {
+        self.decoded = None;
+        self.row_request = None;
+        self.raw_accepted = false;
+        self.crop = None;
+        self.raw_image_cache = None;
+        self.raw_image_cache_12 = None;
+        self.raw_rows_consumed.clear();
+        self.high_precision = HighPrecisionSlot::default();
     }
 }
 
@@ -1008,16 +1061,13 @@ unsafe fn priv_from_ptr<'a>(priv_ptr: *mut c_void) -> Option<&'a mut DecompressP
 // `jpeg_std_error` — subtask FFI A1-11 #2.
 // ---------------------------------------------------------------------------
 
-/// Default `error_exit` callback. libjpeg's contract says this function
-/// must not return; we implement that via `std::process::abort`. Apps
-/// that want graceful error handling override the callback with a
-/// `longjmp`-style jump.
+/// Default `error_exit` callback, that of `jerror.c`: it prints the message and
+/// ends the program with `EXIT_FAILURE` (P4-160). An application that goes on
+/// after an error installs its own, which leaves with `longjmp` as a rule.
+///
+/// Upstream destroys the object before it leaves, to have temporary files
+/// deleted. This port makes none, and the process gives its memory back.
 unsafe extern "C" fn default_error_exit(cinfo: *mut c_void) {
-    // Emit to stderr then abort. Upstream libjpeg prints the formatted
-    // message; we surface the msg_code + parm to aid debugging.
-    let mut code: c_int = -1;
-    let mut parm0: c_int = 0;
-    let mut parm1: c_int = 0;
     // Read `err` through the `jpeg_common_fields` prefix rather than a full
     // mirror reference. This handler is what `jpeg_Create*`'s ABI guards reach
     // when the caller declared a *smaller* struct — the case those guards
@@ -1025,33 +1075,19 @@ unsafe extern "C" fn default_error_exit(cinfo: *mut c_void) {
     // undefined on exactly the path being made safe. It would also be the
     // wrong mirror half the time: the compressor shares this handler.
     if !cinfo.is_null() {
-        // SAFETY: `err` is the first field of every jpeg object, so it is
+        // SAFETY: `err` is the first field of every JPEG object, so it is
         // inside whatever the caller allocated, whichever ABI it compiled
-        // against.
-        let err_ptr: *mut JpegErrorMgr = unsafe { (cinfo as *const *mut JpegErrorMgr).read() };
-        if !err_ptr.is_null() {
-            // SAFETY: `err` points at a caller-owned `jpeg_error_mgr`; only
-            // raw reads, since this may run while the shim still holds
-            // pointers into the same object.
-            unsafe {
-                code = std::ptr::addr_of!((*err_ptr).msg_code).read();
-                let parm: *const u8 = std::ptr::addr_of!((*err_ptr).msg_parm) as *const u8;
-                let width: usize = std::mem::size_of::<c_int>();
-                let mut bytes: [u8; std::mem::size_of::<c_int>()] = Default::default();
-                std::ptr::copy_nonoverlapping(parm, bytes.as_mut_ptr(), width);
-                parm0 = c_int::from_ne_bytes(bytes);
-                std::ptr::copy_nonoverlapping(parm.add(width), bytes.as_mut_ptr(), width);
-                parm1 = c_int::from_ne_bytes(bytes);
+        // against. The hook may write to its manager, so only raw reads.
+        unsafe {
+            let err: *mut JpegErrorMgr = (cinfo as *const *mut JpegErrorMgr).read();
+            if !err.is_null() {
+                if let Some(output_message) = std::ptr::addr_of!((*err).output_message).read() {
+                    output_message(cinfo);
+                }
             }
         }
     }
-    // Both parameters: the ABI guards are `ERREXIT2`, and reporting only the
-    // first turns "library is 80, caller expects 70" into a bare 80.
-    eprintln!(
-        "libjpeg-turbo-rs: fatal JPEG error (msg_code={}, parm0={}, parm1={})",
-        code, parm0, parm1
-    );
-    std::process::abort();
+    std::process::exit(1);
 }
 
 unsafe extern "C" fn default_emit_message(cinfo: *mut c_void, msg_level: c_int) {
@@ -1215,6 +1251,13 @@ const JERR_BAD_PRECISION: c_int = 16;
 /// "Improper call to JPEG library in state %d"
 const JERR_BAD_STATE: c_int = 21;
 
+/// "Sampling factors too large for interleaved scan" (`jcmaster.c`).
+const JERR_BAD_MCU_SIZE: c_int = 14;
+/// "Bogus sampling factors" (`jcmaster.c`).
+const JERR_BAD_SAMPLING: c_int = 19;
+/// "Fractional sampling not implemented yet" (`jcsample.c`).
+const JERR_FRACT_SAMPLE_NOTIMPL: c_int = 39;
+
 /// `jerror.h`: "Wrong JPEG library version: library is %d, caller expects %d".
 /// `ERREXIT2`, so parm0 is the *library's* version and parm1 the caller's.
 /// Measured against a real libjpeg by `create_abi_guards_oracle.c`.
@@ -1262,9 +1305,13 @@ const JERR_BAD_CROP_SPEC: c_int = 5;
 #[allow(dead_code)]
 /// "JPEG datastream contains no image"
 const JERR_NO_IMAGE: c_int = 53;
+/// "Not a JPEG file: starts with 0x%02x 0x%02x"
+const JERR_NO_SOI: c_int = 55;
 #[allow(dead_code)]
 /// "Insufficient memory (case %d)"
 const JERR_OUT_OF_MEMORY: c_int = 56;
+/// "Invalid JPEG file structure: two SOI markers" (`jdmarker.c` `get_soi`).
+const JERR_SOI_DUPLICATE: c_int = 63;
 #[allow(dead_code)]
 /// "Application transferred too few scanlines"
 const JERR_TOO_LITTLE_DATA: c_int = 69;
@@ -1348,6 +1395,8 @@ const JPEG_MAX_DIMENSION: c_int = 65500;
 /// dimension cap `JERR_IMAGE_TOO_BIG` reports, and for a crop window outside
 /// `output_width` (`jdapistd.c` `jpeg_crop_scanline`).
 const JERR_WIDTH_OVERFLOW: c_int = 72;
+/// "Too many color components: %d, max %d"
+const JERR_COMPONENT_COUNT: c_int = 27;
 #[allow(dead_code)]
 /// "Unsupported marker type 0x%02x"
 const JERR_UNKNOWN_MARKER: c_int = 70;
@@ -2611,7 +2660,7 @@ pub unsafe extern "C" fn jpeg_mem_src(
     buf: *const u8,
     size: std::os::raw::c_ulong,
 ) {
-    crate::unwind_guard!((), {
+    crate::unwind_guard!(raise cinfo, (), {
         let c: &mut JpegDecompressPublic = match unsafe { cinfo_mut(cinfo) } {
             Some(c) => c,
             None => return,
@@ -2700,7 +2749,7 @@ pub unsafe extern "C" fn jpeg_mem_src(
 /// source instead would strand a stale `FILE *` for the next parse.
 #[no_mangle]
 pub unsafe extern "C" fn jpeg_stdio_src(cinfo: *mut c_void, infile: *mut c_void) {
-    crate::unwind_guard!((), {
+    crate::unwind_guard!(raise cinfo, (), {
         let c: &mut JpegDecompressPublic = match unsafe { cinfo_mut(cinfo) } {
             Some(c) => c,
             None => return,
@@ -2778,15 +2827,16 @@ enum StdioDrainError {
 
 /// Chunked stdio drain (P4-109, #469): `fread` the caller's stream in
 /// 4096-byte chunks — through its stdio buffer, from its current position —
-/// until the marker walk (`find_first_sos` + `scan_next_boundary`, the
-/// P4-13 primitives, which skip APPn/COM segment bodies so an embedded
-/// EXIF-thumbnail EOI cannot end the walk early) reaches the datastream's
-/// EOI. The walk starts from the unconsumed published window, as stock's
-/// parse does ([`take_unconsumed_stdio_input`]). Bytes read past the EOI within the final chunk are retained
-/// in `stdio_remainder` until the datastream's source drops, when
-/// [`retire_window_over_owned_source`] serves them as the window — what
-/// stock keeps in `bytes_in_buffer`. Returns the image bytes, or what was
-/// read if the stream ends without EOI (the lenient truncated-stream path);
+/// until the marker walk (`scan_next_boundary`, which skips APPn/COM segment
+/// bodies so an embedded EXIF-thumbnail EOI cannot end the walk early, and
+/// reads no byte twice, P4-386) reaches the datastream's EOI, that of a
+/// tables-only stream too. The walk starts from the unconsumed published
+/// window, as stock's parse does ([`take_unconsumed_stdio_input`]). Bytes read
+/// past the EOI within the final chunk are retained in `stdio_remainder` until
+/// the datastream's source drops, when [`retire_window_over_owned_source`]
+/// serves them as the window — what stock keeps in `bytes_in_buffer`. Returns
+/// the image bytes, or what was read if the stream has no SOI or ends without
+/// EOI (the lenient truncated-stream path);
 /// a stream that yielded nothing at all and the cap below are the two `Err`
 /// arms.
 ///
@@ -2811,44 +2861,24 @@ fn stdio_drain_to_eoi(priv_state: &mut DecompressPrivate) -> Result<Vec<u8>, Std
     // ABI-level fill served before this header (gap 2). The remainder is
     // whatever the drain read past an EOI that no window holds yet.
     let mut acc: Vec<u8> = take_unconsumed_stdio_input(priv_state);
-    let mut sos_end: Option<usize> = libjpeg_turbo_rs::decode::boundary::find_first_sos(&acc);
-    let mut cursor: usize = sos_end.unwrap_or(0);
+    let mut cursor: usize = 2; // just past the SOI
     loop {
+        if is_no_jpeg(&acc) {
+            return Ok(acc);
+        }
         // Walk as far as the buffered bytes allow.
-        if let Some(start) = sos_end {
-            let _ = start;
-            match libjpeg_turbo_rs::decode::boundary::scan_next_boundary(&acc, cursor) {
-                libjpeg_turbo_rs::decode::boundary::MarkerBoundary::Sos(off) => {
-                    cursor = off;
-                    continue;
-                }
-                libjpeg_turbo_rs::decode::boundary::MarkerBoundary::Eoi(off) => {
-                    // Keep the post-EOI overshoot for the next image.
-                    priv_state.stdio_remainder = acc.split_off(off);
-                    priv_state.stdio_start_of_file = false;
-                    return Ok(acc);
-                }
-                libjpeg_turbo_rs::decode::boundary::MarkerBoundary::NeedMore(resume) => {
-                    cursor = resume;
-                }
-            }
-        } else {
-            sos_end = libjpeg_turbo_rs::decode::boundary::find_first_sos(&acc);
-            if let Some(off) = sos_end {
+        match scan_next_boundary(&acc, cursor) {
+            MarkerBoundary::Sos(off) => {
                 cursor = off;
                 continue;
             }
-            // A tables-only stream (SOI..EOI, no SOS) ends the drain too.
-            if let libjpeg_turbo_rs::decode::boundary::MarkerBoundary::Eoi(off) =
-                libjpeg_turbo_rs::decode::boundary::scan_next_boundary(
-                    &acc,
-                    usize::from(acc.len() >= 2) * 2,
-                )
-            {
+            MarkerBoundary::Eoi(off) => {
+                // Keep the post-EOI overshoot for the next image.
                 priv_state.stdio_remainder = acc.split_off(off);
                 priv_state.stdio_start_of_file = false;
                 return Ok(acc);
             }
+            MarkerBoundary::NeedMore(resume) => cursor = resume,
         }
         // Need more bytes: one fread chunk.
         let old_len: usize = acc.len();
@@ -3068,6 +3098,33 @@ fn unconsumed_stdio_window(priv_state: &DecompressPrivate) -> &[u8] {
     unsafe { std::slice::from_raw_parts(backing.add(at - base), len) }
 }
 
+/// Whether `bytes`, the start of a datastream, are enough to see that it has no
+/// SOI. Upstream reads no more of such a stream either (`first_marker`).
+fn is_no_jpeg(bytes: &[u8]) -> bool {
+    bytes.len() >= 2 && !bytes.starts_with(&[0xFF, 0xD8])
+}
+
+/// Whether the header of a datastream goes on behind `bytes`, its start, though
+/// they end with an EOI. That EOI is then the one of an Exif thumbnail, in an APPn
+/// or COM segment or at its end, not that of the file (P4-385). `walked` is where
+/// the walk stopped the last time.
+///
+/// In another segment the EOI ends the file. The length of that segment is
+/// damaged, and a source that waits for the rest of it would wait forever.
+fn header_goes_on(bytes: &[u8], walked: &mut usize) -> bool {
+    let MarkerBoundary::NeedMore(marker_at) = scan_next_boundary(bytes, *walked) else {
+        return false;
+    };
+    *walked = marker_at;
+    match bytes.get(marker_at + 1..) {
+        // No more bytes complete a segment whose length is below 2.
+        Some(&[0xE0..=0xEF | 0xFE, high, low, ..]) => u16::from_be_bytes([high, low]) >= 2,
+        Some(&[_, ..]) => false,
+        // Nothing behind the last segment.
+        _ => true,
+    }
+}
+
 /// Drain a caller-installed source manager (`cinfo.src`) into a
 /// contiguous owned buffer.
 ///
@@ -3123,6 +3180,8 @@ unsafe fn drain_caller_source_mgr(
     // by `bridge_partial.is_empty()` (no prior partial drain in flight).
     let is_first_call: bool = priv_state.bridge_partial.is_empty();
     if is_first_call {
+        // Just past the SOI.
+        priv_state.body_scan_cursor = 2;
         // SAFETY: `src_ptr` is non-NULL and ABI-shaped; the read of the fn
         // pointer ends before the call, so nothing is borrowed across it.
         let init = unsafe { (*src_ptr).init_source };
@@ -3164,10 +3223,10 @@ unsafe fn drain_caller_source_mgr(
         // libjpeg's contract guarantees a JPEG stream always ends with
         // EOI; once we've captured it, the decoder doesn't need more
         // bytes regardless of what the source manager has buffered.
-        let saw_eoi: bool = accumulator.len() >= 2
-            && accumulator[accumulator.len() - 2] == 0xFF
-            && accumulator[accumulator.len() - 1] == 0xD9;
-        if saw_eoi {
+        if accumulator.ends_with(&[0xFF, 0xD9])
+            && !header_goes_on(&accumulator, &mut priv_state.body_scan_cursor)
+            || is_no_jpeg(&accumulator)
+        {
             return Ok(Some(accumulator));
         }
 
@@ -3209,17 +3268,19 @@ unsafe fn drain_caller_source_mgr(
                 // pre-loaded buffer (typical static-source case).
                 None => return Ok(Some(accumulator)),
             };
-        // SAFETY: caller-supplied callback. A FALSE return means
-        // "suspended; come back later". Park the partial accumulator
-        // in `priv_state.bridge_partial` so the next retry resumes
-        // from the same prefix instead of dropping the bytes whose
-        // `next_input_byte` advance the caller's source manager has
-        // already counted as consumed.
+        // Park the partial accumulator in `priv_state.bridge_partial`. A FALSE
+        // return means "suspended; come back later", and the next retry
+        // resumes from the same prefix instead of dropping the bytes whose
+        // `next_input_byte` advance the caller's source manager has already
+        // counted as consumed. The callback may also leave with `longjmp`,
+        // and then the object still owns those bytes (P4-390).
+        priv_state.bridge_partial = accumulator;
+        // SAFETY: caller-supplied callback.
         let ok: CBoolean = unsafe { fill(cinfo_ptr) };
         if ok == 0 {
-            priv_state.bridge_partial = accumulator;
             return Ok(None);
         }
+        accumulator = std::mem::take(&mut priv_state.bridge_partial);
         // SAFETY: re-read after the callback, which is expected to have
         // rewritten these fields.
         if unsafe { (*src_ptr).bytes_in_buffer } == 0 {
@@ -3314,8 +3375,8 @@ unsafe fn pull_more_from_source_mgr(
 /// suspension and be retried). Returns `Err` when the 256 MiB cap trips: the
 /// failure is recorded in `last_error`, and the `extern "C"` caller raises it
 /// once this frame has returned (P4-302). Shared by `jpeg_start_decompress`
-/// (non-buffered), `jpeg_read_coefficients`, and `jpeg_read_raw_data`, which all
-/// need the complete buffer before parsing.
+/// (non-buffered), `jpeg_read_coefficients`, `jpeg_read_raw_data` and
+/// `jpeg12_read_raw_data`, which all need the complete buffer before parsing.
 fn finish_body_drain(
     c: &mut JpegDecompressPublic,
     priv_state: &mut DecompressPrivate,
@@ -3487,6 +3548,59 @@ fn detect_tables_only(bytes: &[u8]) -> Option<Vec<u8>> {
     Some(bytes[..i - 2].to_vec())
 }
 
+/// Set every decompression option to its default, for the `jpeg_color_space`
+/// that the header has just given: `default_decompress_parms` (`jdapimin.c`).
+///
+/// Upstream runs it when the first SOS of a datastream has been read, and
+/// nowhere else. Finish and abort leave the options as they are, and so does a
+/// datastream that ends without a scan (tables only). So an option belongs to
+/// one image, and an application that reuses the object may size the rows of
+/// the next one for the defaults. An option that outlived its image made those
+/// rows too short (P4-299).
+fn set_default_decompress_parms(c: &mut JpegDecompressPublic) {
+    c.out_color_space = match c.jpeg_color_space {
+        JCS_YCBCR => JCS_RGB,
+        JCS_YCCK => JCS_CMYK,
+        other => other,
+    };
+    c.scale_num = 1;
+    c.scale_denom = 1;
+    c.output_gamma = 1.0;
+    c.buffered_image = 0;
+    c.raw_data_out = 0;
+    c.dct_method = 0; // JDCT_ISLOW
+    c.do_fancy_upsampling = 1;
+    c.do_block_smoothing = 1;
+    c.quantize_colors = 0;
+    c.dither_mode = 2; // JDITHER_FS
+    c.two_pass_quantize = 1;
+    c.desired_number_of_colors = 256;
+    c.colormap = std::ptr::null_mut();
+    c.enable_1pass_quant = 0;
+    c.enable_external_quant = 0;
+    c.enable_2pass_quant = 0;
+}
+
+/// What `jpeg_read_header` raises for a datastream without a readable header,
+/// with the two parameters of the message (P4-379).
+///
+/// `JPEG_SUSPENDED` would ask for data that cannot come. All of the datastream
+/// is there: `jpeg_mem_src` hands it over at once, and a file has been read to
+/// its end. Upstream puts an EOI behind such data (`jdatasrc.c`) and fails too,
+/// unless the first SOS is there.
+/// Of a suspended source only the first two bytes count.
+fn unreadable_header(bytes: &[u8]) -> (c_int, [c_int; 2]) {
+    match *bytes {
+        [] => (JERR_INPUT_EMPTY, [0; 2]),
+        [first] => (JERR_NO_SOI, [first.into(), 0xFF]),
+        [first, second, ..] if [first, second] != [0xFF, 0xD8] => {
+            (JERR_NO_SOI, [first.into(), second.into()])
+        }
+        // Upstream has several codes for the other causes.
+        _ => (JERR_BAD_LENGTH, [0; 2]),
+    }
+}
+
 /// Peek at the JPEG header to populate `cinfo.image_width` etc. without
 /// triggering a full decode. Uses the Rust-side `Decoder::new` which
 /// only parses markers up to (but not including) entropy-coded data.
@@ -3502,6 +3616,9 @@ fn detect_tables_only(bytes: &[u8]) -> Option<Vec<u8>> {
 ///     the caller can read the tables and use them on a subsequent
 ///     image-only datastream (the libtiff `JPEGTables` flow).
 ///
+/// Data without a readable header is raised (see [`unreadable_header`]), and
+/// `JPEG_SUSPENDED` says that the source is suspended.
+///
 /// # Safety
 ///
 /// C ABI entry point. `cinfo` must satisfy the crate-level
@@ -3512,7 +3629,7 @@ fn detect_tables_only(bytes: &[u8]) -> Option<Vec<u8>> {
 /// error value rather than dereferenced.
 #[no_mangle]
 pub unsafe extern "C" fn jpeg_read_header(cinfo: *mut c_void, require_image: CBoolean) -> c_int {
-    crate::unwind_guard!(JPEG_SUSPENDED, {
+    crate::unwind_guard!(raise cinfo, JPEG_SUSPENDED, {
         let c: &mut JpegDecompressPublic = match unsafe { cinfo_mut(cinfo) } {
             Some(c) => c,
             None => return JPEG_SUSPENDED,
@@ -3552,6 +3669,12 @@ pub unsafe extern "C" fn jpeg_read_header(cinfo: *mut c_void, require_image: CBo
             // extraneous-byte count carried by the resync scan-forward
             // (`jdmarker.c:1276`).
             priv_state.resync_discarded_bytes = 0;
+            // A new frame starts a new decode: nothing decoded or cropped for
+            // the previous image on this handle may serve this one. After an
+            // abort part-way through, the next image's reads used to be copied
+            // the previous image's rows, which overran rows sized for this one
+            // (P4-267).
+            priv_state.drop_rows();
         }
 
         // P4-109 (#469): a stdio source reads lazily — the chunked drain
@@ -3623,17 +3746,24 @@ pub unsafe extern "C" fn jpeg_read_header(cinfo: *mut c_void, require_image: CBo
                     // fall through to `JPEG_SUSPENDED` (header not yet complete).
                     // Non-suspending sources never return `None` here, so libtiff
                     // / djpeg / `mem_src` keep the original fully-buffered path.
-                    if let Some(sos_end) = find_first_sos(&priv_state.bridge_partial) {
-                        let prefix: Vec<u8> = std::mem::take(&mut priv_state.bridge_partial);
-                        priv_state.source = JpegSource::Owned(prefix);
-                        priv_state.body_incomplete = true;
-                        priv_state.body_scan_cursor = sos_end;
-                        priv_state.eoi_seen = false;
-                        // Upstream sets input_scan_number to 1 once the first SOS
-                        // is reached; mirror that so a buffered-image consumer
-                        // reads a correct scan index (jpeg_consume_input bumps it
-                        // per subsequent SOS).
-                        c.input_scan_number = 1;
+                    match scan_next_boundary(
+                        &priv_state.bridge_partial,
+                        priv_state.body_scan_cursor,
+                    ) {
+                        MarkerBoundary::Sos(sos_end) => {
+                            let prefix: Vec<u8> = std::mem::take(&mut priv_state.bridge_partial);
+                            priv_state.source = JpegSource::Owned(prefix);
+                            priv_state.body_incomplete = true;
+                            priv_state.body_scan_cursor = sos_end;
+                            priv_state.eoi_seen = false;
+                            // Upstream sets input_scan_number to 1 once the first SOS
+                            // is reached; mirror that so a buffered-image consumer
+                            // reads a correct scan index (jpeg_consume_input bumps it
+                            // per subsequent SOS).
+                            c.input_scan_number = 1;
+                        }
+                        MarkerBoundary::NeedMore(resume) => priv_state.body_scan_cursor = resume,
+                        MarkerBoundary::Eoi(_) => {}
                     }
                 }
             }
@@ -3641,7 +3771,16 @@ pub unsafe extern "C" fn jpeg_read_header(cinfo: *mut c_void, require_image: CBo
 
         let raw_bytes: &[u8] = match priv_state.source.as_bytes() {
             Some(b) if b.len() >= 2 => b,
-            _ => {
+            whole => {
+                let start: &[u8] = whole.unwrap_or(&priv_state.bridge_partial);
+                let no_jpeg: bool = start.len() >= 2 && !start.starts_with(&[0xFF, 0xD8]);
+                if whole.is_some() || no_jpeg {
+                    let (code, [parm0, parm1]) = unreadable_header(start);
+                    priv_state.last_error =
+                        CString::new("jpeg_read_header: no JPEG data").unwrap_or_default();
+                    invoke_error_exit_parm2(cinfo, code, parm0, parm1);
+                    return JPEG_SUSPENDED;
+                }
                 priv_state.last_error =
                     CString::new("jpeg_read_header: no JPEG source attached").unwrap_or_default();
                 // Mid-header suspension: upstream sits in `DSTATE_INHEADER`
@@ -3682,6 +3821,8 @@ pub unsafe extern "C" fn jpeg_read_header(cinfo: *mut c_void, require_image: CBo
             // because the consumer asked for an image and we're delivering
             // the documented error.
             if require_image != 0 {
+                // A handler that leaves with `longjmp` would leak it.
+                drop(prefix);
                 priv_state.last_error = CString::new(
                     "jpeg_read_header: JERR_NO_IMAGE — caller passed require_image=TRUE \
                  but the input is a tables-only abbreviated datastream",
@@ -3796,43 +3937,24 @@ pub unsafe extern "C" fn jpeg_read_header(cinfo: *mut c_void, require_image: CBo
             src_bytes
         };
 
-        let mut decoder: libjpeg_turbo_rs::Decoder<'_> = match libjpeg_turbo_rs::Decoder::new(bytes)
-        {
+        let parsed = match libjpeg_turbo_rs::Decoder::new(bytes) {
+            // `Decoder::new` looks for all scans of a file with several, so it
+            // fails if the file is cut off or damaged behind the first SOS.
+            // Upstream's `jpeg_read_header` reads no further than that, and the
+            // calls that read the scans report the rest (P4-379).
+            Err(_) => libjpeg_turbo_rs::Decoder::new_header_only(bytes, Default::default()),
+            parsed => parsed,
+        };
+        let mut decoder: libjpeg_turbo_rs::Decoder<'_> = match parsed {
             Ok(d) => d,
             Err(e) => {
                 priv_state.last_error =
                     CString::new(format!("jpeg_read_header: {e}")).unwrap_or_default();
-                // Distinguish "input is incomplete (need more data)" from
-                // "input is syntactically complete but corrupt." Bytes ending
-                // in EOI (FF D9) are syntactically complete, so a decoder
-                // error means real corruption — invoke the consumer's
-                // `error_exit` per the libjpeg.txt §3 contract so a
-                // setjmp/longjmp handler can recover. Bytes without EOI may
-                // still be truncated, so leave the existing JPEG_SUSPENDED
-                // semantics intact and let the consumer feed more.
-                //
-                // The `bytes.len() >= 4` guard avoids a false positive on
-                // tiny inputs whose entire content happens to look like
-                // `FF D9` — a real JPEG always has SOI (FF D8) before EOI.
-                let appears_complete: bool = bytes.len() >= 4
-                    && bytes[bytes.len() - 2] == 0xFF
-                    && bytes[bytes.len() - 1] == 0xD9;
-                if appears_complete {
-                    // Code 12 maps to JERR_BAD_LENGTH in the upstream v8
-                    // alphabetical enum (jerror.h, with JPEG_LIB_VERSION=80
-                    // excluding JERR_ARITH_NOTIMPL). It's the closest fit
-                    // for the most common decoder rejection cause (bogus
-                    // marker length); other causes still land here with the
-                    // same code, and the consumer's `format_message` looks
-                    // up the description in the message table. Consumers
-                    // that care about the specific cause read
-                    // `priv_state.last_error` (already populated above).
-                    invoke_error_exit(cinfo, JERR_BAD_LENGTH);
-                    // If a custom handler returns instead of longjmping
-                    // (which violates the libjpeg contract), fall through
-                    // to JPEG_SUSPENDED so the caller still sees a
-                    // non-success return.
-                }
+                // Raised without the text of `e` and without the copies: a
+                // handler that leaves with `longjmp` drops none of them.
+                let (code, [parm0, parm1]) = unreadable_header(src_bytes);
+                drop((e, parse_holder));
+                invoke_error_exit_parm2(cinfo, code, parm0, parm1);
                 return JPEG_SUSPENDED;
             }
         };
@@ -3863,12 +3985,6 @@ pub unsafe extern "C" fn jpeg_read_header(cinfo: *mut c_void, require_image: CBo
         // non-interleaved sequential streams, not just progressive ones.
         priv_state.has_multiple_scans = decoder.has_multiple_scans();
         priv_state.is_lossless = frame.is_lossless;
-        // A new frame starts a new decode: the 12/16-bit samples, cursor and
-        // crop of the previous image on this handle must not serve this one.
-        // They used to: after an abort part-way through, the next image's
-        // reads were copied the previous image's rows, which overran rows
-        // sized for this one (P4-267).
-        priv_state.high_precision = HighPrecisionSlot::default();
 
         // Populate JFIF presence + density from the parsed APP0 marker.
         // Stock libjpeg-turbo sets `cinfo.saw_JFIF_marker`,
@@ -3938,14 +4054,7 @@ pub unsafe extern "C" fn jpeg_read_header(cinfo: *mut c_void, require_image: CBo
             1 | 3 | 4 => colorspace_to_jcs(decoder.jpeg_color_space()),
             _ => JCS_UNKNOWN,
         };
-        // Default out_color_space: matches libjpeg's defaults in jdmaster.
-        c.out_color_space = match c.jpeg_color_space {
-            JCS_GRAYSCALE => JCS_GRAYSCALE,
-            JCS_YCBCR => JCS_RGB,
-            JCS_CMYK => JCS_CMYK,
-            JCS_YCCK => JCS_CMYK,
-            other => other,
-        };
+        set_default_decompress_parms(c);
 
         // Populate `comp_info[]` from FrameHeader components. The storage is
         // owned by `priv_state.comp_info_storage`; we hand out a raw pointer
@@ -4053,6 +4162,7 @@ fn populate_marker_list(
         let truncated_len: usize = original_len.min(limit);
         let mut full: Vec<u8> = marker.data;
         full.truncate(truncated_len);
+        full.extend_from_slice(&[0; MARKER_PADDING]);
         let payload: Box<[u8]> = full.into_boxed_slice();
         priv_state.marker_list_storage.push(Box::new(OwnedMarker {
             public: JpegMarkerStructPublic {
@@ -4128,18 +4238,15 @@ fn rebuild_marker_list_from_source(
 // `jpeg_start_decompress` — subtask #6.
 // ---------------------------------------------------------------------------
 
-/// Map a `J_COLOR_SPACE` int to the `PixelFormat` the Rust decoder
-/// should emit. Returns `None` for spaces we don't currently surface.
+/// Map a `J_COLOR_SPACE` int to the `PixelFormat` whose rows have its
+/// layout, whatever the frame. Returns `None` for the spaces that name no
+/// layout the decoder emits: `JCS_UNKNOWN` (the frame's own components, see
+/// [`requested_format`]), `JCS_YCCK`, and values libjpeg does not define.
 fn jcs_to_pixel_format(cs: c_int) -> Option<PixelFormat> {
-    // J_COLOR_SPACE values per libjpeg-turbo's `jmorecfg.h`:
-    // `JCS_EXT_RGB = 6` … `JCS_EXT_ARGB = 15`. Pillow's `_imaging.so`
-    // sets `out_color_space = JCS_EXT_RGBX` (= 7) on decode so the
-    // decoder writes 4-byte-stride RGB+padding straight into PIL's
-    // RGBA-shaped frame buffer. Without these arms we'd map
-    // `JCS_EXT_RGBX` to the fallback `PixelFormat::Rgb` (3
-    // bytes/pixel) and copy 3-byte rows into PIL's 4-byte rows,
-    // shifting every pixel by one channel and producing severely
-    // distorted round-trip output.
+    // J_COLOR_SPACE values per `jpeglib.h`: `JCS_EXT_RGB = 6` …
+    // `JCS_EXT_ARGB = 15`, `JCS_RGB565 = 16`. Pillow's `_imaging.so` sets
+    // `out_color_space = JCS_EXT_RGBX` (= 7) on decode so the decoder writes
+    // 4-byte-stride RGB+padding straight into PIL's RGBA-shaped frame buffer.
     match cs {
         JCS_GRAYSCALE => Some(PixelFormat::Grayscale),
         JCS_RGB => Some(PixelFormat::Rgb),
@@ -4156,8 +4263,173 @@ fn jcs_to_pixel_format(cs: c_int) -> Option<PixelFormat> {
         13 /* JCS_EXT_BGRA */ => Some(PixelFormat::Bgra),
         14 /* JCS_EXT_ABGR */ => Some(PixelFormat::Abgr),
         15 /* JCS_EXT_ARGB */ => Some(PixelFormat::Argb),
+        JCS_RGB565 => Some(PixelFormat::Rgb565),
         _ => None,
     }
+}
+
+/// The 8-bit rows one `jpeg_start_decompress` promised its caller: the size it
+/// published, and the decoder settings that produce it.
+#[derive(Clone, Copy)]
+struct RowRequest {
+    format: PixelFormat,
+    scale: libjpeg_turbo_rs::ScalingFactor,
+    /// `dither_mode`, which only `JCS_RGB565` output reads (`jdcolor.c`).
+    dither_565: bool,
+    width: usize,
+    height: usize,
+}
+
+impl RowRequest {
+    fn is_delivered_by(&self, image: &libjpeg_turbo_rs::Image) -> bool {
+        image.width == self.width
+            && image.height == self.height
+            && image.pixel_format == self.format
+    }
+}
+
+/// The part of upstream's `master_selection` (`jdmaster.c`) that decides what
+/// a row is. It publishes the row of the caller's request, its size and
+/// layout, and refuses, before anything is decoded, a request whose rows the
+/// decoder does not deliver as published.
+///
+/// Nothing publishes them again until the next start, except a crop. A decode
+/// that comes later, after a suspension or at the first read, must not: it
+/// would undo what the caller has sized its rows from in between, and the
+/// reads would then find their rows in order (P4-353).
+///
+/// The published row is the one a caller sizes its buffers from, and every
+/// decode used to ignore part of the request. The 12/16-bit ones ignore the
+/// colour space, the quantizer and the scale (P4-267); the 8-bit one ignored
+/// the scale, `JCS_RGB565` and the quantizer, and answered a colour space it
+/// did not know with packed RGB, so it wrote past rows sized as documented
+/// (P4-353).
+///
+/// The refusals come in upstream's order: quantizer selection, then the colour
+/// deconverter, which raw-data output does not have. `quantize_colors` with
+/// 8-bit rows (P4-96) and raw-data output at another scale (P4-307, P4-102)
+/// are this port's own gaps, which stock libjpeg-turbo honours.
+///
+/// Returns the refusal for the entry point to raise.
+fn master_selection(
+    c: &mut JpegDecompressPublic,
+    priv_state: &mut DecompressPrivate,
+) -> Result<(), RowRefusal> {
+    // Upstream disables raw-data output and IDCT scaling for a lossless frame
+    // before it computes the output dimensions, so a lossless start serves
+    // scanlines whatever those fields asked for.
+    if priv_state.is_lossless {
+        c.raw_data_out = 0;
+        c.scale_num = 1;
+        c.scale_denom = 1;
+    }
+    calc_output_dimensions(c, priv_state.is_lossless);
+    // The rows published here are new ones: nothing decoded or cropped before
+    // them applies.
+    priv_state.drop_rows();
+    priv_state.raw_accepted = c.raw_data_out != 0;
+
+    if c.quantize_colors != 0 && (c.raw_data_out != 0 || c.data_precision <= 8) {
+        return Err(RowRefusal {
+            code: JERR_NOTIMPL,
+            parm: None,
+            context: "jpeg_start_decompress: colour quantization is not implemented (P4-96)",
+        });
+    }
+    if c.raw_data_out != 0 && idct_output_size(c.scale_num, c.scale_denom) != DCTSIZE {
+        return Err(RowRefusal {
+            code: JERR_NOTIMPL,
+            parm: None,
+            context: "jpeg_start_decompress: raw-data output is not scaled (P4-307)",
+        });
+    }
+    if c.data_precision > 8 {
+        // Raw-data output copies component planes, not rows, so it is left to
+        // `jpeg12_read_raw_data`.
+        if c.raw_data_out == 0 {
+            let source: c_int = source_color_space(c, priv_state);
+            if let Some(refusal) = high_precision_row_refusal(c, source) {
+                return Err(refusal);
+            }
+        }
+        return Ok(());
+    }
+    let format: PixelFormat = requested_format(c, priv_state)?;
+    priv_state.row_request = Some(RowRequest {
+        format,
+        scale: scaling_factor(c.scale_num, c.scale_denom),
+        dither_565: c.dither_mode != JDITHER_NONE,
+        width: c.output_width as usize,
+        height: c.output_height as usize,
+    });
+    // Raw-data output is not converted, so there is no delivered layout to
+    // report: the caller's fields stand, as upstream leaves them.
+    if c.raw_data_out == 0 {
+        publish_row_layout(c, format);
+    }
+    Ok(())
+}
+
+/// The pixel format that delivers the caller's `out_color_space` for this
+/// frame, or the refusal of a request the decoder does not deliver.
+///
+/// Upstream's `jinit_color_deconverter` (`jdcolor.c`) refuses with
+/// `JERR_CONVERSION_NOTIMPL` what it cannot convert, and so does this. The
+/// format decides how many bytes a pixel of the row takes, so there is no
+/// "closest" one to fall back to: packed RGB in answer to `JCS_UNKNOWN` wrote
+/// three bytes a pixel into the one-byte rows of a grayscale image (P4-353).
+///
+/// `JCS_UNKNOWN` for both `jpeg_color_space` and `out_color_space` asks for
+/// the frame's own components, and libtiff sets both to read every JPEG strip
+/// that is not to be converted. Their number is the frame's, so the rows are
+/// the decoder's native ones. For a YCbCr-coded frame those are converted
+/// samples where upstream returns the stored ones, as `JCS_YCbCr` is today
+/// (P4-99). They have to stay so until the compressor honours
+/// `jpeg_color_space` (P4-93): it converts what libtiff wants stored as it is,
+/// and only this conversion turns those files back. A YCCK-coded one, whose native rows would be converted too, was
+/// never served four samples a pixel and is refused.
+///
+/// Served beyond upstream, as before: the RGB family from CMYK and YCCK, and
+/// from lossless grayscale (P4-64).
+fn requested_format(
+    c: &JpegDecompressPublic,
+    priv_state: &DecompressPrivate,
+) -> Result<PixelFormat, RowRefusal> {
+    let components: c_int = c.num_components;
+    let native: PixelFormat = match components {
+        1 => PixelFormat::Grayscale,
+        3 => PixelFormat::Rgb,
+        4 => PixelFormat::Cmyk,
+        _ => {
+            return Err(RowRefusal {
+                code: JERR_NOTIMPL,
+                parm: None,
+                context: "jpeg_start_decompress: the decoder handles 1, 3 or 4 components",
+            })
+        }
+    };
+    // Raw-data output has no deconverter, and ignores the colour space.
+    if c.raw_data_out != 0 {
+        return Ok(native);
+    }
+    let lossless: bool = priv_state.is_lossless;
+    let format: Option<PixelFormat> = match c.out_color_space {
+        // From grayscale, YCbCr or RGB; lossless samples are not converted.
+        JCS_GRAYSCALE if components == 4 || (lossless && components != 1) => None,
+        JCS_RGB565 if components == 4 || lossless => None,
+        JCS_CMYK if components != 4 => None,
+        JCS_UNKNOWN
+            if c.jpeg_color_space == JCS_UNKNOWN && priv_state.frame_color_space != JCS_YCCK =>
+        {
+            Some(native)
+        }
+        requested => jcs_to_pixel_format(requested),
+    };
+    format.ok_or(RowRefusal {
+        code: JERR_CONVERSION_NOTIMPL,
+        parm: None,
+        context: "jpeg_start_decompress: the decoder cannot deliver this output colour space",
+    })
 }
 
 /// The state `jpeg_start_decompress` leaves behind, per `jdapistd.c:170`:
@@ -4182,6 +4454,13 @@ fn started_decompress_state(c: &JpegDecompressPublic) -> c_int {
 /// of a backing buffer. Returns TRUE on success (libjpeg contract: never
 /// returns FALSE except when suspending via a nonblocking source).
 ///
+/// The first call, from the state `jpeg_read_header` leaves, settles what a
+/// row is: it publishes the output dimensions of the caller's request, decodes
+/// exactly those rows, and refuses through `error_exit` a request the decoder
+/// does not deliver (see [`master_selection`]). A call after a suspension
+/// continues with the request the first one accepted. Every other state is an
+/// improper call and raises `JERR_BAD_STATE`, as upstream does.
+///
 /// # Safety
 ///
 /// C ABI entry point. `cinfo` must satisfy the crate-level
@@ -4192,7 +4471,7 @@ fn started_decompress_state(c: &JpegDecompressPublic) -> c_int {
 /// error value rather than dereferenced.
 #[no_mangle]
 pub unsafe extern "C" fn jpeg_start_decompress(cinfo: *mut c_void) -> CBoolean {
-    crate::unwind_guard!(0, {
+    crate::unwind_guard!(raise cinfo, 0, {
         let c: &mut JpegDecompressPublic = match unsafe { cinfo_mut(cinfo) } {
             Some(c) => c,
             None => return 0,
@@ -4203,66 +4482,49 @@ pub unsafe extern "C" fn jpeg_start_decompress(cinfo: *mut c_void) -> CBoolean {
             None => return 0,
         };
 
-        // P4-267: the 12/16-bit reads deliver only the native decode's row,
-        // so a request that publishes a different row is refused here, where
-        // upstream's master selection raises its own colour-conversion and
-        // quantizer errors (`jdmaster.c`): before the buffered-image early
-        // return, before the over-budget check (`realize_virt_arrays` runs at
-        // the end of master selection, after the quantizer and deconverter are
-        // chosen) and before the input is cloned, which a `longjmp` out of
-        // `error_exit` would leak. Raw-data output has no colour conversion
-        // and copies component planes, not rows (`jdmaster.c` skips the
-        // deconverter for it), so it is left to `jpeg12_read_raw_data`. The
-        // dimensions are published from this request, so the reads copy
-        // exactly the row published here; no crop window can predate them
-        // (`jpeg12_crop_scanline` refuses a crop before start, and
-        // `jpeg_read_header` clears the previous image's), and the drop below
-        // keeps that true whatever else reaches this point.
+        // Upstream's dispatch (`jdapistd.c` `jpeg_start_decompress`): master
+        // selection runs once, in `DSTATE_READY`, before the buffered-image
+        // early return and before any input is absorbed; `DSTATE_PRELOAD`
+        // continues a start that suspended after it. (Upstream's third legal
+        // state, `DSTATE_PRESCAN`, is a dummy output pass for two-pass
+        // quantization, which this shim never enters.)
         //
-        // Only at `DSTATE_READY`, where upstream runs master selection
-        // (`jdapistd.c` `jpeg_start_decompress`: "First call"). A retry after
-        // suspension already passed it, and a call once reading has begun —
-        // which upstream refuses with `JERR_BAD_STATE` and this shim does not
-        // yet (P4-298) — must not republish the full width and drop a crop
-        // window the caller sized its rows from.
-        if c.data_precision > 8 && c.global_state == DSTATE_READY {
-            // Master selection disables raw-data output and IDCT scaling for
-            // lossless frames before it computes the output dimensions
-            // (`jdmaster.c` `master_selection`), so a lossless start serves
-            // scanlines whatever those fields asked for.
-            if priv_state.is_lossless {
-                c.raw_data_out = 0;
-                c.scale_num = 1;
-                c.scale_denom = 1;
-            }
-            calc_output_dimensions(c, priv_state.is_lossless);
-            priv_state.high_precision.crop12 = None;
-            if c.raw_data_out == 0 {
-                let header_row: ProducedRow = ProducedRow::of_frame(c);
-                let source: c_int = source_color_space(c, priv_state);
-                if let Some(refusal) =
-                    high_precision_row_refusal(c, priv_state.is_lossless, source, header_row)
-                {
-                    record_classic_error(
-                        &mut priv_state.last_error,
-                        refusal.context,
-                        refusal.code,
-                        refusal.parm,
-                    )
-                    .raise(cinfo);
-                    return 0;
-                }
-            }
+        // Anything else used to decode again: a second start while rows were
+        // being read rewound them and republished the full width over a crop
+        // the caller had sized its rows from, and a start before the header
+        // decoded an image nobody had described (P4-298).
+        //
+        // The refusals come before the over-budget check, as upstream's do
+        // (`realize_virt_arrays` runs at the end of master selection, after
+        // the quantizer and the deconverter are chosen).
+        let refusal: Option<RowRefusal> = match c.global_state {
+            DSTATE_READY => master_selection(c, priv_state).err(),
+            DSTATE_PRELOAD => None,
+            state => Some(RowRefusal {
+                code: JERR_BAD_STATE,
+                parm: Some(state),
+                context: "jpeg_start_decompress: improper call sequence",
+            }),
+        };
+        if let Some(refusal) = refusal {
+            record_classic_error(
+                &mut priv_state.last_error,
+                refusal.context,
+                refusal.code,
+                refusal.parm,
+            )
+            .raise(cinfo);
+            return 0;
         }
 
         // P4-13: the body is still draining from a suspending source.
         if priv_state.body_incomplete {
             if c.buffered_image != 0 {
                 // Buffered-image mode: the caller drives `jpeg_consume_input` to
-                // drain the body before reading pixels. Publish output dimensions
-                // from the parsed header and defer the (buffered) pixel decode
-                // until the body is complete — `jpeg_read_scanlines` /
-                // `jpeg_start_output` materialise `priv_state.decoded` lazily once
+                // drain the body before reading pixels. The output dimensions are
+                // published; the (buffered) pixel decode is deferred until the
+                // body is complete — `jpeg_read_scanlines` materialises
+                // `priv_state.decoded` from the accepted `row_request` once
                 // `jpeg_consume_input` has reached EOI.
                 c.output_scanline = 0;
                 // Deliberately *not* `started_decompress_state`. Upstream's
@@ -4279,10 +4541,6 @@ pub unsafe extern "C" fn jpeg_start_decompress(cinfo: *mut c_void) -> CBoolean {
                 // upstream's nor the intended one.
 
                 c.global_state = DSTATE_SCANNING;
-                // The internal body, not the exported entry point: re-entering
-                // through `cinfo` would derive a second `&mut` to the private
-                // state while `priv_state` holds one.
-                calc_output_dimensions(c, priv_state.is_lossless);
                 return 1;
             }
             // Non-buffered mode with a suspending source: finish draining the
@@ -4312,38 +4570,37 @@ pub unsafe extern "C" fn jpeg_start_decompress(cinfo: *mut c_void) -> CBoolean {
             // Source is now complete; fall through to the normal decode path.
         }
 
-        let bytes: Vec<u8> = match priv_state.source.as_bytes() {
-            Some(b) => b.to_vec(),
-            None => {
-                // P4-100: `FALSE` from `jpeg_start_decompress` means *source
-                // suspension* in classic libjpeg, so a caller following the
-                // documented contract would refill and retry forever. Having
-                // no source at all is not suspension — report it.
-                record_classic_error(
-                    &mut priv_state.last_error,
-                    "jpeg_start_decompress: no source manager is installed",
-                    JERR_NO_IMAGE,
-                    None,
-                )
-                .raise(cinfo);
-                return 0;
-            }
-        };
-
         // P4-14 (#467): stock refuses over-budget decodes at
         // `jpeg_start_decompress` with `JERR_NO_BACKING_STORE` — checked
         // before the precision dispatch below so 12/16-bit streams are
         // bounded the same way (upstream's 12-bit build shares
         // `realize_virt_arrays`, `jdmaster.c:720-725`).
-        if classic_budget_refuses_start(&bytes, classic_decode_budget(c), c.buffered_image != 0) {
-            record_classic_error(
+        let budget: Option<usize> = classic_decode_budget(c);
+        let failure: Option<ClassicRaise> = match priv_state.source.as_bytes() {
+            Some(bytes) => {
+                classic_budget_refuses_start(bytes, budget, c.buffered_image != 0).then(|| {
+                    record_classic_error(
+                        &mut priv_state.last_error,
+                        "jpeg_start_decompress: max_memory_to_use cannot hold the \
+                         whole-image coefficient arrays",
+                        crate::memmgr::JERR_NO_BACKING_STORE,
+                        None,
+                    )
+                })
+            }
+            // P4-100: `FALSE` from `jpeg_start_decompress` means *source
+            // suspension* in classic libjpeg, so a caller following the
+            // documented contract would refill and retry forever. Having no
+            // source at all is not suspension — report it.
+            None => Some(record_classic_error(
                 &mut priv_state.last_error,
-                "jpeg_start_decompress: max_memory_to_use cannot hold the \
-                 whole-image coefficient arrays",
-                crate::memmgr::JERR_NO_BACKING_STORE,
+                "jpeg_start_decompress: no source manager is installed",
+                JERR_NO_IMAGE,
                 None,
-            )
-            .raise(cinfo);
+            )),
+        };
+        if let Some(failure) = failure {
+            failure.raise(cinfo);
             return 0;
         }
 
@@ -4354,8 +4611,8 @@ pub unsafe extern "C" fn jpeg_start_decompress(cinfo: *mut c_void) -> CBoolean {
         // actual decode happens lazily in `jpeg12_read_scanlines` /
         // `jpeg16_read_scanlines` / `jpeg12_read_raw_data`.
         //
-        // The output dimensions were published at the top of this function,
-        // so the 12-bit raw-data path doesn't depend on the caller having
+        // Master selection published the output dimensions, so the 12-bit
+        // raw-data path doesn't depend on the caller having
         // invoked the optional `jpeg_calc_output_dimensions` helper. The
         // standard libjpeg sequence — `jpeg_read_header`; tweak params;
         // `jpeg_start_decompress`; `jpeg12_read_raw_data` — would otherwise
@@ -4378,68 +4635,19 @@ pub unsafe extern "C" fn jpeg_start_decompress(cinfo: *mut c_void) -> CBoolean {
             return 1;
         }
 
-        let format: PixelFormat = match jcs_to_pixel_format(c.out_color_space) {
-            Some(f) => f,
-            None => PixelFormat::Rgb,
-        };
-
-        // Prefer the `Decoder` path so saved markers and marker processors
-        // set via `jpeg_save_markers` / `jpeg_set_marker_processor` are
-        // actually observed. Build a marker save config from the recorded
-        // per-code length limits.
-        let save_config: libjpeg_turbo_rs::MarkerSaveConfig =
-            marker_save_to_config(&priv_state.marker_save);
-        let image: libjpeg_turbo_rs::Image =
-            match run_decoder_for_start(&bytes, format, save_config, &priv_state.marker_processors)
-            {
-                Ok(i) => i,
-                Err(e) => {
-                    // P4-100: a malformed stream is not source suspension.
-                    // Returning FALSE with only a private string told a
-                    // conforming caller "refill and retry" about a stream that
-                    // can never decode; route it through the shared translator
-                    // so `msg_code` matches what stock libjpeg reports.
-                    record_native_error(&mut priv_state.last_error, "jpeg_start_decompress", &e)
-                        .raise(cinfo);
-                    return 0;
-                }
-            };
-
-        let out_cs_effective: c_int = colorspace_to_jcs(match image.pixel_format {
-            PixelFormat::Grayscale => libjpeg_turbo_rs::ColorSpace::Grayscale,
-            PixelFormat::Cmyk => libjpeg_turbo_rs::ColorSpace::Cmyk,
-            _ => libjpeg_turbo_rs::ColorSpace::Rgb,
-        });
-        c.output_width = image.width as JDimension;
-        c.output_height = image.height as JDimension;
-        c.out_color_components = image.pixel_format.bytes_per_pixel() as c_int;
-        c.output_components = c.out_color_components;
-        c.out_color_space = out_cs_effective;
+        if let Err(failure) = decode_requested_rows(c, priv_state, "jpeg_start_decompress") {
+            // P4-100: a malformed stream is not source suspension. Returning
+            // FALSE with only a private string told a conforming caller
+            // "refill and retry" about a stream that can never decode.
+            failure.raise(cinfo);
+            return 0;
+        }
         c.output_scanline = 0;
         c.global_state = started_decompress_state(c);
         // libjpeg's `rec_outbuf_height` is typically 1..4; 2 matches the
         // commonly-observed value for H2V2-subsampled YCbCr streams (the
         // decoder processes 2 rows per iMCU), and 1 is a safe fallback.
         c.rec_outbuf_height = 1;
-        c.data_precision = image.precision as c_int;
-
-        // `jpeg_read_header` already populated `saw_JFIF_marker`,
-        // `JFIF_{major,minor}_version`, and `density_unit / X_density /
-        // Y_density` from the parsed APP0 marker (round-13 fix at
-        // b435574+ codex follow-up). Re-asserting density from `image`
-        // keeps a single source of truth in case a caller bypassed
-        // `jpeg_read_header` and went straight to start_decompress —
-        // an unusual path, but harmless here since `image.density` came
-        // out of the same parser.
-        let density: libjpeg_turbo_rs::DensityInfo = image.density;
-        let density_unit_raw: u8 = match density.unit {
-            libjpeg_turbo_rs::DensityUnit::Unknown => 0,
-            libjpeg_turbo_rs::DensityUnit::Dpi => 1,
-            libjpeg_turbo_rs::DensityUnit::Dpcm => 2,
-        };
-        c.density_unit = density_unit_raw;
-        c.X_density = density.x;
-        c.Y_density = density.y;
 
         // Upstream's multi-scan startup absorbs the entire datastream in its
         // PRELOAD loop (`jdapistd.c`), so `eoi_reached` is TRUE the moment
@@ -4451,7 +4659,6 @@ pub unsafe extern "C" fn jpeg_start_decompress(cinfo: *mut c_void) -> CBoolean {
             priv_state.eoi_seen = true;
         }
 
-        priv_state.decoded = Some(image);
         priv_state.last_error = CString::new("No error").expect("static");
         1
     })
@@ -4616,19 +4823,21 @@ fn classic_budget_refuses_start(bytes: &[u8], budget: Option<usize>, buffered_im
     footprint > cap as u64
 }
 
-/// Run `Decoder::decode_image()` with the desired output format and
-/// marker-save configuration. Falls back to the format-agnostic
-/// `decompress` path if the explicit `decompress_to` shape is
-/// unsupported for the input colorspace (e.g. grayscale JPEG with
-/// `JCS_GRAYSCALE`).
+/// Run `Decoder::decode_image()` for the rows `jpeg_start_decompress`
+/// accepted, with the marker-save configuration.
+///
+/// A failure is the caller's to report. Decoding again without the request
+/// would answer it with an image of another format or size (P4-353).
 fn run_decoder_for_start(
     bytes: &[u8],
-    format: PixelFormat,
+    request: RowRequest,
     save_config: libjpeg_turbo_rs::MarkerSaveConfig,
     processors: &std::collections::HashMap<u8, MarkerParserFn>,
 ) -> libjpeg_turbo_rs::Result<libjpeg_turbo_rs::Image> {
     let mut decoder: libjpeg_turbo_rs::Decoder<'_> = libjpeg_turbo_rs::Decoder::new(bytes)?;
-    decoder.set_output_format(format);
+    decoder.set_output_format(request.format);
+    decoder.set_scale(request.scale);
+    decoder.set_dither_565(request.dither_565);
     // Always enable marker capture when processors are registered — the
     // Rust `set_marker_processor` API is called after-the-fact via a
     // closure that inspects `Image.saved_markers`.
@@ -4647,13 +4856,89 @@ fn run_decoder_for_start(
     } else {
         decoder.save_markers(save_config);
     }
-    match decoder.decode_image() {
-        Ok(img) => Ok(img),
-        Err(_e) => {
-            // Fall back: format-agnostic decompress.
-            decompress(bytes)
-        }
+    decoder.decode_image()
+}
+
+/// Decode the 8-bit rows `jpeg_start_decompress` accepted and keep them for
+/// the reads: the start's own decode, and the one a suspending source
+/// postpones to the first read ([`ensure_decoded_deferred`]).
+///
+/// The decoder's answer is held against the request before it is kept, because
+/// the request is what the caller's rows were sized from. Whatever makes the
+/// two differ (an option some decode path ignores, a frame that is not what
+/// the header said), no read copies such rows (P4-353).
+///
+/// Returns the failure for the entry point to raise.
+fn decode_requested_rows(
+    c: &mut JpegDecompressPublic,
+    priv_state: &mut DecompressPrivate,
+    entry_point: &'static str,
+) -> Result<(), ClassicRaise> {
+    // No request: the start accepted this image at another precision and the
+    // caller has changed `data_precision` since.
+    let Some(request) = priv_state.row_request else {
+        return Err(record_classic_error(
+            &mut priv_state.last_error,
+            entry_point,
+            JERR_BAD_PRECISION,
+            Some(c.data_precision),
+        ));
+    };
+    let Some(bytes) = priv_state.source.as_bytes() else {
+        return Err(record_classic_error(
+            &mut priv_state.last_error,
+            entry_point,
+            JERR_NO_IMAGE,
+            None,
+        ));
+    };
+    // Prefer the `Decoder` path so saved markers and marker processors
+    // set via `jpeg_save_markers` / `jpeg_set_marker_processor` are
+    // actually observed. Build a marker save config from the recorded
+    // per-code length limits.
+    let save_config: libjpeg_turbo_rs::MarkerSaveConfig =
+        marker_save_to_config(&priv_state.marker_save);
+    let image: libjpeg_turbo_rs::Image =
+        match run_decoder_for_start(bytes, request, save_config, &priv_state.marker_processors) {
+            Ok(image) => image,
+            Err(e) => {
+                return Err(record_native_error(
+                    &mut priv_state.last_error,
+                    entry_point,
+                    &e,
+                ))
+            }
+        };
+    if !request.is_delivered_by(&image) {
+        return Err(record_classic_error(
+            &mut priv_state.last_error,
+            "the decoder delivered other rows than jpeg_start_decompress published",
+            JERR_BUFFER_SIZE,
+            None,
+        ));
     }
+    c.data_precision = image.precision as c_int;
+    priv_state.decoded = Some(image);
+    Ok(())
+}
+
+/// Publish the components of a row of `format` and the colour space they are
+/// in.
+fn publish_row_layout(c: &mut JpegDecompressPublic, format: PixelFormat) {
+    if format == PixelFormat::Rgb565 {
+        // As upstream publishes it: the label is all that tells the caller
+        // that these three "components" are two bytes.
+        c.out_color_space = JCS_RGB565;
+        c.out_color_components = 3;
+    } else {
+        c.out_color_space = match format {
+            PixelFormat::Grayscale => JCS_GRAYSCALE,
+            PixelFormat::Cmyk => JCS_CMYK,
+            _ => JCS_RGB,
+        };
+        c.out_color_components = format.bytes_per_pixel() as c_int;
+    }
+    c.output_components = c.out_color_components;
 }
 
 // ---------------------------------------------------------------------------
@@ -4662,61 +4947,49 @@ fn run_decoder_for_start(
 
 /// Materialise the deferred 8-bit pixel decode for the P4-13 buffered-image
 /// path: when `jpeg_start_decompress` deferred decoding because the body was
-/// still draining, run the buffered decode now (on the complete source) and
-/// populate the output fields exactly as `jpeg_start_decompress` would have.
-/// Returns `false` if the body is not yet complete or the decode failed.
+/// still draining, run the decode it accepted now, on the complete source.
+///
+/// Returns `Ok(false)` while the body is incomplete, which is suspension, and
+/// the failure for the entry point to raise if the decode failed.
 fn ensure_decoded_deferred(
     c: &mut JpegDecompressPublic,
     priv_state: &mut DecompressPrivate,
-) -> bool {
+) -> Result<bool, ClassicRaise> {
     if priv_state.decoded.is_some() {
-        return true;
+        return Ok(true);
     }
-    if priv_state.body_incomplete || c.data_precision > 8 {
-        return false;
+    if priv_state.body_incomplete {
+        return Ok(false);
     }
-    let bytes: Vec<u8> = match priv_state.source.as_bytes() {
-        Some(b) => b.to_vec(),
-        None => return false,
-    };
-    let format: PixelFormat = jcs_to_pixel_format(c.out_color_space).unwrap_or(PixelFormat::Rgb);
-    let save_config: libjpeg_turbo_rs::MarkerSaveConfig =
-        marker_save_to_config(&priv_state.marker_save);
-    match run_decoder_for_start(&bytes, format, save_config, &priv_state.marker_processors) {
-        Ok(image) => {
-            let out_cs_effective: c_int = colorspace_to_jcs(match image.pixel_format {
-                PixelFormat::Grayscale => libjpeg_turbo_rs::ColorSpace::Grayscale,
-                PixelFormat::Cmyk => libjpeg_turbo_rs::ColorSpace::Cmyk,
-                _ => libjpeg_turbo_rs::ColorSpace::Rgb,
-            });
-            c.output_width = image.width as JDimension;
-            c.output_height = image.height as JDimension;
-            c.out_color_components = image.pixel_format.bytes_per_pixel() as c_int;
-            c.output_components = c.out_color_components;
-            c.out_color_space = out_cs_effective;
-            c.data_precision = image.precision as c_int;
-            // P4-13: jpeg_read_header parsed only the through-SOS prefix, so
-            // cinfo->marker_list holds only the pre-SOS markers. The deferred
-            // full-stream decode saw any APP/COM markers that appear after the
-            // first SOS too — rebuild the list from the complete set so the
-            // suspending path preserves inter-scan metadata exactly like the
-            // non-suspending path.
-            populate_marker_list(c, priv_state, image.saved_markers.clone());
-            priv_state.decoded = Some(image);
-            true
-        }
-        Err(e) => {
-            priv_state.last_error =
-                CString::new(format!("jpeg_read_scanlines: {e}")).unwrap_or_default();
-            false
-        }
-    }
+    decode_requested_rows(c, priv_state, "jpeg_read_scanlines")?;
+    // P4-13: jpeg_read_header parsed only the through-SOS prefix, so
+    // cinfo->marker_list holds only the pre-SOS markers. The deferred
+    // full-stream decode saw any APP/COM markers that appear after the
+    // first SOS too — rebuild the list from the complete set so the
+    // suspending path preserves inter-scan metadata exactly like the
+    // non-suspending path.
+    let saved: Vec<libjpeg_turbo_rs::SavedMarker> = priv_state
+        .decoded
+        .as_ref()
+        .map(|image| image.saved_markers.clone())
+        .unwrap_or_default();
+    populate_marker_list(c, priv_state, saved);
+    Ok(true)
 }
 
 /// Copy up to `max_lines` rows from the already-decoded image into the
 /// application's row-pointer array. Returns the number of rows copied.
 ///
-/// `scanlines` is a `JSAMPARRAY` = `JSAMPLE **` (array of row pointers).
+/// `scanlines` is a `JSAMPARRAY` = `JSAMPLE **` (array of row pointers). Each
+/// row pointer must point at `output_width * output_components` bytes, or
+/// `output_width * 2` for `JCS_RGB565`: the row `jpeg_start_decompress`
+/// publishes, narrowed by `jpeg_crop_scanline`.
+///
+/// As upstream does, data of another precision is refused with
+/// `JERR_BAD_PRECISION` and a read outside `DSTATE_SCANNING`, so also one
+/// after a refused start, with `JERR_BAD_STATE`. No read copies more than the
+/// published row: if the caller has made it another than the decoded one, the
+/// read is refused with `JERR_BUFFER_SIZE` before any row is written (P4-353).
 ///
 /// # Safety
 ///
@@ -4732,7 +5005,7 @@ pub unsafe extern "C" fn jpeg_read_scanlines(
     scanlines: *mut *mut u8,
     max_lines: JDimension,
 ) -> JDimension {
-    crate::unwind_guard!(0, {
+    crate::unwind_guard!(raise cinfo, 0, {
         let c: &mut JpegDecompressPublic = match unsafe { cinfo_mut(cinfo) } {
             Some(c) => c,
             None => return 0,
@@ -4742,21 +5015,56 @@ pub unsafe extern "C" fn jpeg_read_scanlines(
             Some(p) => p,
             None => return 0,
         };
+        if let Some(refusal) = scanline_read_refusal(c, priv_state, 8, "jpeg_read_scanlines") {
+            record_classic_error(
+                &mut priv_state.last_error,
+                refusal.context,
+                refusal.code,
+                refusal.parm,
+            )
+            .raise(cinfo);
+            return 0;
+        }
         if scanlines.is_null() || max_lines == 0 {
             return 0;
         }
         // P4-13: in buffered-image mode the pixel decode was deferred at
         // `jpeg_start_decompress` until `jpeg_consume_input` finished draining
         // the body. Materialise it now (once the body is complete).
-        if priv_state.decoded.is_none() && !ensure_decoded_deferred(c, priv_state) {
-            return 0;
+        match ensure_decoded_deferred(c, priv_state) {
+            Ok(true) => {}
+            Ok(false) => return 0,
+            Err(failure) => {
+                failure.raise(cinfo);
+                return 0;
+            }
         }
         let image: &libjpeg_turbo_rs::Image = match priv_state.decoded.as_ref() {
             Some(img) => img,
             None => return 0,
         };
+        // `jpeg_crop_scanline` operates in pixel units, so translate through
+        // the pixel size. When no crop is active, we copy the full row.
         let bpp: usize = image.pixel_format.bytes_per_pixel();
         let row_bytes: usize = image.width * bpp;
+        let window: CropWindow = crop_columns(priv_state.crop, image.width);
+        let src_col_off: usize = window.x * bpp;
+        let bytes_to_copy: usize = window.width * bpp;
+        // The start and the crop publish exactly this row. Held against the
+        // published fields all the same, because they are what the caller
+        // sizes its rows from and they can change after the start: with
+        // `jpeg_core_output_dimensions`, which has no state to be called in.
+        if bytes_to_copy != published_row_bytes(c, image.pixel_format) {
+            record_classic_error(
+                &mut priv_state.last_error,
+                "jpeg_read_scanlines: the decoded row is not the published one",
+                JERR_BUFFER_SIZE,
+                None,
+            )
+            .raise(cinfo);
+            return 0;
+        }
+
         let total_rows: JDimension = image.height as JDimension;
         let remaining: JDimension = total_rows.saturating_sub(c.output_scanline);
         let to_copy: JDimension = std::cmp::min(max_lines, remaining);
@@ -4764,35 +5072,33 @@ pub unsafe extern "C" fn jpeg_read_scanlines(
             return 0;
         }
 
-        // Compute the (possibly cropped) byte window within each row.
-        // `jpeg_crop_scanline` operates in pixel units, so translate through
-        // `bpp`. When no crop is active, we copy the full row.
-        let (src_col_off, cols_to_copy): (usize, usize) = if priv_state.crop_active {
-            let x: usize = priv_state.crop_xoffset as usize;
-            let w: usize = priv_state.crop_width as usize;
-            (x * bpp, w * bpp)
-        } else {
-            (0, row_bytes)
-        };
-
-        // SAFETY: caller pinky-promises the `scanlines` array has at least
-        // `max_lines` pointers, each pointing to a buffer of at least
-        // `cols_to_copy` bytes (= width*bpp when crop is inactive, or the
-        // narrowed region when `jpeg_crop_scanline` was called).
+        // SAFETY: the caller provides `max_lines` row pointers, each to a row
+        // of the published size, which is `bytes_to_copy` (checked above).
         for i in 0..(to_copy as usize) {
             let dst: *mut u8 = unsafe { *scanlines.add(i) };
             if dst.is_null() {
                 break;
             }
             let src_offset: usize = (c.output_scanline as usize + i) * row_bytes + src_col_off;
-            let src: &[u8] = &image.data[src_offset..src_offset + cols_to_copy];
+            let src: &[u8] = &image.data[src_offset..src_offset + bytes_to_copy];
             unsafe {
-                std::ptr::copy_nonoverlapping(src.as_ptr(), dst, cols_to_copy);
+                std::ptr::copy_nonoverlapping(src.as_ptr(), dst, bytes_to_copy);
             }
         }
         c.output_scanline += to_copy;
         to_copy
     })
+}
+
+/// The bytes of one row of `format` as the public fields describe it, which is
+/// what a caller allocates. `JCS_RGB565` packs its three reported components
+/// into two bytes a pixel.
+fn published_row_bytes(c: &JpegDecompressPublic, format: PixelFormat) -> usize {
+    let pixel_bytes: usize = match c.output_components {
+        3 if format == PixelFormat::Rgb565 => 2,
+        components => components.max(0) as usize,
+    };
+    c.output_width as usize * pixel_bytes
 }
 
 // ---------------------------------------------------------------------------
@@ -4813,6 +5119,11 @@ pub unsafe extern "C" fn jpeg_read_scanlines(
 /// can be sized from `output_width * output_components`. We must not
 /// require start_decompress to have run.
 ///
+/// It must not have run, either. Once a start has settled the request, the
+/// size of another one is not what the reads deliver, so upstream refuses the
+/// call with `JERR_BAD_STATE` in every state but `DSTATE_READY`, and so does
+/// this (P4-353).
+///
 /// # Safety
 ///
 /// C ABI entry point. `cinfo` must satisfy the crate-level
@@ -4823,28 +5134,43 @@ pub unsafe extern "C" fn jpeg_read_scanlines(
 /// error value rather than dereferenced.
 #[no_mangle]
 pub unsafe extern "C" fn jpeg_calc_output_dimensions(cinfo: *mut c_void) {
-    crate::unwind_guard!((), {
+    crate::unwind_guard!(raise cinfo, (), {
         let c: &mut JpegDecompressPublic = match unsafe { cinfo_mut(cinfo) } {
             Some(c) => c,
             None => return,
         };
-        // SAFETY: `master` is the private state `jpeg_CreateDecompress`
-        // installed (or NULL, which yields `None`); the borrow of it, a
-        // separate allocation from `cinfo`, ends with this expression.
-        let lossless: bool =
-            unsafe { priv_from_ptr(decompress_private_of(c)) }.is_some_and(|p| p.is_lossless);
-        calc_output_dimensions(c, lossless);
+        let priv_ptr: *mut c_void = decompress_private_of(c);
+        let priv_state: &mut DecompressPrivate = match unsafe { priv_from_ptr(priv_ptr) } {
+            Some(p) => p,
+            None => return,
+        };
+        // "Prevent application from calling me at wrong times" (`jdmaster.c`).
+        if c.global_state != DSTATE_READY {
+            record_classic_error(
+                &mut priv_state.last_error,
+                "jpeg_calc_output_dimensions: improper call sequence",
+                JERR_BAD_STATE,
+                Some(c.global_state),
+            )
+            .raise(cinfo);
+            return;
+        }
+        calc_output_dimensions(c, priv_state.is_lossless);
     })
+}
+
+/// The body of [`jpeg_core_output_dimensions`]: the size of the image at the
+/// caller's scale; lossless output is never scaled.
+fn core_output_dimensions(c: &mut JpegDecompressPublic, lossless: bool) {
+    c.output_width = output_dimension(c.image_width, c.scale_num, c.scale_denom, lossless);
+    c.output_height = output_dimension(c.image_height, c.scale_num, c.scale_denom, lossless);
 }
 
 /// The body of [`jpeg_calc_output_dimensions`], for entry points that already
 /// hold the decompressor and its private state: deriving a second `&mut` to
 /// either from the raw pointer would invalidate theirs.
 fn calc_output_dimensions(c: &mut JpegDecompressPublic, lossless: bool) {
-    // Output dims = image dims scaled by scale_num/scale_denom (most callers
-    // leave 1/1); lossless output is never scaled.
-    c.output_width = output_dimension(c.image_width, c.scale_num, c.scale_denom, lossless);
-    c.output_height = output_dimension(c.image_height, c.scale_num, c.scale_denom, lossless);
+    core_output_dimensions(c, lossless);
 
     // `jdmaster.c` `jpeg_calc_output_dimensions` recomputes each lossy
     // component's DCT scaled size and downsampled size (`:284-323`); the
@@ -4865,7 +5191,8 @@ fn calc_output_dimensions(c: &mut JpegDecompressPublic, lossless: bool) {
         // TODO(P4-307): upstream picks each component's IDCT scaled size from
         // `scale_num / scale_denom` here (`jpeg_core_output_dimensions` and
         // the `ssize` loop); the shim publishes the unscaled DCTSIZE, so a
-        // scaled request reads unscaled sizes. Identical at 1/1.
+        // scaled request reads unscaled sizes. Identical at 1/1, the only
+        // scale a raw-data start accepts (`master_selection`).
         let block: c_int = DCTSIZE as c_int;
         c.min_DCT_h_scaled_size = block;
         c.min_DCT_v_scaled_size = block;
@@ -4975,6 +5302,28 @@ fn ceil_scaled(extent: JDimension, numerator: u64, denominator: u64) -> JDimensi
     (u64::from(extent) * numerator).div_ceil(denominator.max(1)) as JDimension
 }
 
+/// How many samples the IDCT makes of [`DCTSIZE`], 1 to 16, for the caller's
+/// `scale_num` / `scale_denom`: the smallest that is no smaller than the
+/// request (`jdmaster.c` `jpeg_core_output_dimensions`). Every pair of values
+/// has an answer, `0/1` and `1/0` included.
+///
+/// Both the published dimensions and the decoder's factor come from this, so
+/// they cannot disagree. Publishing the literal fraction did: at 9/16 a caller
+/// was told 36 columns for a 64-pixel image that libjpeg makes 40 of (P4-353).
+fn idct_output_size(scale_num: c_uint, scale_denom: c_uint) -> usize {
+    libjpeg_turbo_rs::calc_output_dimensions(DCTSIZE, DCTSIZE, scale_num, scale_denom).0
+}
+
+/// The decoder's name for [`idct_output_size`]. It has one for each of the
+/// sixteen sizes.
+fn scaling_factor(scale_num: c_uint, scale_denom: c_uint) -> libjpeg_turbo_rs::ScalingFactor {
+    let output_size: usize = idct_output_size(scale_num, scale_denom);
+    libjpeg_turbo_rs::ScalingFactor::SUPPORTED
+        .into_iter()
+        .find(|factor| factor.block_size() == output_size)
+        .unwrap_or_default()
+}
+
 /// One output dimension as [`jpeg_calc_output_dimensions`] publishes it.
 ///
 /// Lossless output is never scaled: `jdmaster.c`'s
@@ -4991,9 +5340,8 @@ fn output_dimension(
     if lossless {
         return image_dim;
     }
-    let scale_num: u64 = scale_num.max(1) as u64;
-    let scale_denom: u64 = scale_denom.max(1) as u64;
-    (image_dim as u64 * scale_num).div_ceil(scale_denom) as JDimension
+    let output_size: u64 = idct_output_size(scale_num, scale_denom) as u64;
+    ceil_scaled(image_dim, output_size, DCTSIZE as u64)
 }
 
 /// `out_color_components` for a requested colour space. Mirrors the
@@ -5004,31 +5352,11 @@ fn output_dimension(
 fn out_color_components(out_color_space: c_int, num_components: c_int) -> c_int {
     match out_color_space {
         JCS_GRAYSCALE => 1,
-        JCS_RGB | JCS_YCBCR => 3,
+        JCS_RGB | JCS_YCBCR | JCS_RGB565 => 3,
         JCS_CMYK | JCS_YCCK => 4,
         6 | 8 => 3,                               // JCS_EXT_RGB / JCS_EXT_BGR
         7 | 9 | 10 | 11 | 12 | 13 | 14 | 15 => 4, // *X / X* / *A / A*
         _ => num_components,
-    }
-}
-
-/// The row a native 12/16-bit decode delivers: what `jpeg12_read_scanlines`
-/// and `jpeg16_read_scanlines` copy, a row at a time.
-#[derive(Clone, Copy)]
-struct ProducedRow {
-    width: usize,
-    height: usize,
-    components: usize,
-}
-
-impl ProducedRow {
-    /// What the decode of this frame will produce, from the header alone.
-    fn of_frame(c: &JpegDecompressPublic) -> Self {
-        Self {
-            width: c.image_width as usize,
-            height: c.image_height as usize,
-            components: c.num_components.max(0) as usize,
-        }
     }
 }
 
@@ -5098,8 +5426,8 @@ fn high_precision_decode_delivers(
         || (c.data_precision == 16 && c.out_color_space == source)
 }
 
-/// Why a 12/16-bit scanline read cannot deliver the request, with the
-/// upstream error that reports it.
+/// Why a scanline read cannot deliver the request, with the upstream error
+/// that reports it.
 struct RowRefusal {
     code: c_int,
     parm: Option<c_int>,
@@ -5108,26 +5436,22 @@ struct RowRefusal {
 
 /// P4-267: `Some` when the row `jpeg_calc_output_dimensions` publishes for the
 /// caller's request — the row a caller sizes its buffers from — is not the
-/// row `produced` describes, or when the request asks for samples the native
-/// decode does not deliver.
+/// row the native 12/16-bit decode delivers, or when the request asks for
+/// samples that decode does not deliver.
 ///
-/// The high-precision reads copy `produced` verbatim, so a request that
-/// narrows the published row (`out_color_space` with fewer components,
-/// `quantize_colors`, IDCT scaling) used to overrun every caller row. A
-/// request with the same row size but other samples (`JCS_YCbCr` for RGB) is
-/// refused too, since returning RGB for it would ignore the option.
+/// The high-precision reads copy the native row verbatim: the frame's own
+/// size and component count. So a request that narrows the published row
+/// (`out_color_space` with fewer components, `quantize_colors`, IDCT scaling)
+/// used to overrun every caller row. A request with the same row size but
+/// other samples (`JCS_YCbCr` for RGB) is refused too, since returning RGB for
+/// it would ignore the option.
 ///
 /// The checks run in upstream's master-selection order: quantizer selection,
 /// then the colour deconverter. Upstream quantizes only 8- and 12-bit samples
 /// and refuses others with `JERR_BAD_PRECISION`; the 12-bit refusals of
 /// quantization, colour conversion and scaling are this port's own gaps,
 /// tracked by P4-98, where stock libjpeg-turbo honours the request.
-fn high_precision_row_refusal(
-    c: &JpegDecompressPublic,
-    lossless: bool,
-    source: c_int,
-    produced: ProducedRow,
-) -> Option<RowRefusal> {
+fn high_precision_row_refusal(c: &JpegDecompressPublic, source: c_int) -> Option<RowRefusal> {
     if c.quantize_colors != 0 {
         return Some(if c.data_precision == 12 {
             RowRefusal {
@@ -5143,9 +5467,10 @@ fn high_precision_row_refusal(
             }
         });
     }
+    let native_components: usize = c.num_components.max(0) as usize;
     let published_components: c_int = out_color_components(c.out_color_space, c.num_components);
-    if !high_precision_decode_delivers(c, source, produced.components)
-        || published_components.max(0) as usize != produced.components
+    if !high_precision_decode_delivers(c, source, native_components)
+        || published_components.max(0) as usize != native_components
     {
         return Some(RowRefusal {
             code: JERR_CONVERSION_NOTIMPL,
@@ -5153,11 +5478,18 @@ fn high_precision_row_refusal(
             context: "high-precision decode cannot deliver this output colour space",
         });
     }
-    let published_width: JDimension =
-        output_dimension(c.image_width, c.scale_num, c.scale_denom, lossless);
-    let published_height: JDimension =
-        output_dimension(c.image_height, c.scale_num, c.scale_denom, lossless);
-    if published_width as usize != produced.width || published_height as usize != produced.height {
+    // Any fraction libjpeg answers with the unscaled 8/8 IDCT (15/16, for
+    // instance) is the native decode. Lossless output is never scaled, and its
+    // start has reset the fraction to 1/1 (`master_selection`). One pixel is
+    // the same at every smaller size too, but the samples of a larger image are
+    // not, even where it keeps its size (7x7 at 7/8).
+    let one_pixel: bool = [
+        c.image_width,
+        c.image_height,
+        c.output_width,
+        c.output_height,
+    ] == [1; 4];
+    if idct_output_size(c.scale_num, c.scale_denom) != DCTSIZE && !one_pixel {
         return Some(RowRefusal {
             code: JERR_NOTIMPL,
             parm: None,
@@ -5200,7 +5532,7 @@ fn release_decompress_image_pool(cinfo: *mut c_void, mem_ptr: *mut c_void) {
 /// error value rather than dereferenced.
 #[no_mangle]
 pub unsafe extern "C" fn jpeg_finish_decompress(cinfo: *mut c_void) -> CBoolean {
-    crate::unwind_guard!(0, {
+    crate::unwind_guard!(raise cinfo, 0, {
         let c: &mut JpegDecompressPublic = match unsafe { cinfo_mut(cinfo) } {
             Some(c) => c,
             None => return 0,
@@ -5310,7 +5642,11 @@ pub unsafe extern "C" fn jpeg_finish_decompress(cinfo: *mut c_void) -> CBoolean 
         // image's bytes.
         let priv_ptr: *mut c_void = decompress_private_of(c);
         if let Some(priv_state) = unsafe { priv_from_ptr(priv_ptr) } {
-            priv_state.decoded = None;
+            // Among these the lazy raw-data caches: with a stale one the
+            // `is_none()` guards of `jpeg_read_raw_data` /
+            // `jpeg12_read_raw_data` would short-circuit on the previous
+            // image's planes and copy stale rows (codex review of f0dc137).
+            priv_state.drop_rows();
             // The window must not outlive the buffer: after finish stock's
             // stdio window is the unconsumed tail of the EOI's chunk, the
             // start of a following image (P4-164 gap 1, #742).
@@ -5366,21 +5702,6 @@ pub unsafe extern "C" fn jpeg_finish_decompress(cinfo: *mut c_void) -> CBoolean 
             // → free_pool(JPOOL_IMAGE)` in its finish path.
             c.marker_list = std::ptr::null_mut();
             priv_state.marker_list_storage.clear();
-            // Drop the lazy raw-data caches so a reuse of this cinfo for
-            // a different JPEG re-runs `decompress_raw` /
-            // `decompress_raw_12` against the new source. Without these,
-            // the `is_none()` guards at the top of `jpeg_read_raw_data` /
-            // `jpeg12_read_raw_data` would short-circuit on the previous
-            // image's planes and copy stale rows — codex review of f0dc137
-            // flagged the 12-bit half; the 8-bit cache had the same latent
-            // bug, so both are cleared here.
-            priv_state.raw_image_cache = None;
-            priv_state.raw_image_cache_12 = None;
-            priv_state.raw_rows_consumed.clear();
-            // The 12/16-bit decode, cursor and crop window: no read is allowed
-            // after finish, so the decoded image would only sit in memory
-            // until the next header (P4-267 review).
-            priv_state.high_precision = HighPrecisionSlot::default();
         }
         // Cleanup done; publish what a caller observes.
         if let Some(c) = unsafe { cinfo_mut(cinfo) } {
@@ -5611,7 +5932,7 @@ pub unsafe extern "C" fn jpeg_skip_scanlines(
     cinfo: *mut c_void,
     num_lines: JDimension,
 ) -> JDimension {
-    crate::unwind_guard!(0, {
+    crate::unwind_guard!(raise cinfo, 0, {
         let c: &mut JpegDecompressPublic = match unsafe { cinfo_mut(cinfo) } {
             Some(c) => c,
             None => return 0,
@@ -5638,15 +5959,19 @@ pub unsafe extern "C" fn jpeg_skip_scanlines(
 
 /// `jpeg_crop_scanline(cinfo, *xoffset, *width)`.
 ///
-/// Requests that subsequent `jpeg_read_scanlines` calls only emit the
-/// horizontal range `[xoffset, xoffset+width)` of each row. libjpeg
-/// expands the caller-provided offset/width outward to iMCU boundaries
-/// and writes the expanded values back through the pointers (per
-/// `references/libjpeg-turbo/src/jdapistd.c::jpeg_crop_scanline`).
+/// Makes every later `jpeg_read_scanlines` emit only the columns
+/// `[xoffset, xoffset + width)` and publishes `width` as `output_width`, as
+/// upstream does (`jdapistd.c` `jpeg_crop_scanline`). libjpeg widens the
+/// window to the left to an iMCU boundary and reports it through the pointers;
+/// this shim does not, so the caller's values stand (P4-103).
 ///
-/// This implementation records the request in the private state; actual
-/// cropping is applied at row-copy time in `jpeg_read_scanlines` so the
-/// already-decoded full image remains reusable.
+/// Upstream's guards run first (see [`crop_refusal`]). This entry point used
+/// to accept a crop in any state and to clamp a window that left the image:
+/// a crop before the start was measured against the previous image's width,
+/// and none of them changed `output_width` (P4-353).
+///
+/// The window is recorded in the private state and applied at row-copy time in
+/// `jpeg_read_scanlines`, so the decoded image stays whole.
 ///
 /// # Safety
 ///
@@ -5662,7 +5987,15 @@ pub unsafe extern "C" fn jpeg_crop_scanline(
     xoffset: *mut JDimension,
     width: *mut JDimension,
 ) {
-    crate::unwind_guard!((), {
+    crate::unwind_guard!(raise cinfo, (), {
+        // SAFETY: caller-supplied pointers, read only when neither is NULL.
+        // Read before `cinfo` is borrowed, so the read cannot invalidate that
+        // borrow if a caller points one of them into its own decompressor.
+        let requested: Option<CropRequest> = if xoffset.is_null() || width.is_null() {
+            None
+        } else {
+            Some(unsafe { (*xoffset, *width) })
+        };
         let c: &mut JpegDecompressPublic = match unsafe { cinfo_mut(cinfo) } {
             Some(c) => c,
             None => return,
@@ -5672,42 +6005,17 @@ pub unsafe extern "C" fn jpeg_crop_scanline(
             Some(p) => p,
             None => return,
         };
-        // P4-267: the 12/16-bit reads ignore this window and copy whole rows,
-        // so a caller that sized its rows from the width returned here would
-        // be overrun. Upstream refuses the wrong-precision crop the same way,
-        // as its first check (`jdapistd.c` `jpeg_crop_scanline`).
-        if c.data_precision != 8 {
+        // P4-267: the precision is upstream's first check. The 12/16-bit
+        // reads used to ignore this window and copy whole rows, so a caller
+        // that sized its rows from the width returned here was overrun.
+        if let Err(refusal) = crop_rows(c, priv_state, 8, requested, "jpeg_crop_scanline") {
             record_classic_error(
                 &mut priv_state.last_error,
-                "jpeg_crop_scanline: the data is not 8-bit; use jpeg12_crop_scanline",
-                JERR_BAD_PRECISION,
-                Some(c.data_precision),
+                refusal.context,
+                refusal.code,
+                refusal.parm,
             )
             .raise(cinfo);
-            return;
-        }
-        if xoffset.is_null() || width.is_null() {
-            return;
-        }
-        // SAFETY: caller asserts the pointers are valid JDimension pointers.
-        let (mut x, mut w): (JDimension, JDimension) = unsafe { (*xoffset, *width) };
-        let out_w: JDimension = c.output_width;
-        // Clamp the (x, w) window to the output image bounds.
-        if x >= out_w {
-            x = out_w;
-            w = 0;
-        } else if x.saturating_add(w) > out_w {
-            w = out_w - x;
-        }
-        priv_state.crop_xoffset = x;
-        priv_state.crop_width = w;
-        priv_state.crop_active = w != 0 || x != 0;
-        // Write the (possibly clamped) values back so the caller sees the
-        // actually-honoured region — matching libjpeg's in/out pointer
-        // contract.
-        unsafe {
-            *xoffset = x;
-            *width = w;
         }
     })
 }
@@ -5735,7 +6043,7 @@ pub unsafe extern "C" fn jpeg_save_markers(
     marker_code: c_int,
     length_limit: c_uint,
 ) {
-    crate::unwind_guard!((), {
+    crate::unwind_guard!(raise cinfo, (), {
         let c: &mut JpegDecompressPublic = match unsafe { cinfo_mut(cinfo) } {
             Some(c) => c,
             None => return,
@@ -5796,7 +6104,7 @@ pub unsafe extern "C" fn jpeg_set_marker_processor(
     marker_code: c_int,
     routine: Option<MarkerParserFn>,
 ) {
-    crate::unwind_guard!((), {
+    crate::unwind_guard!(raise cinfo, (), {
         let c: &mut JpegDecompressPublic = match unsafe { cinfo_mut(cinfo) } {
             Some(c) => c,
             None => return,
@@ -5842,7 +6150,7 @@ pub unsafe extern "C" fn jpeg_read_icc_profile(
     icc_data_ptr: *mut *mut u8,
     icc_data_len: *mut c_uint,
 ) -> CBoolean {
-    crate::unwind_guard!(0, {
+    crate::unwind_guard!(raise cinfo, 0, {
         let c: &mut JpegDecompressPublic = match unsafe { cinfo_mut(cinfo) } {
             Some(c) => c,
             None => return 0,
@@ -5875,8 +6183,14 @@ pub unsafe extern "C" fn jpeg_read_icc_profile(
                 *icc_data_ptr = std::ptr::null_mut();
                 *icc_data_len = 0;
             }
-            priv_state.last_error =
-                CString::new("jpeg_read_icc_profile: out of memory").unwrap_or_default();
+            // `jdicc.c:145`. FALSE without it says that there is no profile.
+            record_classic_error(
+                &mut priv_state.last_error,
+                "jpeg_read_icc_profile: out of memory",
+                JERR_OUT_OF_MEMORY,
+                Some(11),
+            )
+            .raise(cinfo);
             return 0;
         }
         unsafe {
@@ -5885,6 +6199,18 @@ pub unsafe extern "C" fn jpeg_read_icc_profile(
         }
         1
     })
+}
+
+/// The coefficients of the whole image for `jpeg_read_coefficients`, whose
+/// NULL without `error_exit` says that the source is suspended. `transupp`
+/// does not expect one from a complete file and reads through it.
+fn coefficients_of_source(
+    priv_state: &mut DecompressPrivate,
+) -> Result<libjpeg_turbo_rs::JpegCoefficients, ClassicRaise> {
+    const ENTRY_POINT: &str = "jpeg_read_coefficients";
+    let bytes: &[u8] = source_of_read(&priv_state.source, &mut priv_state.last_error, ENTRY_POINT)?;
+    libjpeg_turbo_rs::read_coefficients(bytes)
+        .map_err(|e| record_native_error(&mut priv_state.last_error, ENTRY_POINT, &e))
 }
 
 /// `jpeg_read_coefficients(cinfo) -> jvirt_barray_ptr *`.
@@ -5898,6 +6224,8 @@ pub unsafe extern "C" fn jpeg_read_icc_profile(
 /// `transupp` / `jtransform_*` helpers can iterate it via
 /// `cinfo->mem->access_virt_barray` exactly as they would with
 /// upstream libjpeg-turbo.
+///
+/// A read that fails is raised, and NULL says that the source is suspended.
 ///
 /// Storage lifetime is the cinfo's `JPOOL_IMAGE`: the array stays
 /// valid until `jpeg_destroy_decompress` (or `jpeg_finish_decompress`
@@ -5922,7 +6250,7 @@ pub unsafe extern "C" fn jpeg_read_icc_profile(
 /// error value rather than dereferenced.
 #[no_mangle]
 pub unsafe extern "C" fn jpeg_read_coefficients(cinfo: *mut c_void) -> *mut c_void {
-    crate::unwind_guard!(std::ptr::null_mut(), {
+    crate::unwind_guard!(raise cinfo, std::ptr::null_mut(), {
         let c: &mut JpegDecompressPublic = match unsafe { cinfo_mut(cinfo) } {
             Some(c) => c,
             None => return std::ptr::null_mut(),
@@ -5994,27 +6322,24 @@ pub unsafe extern "C" fn jpeg_read_coefficients(cinfo: *mut c_void) -> *mut c_vo
             }
         }
 
-        let bytes: Vec<u8> = match priv_state.source.as_bytes() {
-            Some(b) => b.to_vec(),
-            None => {
-                priv_state.last_error =
-                    CString::new("jpeg_read_coefficients: no source").unwrap_or_default();
+        let coeffs: libjpeg_turbo_rs::JpegCoefficients = match coefficients_of_source(priv_state) {
+            Ok(c) => c,
+            Err(failure) => {
+                failure.raise(cinfo);
                 return std::ptr::null_mut();
             }
         };
-        let coeffs: libjpeg_turbo_rs::JpegCoefficients =
-            match libjpeg_turbo_rs::read_coefficients(&bytes) {
-                Ok(c) => c,
-                Err(e) => {
-                    priv_state.last_error =
-                        CString::new(format!("jpeg_read_coefficients: {e}")).unwrap_or_default();
-                    return std::ptr::null_mut();
-                }
-            };
-        // A copy of the whole datastream: gone before `realize_virt_arrays`
-        // below can raise, because an `error_exit` that `longjmp`s runs no
-        // destructor on this frame.
-        drop(bytes);
+        if !coefficients_cover_header(&priv_state.comp_info_storage, &coeffs) {
+            drop(coeffs);
+            record_classic_error(
+                &mut priv_state.last_error,
+                "jpeg_read_coefficients: not the file whose header was read",
+                JERR_SOI_DUPLICATE,
+                None,
+            )
+            .raise(cinfo);
+            return std::ptr::null_mut();
+        }
 
         // Stash the parsed coefficients in a CoefHandle so callers that
         // round-trip through this shim (read_coefficients →
@@ -6083,7 +6408,11 @@ pub unsafe extern "C" fn jpeg_read_coefficients(cinfo: *mut c_void) -> *mut c_vo
         }
 
         // Allocate the array of `jvirt_barray_ptr` slots from JPOOL_IMAGE.
-        let array_bytes: usize = n * std::mem::size_of::<*mut memmgr::JVirtBarrayControl>();
+        // Upstream returns `whole_image[MAX_COMPONENTS]` of a zeroed struct
+        // (jdcoefct.h:52, jdcoefct.c:878), so the slots without a component
+        // are there, and NULL (P4-365).
+        let slots: usize = n.max(MAX_COMPONENTS);
+        let array_bytes: usize = slots * std::mem::size_of::<*mut memmgr::JVirtBarrayControl>();
         let array_raw: *mut c_void =
             unsafe { alloc_small(cinfo, memmgr::JPOOL_IMAGE, array_bytes) };
         if array_raw.is_null() {
@@ -6094,6 +6423,8 @@ pub unsafe extern "C" fn jpeg_read_coefficients(cinfo: *mut c_void) -> *mut c_vo
         }
         let array_slot: *mut *mut memmgr::JVirtBarrayControl =
             array_raw as *mut *mut memmgr::JVirtBarrayControl;
+        // SAFETY: `array_slot` points at the `slots` pointers allocated above.
+        unsafe { array_slot.write_bytes(0, slots) };
 
         // Allocate per-component virt barrays. `comp.blocks_x / blocks_y`
         // are already iMCU-padded by the parser (see `read_coefficients`
@@ -6120,8 +6451,8 @@ pub unsafe extern "C" fn jpeg_read_coefficients(cinfo: *mut c_void) -> *mut c_vo
                 .unwrap_or_default();
                 return std::ptr::null_mut();
             }
-            // SAFETY: `array_slot` points at an `n`-element array allocated
-            // above; `ci < n`.
+            // SAFETY: `array_slot` points at `slots` pointers, allocated
+            // above; `ci < n <= slots`.
             unsafe {
                 *array_slot.add(ci) = barray;
             }
@@ -6240,7 +6571,7 @@ pub unsafe extern "C" fn jpeg_read_coefficients(cinfo: *mut c_void) -> *mut c_vo
 /// error value rather than dereferenced.
 #[no_mangle]
 pub unsafe extern "C" fn jpeg_copy_critical_parameters(srcinfo: *mut c_void, dstinfo: *mut c_void) {
-    crate::unwind_guard!((), {
+    crate::unwind_guard!(raise dstinfo, (), {
         if srcinfo.is_null() || dstinfo.is_null() {
             return;
         }
@@ -6328,12 +6659,22 @@ pub unsafe extern "C" fn jpeg_copy_critical_parameters(srcinfo: *mut c_void, dst
             Some(c) => c,
             None => return,
         };
-        let n: usize = snapshot.num_components.max(0) as usize;
-        if n == 0 || n > MAX_COMPS_OWNED {
+        let n: usize = snapshot.components.len();
+        if n == 0 {
+            // The snapshot read no component, because there are too many.
+            invoke_error_exit_parm2(
+                dstinfo,
+                JERR_COMPONENT_COUNT,
+                snapshot.num_components,
+                MAX_COMPONENTS as c_int,
+            );
             return;
         }
         dst.num_components = snapshot.num_components;
         if !dst.comp_info.is_null() {
+            // SAFETY: `n <= MAX_COMPONENTS`, and `jpeg_set_defaults` has just
+            // allocated that many, unless the application brought its own
+            // array for the components of this image.
             let dst_comps: &mut [JpegComponentInfoPublic] =
                 unsafe { std::slice::from_raw_parts_mut(dst.comp_info, n) };
             for (ci, dst_comp) in dst_comps.iter_mut().enumerate().take(n) {
@@ -6393,6 +6734,7 @@ struct SrcCriticalSnapshot {
     x_density: u16,
     y_density: u16,
     quant_tables: [Option<[u16; DCTSIZE2]>; NUM_QUANT_TBLS],
+    /// Empty if `num_components` is over [`MAX_COMPONENTS`].
     components: Vec<SrcComponentSnapshot>,
 }
 
@@ -6412,8 +6754,14 @@ unsafe fn snapshot_src_for_copy(srcinfo: *mut c_void) -> Option<SrcCriticalSnaps
     if src.comp_info.is_null() {
         return None;
     }
-    let src_comps: &[JpegComponentInfoPublic] =
-        unsafe { std::slice::from_raw_parts(src.comp_info, n) };
+    // `num_components` is the application's to change. Upstream refuses a count
+    // over the array's size before it reads a component (jctrans.c:118-120).
+    let src_comps: &[JpegComponentInfoPublic] = if n > MAX_COMPONENTS {
+        &[]
+    } else {
+        // SAFETY: `jpeg_read_header` allocated `num_components` entries.
+        unsafe { std::slice::from_raw_parts(src.comp_info, n) }
+    };
     let components: Vec<SrcComponentSnapshot> = src_comps
         .iter()
         .map(|c| SrcComponentSnapshot {
@@ -6472,16 +6820,13 @@ unsafe fn snapshot_src_for_copy(srcinfo: *mut c_void) -> Option<SrcCriticalSnaps
 
 /// `jpeg_core_output_dimensions(cinfo)`.
 ///
-/// Mirrors upstream's "core" pre-crop output dimension computation,
-/// which transupp / `jtransform_request_workspace` rely on to size
-/// the destination workspace for `jpegtran -rotate / -transpose / …`.
-/// We forward to `jpeg_calc_output_dimensions` because our shim does
-/// not model a separate pre-crop path (cropping is applied at
-/// scanline emission time). That function republishes the output size and,
-/// for a lossy frame, `min_DCT_*_scaled_size` (which transupp reads through
-/// its `_min_DCT_*` accessors) and each component's DCT and downsampled
-/// sizes; the sampling maxima and `width_in_blocks / height_in_blocks` are
-/// `jpeg_read_header`'s (`publish_initial_setup`, P4-303).
+/// The first part of [`jpeg_calc_output_dimensions`], which upstream exports
+/// for transcoders: `jtransform_request_workspace` sizes the workspace of
+/// `jpegtran -rotate / -transpose / …` from it. It publishes `output_width` and
+/// `output_height` in any state and, like upstream's (`jdmaster.c`), leaves the
+/// output components alone. The `min_DCT_*_scaled_size` that transupp reads
+/// through its `_min_DCT_*` accessors are `jpeg_read_header`'s here
+/// (`publish_initial_setup`, P4-303); upstream's follow the scale (P4-307).
 ///
 /// # Safety
 ///
@@ -6493,8 +6838,17 @@ unsafe fn snapshot_src_for_copy(srcinfo: *mut c_void) -> Option<SrcCriticalSnaps
 /// error value rather than dereferenced.
 #[no_mangle]
 pub unsafe extern "C" fn jpeg_core_output_dimensions(cinfo: *mut c_void) {
-    crate::unwind_guard!((), {
-        unsafe { jpeg_calc_output_dimensions(cinfo) };
+    crate::unwind_guard!(raise cinfo, (), {
+        let c: &mut JpegDecompressPublic = match unsafe { cinfo_mut(cinfo) } {
+            Some(c) => c,
+            None => return,
+        };
+        // SAFETY: `master` is the private state `jpeg_CreateDecompress`
+        // installed (or NULL, which yields `None`); the borrow of it, a
+        // separate allocation from `cinfo`, ends with this expression.
+        let lossless: bool =
+            unsafe { priv_from_ptr(decompress_private_of(c)) }.is_some_and(|p| p.is_lossless);
+        core_output_dimensions(c, lossless);
     })
 }
 
@@ -6538,10 +6892,6 @@ struct Decoded16 {
 struct HighPrecisionSlot {
     dec12: Option<Decoded12>,
     dec16: Option<Decoded16>,
-    /// The window `jpeg12_crop_scanline` selected. Kept apart from `dec12`
-    /// because libjpeg allows the crop only *before* the first read, when
-    /// nothing has been decoded yet (P4-267).
-    crop12: Option<CropWindow>,
 }
 
 /// A horizontal crop: `width` pixels from column `x`.
@@ -6551,15 +6901,36 @@ struct CropWindow {
     width: usize,
 }
 
-fn hp_take_or_init_12(
-    priv_state: &mut DecompressPrivate,
-    bytes: &[u8],
-) -> Result<(), libjpeg_turbo_rs::JpegError> {
+/// The bytes that a read decodes, or the failure to raise when there are none.
+fn source_of_read<'a>(
+    source: &'a JpegSource,
+    last_error: &mut CString,
+    entry_point: &'static str,
+) -> Result<&'a [u8], ClassicRaise> {
+    source
+        .as_bytes()
+        .ok_or_else(|| record_classic_error(last_error, entry_point, JERR_NO_IMAGE, None))
+}
+
+/// Decode the image for `jpeg12_read_scanlines`, unless an earlier read did.
+/// `Ok(false)` says that the source has not delivered the whole image yet
+/// (P4-13).
+///
+/// Every other failure is returned, and the entry point raises it. A read that
+/// returns 0 without `error_exit` says that the source is suspended, and
+/// `djpeg` would read again without end (P4-300).
+fn hp_take_or_init_12(priv_state: &mut DecompressPrivate) -> Result<bool, ClassicRaise> {
+    const ENTRY_POINT: &str = "jpeg12_read_scanlines";
     if priv_state.high_precision.dec12.is_some() {
-        return Ok(());
+        return Ok(true);
     }
+    if priv_state.body_incomplete {
+        return Ok(false);
+    }
+    let bytes: &[u8] = source_of_read(&priv_state.source, &mut priv_state.last_error, ENTRY_POINT)?;
     let img: libjpeg_turbo_rs::precision::Image12 =
-        libjpeg_turbo_rs::precision::decompress_12bit(bytes)?;
+        libjpeg_turbo_rs::precision::decompress_12bit(bytes)
+            .map_err(|e| record_native_error(&mut priv_state.last_error, ENTRY_POINT, &e))?;
     priv_state.high_precision.dec12 = Some(Decoded12 {
         data: img.data,
         width: img.width,
@@ -6567,18 +6938,22 @@ fn hp_take_or_init_12(
         num_components: img.num_components,
         cursor: 0,
     });
-    Ok(())
+    Ok(true)
 }
 
-fn hp_take_or_init_16(
-    priv_state: &mut DecompressPrivate,
-    bytes: &[u8],
-) -> Result<(), libjpeg_turbo_rs::JpegError> {
+/// As [`hp_take_or_init_12`], for `jpeg16_read_scanlines`.
+fn hp_take_or_init_16(priv_state: &mut DecompressPrivate) -> Result<bool, ClassicRaise> {
+    const ENTRY_POINT: &str = "jpeg16_read_scanlines";
     if priv_state.high_precision.dec16.is_some() {
-        return Ok(());
+        return Ok(true);
     }
+    if priv_state.body_incomplete {
+        return Ok(false);
+    }
+    let bytes: &[u8] = source_of_read(&priv_state.source, &mut priv_state.last_error, ENTRY_POINT)?;
     let img: libjpeg_turbo_rs::precision::Image16 =
-        libjpeg_turbo_rs::precision::decompress_16bit(bytes)?;
+        libjpeg_turbo_rs::precision::decompress_16bit(bytes)
+            .map_err(|e| record_native_error(&mut priv_state.last_error, ENTRY_POINT, &e))?;
     priv_state.high_precision.dec16 = Some(Decoded16 {
         data: img.data,
         width: img.width,
@@ -6586,7 +6961,7 @@ fn hp_take_or_init_16(
         num_components: img.num_components,
         cursor: 0,
     });
-    Ok(())
+    Ok(true)
 }
 
 /// `jpeg12_read_scanlines(cinfo, scanlines, max_lines) -> JDIMENSION`.
@@ -6596,14 +6971,16 @@ fn hp_take_or_init_16(
 /// row `jpeg_start_decompress` publishes, narrowed by `jpeg12_crop_scanline`.
 ///
 /// The decode delivers only the frame's default output colour space at full
-/// size; `jpeg_start_decompress` refuses a request that publishes another row
+/// size; `jpeg_start_decompress` refuses a request for another row
 /// (another `out_color_space`, `quantize_colors`, IDCT scaling), and
 /// honouring it is P4-98. As upstream does, data of another precision is
 /// refused with `JERR_BAD_PRECISION` and a read before a successful start with
 /// `JERR_BAD_STATE`, and no read copies more than the published row: a decode
 /// wider than it is refused with `JERR_BUFFER_SIZE` before any row is written
-/// (P4-267). A 9-12-bit lossless frame starts but is not decoded yet: the
-/// read returns 0 without `error_exit` (P4-300).
+/// (P4-267). A decode that fails is raised, and 0 says that the source is
+/// suspended. A 9-12-bit lossless frame, and a 12-bit frame that is
+/// progressive, arithmetic-coded or in several scans, starts but is not decoded
+/// here yet, so its first read raises (P4-300).
 ///
 /// # Safety
 ///
@@ -6619,7 +6996,7 @@ pub unsafe extern "C" fn jpeg12_read_scanlines(
     scanlines: *mut *mut i16,
     max_lines: JDimension,
 ) -> JDimension {
-    crate::unwind_guard!(0, {
+    crate::unwind_guard!(raise cinfo, 0, {
         let c: &mut JpegDecompressPublic = match unsafe { cinfo_mut(cinfo) } {
             Some(c) => c,
             None => return 0,
@@ -6629,9 +7006,7 @@ pub unsafe extern "C" fn jpeg12_read_scanlines(
             Some(p) => p,
             None => return 0,
         };
-        if let Some(refusal) =
-            high_precision_read_refusal(c, priv_state.is_lossless, 12, "jpeg12_read_scanlines")
-        {
+        if let Some(refusal) = scanline_read_refusal(c, priv_state, 12, "jpeg12_read_scanlines") {
             record_classic_error(
                 &mut priv_state.last_error,
                 refusal.context,
@@ -6644,29 +7019,20 @@ pub unsafe extern "C" fn jpeg12_read_scanlines(
         if scanlines.is_null() || max_lines == 0 {
             return 0;
         }
-        if priv_state.high_precision.dec12.is_none() {
-            // Cloned only to decode, and dropped here, before anything below
-            // can leave through a `longjmp` out of `error_exit`.
-            let bytes: Vec<u8> = match priv_state.source.as_bytes() {
-                Some(b) => b.to_vec(),
-                None => {
-                    priv_state.last_error =
-                        CString::new("jpeg12_read_scanlines: no source").unwrap_or_default();
-                    return 0;
-                }
-            };
-            if let Err(e) = hp_take_or_init_12(priv_state, &bytes) {
-                priv_state.last_error =
-                    CString::new(format!("jpeg12_read_scanlines: {e}")).unwrap_or_default();
+        match hp_take_or_init_12(priv_state) {
+            Ok(true) => {}
+            Ok(false) => return 0,
+            Err(failure) => {
+                failure.raise(cinfo);
                 return 0;
             }
         }
-        let crop: Option<CropWindow> = priv_state.high_precision.crop12;
+        let crop: Option<CropWindow> = priv_state.crop;
         let dec: &mut Decoded12 = priv_state
             .high_precision
             .dec12
             .as_mut()
-            .expect("just inserted above");
+            .expect("decoded above");
         let window: CropWindow = crop_columns(crop, dec.width);
         if let Some(refusal) = published_row_refusal(
             c,
@@ -6695,33 +7061,42 @@ pub unsafe extern "C" fn jpeg12_read_scanlines(
 /// (`jdapistd.c`), in its order, for the `bits`-sample read entry point.
 ///
 /// First the precision: lossy data must be exactly `bits`; lossless data may
-/// be up to three bits narrower (9-12 for the 12-bit reads, 13-16 for the
-/// 16-bit ones). Then the state: upstream reads only in `DSTATE_SCANNING`, the
-/// state a *successful* `jpeg_start_decompress` leaves. Before it, the
-/// published row is not this request's: a refused start publishes the refused
-/// request's row and leaves the state alone, and a reused handle still
-/// publishes the previous image's row after the next header.
-fn high_precision_read_refusal(
+/// be narrower (2-8 for the 8-bit reads, 9-12 for the 12-bit ones, 13-16 for
+/// the 16-bit ones). Then the state: upstream reads only in
+/// `DSTATE_SCANNING`, the state a *successful* `jpeg_start_decompress` leaves.
+/// Before it, the published row is not this request's: a refused start
+/// publishes the refused request's row and leaves the state alone, and a
+/// reused handle still publishes the previous image's row after the next
+/// header. The 8-bit reads had neither check until P4-353.
+///
+/// A start that accepted raw data leaves `DSTATE_RAW_OK` upstream. It has
+/// published no row either, so it counts as that state here, whatever
+/// `global_state` says.
+fn scanline_read_refusal(
     c: &JpegDecompressPublic,
-    lossless: bool,
+    priv_state: &DecompressPrivate,
     bits: c_int,
     entry_point: &'static str,
 ) -> Option<RowRefusal> {
-    let precision_matches: bool = if lossless {
-        (bits - 3..=bits).contains(&c.data_precision)
-    } else {
-        c.data_precision == bits
+    let narrowest: c_int = match (priv_state.is_lossless, bits) {
+        (false, _) => bits,
+        (true, 8) => 2,
+        (true, _) => bits - 3,
     };
-    if !precision_matches {
+    if !(narrowest..=bits).contains(&c.data_precision) {
         return Some(RowRefusal {
             code: JERR_BAD_PRECISION,
             parm: Some(c.data_precision),
             context: entry_point,
         });
     }
-    (c.global_state != DSTATE_SCANNING).then_some(RowRefusal {
+    let state: c_int = match c.global_state {
+        DSTATE_SCANNING if priv_state.raw_accepted => DSTATE_RAW_OK,
+        state => state,
+    };
+    (state != DSTATE_SCANNING).then_some(RowRefusal {
         code: JERR_BAD_STATE,
-        parm: Some(c.global_state),
+        parm: Some(state),
         context: entry_point,
     })
 }
@@ -6731,9 +7106,9 @@ fn high_precision_read_refusal(
 ///
 /// `jpeg_start_decompress` publishes exactly the decode's row, and
 /// `jpeg12_crop_scanline` narrows both together, so this holds the copy to the
-/// published fields whatever changed them since: `jpeg_calc_output_dimensions`
-/// called again after start with another request (upstream refuses that call
-/// with `JERR_BAD_STATE`), or a source replaced under a started decompressor.
+/// published fields whatever changed them since: `jpeg_core_output_dimensions`
+/// called again after start with another request, or a source replaced under a
+/// started decompressor.
 fn published_row_refusal(
     c: &JpegDecompressPublic,
     copied_samples: usize,
@@ -6747,8 +7122,8 @@ fn published_row_refusal(
     })
 }
 
-/// The columns a 12-bit read copies: the crop window, clamped to the decode
-/// it applies to (it may have been recorded against the frame's width, before
+/// The columns a read copies: the crop window, clamped to the decode it
+/// applies to (it may have been recorded against the published width, before
 /// there was a decode to measure), or the whole row.
 fn crop_columns(crop: Option<CropWindow>, decoded_width: usize) -> CropWindow {
     match crop {
@@ -6815,7 +7190,7 @@ pub unsafe extern "C" fn jpeg12_skip_scanlines(
     cinfo: *mut c_void,
     num_lines: JDimension,
 ) -> JDimension {
-    crate::unwind_guard!(0, {
+    crate::unwind_guard!(raise cinfo, 0, {
         let c: &mut JpegDecompressPublic = match unsafe { cinfo_mut(cinfo) } {
             Some(c) => c,
             None => return 0,
@@ -6843,7 +7218,7 @@ pub unsafe extern "C" fn jpeg12_skip_scanlines(
 /// (`jdapistd.c` `jpeg_crop_scanline`). Unlike upstream, the offset is not
 /// widened to an iMCU boundary, so the caller's values stand (P4-98).
 ///
-/// Upstream's guards run first, in its order (see [`crop12_refusal`]): the
+/// Upstream's guards run first, in its order (see [`crop_refusal`]): the
 /// crop is allowed only between `jpeg_start_decompress` and the first read,
 /// on 12-bit lossy scanline output, for a window inside the current
 /// `output_width`. A request for the whole current width changes nothing.
@@ -6866,7 +7241,7 @@ pub unsafe extern "C" fn jpeg12_crop_scanline(
     xoffset: *mut JDimension,
     width: *mut JDimension,
 ) {
-    crate::unwind_guard!((), {
+    crate::unwind_guard!(raise cinfo, (), {
         // SAFETY: caller-supplied pointers, read only when neither is NULL.
         // Read before `cinfo` is borrowed, so the read cannot invalidate that
         // borrow if a caller points one of them into its own decompressor.
@@ -6884,81 +7259,79 @@ pub unsafe extern "C" fn jpeg12_crop_scanline(
             Some(p) => p,
             None => return,
         };
-        let (x, w): CropRequest = match crop12_refusal(c, priv_state.is_lossless, requested) {
-            Ok(window) => window,
-            Err(refusal) => {
-                record_classic_error(
-                    &mut priv_state.last_error,
-                    refusal.context,
-                    refusal.code,
-                    refusal.parm,
-                )
-                .raise(cinfo);
-                return;
-            }
-        };
-        // "No need to do anything if the caller wants the entire width."
-        if w == c.output_width {
-            return;
+        if let Err(refusal) = crop_rows(c, priv_state, 12, requested, "jpeg12_crop_scanline") {
+            record_classic_error(
+                &mut priv_state.last_error,
+                refusal.context,
+                refusal.code,
+                refusal.parm,
+            )
+            .raise(cinfo);
         }
-        priv_state.high_precision.crop12 = Some(CropWindow {
-            x: x as usize,
-            width: w as usize,
-        });
-        c.output_width = w;
     })
 }
 
-/// A `jpeg12_crop_scanline` request: `(xoffset, width)`.
+/// A crop request as the caller passes it: `(xoffset, width)`.
 type CropRequest = (JDimension, JDimension);
 
+/// Record the caller's crop for the `bits`-sample rows and publish its width,
+/// or return the refusal for the entry point to raise.
+fn crop_rows(
+    c: &mut JpegDecompressPublic,
+    priv_state: &mut DecompressPrivate,
+    bits: c_int,
+    requested: Option<CropRequest>,
+    entry_point: &'static str,
+) -> Result<(), RowRefusal> {
+    let (x, w): CropRequest =
+        crop_refusal(c, priv_state.is_lossless, bits, requested, entry_point)?;
+    // "No need to do anything if the caller wants the entire width."
+    if w == c.output_width {
+        return Ok(());
+    }
+    priv_state.crop = Some(CropWindow {
+        x: x as usize,
+        width: w as usize,
+    });
+    c.output_width = w;
+    Ok(())
+}
+
 /// Upstream's `jpeg_crop_scanline` guards (`jdapistd.c`), in its order:
-/// the precision (`JERR_BAD_PRECISION`; the 8- and 16-bit reads copy whole
-/// rows), lossless or raw-data output (`JERR_NOTIMPL`), the state — only
-/// after a successful start and before the first read (`JERR_BAD_STATE`) —
-/// the out-parameters (`JERR_BAD_CROP_SPEC`), and a window inside the current
-/// `output_width` (`JERR_WIDTH_OVERFLOW`). Upstream checks a later crop
-/// against the width the previous one published, and so does this.
-fn crop12_refusal(
+/// the precision (`JERR_BAD_PRECISION`; the entry point crops `bits`-sample
+/// rows only, and there is none for 16), lossless or raw-data output
+/// (`JERR_NOTIMPL`), the state — only after a successful start and before the
+/// first read (`JERR_BAD_STATE`) — the out-parameters (`JERR_BAD_CROP_SPEC`),
+/// and a window inside the current `output_width` (`JERR_WIDTH_OVERFLOW`).
+/// Upstream checks a later crop against the width the previous one published,
+/// and so does this.
+fn crop_refusal(
     c: &JpegDecompressPublic,
     lossless: bool,
+    bits: c_int,
     requested: Option<CropRequest>,
+    entry_point: &'static str,
 ) -> Result<CropRequest, RowRefusal> {
-    if c.data_precision != 12 {
-        return Err(RowRefusal {
-            code: JERR_BAD_PRECISION,
-            parm: Some(c.data_precision),
-            context: "jpeg12_crop_scanline: the data is not 12-bit",
-        });
+    let refusal = |code: c_int, parm: Option<c_int>| RowRefusal {
+        code,
+        parm,
+        context: entry_point,
+    };
+    if c.data_precision != bits {
+        return Err(refusal(JERR_BAD_PRECISION, Some(c.data_precision)));
     }
     if lossless || c.raw_data_out != 0 {
-        return Err(RowRefusal {
-            code: JERR_NOTIMPL,
-            parm: None,
-            context: "jpeg12_crop_scanline: lossless and raw-data output cannot be cropped",
-        });
+        return Err(refusal(JERR_NOTIMPL, None));
     }
     let started: bool = c.global_state == DSTATE_SCANNING || c.global_state == DSTATE_BUFIMAGE;
     if !started || c.output_scanline != 0 {
-        return Err(RowRefusal {
-            code: JERR_BAD_STATE,
-            parm: Some(c.global_state),
-            context: "jpeg12_crop_scanline",
-        });
+        return Err(refusal(JERR_BAD_STATE, Some(c.global_state)));
     }
     let Some((x, w)) = requested else {
-        return Err(RowRefusal {
-            code: JERR_BAD_CROP_SPEC,
-            parm: None,
-            context: "jpeg12_crop_scanline",
-        });
+        return Err(refusal(JERR_BAD_CROP_SPEC, None));
     };
     if w == 0 || u64::from(x) + u64::from(w) > u64::from(c.output_width) {
-        return Err(RowRefusal {
-            code: JERR_WIDTH_OVERFLOW,
-            parm: None,
-            context: "jpeg12_crop_scanline",
-        });
+        return Err(refusal(JERR_WIDTH_OVERFLOW, None));
     }
     Ok((x, w))
 }
@@ -6976,8 +7349,8 @@ fn crop12_refusal(
 /// from a YCCK-coded one, which return the stored samples where upstream
 /// refuses them (P4-64); the RGB layouts other than `JCS_RGB`/`JCS_EXT_RGB`,
 /// which upstream reorders into, are refused (P4-98). A 13-15-bit lossless
-/// frame starts but is not decoded yet: the read returns 0 without
-/// `error_exit` (P4-300).
+/// frame starts but is not decoded here yet, so its first read raises
+/// (P4-300).
 ///
 /// # Safety
 ///
@@ -6993,7 +7366,7 @@ pub unsafe extern "C" fn jpeg16_read_scanlines(
     scanlines: *mut *mut u16,
     max_lines: JDimension,
 ) -> JDimension {
-    crate::unwind_guard!(0, {
+    crate::unwind_guard!(raise cinfo, 0, {
         let c: &mut JpegDecompressPublic = match unsafe { cinfo_mut(cinfo) } {
             Some(c) => c,
             None => return 0,
@@ -7003,9 +7376,7 @@ pub unsafe extern "C" fn jpeg16_read_scanlines(
             Some(p) => p,
             None => return 0,
         };
-        if let Some(refusal) =
-            high_precision_read_refusal(c, priv_state.is_lossless, 16, "jpeg16_read_scanlines")
-        {
+        if let Some(refusal) = scanline_read_refusal(c, priv_state, 16, "jpeg16_read_scanlines") {
             record_classic_error(
                 &mut priv_state.last_error,
                 refusal.context,
@@ -7018,19 +7389,11 @@ pub unsafe extern "C" fn jpeg16_read_scanlines(
         if scanlines.is_null() || max_lines == 0 {
             return 0;
         }
-        if priv_state.high_precision.dec16.is_none() {
-            // As in `jpeg12_read_scanlines`: dropped before any `error_exit`.
-            let bytes: Vec<u8> = match priv_state.source.as_bytes() {
-                Some(b) => b.to_vec(),
-                None => {
-                    priv_state.last_error =
-                        CString::new("jpeg16_read_scanlines: no source").unwrap_or_default();
-                    return 0;
-                }
-            };
-            if let Err(e) = hp_take_or_init_16(priv_state, &bytes) {
-                priv_state.last_error =
-                    CString::new(format!("jpeg16_read_scanlines: {e}")).unwrap_or_default();
+        match hp_take_or_init_16(priv_state) {
+            Ok(true) => {}
+            Ok(false) => return 0,
+            Err(failure) => {
+                failure.raise(cinfo);
                 return 0;
             }
         }
@@ -7038,7 +7401,7 @@ pub unsafe extern "C" fn jpeg16_read_scanlines(
             .high_precision
             .dec16
             .as_mut()
-            .expect("just inserted above");
+            .expect("decoded above");
         let row_samples: usize = dec.width * dec.num_components;
         if let Some(refusal) = published_row_refusal(c, row_samples, "jpeg16_read_scanlines") {
             record_classic_error(
@@ -7078,15 +7441,6 @@ pub unsafe extern "C" fn jpeg16_read_scanlines(
         produced
     })
 }
-
-// ---------------------------------------------------------------------------
-// Apply horizontal crop requested by `jpeg_crop_scanline` when serving
-// rows out of `jpeg_read_scanlines`. This is a no-op when no crop is
-// active; otherwise every row emitted is narrowed to `[crop_x,
-// crop_x+crop_width)`.
-// ---------------------------------------------------------------------------
-
-// (implementation hook — see `jpeg_read_scanlines` edit below.)
 
 // ---------------------------------------------------------------------------
 // Raw-data decode entry points.
@@ -7171,14 +7525,142 @@ fn raw_copy_extents(
         .collect()
 }
 
+/// True when the coefficient arrays hold at least the blocks that the header
+/// gave each component. The arrays carry no size of their own: the application
+/// indexes them by `comp_info`, and may write to them.
+///
+/// They do, unless the source was replaced after the header was read. Upstream
+/// then reads the new bytes as the rest of the old file, meets their SOI marker
+/// and raises `JERR_SOI_DUPLICATE`; here they are read as the file they are,
+/// and the arrays of a smaller one were handed out (P4-353). Without a header
+/// there is no `comp_info` to index by; that call is P4-163.
+fn coefficients_cover_header(
+    header: &[JpegComponentInfoPublic],
+    read: &libjpeg_turbo_rs::JpegCoefficients,
+) -> bool {
+    header.is_empty()
+        || header.len() == read.components.len()
+            && header.iter().zip(&read.components).all(|(named, array)| {
+                named.width_in_blocks as usize <= array.blocks_x
+                    && named.height_in_blocks as usize <= array.blocks_y
+            })
+}
+
+/// `Some` when a raw-data read has no planes to give (P4-353). As upstream
+/// (`jdapistd.c` `_jpeg_read_raw_data`), after the precision, which each read
+/// checks itself:
+///
+/// - A lossless frame has no DCT blocks. The start switches its raw-data
+///   output off, but an application can switch it on again while the start
+///   waits for input, or during a buffered-image output.
+/// - No raw-data output is running. Only `DSTATE_RAW_OK` passes, so a refused
+///   start, whose request the planes would not match, leaves nothing to read.
+///   A buffered-image start whose body is still draining publishes
+///   `DSTATE_SCANNING` whatever `raw_data_out` says (P4-13), so that counts
+///   too.
+///
+/// And beyond upstream, whose planes are scaled: the start accepted rows at
+/// another scale, and the planes are the unscaled ones (P4-307).
+fn raw_read_refusal(
+    c: &JpegDecompressPublic,
+    priv_state: &DecompressPrivate,
+    entry_point: &'static str,
+) -> Option<RowRefusal> {
+    if priv_state.is_lossless {
+        return Some(RowRefusal {
+            code: JERR_NOTIMPL,
+            parm: None,
+            context: "raw-data read: a lossless frame has no DCT blocks",
+        });
+    }
+    let deferred: bool =
+        c.global_state == DSTATE_SCANNING && c.buffered_image != 0 && c.raw_data_out != 0;
+    if c.global_state != DSTATE_RAW_OK && !deferred {
+        return Some(RowRefusal {
+            code: JERR_BAD_STATE,
+            parm: Some(c.global_state),
+            context: entry_point,
+        });
+    }
+    let scaled: bool = priv_state
+        .row_request
+        .is_some_and(|request: RowRequest| request.scale.block_size() != DCTSIZE);
+    scaled.then_some(RowRefusal {
+        code: JERR_NOTIMPL,
+        parm: None,
+        context: "raw-data read: raw-data output is not scaled (P4-307)",
+    })
+}
+
+/// `Some` when a plane holds more than the header said. The caller sized its
+/// rows from `comp_info`, `width_in_blocks * DCTSIZE` samples in each of
+/// `height_in_blocks * DCTSIZE` rows, and `extents` are the `(samples, rows)`
+/// about to be copied ([`raw_copy_extents`]).
+///
+/// The two are the same, unless the source was replaced after the header was
+/// read. Upstream then decodes the new bytes into the old geometry; here they
+/// are decoded as the image they are, and a larger one was copied past the
+/// caller's rows (P4-353).
+fn raw_extent_refusal(
+    comp_info: &[JpegComponentInfoPublic],
+    extents: &[(usize, usize)],
+    entry_point: &'static str,
+) -> Option<RowRefusal> {
+    let fits: bool = comp_info.len() == extents.len()
+        && comp_info
+            .iter()
+            .zip(extents)
+            .all(|(comp, &(samples, rows))| {
+                samples <= comp.width_in_blocks as usize * DCTSIZE
+                    && rows <= comp.height_in_blocks as usize * DCTSIZE
+            });
+    (!fits).then_some(RowRefusal {
+        code: JERR_BUFFER_SIZE,
+        parm: None,
+        context: entry_point,
+    })
+}
+
+/// Decode the planes for `jpeg_read_raw_data`, unless an earlier read did. The
+/// entry point raises the failure, as after [`hp_take_or_init_12`].
+fn raw_take_or_init_8(priv_state: &mut DecompressPrivate) -> Result<(), ClassicRaise> {
+    const ENTRY_POINT: &str = "jpeg_read_raw_data";
+    if priv_state.raw_image_cache.is_some() {
+        return Ok(());
+    }
+    let bytes: &[u8] = source_of_read(&priv_state.source, &mut priv_state.last_error, ENTRY_POINT)?;
+    let raw: libjpeg_turbo_rs::RawImage = libjpeg_turbo_rs::decompress_raw(bytes)
+        .map_err(|e| record_native_error(&mut priv_state.last_error, ENTRY_POINT, &e))?;
+    priv_state.raw_rows_consumed = vec![0usize; raw.num_components];
+    priv_state.raw_image_cache = Some(raw);
+    Ok(())
+}
+
+/// As [`raw_take_or_init_8`], for `jpeg12_read_raw_data`.
+fn raw_take_or_init_12(priv_state: &mut DecompressPrivate) -> Result<(), ClassicRaise> {
+    const ENTRY_POINT: &str = "jpeg12_read_raw_data";
+    if priv_state.raw_image_cache_12.is_some() {
+        return Ok(());
+    }
+    let bytes: &[u8] = source_of_read(&priv_state.source, &mut priv_state.last_error, ENTRY_POINT)?;
+    let raw: libjpeg_turbo_rs::raw_data_12::RawImage12 =
+        libjpeg_turbo_rs::raw_data_12::decompress_raw_12(bytes)
+            .map_err(|e| record_native_error(&mut priv_state.last_error, ENTRY_POINT, &e))?;
+    priv_state.raw_rows_consumed = vec![0usize; raw.num_components];
+    priv_state.raw_image_cache_12 = Some(raw);
+    Ok(())
+}
+
 /// `jpeg_read_raw_data(cinfo, data, max_lines) -> JDIMENSION`.
 ///
 /// Delivers one iMCU row of raw component-plane data per call.
-/// Supports 8-bit baseline and progressive JPEGs only. Returns 0 and
-/// sets `last_error` for 12-bit streams, a missing source or data pointer,
-/// or a decode failure. It has no lossless check of its own, where upstream
-/// raises `JERR_NOTIMPL` (`jdapistd.c:698-699`, P4-102). A `max_lines` too
-/// small for one full iMCU row also goes to `error_exit` with
+/// Supports 8-bit baseline and progressive JPEGs only. Returns 0 while the
+/// source is suspended, behind the last row, and for a NULL `data`. Everything
+/// else goes to `error_exit`: a decode that fails, another precision with
+/// `JERR_BAD_PRECISION`, a lossless frame and a scaled start with
+/// `JERR_NOTIMPL`, a read outside a raw-data output with `JERR_BAD_STATE` (see
+/// [`raw_read_refusal`]), and a `max_lines` too small for one full iMCU row, or
+/// planes larger than the header's (see [`raw_extent_refusal`]), with
 /// `JERR_BUFFER_SIZE`.
 ///
 /// # Safety
@@ -7195,7 +7677,7 @@ pub unsafe extern "C" fn jpeg_read_raw_data(
     data: *mut *mut *mut u8,
     max_lines: JDimension,
 ) -> JDimension {
-    crate::unwind_guard!(0, {
+    crate::unwind_guard!(raise cinfo, 0, {
         let c: &mut JpegDecompressPublic = match unsafe { cinfo_mut(cinfo) } {
             Some(c) => c,
             None => return 0,
@@ -7206,11 +7688,26 @@ pub unsafe extern "C" fn jpeg_read_raw_data(
             None => return 0,
         };
 
-        // Reject unsupported precision (12-bit, 16-bit).
+        // 8-bit gate: 12-bit callers should use `jpeg12_read_raw_data`.
         if c.data_precision > 8 {
-            priv_state.last_error = CString::new(
-            "jpeg_read_raw_data: only 8-bit precision is supported; use jpeg12_read_raw_data for 12-bit"
-        ).unwrap_or_default();
+            record_classic_error(
+                &mut priv_state.last_error,
+                "jpeg_read_raw_data",
+                JERR_BAD_PRECISION,
+                Some(c.data_precision),
+            )
+            .raise(cinfo);
+            return 0;
+        }
+
+        if let Some(refusal) = raw_read_refusal(c, priv_state, "jpeg_read_raw_data") {
+            record_classic_error(
+                &mut priv_state.last_error,
+                refusal.context,
+                refusal.code,
+                refusal.parm,
+            )
+            .raise(cinfo);
             return 0;
         }
 
@@ -7269,32 +7766,13 @@ pub unsafe extern "C" fn jpeg_read_raw_data(
         }
 
         // Lazy materialisation: decode the whole stream on the first call.
-        if priv_state.raw_image_cache.is_none() {
-            let bytes: &[u8] = match priv_state.source.as_bytes() {
-                Some(b) => b,
-                None => {
-                    priv_state.last_error =
-                        CString::new("jpeg_read_raw_data: no source").unwrap_or_default();
-                    return 0;
-                }
-            };
-            match libjpeg_turbo_rs::decompress_raw(bytes) {
-                Ok(raw) => {
-                    let ncomp: usize = raw.num_components;
-                    priv_state.raw_rows_consumed = vec![0usize; ncomp];
-                    priv_state.raw_image_cache = Some(raw);
-                }
-                Err(e) => {
-                    priv_state.last_error =
-                        CString::new(format!("jpeg_read_raw_data: decompress_raw failed: {e}"))
-                            .unwrap_or_default();
-                    return 0;
-                }
-            }
+        if let Err(failure) = raw_take_or_init_8(priv_state) {
+            failure.raise(cinfo);
+            return 0;
         }
 
         let raw: &libjpeg_turbo_rs::RawImage =
-            priv_state.raw_image_cache.as_ref().expect("just set");
+            priv_state.raw_image_cache.as_ref().expect("decoded above");
         let num_components: usize = raw.num_components;
 
         // Build a local snapshot of plane sizes before the mutable borrow.
@@ -7303,32 +7781,34 @@ pub unsafe extern "C" fn jpeg_read_raw_data(
         let copy_extents: Vec<(usize, usize)> =
             raw_copy_extents(raw.width, raw.height, &plane_widths, &plane_heights);
 
-        // Number of `v_samp_factor` values comes from the public `comp_info` array
-        // populated by `jpeg_read_header`.
-        let comp_info_slice: &[JpegComponentInfoPublic] =
+        // The public `comp_info` array, which `jpeg_read_header` populated.
+        let comp_info: &[JpegComponentInfoPublic] =
             if c.comp_info.is_null() || c.num_components as usize != num_components {
-                // Fallback: derive v_samp_factor from plane height ratios when
-                // comp_info is unavailable (unusual but defensive).
                 &[]
             } else {
+                // SAFETY: `jpeg_read_header` points `comp_info` at
+                // `DecompressPrivate::comp_info_storage`, which holds
+                // `num_components` entries.
                 unsafe { std::slice::from_raw_parts(c.comp_info, num_components) }
             };
+        if let Some(refusal) = raw_extent_refusal(comp_info, &copy_extents, "jpeg_read_raw_data") {
+            // `error_exit` may jump out of this frame (P4-302).
+            drop((plane_widths, plane_heights, copy_extents));
+            record_classic_error(
+                &mut priv_state.last_error,
+                refusal.context,
+                refusal.code,
+                refusal.parm,
+            )
+            .raise(cinfo);
+            return 0;
+        }
 
         // For each component, copy `comp_v_samp_factor * dct_size` rows of
         // `copy_width` samples into the caller's row pointers, stopping at the
         // block-aligned extent the caller sized them to (P4-195).
-        for comp_idx in 0..num_components {
-            // Derive v_samp_factor for this component.
-            let vsf: usize = if comp_idx < comp_info_slice.len() {
-                comp_info_slice[comp_idx].v_samp_factor.max(1) as usize
-            } else {
-                // Fallback: use plane height proportional to luma.
-                // For 4:2:0 luma=max_vsf, chroma=max_vsf/2.
-                let luma_h: usize = plane_heights.first().copied().unwrap_or(1);
-                let this_h: usize = plane_heights.get(comp_idx).copied().unwrap_or(1);
-                // v_samp_factor ≈ max_vsf * this_h / luma_h, clamped ≥ 1.
-                ((max_vsf * this_h + luma_h / 2) / luma_h).max(1)
-            };
+        for (comp_idx, component) in comp_info.iter().enumerate() {
+            let vsf: usize = component.v_samp_factor.max(1) as usize;
             let rows_this_call: usize = vsf * dct_size;
             let plane_width: usize = plane_widths.get(comp_idx).copied().unwrap_or(0);
             let (copy_width, copy_height): (usize, usize) =
@@ -7361,7 +7841,8 @@ pub unsafe extern "C" fn jpeg_read_raw_data(
                 let src_slice: &[u8] = &src_plane[src_offset..src_offset + copy_width];
                 // SAFETY: the source is a checked slice of `copy_width`
                 // samples; the caller sized each row to `width_in_blocks *
-                // DCTSIZE` samples, which `copy_width` is (P4-195).
+                // DCTSIZE` samples, which `copy_width` does not exceed
+                // (`raw_extent_refusal`).
                 unsafe {
                     std::ptr::copy_nonoverlapping(src_slice.as_ptr(), dst_row_ptr, copy_width);
                 }
@@ -7388,12 +7869,12 @@ pub unsafe extern "C" fn jpeg_read_raw_data(
 /// on the first call and copies subsequent iMCU rows out of the
 /// cached planes.
 ///
-/// Returns 0 (and populates `priv_state.last_error`) on precondition
-/// failures: wrong precision, missing data pointer, `max_lines`
-/// smaller than one iMCU row, or a Rust-side decode error. A wrong
-/// precision and a too-small `max_lines` also go to `error_exit`
-/// (`JERR_BAD_PRECISION`, `JERR_BUFFER_SIZE`). Returns
-/// `max_v_samp_factor * DCT_v_scaled_size` rows on success.
+/// Returns `max_v_samp_factor * DCT_v_scaled_size` rows on success, and 0 as
+/// `jpeg_read_raw_data` does. Everything else goes to `error_exit`: a decode
+/// that fails, a wrong precision, a lossless frame, a read outside a raw-data
+/// output, and a too-small `max_lines` or planes larger than the header's
+/// (`JERR_BAD_PRECISION`, `JERR_NOTIMPL`, `JERR_BAD_STATE`,
+/// `JERR_BUFFER_SIZE`).
 ///
 /// # Safety
 ///
@@ -7409,7 +7890,7 @@ pub unsafe extern "C" fn jpeg12_read_raw_data(
     data: *mut *mut *mut i16,
     max_lines: JDimension,
 ) -> JDimension {
-    crate::unwind_guard!(0, {
+    crate::unwind_guard!(raise cinfo, 0, {
         let c: &mut JpegDecompressPublic = match unsafe { cinfo_mut(cinfo) } {
             Some(c) => c,
             None => return 0,
@@ -7432,6 +7913,27 @@ pub unsafe extern "C" fn jpeg12_read_raw_data(
             // `error_exit`, so a C consumer saw only a FALSE/0 return.
             invoke_error_exit(cinfo, JERR_BAD_PRECISION);
             return 0;
+        }
+
+        if let Some(refusal) = raw_read_refusal(c, priv_state, "jpeg12_read_raw_data") {
+            record_classic_error(
+                &mut priv_state.last_error,
+                refusal.context,
+                refusal.code,
+                refusal.parm,
+            )
+            .raise(cinfo);
+            return 0;
+        }
+
+        // As in `jpeg_read_raw_data`: 0 while the source is suspended.
+        match finish_body_drain(c, priv_state) {
+            Ok(true) => {}
+            Ok(false) => return 0,
+            Err(failure) => {
+                failure.raise(cinfo);
+                return 0;
+            }
         }
 
         // EOF sentinel: output_scanline >= output_height → return 0
@@ -7464,33 +7966,13 @@ pub unsafe extern "C" fn jpeg12_read_raw_data(
             return 0;
         }
 
-        if priv_state.raw_image_cache_12.is_none() {
-            let bytes: &[u8] = match priv_state.source.as_bytes() {
-                Some(b) => b,
-                None => {
-                    priv_state.last_error =
-                        CString::new("jpeg12_read_raw_data: no source").unwrap_or_default();
-                    return 0;
-                }
-            };
-            match libjpeg_turbo_rs::raw_data_12::decompress_raw_12(bytes) {
-                Ok(raw) => {
-                    let ncomp: usize = raw.num_components;
-                    priv_state.raw_rows_consumed = vec![0usize; ncomp];
-                    priv_state.raw_image_cache_12 = Some(raw);
-                }
-                Err(e) => {
-                    priv_state.last_error = CString::new(format!(
-                        "jpeg12_read_raw_data: decompress_raw_12 failed: {e}"
-                    ))
-                    .unwrap_or_default();
-                    return 0;
-                }
-            }
+        if let Err(failure) = raw_take_or_init_12(priv_state) {
+            failure.raise(cinfo);
+            return 0;
         }
 
         let raw: &libjpeg_turbo_rs::raw_data_12::RawImage12 =
-            priv_state.raw_image_cache_12.as_ref().expect("just set");
+            priv_state.raw_image_cache_12.as_ref().expect("decoded above");
         let num_components: usize = raw.num_components;
 
         let plane_widths: Vec<usize> = raw.plane_widths.clone();
@@ -7498,21 +7980,29 @@ pub unsafe extern "C" fn jpeg12_read_raw_data(
         let copy_extents: Vec<(usize, usize)> =
             raw_copy_extents(raw.width, raw.height, &plane_widths, &plane_heights);
 
-        let comp_info_slice: &[JpegComponentInfoPublic] =
+        let comp_info: &[JpegComponentInfoPublic] =
             if c.comp_info.is_null() || c.num_components as usize != num_components {
                 &[]
             } else {
+                // SAFETY: as in `jpeg_read_raw_data`.
                 unsafe { std::slice::from_raw_parts(c.comp_info, num_components) }
             };
+        if let Some(refusal) = raw_extent_refusal(comp_info, &copy_extents, "jpeg12_read_raw_data")
+        {
+            // `error_exit` may jump out of this frame (P4-302).
+            drop((plane_widths, plane_heights, copy_extents));
+            record_classic_error(
+                &mut priv_state.last_error,
+                refusal.context,
+                refusal.code,
+                refusal.parm,
+            )
+            .raise(cinfo);
+            return 0;
+        }
 
-        for comp_idx in 0..num_components {
-            let vsf: usize = if comp_idx < comp_info_slice.len() {
-                comp_info_slice[comp_idx].v_samp_factor.max(1) as usize
-            } else {
-                let luma_h: usize = plane_heights.first().copied().unwrap_or(1);
-                let this_h: usize = plane_heights.get(comp_idx).copied().unwrap_or(1);
-                ((max_vsf * this_h + luma_h / 2) / luma_h).max(1)
-            };
+        for (comp_idx, component) in comp_info.iter().enumerate() {
+            let vsf: usize = component.v_samp_factor.max(1) as usize;
             let rows_this_call: usize = vsf * dct_size;
             let plane_width: usize = plane_widths.get(comp_idx).copied().unwrap_or(0);
             let (copy_width, copy_height): (usize, usize) =
@@ -7544,8 +8034,9 @@ pub unsafe extern "C" fn jpeg12_read_raw_data(
                 let src_slice: &[i16] = &src_plane[src_offset..src_offset + copy_width];
                 // SAFETY: the source is a checked slice of `copy_width` i16
                 // samples; the caller sized each row to `width_in_blocks *
-                // DCTSIZE` items, which `copy_width` is (P4-195). The count
-                // is in *items*, so the byte span is twice it.
+                // DCTSIZE` items, which `copy_width` does not exceed
+                // (`raw_extent_refusal`). The count is in *items*, so the
+                // byte span is twice it.
                 unsafe {
                     std::ptr::copy_nonoverlapping(src_slice.as_ptr(), dst_row_ptr, copy_width);
                 }
@@ -7678,7 +8169,7 @@ fn promote_to_scanning_after_eoi(c: &mut JpegDecompressPublic) {
 /// error value rather than dereferenced.
 #[no_mangle]
 pub unsafe extern "C" fn jpeg_consume_input(cinfo: *mut c_void) -> c_int {
-    crate::unwind_guard!(JPEG_SUSPENDED, {
+    crate::unwind_guard!(raise cinfo, JPEG_SUSPENDED, {
         let c: &mut JpegDecompressPublic = match unsafe { cinfo_mut(cinfo) } {
             Some(c) => c,
             None => return JPEG_SUSPENDED,
@@ -7903,7 +8394,7 @@ pub unsafe extern "C" fn jpeg_consume_input(cinfo: *mut c_void) -> c_int {
 /// error value rather than dereferenced.
 #[no_mangle]
 pub unsafe extern "C" fn jpeg_input_complete(cinfo: *mut c_void) -> CBoolean {
-    crate::unwind_guard!(0, {
+    crate::unwind_guard!(raise cinfo, 0, {
         let c: &mut JpegDecompressPublic = match unsafe { cinfo_mut(cinfo) } {
             Some(c) => c,
             None => return 0,
@@ -7966,7 +8457,7 @@ pub unsafe extern "C" fn jpeg_input_complete(cinfo: *mut c_void) -> CBoolean {
 /// error value rather than dereferenced.
 #[no_mangle]
 pub unsafe extern "C" fn jpeg_has_multiple_scans(cinfo: *mut c_void) -> CBoolean {
-    crate::unwind_guard!(0, {
+    crate::unwind_guard!(raise cinfo, 0, {
         let priv_ptr: *mut c_void = decompress_private_raw(cinfo);
         if let Some(p) = unsafe { priv_from_ptr(priv_ptr) } {
             if p.has_multiple_scans {
@@ -8001,7 +8492,7 @@ pub unsafe extern "C" fn jpeg_has_multiple_scans(cinfo: *mut c_void) -> CBoolean
 /// error value rather than dereferenced.
 #[no_mangle]
 pub unsafe extern "C" fn jpeg_start_output(cinfo: *mut c_void, scan_number: c_int) -> CBoolean {
-    crate::unwind_guard!(0, {
+    crate::unwind_guard!(raise cinfo, 0, {
         let c: &mut JpegDecompressPublic = match unsafe { cinfo_mut(cinfo) } {
             Some(c) => c,
             None => return 0,
@@ -8047,7 +8538,7 @@ pub unsafe extern "C" fn jpeg_start_output(cinfo: *mut c_void, scan_number: c_in
 /// error value rather than dereferenced.
 #[no_mangle]
 pub unsafe extern "C" fn jpeg_finish_output(cinfo: *mut c_void) -> CBoolean {
-    crate::unwind_guard!(0, {
+    crate::unwind_guard!(raise cinfo, 0, {
         let c: &mut JpegDecompressPublic = match unsafe { cinfo_mut(cinfo) } {
             Some(c) => c,
             None => return 0,
@@ -8198,7 +8689,7 @@ pub unsafe extern "C" fn jpeg_abort_decompress(cinfo: *mut c_void) {
         };
         let priv_ptr: *mut c_void = decompress_private_of(c);
         if let Some(p) = unsafe { priv_from_ptr(priv_ptr) } {
-            p.decoded = None;
+            p.drop_rows();
             // Unhook the foreign array from the global side table BEFORE
             // dropping the `CoefHandle` it was registered against; if we
             // dropped the handle first, a follow-up
@@ -8216,9 +8707,6 @@ pub unsafe extern "C" fn jpeg_abort_decompress(cinfo: *mut c_void) {
                 release_decompress_image_pool(cinfo, c.mem);
             }
             p.coefficients = None;
-            p.crop_active = false;
-            p.crop_xoffset = 0;
-            p.crop_width = 0;
             // Drop any source bytes bridged from the previous run so
             // `jpeg_read_header` re-bridges from the (possibly new)
             // `cinfo->src` next time. Also clear the bridge resume buffer
@@ -8252,14 +8740,6 @@ pub unsafe extern "C" fn jpeg_abort_decompress(cinfo: *mut c_void) {
             // markers — caught by the post-implementation review.
             c.marker_list = std::ptr::null_mut();
             p.marker_list_storage.clear();
-            // Drop the lazy raw-data caches; reuse on a new JPEG must
-            // re-materialise. Same rationale as the matching block in
-            // `jpeg_finish_decompress`.
-            p.raw_image_cache = None;
-            p.raw_image_cache_12 = None;
-            p.raw_rows_consumed.clear();
-            // As in `jpeg_finish_decompress`: the 12/16-bit decode state.
-            p.high_precision = HighPrecisionSlot::default();
         }
         c.global_state = DSTATE_START;
         c.output_scanline = 0;
@@ -8750,10 +9230,41 @@ const CSTATE_RAW_OK: c_int = 102;
 #[allow(dead_code)]
 const CSTATE_WRCOEFS: c_int = 103;
 
-// MAX_COMPONENTS per libjpeg is 10; we reserve 4 entries (enough for
-// Grayscale / RGB / YCbCr / CMYK / YCCK) because the shim never emits
-// more than 4-component JPEGs.
-const MAX_COMPS_OWNED: usize = 4;
+/// `MAX_COMPONENTS` (`jmorecfg.h`): the entries of a compressor's `comp_info`
+/// array, whatever the colour space (`jcparam.c:192-199`).
+///
+/// It says how much memory an application may write to, not how many components
+/// an image can have here. That is [`MAX_COMPS_IN_SCAN`], see
+/// [`refuse_component_count`]. The array once had room for that many entries,
+/// and applications that write to all ten overran it (P4-364).
+const MAX_COMPONENTS: usize = 10;
+
+/// What an entry of a compressor's component array holds until a colour space
+/// or the application gives it a component. C leaves its bytes undefined.
+const UNUSED_COMPONENT: JpegComponentInfoPublic = JpegComponentInfoPublic {
+    component_id: 0,
+    component_index: 0,
+    h_samp_factor: 0,
+    v_samp_factor: 0,
+    quant_tbl_no: 0,
+    dc_tbl_no: 0,
+    ac_tbl_no: 0,
+    width_in_blocks: 0,
+    height_in_blocks: 0,
+    dct_h_scaled_size: DCTSIZE as c_int,
+    dct_v_scaled_size: DCTSIZE as c_int,
+    downsampled_width: 0,
+    downsampled_height: 0,
+    component_needed: 0,
+    mcu_width: 0,
+    mcu_height: 0,
+    mcu_blocks: 0,
+    mcu_sample_width: 0,
+    last_col_width: 0,
+    last_row_height: 0,
+    quant_table: std::ptr::null_mut(),
+    dct_table: std::ptr::null_mut(),
+};
 
 /// libjpeg's `OUTPUT_BUF_SIZE` (jdatadst.c:41). It is the stdio staging size
 /// *and* the initial allocation `jpeg_mem_dest` makes when the caller supplies
@@ -8812,8 +9323,12 @@ struct CompressPrivate {
     pixels_u16: Vec<u16>,
     /// Data precision this buffer represents (8, 12, or 16).
     precision: u8,
-    /// Component owning storage for `comp_info[]`.
-    comp_info: Vec<JpegComponentInfoCompress>,
+    /// The component array this library allocated, if `cinfo->comp_info` was
+    /// NULL when a colour space needed one. Like upstream's, which is in the
+    /// permanent pool, it stays where it is until the compressor is destroyed.
+    /// Nothing reads the components from here: `cinfo->comp_info` may be an
+    /// array of the application's own.
+    comp_info: Option<PublishedBox<[JpegComponentInfoPublic; MAX_COMPONENTS]>>,
     quality: u8,
     subsampling: libjpeg_turbo_rs::Subsampling,
     /// Lossless predictor (0 = lossy mode).
@@ -8872,6 +9387,11 @@ struct CompressPrivate {
     /// are mutually exclusive on a single cinfo (selected by
     /// `data_precision`).
     raw_plane_buffers_12: Vec<Vec<i16>>,
+    /// The finished file while [`flush_file`] hands it to the destination
+    /// manager. If a callback leaves with `longjmp`, it stays until the next file
+    /// or `jpeg_destroy`. `jpeg_abort_compress` does not free it: a callback may
+    /// call that and return.
+    outgoing: Vec<u8>,
 }
 
 impl Default for CompressPrivate {
@@ -8882,7 +9402,7 @@ impl Default for CompressPrivate {
             pixels_u8: Vec::new(),
             pixels_u16: Vec::new(),
             precision: 8,
-            comp_info: Vec::new(),
+            comp_info: None,
             quality: 75,
             subsampling: libjpeg_turbo_rs::Subsampling::S420,
             lossless_predictor: 0,
@@ -8901,6 +9421,7 @@ impl Default for CompressPrivate {
             raw_plane_widths: Vec::new(),
             raw_plane_heights: Vec::new(),
             raw_plane_buffers_12: Vec::new(),
+            outgoing: Vec::new(),
         }
     }
 }
@@ -9175,7 +9696,7 @@ fn calc_compress_jpeg_dimensions(c: &mut JpegCompressPublic, lossless: bool) {
 /// error value rather than dereferenced.
 #[no_mangle]
 pub unsafe extern "C" fn jpeg_calc_jpeg_dimensions(cinfo: *mut c_void) {
-    crate::unwind_guard!((), {
+    crate::unwind_guard!(raise cinfo, (), {
         let c: &mut JpegCompressPublic = match unsafe { cinfo_compress_mut(cinfo) } {
             Some(c) => c,
             None => return,
@@ -9596,7 +10117,7 @@ fn dest_mgr_is_reusable(
 /// [Retained pointers](crate#pointer-contract).
 #[no_mangle]
 pub unsafe extern "C" fn jpeg_stdio_dest(cinfo: *mut c_void, outfile: *mut c_void) {
-    crate::unwind_guard!((), {
+    crate::unwind_guard!(raise cinfo, (), {
         let c: &mut JpegCompressPublic = match unsafe { cinfo_compress_mut(cinfo) } {
             Some(c) => c,
             None => return,
@@ -9648,7 +10169,7 @@ pub unsafe extern "C" fn jpeg_mem_dest(
     outbuffer: *mut *mut u8,
     outsize: *mut std::os::raw::c_ulong,
 ) {
-    crate::unwind_guard!((), {
+    crate::unwind_guard!(raise cinfo, (), {
         let c: &mut JpegCompressPublic = match unsafe { cinfo_compress_mut(cinfo) } {
             Some(c) => c,
             None => return,
@@ -9769,14 +10290,22 @@ fn install_dest_mgr(
     c.dest = mgr.cast::<JpegDestinationMgr>();
 }
 
-/// Propagate `comp_info[]` defaults for the current `jpeg_color_space`.
-/// Matches libjpeg `jpeg_set_colorspace` behavior for the subsampling
-/// factors (h/v samp) and table-selector defaults used by cjpeg.
+/// Give the first `num_components` entries of `comp_info[]` the defaults of the
+/// current `jpeg_color_space`, as `jcparam.c`'s `SET_COMP` does. The entries
+/// behind them keep what they hold.
+///
+/// The caller has set `num_components` to at most [`MAX_COMPONENTS`].
 fn apply_colorspace_defaults(c: &mut JpegCompressPublic, priv_state: &mut CompressPrivate) {
-    let n: usize = c.num_components as usize;
-    priv_state.comp_info.clear();
-    priv_state.comp_info.reserve(MAX_COMPS_OWNED);
-    for i in 0..n.min(MAX_COMPS_OWNED) {
+    // Only an array that is not there is allocated (jcparam.c:195). An
+    // application may bring its own before `jpeg_set_defaults`.
+    if c.comp_info.is_null() {
+        c.comp_info = priv_state
+            .comp_info
+            .get_or_insert_with(|| PublishedBox::new([UNUSED_COMPONENT; MAX_COMPONENTS]))
+            .as_ptr()
+            .cast::<JpegComponentInfoPublic>();
+    }
+    for i in 0..c.num_components as usize {
         // ID assignments follow libjpeg: 1..N for YCbCr/CMYK/RGB,
         // 'R','G','B' (= 82,71,66) for explicit JCS_RGB (libjpeg-turbo
         // accepts either, but matches the common `1..N` form here).
@@ -9790,6 +10319,7 @@ fn apply_colorspace_defaults(c: &mut JpegCompressPublic, priv_state: &mut Compre
                 _ => (i + 1) as c_int,
             },
             JCS_CMYK => (i + 1) as c_int,
+            JCS_UNKNOWN => i as c_int,
             _ => (i + 1) as c_int,
         };
         let (h, v): (c_int, c_int) = match (c.jpeg_color_space, i) {
@@ -9803,32 +10333,20 @@ fn apply_colorspace_defaults(c: &mut JpegCompressPublic, priv_state: &mut Compre
             (JCS_YCBCR, _) | (JCS_YCCK, _) => (1, 1, 1),
             _ => (0, 0, 0),
         };
-        priv_state.comp_info.push(JpegComponentInfoPublic {
-            component_id: id,
-            component_index: i as c_int,
-            h_samp_factor: h,
-            v_samp_factor: v,
-            quant_tbl_no: qt,
-            dc_tbl_no: dc,
-            ac_tbl_no: ac,
-            width_in_blocks: 0,
-            height_in_blocks: 0,
-            dct_h_scaled_size: 8,
-            dct_v_scaled_size: 8,
-            downsampled_width: 0,
-            downsampled_height: 0,
-            component_needed: 0,
-            mcu_width: 0,
-            mcu_height: 0,
-            mcu_blocks: 0,
-            mcu_sample_width: 0,
-            last_col_width: 0,
-            last_row_height: 0,
-            quant_table: std::ptr::null_mut(),
-            dct_table: std::ptr::null_mut(),
-        });
+        // SAFETY: `i < num_components <= MAX_COMPONENTS`, which is the length
+        // of the array above. An application's own array has at least
+        // `num_components` entries; upstream writes to the same ones.
+        unsafe {
+            let component: *mut JpegComponentInfoPublic = c.comp_info.add(i);
+            (*component).component_id = id;
+            (*component).component_index = i as c_int;
+            (*component).h_samp_factor = h;
+            (*component).v_samp_factor = v;
+            (*component).quant_tbl_no = qt;
+            (*component).dc_tbl_no = dc;
+            (*component).ac_tbl_no = ac;
+        }
     }
-    c.comp_info = priv_state.comp_info.as_mut_ptr();
 }
 
 /// `jpeg_default_colorspace(cinfo)` — pick the standard JPEG color space
@@ -9844,7 +10362,7 @@ fn apply_colorspace_defaults(c: &mut JpegCompressPublic, priv_state: &mut Compre
 /// error value rather than dereferenced.
 #[no_mangle]
 pub unsafe extern "C" fn jpeg_default_colorspace(cinfo: *mut c_void) {
-    crate::unwind_guard!((), {
+    crate::unwind_guard!(raise cinfo, (), {
         let c: &mut JpegCompressPublic = match unsafe { cinfo_compress_mut(cinfo) } {
             Some(c) => c,
             None => return,
@@ -9878,7 +10396,7 @@ pub unsafe extern "C" fn jpeg_default_colorspace(cinfo: *mut c_void) {
 /// error value rather than dereferenced.
 #[no_mangle]
 pub unsafe extern "C" fn jpeg_set_colorspace(cinfo: *mut c_void, colorspace: c_int) {
-    crate::unwind_guard!((), {
+    crate::unwind_guard!(raise cinfo, (), {
         let c: &mut JpegCompressPublic = match unsafe { cinfo_compress_mut(cinfo) } {
             Some(c) => c,
             None => return,
@@ -9889,7 +10407,23 @@ pub unsafe extern "C" fn jpeg_set_colorspace(cinfo: *mut c_void, colorspace: c_i
             None => return,
         };
         c.jpeg_color_space = colorspace;
-        c.num_components = default_num_components_for(colorspace);
+        c.num_components = if colorspace == JCS_UNKNOWN {
+            // Each input component is a component of its own (jcparam.c:399-406).
+            // An application that knows it wrote one component does not expect
+            // to be asked for the planes of three.
+            c.input_components
+        } else {
+            default_num_components_for(colorspace)
+        };
+        if !(1..=MAX_COMPONENTS as c_int).contains(&c.num_components) {
+            invoke_error_exit_parm2(
+                cinfo,
+                JERR_COMPONENT_COUNT,
+                c.num_components,
+                MAX_COMPONENTS as c_int,
+            );
+            return;
+        }
         // JFIF header is only valid for grayscale and YCbCr per spec.
         let jfif_applicable: bool = matches!(colorspace, JCS_GRAYSCALE | JCS_YCBCR);
         c.write_JFIF_header = if jfif_applicable && priv_state.write_jfif {
@@ -9917,11 +10451,17 @@ pub unsafe extern "C" fn jpeg_set_colorspace(cinfo: *mut c_void, colorspace: c_i
 /// error value rather than dereferenced.
 #[no_mangle]
 pub unsafe extern "C" fn jpeg_set_defaults(cinfo: *mut c_void) {
-    crate::unwind_guard!((), {
+    crate::unwind_guard!(raise cinfo, (), {
         let c: &mut JpegCompressPublic = match unsafe { cinfo_compress_mut(cinfo) } {
             Some(c) => c,
             None => return,
         };
+        // Back to lossy compression, before the colorspace is chosen
+        // (jcparam.c:224). The compressor may have written a lossless image.
+        if let Some(priv_state) = unsafe { priv_compress_from_ptr(c.master) } {
+            priv_state.lossless_predictor = 0;
+            priv_state.lossless_point_transform = 0;
+        }
         // JPEG_LIB_VERSION >= 70: 1:1 scaling by default.
         c.scale_num = 1;
         c.scale_denom = 1;
@@ -9980,7 +10520,7 @@ pub unsafe extern "C" fn jpeg_set_quality(
     quality: c_int,
     _force_baseline: CBoolean,
 ) {
-    crate::unwind_guard!((), {
+    crate::unwind_guard!(raise cinfo, (), {
         let c: &mut JpegCompressPublic = match unsafe { cinfo_compress_mut(cinfo) } {
             Some(c) => c,
             None => return,
@@ -10004,26 +10544,181 @@ pub unsafe extern "C" fn jpeg_set_quality(
 // C2-2: jpeg_start_compress / jpeg_write_scanlines / jpeg_finish_compress.
 // ---------------------------------------------------------------------------
 
+/// Raise what upstream raises for `num_components` components, if it is too
+/// many: `initial_setup` refuses more than `comp_info` can hold, and
+/// `select_scan_parameters` more than one scan can, unless the application
+/// brings a scan script, which this port does not read (P4-91).
+///
+/// Returns whether it raised.
+fn refuse_component_count(cinfo: *mut c_void, num_components: c_int) -> bool {
+    let limit: usize = if num_components > MAX_COMPONENTS as c_int {
+        MAX_COMPONENTS
+    } else {
+        MAX_COMPS_IN_SCAN
+    };
+    let refused: bool = num_components > limit as c_int;
+    if refused {
+        invoke_error_exit_parm2(cinfo, JERR_COMPONENT_COUNT, num_components, limit as c_int);
+    }
+    refused
+}
+
+/// The sampling factors of component `index`, or 1x1 if there is no such
+/// component. Both are the application's to write until the image starts.
+fn component_sampling(c: &JpegCompressPublic, index: usize) -> (c_int, c_int) {
+    let components: usize = c.num_components.clamp(0, MAX_COMPONENTS as c_int) as usize;
+    if index >= components || c.comp_info.is_null() {
+        return (1, 1);
+    }
+    // SAFETY: `comp_info` is this library's array of `MAX_COMPONENTS` entries
+    // or the application's own, which has at least `num_components`.
+    unsafe {
+        let component: *const JpegComponentInfoPublic = c.comp_info.add(index);
+        ((*component).h_samp_factor, (*component).v_samp_factor)
+    }
+}
+
+/// Give every component the factors 1x1, as upstream does for lossless mode.
+fn reset_sampling(c: &mut JpegCompressPublic) {
+    if c.comp_info.is_null() {
+        return;
+    }
+    for index in 0..c.num_components.clamp(0, MAX_COMPONENTS as c_int) as usize {
+        // SAFETY: as in `component_sampling`.
+        let component: &mut JpegComponentInfoPublic = unsafe { &mut *c.comp_info.add(index) };
+        component.h_samp_factor = 1;
+        component.v_samp_factor = 1;
+    }
+}
+
+/// Fill the fields that `jcmaster.c`'s `initial_setup` derives from the size of
+/// the image and the sampling factors: the largest factors, the sizes of each
+/// component, and the number of iMCU rows. An application may read them after
+/// `jpeg_start_compress`, as libtiff does to size its rows of raw data, and
+/// `transupp.c` reads them after `jpeg_write_coefficients`.
+///
+/// `width_in_blocks` and `height_in_blocks` count the blocks that have samples
+/// of the image, not those that fill the last MCU. The encoder computes the
+/// padded extent on its own.
+///
+/// The caller has refused more components than `comp_info` can hold.
+fn publish_component_sizes(
+    c: &mut JpegCompressPublic,
+    (width, height): (JDimension, JDimension),
+    data_unit: c_int,
+) {
+    let (mut max_h, mut max_v): (c_int, c_int) = (1, 1);
+    for index in 0..MAX_COMPONENTS {
+        let (h, v): (c_int, c_int) = component_sampling(c, index);
+        max_h = max_h.max(h);
+        max_v = max_v.max(v);
+    }
+    c.max_h_samp_factor = max_h;
+    c.max_v_samp_factor = max_v;
+    let (max_h, max_v, unit): (u64, u64, u64) = (max_h as u64, max_v as u64, data_unit as u64);
+    c.total_iMCU_rows = ceil_scaled(height, 1, max_v * unit);
+    if c.comp_info.is_null() {
+        return;
+    }
+    for index in 0..c.num_components.max(0) as usize {
+        let (h, v): (c_int, c_int) = component_sampling(c, index);
+        let (h, v): (u64, u64) = (h.max(1) as u64, v.max(1) as u64);
+        // SAFETY: as in `component_sampling`, and `index` is below
+        // `num_components`.
+        let component: &mut JpegComponentInfoPublic = unsafe { &mut *c.comp_info.add(index) };
+        component.component_index = index as c_int;
+        component.dct_h_scaled_size = data_unit;
+        component.dct_v_scaled_size = data_unit;
+        component.width_in_blocks = ceil_scaled(width, h, max_h * unit);
+        component.height_in_blocks = ceil_scaled(height, v, max_v * unit);
+        component.downsampled_width = ceil_scaled(width, h, max_h);
+        component.downsampled_height = ceil_scaled(height, v, max_v);
+        component.component_needed = 1;
+    }
+}
+
+/// What upstream raises for the sampling factors at the start of an image, if
+/// it refuses them: `initial_setup` takes 1 to 4, the downsampler, which only
+/// `rows` of pixels go through, whole ratios, and an interleaved scan has at
+/// most ten blocks in an MCU. An application that brings a scan script may
+/// avoid that scan, and this port does not read the script (P4-91).
+///
+/// The caller has refused more components than `comp_info` can hold.
+fn refused_sampling(c: &JpegCompressPublic, rows: bool) -> Option<ClassicRaise> {
+    let factors: [(c_int, c_int); MAX_COMPONENTS] =
+        std::array::from_fn(|index: usize| component_sampling(c, index));
+    let valid = |factor: c_int| (1..=MAX_SAMP_FACTOR).contains(&factor);
+    let max_h: c_int = factors.iter().map(|&(h, _)| h).max().unwrap_or(1);
+    let max_v: c_int = factors.iter().map(|&(_, v)| v).max().unwrap_or(1);
+    let blocks = || -> c_int {
+        let components: usize = c.num_components.max(0) as usize;
+        factors.iter().take(components).map(|&(h, v)| h * v).sum()
+    };
+    let code: c_int = if !factors.iter().all(|&(h, v)| valid(h) && valid(v)) {
+        JERR_BAD_SAMPLING
+    } else if rows
+        && factors
+            .iter()
+            .any(|&(h, v)| max_h % h != 0 || max_v % v != 0)
+    {
+        JERR_FRACT_SAMPLE_NOTIMPL
+    } else if c.num_components > 1 && c.scan_info.is_null() && blocks() > C_MAX_BLOCKS_IN_MCU {
+        JERR_BAD_MCU_SIZE
+    } else {
+        return None;
+    };
+    Some(ClassicRaise { code, parm: None })
+}
+
+/// The subsampling with these factors of the first component and 1x1 for the
+/// others, if the encoder has it.
+fn standard_subsampling(luma: (c_int, c_int)) -> Option<libjpeg_turbo_rs::Subsampling> {
+    use libjpeg_turbo_rs::Subsampling;
+    match luma {
+        (1, 1) => Some(Subsampling::S444),
+        (2, 1) => Some(Subsampling::S422),
+        (2, 2) => Some(Subsampling::S420),
+        (1, 2) => Some(Subsampling::S440),
+        (4, 1) => Some(Subsampling::S411),
+        (1, 4) => Some(Subsampling::S441),
+        (4, 2) => Some(Subsampling::S410),
+        (2, 4) => Some(Subsampling::S24),
+        _ => None,
+    }
+}
+
+/// The subsampling of planes that the application brings, if the encoder can
+/// write them: one component, or three of which only the first may have other
+/// factors than 1x1. The planes have the size that the factors give them, so
+/// no other subsampling can stand in.
+fn raw_data_subsampling(c: &JpegCompressPublic) -> Option<libjpeg_turbo_rs::Subsampling> {
+    match c.num_components {
+        1 => Some(libjpeg_turbo_rs::Subsampling::S444),
+        3 if (1..3).all(|index: usize| component_sampling(c, index) == (1, 1)) => {
+            standard_subsampling(component_sampling(c, 0))
+        }
+        _ => None,
+    }
+}
+
 /// Derive the chroma subsampling that applies to the YCbCr luma channel,
-/// consulting `comp_info[0]` since that's what cjpeg-style callers set.
+/// consulting `comp_info[0]` since that's what cjpeg-style callers set. Rows of
+/// pixels can be encoded with any subsampling, so factors that the encoder does
+/// not have become 4:4:4 (P4-92). With four components those are 4x2 and 2x4
+/// too: an MCU would have eleven blocks. The start lets them pass only for a
+/// scan script, which this port does not read (P4-91).
 fn subsampling_from_comp_info(
-    priv_state: &CompressPrivate,
+    c: &JpegCompressPublic,
     num_components: c_int,
 ) -> libjpeg_turbo_rs::Subsampling {
-    use libjpeg_turbo_rs::Subsampling;
-    if num_components < 2 || priv_state.comp_info.is_empty() {
+    if num_components < 2 {
         // Grayscale has no meaningful subsampling; S444 is the default.
-        return Subsampling::S444;
+        return libjpeg_turbo_rs::Subsampling::S444;
     }
-    let luma: &JpegComponentInfoCompress = &priv_state.comp_info[0];
-    match (luma.h_samp_factor, luma.v_samp_factor) {
-        (1, 1) => Subsampling::S444,
-        (2, 1) => Subsampling::S422,
-        (2, 2) => Subsampling::S420,
-        (1, 2) => Subsampling::S440,
-        (4, 1) => Subsampling::S411,
-        (1, 4) => Subsampling::S441,
-        _ => Subsampling::S444,
+    use libjpeg_turbo_rs::Subsampling;
+    match standard_subsampling(component_sampling(c, 0)) {
+        Some(Subsampling::S410 | Subsampling::S24) if num_components > 3 => Subsampling::S444,
+        subsampling => subsampling.unwrap_or(Subsampling::S444),
     }
 }
 
@@ -10060,7 +10755,7 @@ fn input_pixel_format(c: &JpegCompressPublic) -> PixelFormat {
 /// error value rather than dereferenced.
 #[no_mangle]
 pub unsafe extern "C" fn jpeg_start_compress(cinfo: *mut c_void, _write_all_tables: CBoolean) {
-    crate::unwind_guard!((), {
+    crate::unwind_guard!(raise cinfo, (), {
         let c: &mut JpegCompressPublic = match unsafe { cinfo_compress_mut(cinfo) } {
             Some(c) => c,
             None => return,
@@ -10070,35 +10765,17 @@ pub unsafe extern "C" fn jpeg_start_compress(cinfo: *mut c_void, _write_all_tabl
             Some(p) => p,
             None => return,
         };
-        // When raw_data_in is set, the state machine uses CSTATE_RAW_OK
-        // instead of CSTATE_SCANNING so jpeg_write_raw_data knows it is legal.
-        c.global_state = if c.raw_data_in != 0 {
-            CSTATE_RAW_OK
-        } else {
-            CSTATE_SCANNING
-        };
+        let lossless: bool = priv_state.lossless_predictor != 0;
+        if lossless {
+            // jcmaster.c:752-762 turns these off, so the factors that
+            // `jpeg_set_defaults` chose for a lossy image are no error.
+            c.raw_data_in = 0;
+            c.smoothing_factor = 0;
+            reset_sampling(c);
+        }
         c.next_scanline = 0;
 
-        // --- Populate derived fields (libjpeg `jcmaster.c::initial_setup`). ---
-        calc_compress_jpeg_dimensions(c, priv_state.lossless_predictor != 0);
-        // max_h/v_samp_factor = max of comp_info[i].h/v_samp_factor.
-        let mut max_h: c_int = 1;
-        let mut max_v: c_int = 1;
-        for comp in &priv_state.comp_info {
-            if comp.h_samp_factor > max_h {
-                max_h = comp.h_samp_factor;
-            }
-            if comp.v_samp_factor > max_v {
-                max_v = comp.v_samp_factor;
-            }
-        }
-        c.max_h_samp_factor = max_h;
-        c.max_v_samp_factor = max_v;
-        // total_iMCU_rows = ceil(image_height / (max_v_samp_factor * data_unit)).
-        // `data_unit` is 8 for lossy JPEG and 1 for lossless JPEG.
-        let data_unit: u32 = c.min_DCT_v_scaled_size.max(1) as u32;
-        let imcu_row_height: u32 = (max_v as u32).saturating_mul(data_unit).max(1);
-        c.total_iMCU_rows = c.image_height.div_ceil(imcu_row_height);
+        calc_compress_jpeg_dimensions(c, lossless);
 
         let input_components: usize = c.input_components.max(1) as usize;
         let width: usize = c.image_width as usize;
@@ -10130,7 +10807,6 @@ pub unsafe extern "C" fn jpeg_start_compress(cinfo: *mut c_void, _write_all_tabl
         // Until P4-154 (#538) the field was never read on the scanline path:
         // precision 9/12/16 all produced byte-identical 8-bit output with no
         // error.
-        let lossless: bool = priv_state.lossless_predictor != 0;
         let precision_ok: bool = if lossless {
             (2..=16).contains(&c.data_precision)
         } else {
@@ -10140,6 +10816,31 @@ pub unsafe extern "C" fn jpeg_start_compress(cinfo: *mut c_void, _write_all_tabl
             invoke_error_exit_parm(cinfo, JERR_BAD_PRECISION, c.data_precision);
             return;
         }
+        if refuse_component_count(cinfo, c.num_components) {
+            return;
+        }
+        if let Some(refusal) = refused_sampling(c, c.raw_data_in == 0) {
+            refusal.raise(cinfo);
+            return;
+        }
+        if c.raw_data_in != 0 {
+            // Upstream writes raw data with every valid set of factors. This
+            // encoder does not (P4-95), and says so before it takes a row.
+            let Some(subsampling) = raw_data_subsampling(c) else {
+                record_classic_error(
+                    &mut priv_state.last_error,
+                    "jpeg_start_compress: raw data with these sampling factors",
+                    JERR_NOTIMPL,
+                    None,
+                )
+                .raise(cinfo);
+                return;
+            };
+            // What the application writes to `comp_info` from here on belongs
+            // to its next image.
+            priv_state.subsampling = subsampling;
+        }
+        publish_component_sizes(c, (c.image_width, c.image_height), c.min_DCT_v_scaled_size);
         priv_state.pixels_u8.clear();
         priv_state.pixels_u16.clear();
         // In raw-data mode we don't pre-allocate a pixel buffer — rows come
@@ -10173,6 +10874,14 @@ pub unsafe extern "C" fn jpeg_start_compress(cinfo: *mut c_void, _write_all_tabl
         priv_state.raw_plane_heights.clear();
         priv_state.have_started = true;
         priv_state.tables_only = false;
+        // When raw_data_in is set, the state machine uses CSTATE_RAW_OK
+        // instead of CSTATE_SCANNING so jpeg_write_raw_data knows it is legal.
+        // As in upstream only an image that nothing above refused gets there.
+        c.global_state = if c.raw_data_in != 0 {
+            CSTATE_RAW_OK
+        } else {
+            CSTATE_SCANNING
+        };
 
         // Kick the destination manager via `init_destination` if installed so
         // the first write_scanline has a live staging buffer waiting.
@@ -10205,7 +10914,7 @@ pub unsafe extern "C" fn jpeg_write_scanlines(
     scanlines: *mut *mut u8,
     num_lines: JDimension,
 ) -> JDimension {
-    crate::unwind_guard!(0, {
+    crate::unwind_guard!(raise cinfo, 0, {
         let c: &mut JpegCompressPublic = match unsafe { cinfo_compress_mut(cinfo) } {
             Some(c) => c,
             None => return 0,
@@ -10287,6 +10996,18 @@ const ENCODE_FAILED: ClassicRaise = ClassicRaise {
     parm: None,
 };
 
+/// Leave through `error_exit` after a panic that [`crate::unwind_guard!`]
+/// caught, with the code for a codec that failed.
+///
+/// # Safety
+///
+/// `cinfo` must be NULL or satisfy the crate-level
+/// [pointer contract](crate#pointer-contract).
+#[doc(hidden)]
+pub unsafe fn raise_caught_panic(cinfo: *mut c_void) {
+    ENCODE_FAILED.raise(cinfo);
+}
+
 /// Actually invoke the Rust encoder over the accumulated pixels. On
 /// success, push the resulting bytes through the installed destination
 /// manager (via `empty_output_buffer` flushes + `term_destination`).
@@ -10300,8 +11021,7 @@ fn run_encoder_and_flush(
         return Err(ENCODE_FAILED);
     }
     let pf: PixelFormat = input_pixel_format(c);
-    let subsamp: libjpeg_turbo_rs::Subsampling =
-        subsampling_from_comp_info(priv_state, c.num_components);
+    let subsamp: libjpeg_turbo_rs::Subsampling = subsampling_from_comp_info(c, c.num_components);
     priv_state.subsampling = subsamp;
 
     let restart_interval: u16 = c.restart_interval.min(u16::MAX as c_uint) as u16;
@@ -10418,42 +11138,44 @@ fn run_encoder_and_flush(
         )
     };
 
-    // Encode + marker injection + push live entirely inside this scope
-    // so the encoded `Vec`(s) drop on block exit, before the flush is
-    // judged. A flush failure is raised by `jpeg_finish_compress` after
-    // this helper returns (P4-302), and that `error_exit` may `longjmp`
-    // past Rust destructors, so nothing heap-owning may outlive the
-    // helper. Capture only the boolean status.
-    let push_status: Option<bool> = (|| -> Option<bool> {
-        let encoded: Vec<u8> = match bytes_result {
-            Ok(b) => b,
-            Err(e) => {
-                priv_state.last_error =
-                    CString::new(format!("jpeg_finish_compress: {e}")).unwrap_or_default();
-                return None;
-            }
-        };
-        // Inject application-supplied markers right after SOI. The
-        // no-marker branch *moves* `encoded` into `with_markers`; the
-        // with-marker branch borrows `encoded`, so we explicitly drop
-        // it after the borrow ends.
-        let with_markers: Vec<u8> =
-            if priv_state.pending_markers.is_empty() && priv_state.icc_profile.is_none() {
-                encoded
-            } else {
-                let injected = inject_markers_after_soi(&encoded, priv_state);
-                drop(encoded);
-                injected
-            };
-        let ok = push_bytes_through_dest_mgr(c, priv_state, &with_markers);
-        drop(with_markers);
-        Some(ok)
-    })();
-
-    match push_status {
-        None => Err(ENCODE_FAILED),
-        Some(completed) => finish_dest_flush(priv_state, completed),
+    match bytes_result {
+        Ok(encoded) => {
+            let file: Vec<u8> = with_queued_markers(encoded, priv_state);
+            flush_file(c, priv_state, file)
+        }
+        Err(e) => {
+            priv_state.last_error =
+                CString::new(format!("jpeg_finish_compress: {e}")).unwrap_or_default();
+            Err(ENCODE_FAILED)
+        }
     }
+}
+
+/// The encoded file with the markers that the application wrote, behind the SOI.
+fn with_queued_markers(encoded: Vec<u8>, priv_state: &CompressPrivate) -> Vec<u8> {
+    if priv_state.pending_markers.is_empty() && priv_state.icc_profile.is_none() {
+        encoded
+    } else {
+        inject_markers_after_soi(&encoded, priv_state)
+    }
+}
+
+/// Hands `file` to the destination manager, and returns the failure for the
+/// `extern "C"` entry point to raise through `cinfo->err->error_exit` (P4-302).
+///
+/// The callbacks belong to the application, and they may leave with `longjmp`, as
+/// those of `jdatadst.c` do when the disk is full. No Rust destructor runs then. So
+/// the object owns the file meanwhile, and a caller must not hold anything else
+/// that has to be freed (P4-390).
+fn flush_file(
+    c: &mut JpegCompressPublic,
+    priv_state: &mut CompressPrivate,
+    file: Vec<u8>,
+) -> Result<(), ClassicRaise> {
+    priv_state.outgoing = file;
+    let completed: bool = push_bytes_through_dest_mgr(c, &priv_state.outgoing);
+    priv_state.outgoing = Vec::new();
+    finish_dest_flush(priv_state, completed)
 }
 
 /// Emit `encoded` JPEG bytes by writing into the destination manager's
@@ -10466,13 +11188,9 @@ fn run_encoder_and_flush(
 /// called. Neither value is the whole verdict: a library destination
 /// manager records an I/O or allocation failure in its `pending_error`
 /// and may still return `TRUE` (a failed final write in
-/// `term_destination`) or `FALSE`. So the caller drops any local heap
-/// state and passes *either* result to `finish_dest_flush`, which returns
-/// the recorded failure or `JERR_CANT_SUSPEND`; the `extern "C"` entry
-/// point raises that through `cinfo->err->error_exit` (P4-302). Doing
-/// the `error_exit` here directly would `longjmp` past live Rust `Vec`
-/// allocations on the caller's stack, leaking them — so the contract
-/// is split: this function reports the status, the caller signals it.
+/// `term_destination`) or `FALSE`. So `flush_file` passes *either* result to
+/// `finish_dest_flush`, which returns the recorded failure or
+/// `JERR_CANT_SUSPEND`.
 ///
 /// libjpeg.txt §5.5 defines suspension at the `jpeg_write_scanlines`
 /// boundary: the entropy coder's `empty_output_buffer` FALSE return
@@ -10485,11 +11203,7 @@ fn run_encoder_and_flush(
 /// allowed here") — anything else either silently drops bytes (the
 /// pre-fix defect) or invents a non-upstream resume contract.
 #[must_use = "pass the result, TRUE or FALSE, to `finish_dest_flush` and raise what it returns"]
-fn push_bytes_through_dest_mgr(
-    c: &mut JpegCompressPublic,
-    _priv_state: &mut CompressPrivate,
-    encoded: &[u8],
-) -> bool {
+fn push_bytes_through_dest_mgr(c: &mut JpegCompressPublic, encoded: &[u8]) -> bool {
     if c.dest.is_null() {
         return true;
     }
@@ -10506,10 +11220,7 @@ fn push_bytes_through_dest_mgr(
                 let rc: CBoolean = unsafe { f(c as *mut JpegCompressPublic as *mut c_void) };
                 if rc == 0 {
                     // Consumer signalled suspension. Skip `term_destination`
-                    // and propagate the status to the caller without
-                    // calling `error_exit` here (that would `longjmp`
-                    // past live Rust `Vec` allocations on the caller's
-                    // stack, leaking them).
+                    // and propagate the status to the caller.
                     return false;
                 }
             } else {
@@ -10739,7 +11450,7 @@ fn write_marker_segment(out: &mut Vec<u8>, marker_code: c_int, data: &[u8]) {
 /// error value rather than dereferenced.
 #[no_mangle]
 pub unsafe extern "C" fn jpeg_finish_compress(cinfo: *mut c_void) {
-    crate::unwind_guard!((), {
+    crate::unwind_guard!(raise cinfo, (), {
         let c: &mut JpegCompressPublic = match unsafe { cinfo_compress_mut(cinfo) } {
             Some(c) => c,
             None => return,
@@ -10821,6 +11532,10 @@ pub unsafe extern "C" fn jpeg_finish_compress(cinfo: *mut c_void) {
         } else {
             run_encoder_and_flush(c, priv_state)
         };
+        // Markers belong to the image they were written for. Upstream sends
+        // them out as they are written; here they were queued for this call.
+        priv_state.pending_markers.clear();
+        priv_state.icc_profile = None;
 
         if let Err(failure) = flushed {
             // P4-100: report the failure — exactly once, since the helpers
@@ -10884,7 +11599,7 @@ pub unsafe extern "C" fn jpeg_add_quant_table(
     scale_factor: c_int,
     _force_baseline: CBoolean,
 ) {
-    crate::unwind_guard!((), {
+    crate::unwind_guard!(raise cinfo, (), {
         let c: &mut JpegCompressPublic = match unsafe { cinfo_compress_mut(cinfo) } {
             Some(c) => c,
             None => return,
@@ -10934,7 +11649,7 @@ pub unsafe extern "C" fn jpeg_add_quant_table(
 /// error value rather than dereferenced.
 #[no_mangle]
 pub unsafe extern "C" fn jpeg_default_qtables(cinfo: *mut c_void, force_baseline: CBoolean) {
-    crate::unwind_guard!((), {
+    crate::unwind_guard!(raise cinfo, (), {
         let quality: c_int = {
             let c: &JpegCompressPublic = match unsafe { cinfo_compress_mut(cinfo) } {
                 Some(c) => c,
@@ -10964,12 +11679,25 @@ pub unsafe extern "C" fn jpeg_default_qtables(cinfo: *mut c_void, force_baseline
 /// error value rather than dereferenced.
 #[no_mangle]
 pub unsafe extern "C" fn jpeg_simple_progression(cinfo: *mut c_void) {
-    crate::unwind_guard!((), {
+    crate::unwind_guard!(raise cinfo, (), {
         let c: &mut JpegCompressPublic = match unsafe { cinfo_compress_mut(cinfo) } {
             Some(c) => c,
             None => return,
         };
         c.progressive_mode = 1;
+        // A progressive image is lossy. Upstream leaves lossless mode here,
+        // and chooses the colorspace again if it does (jcparam.c:488-491).
+        let was_lossless: bool = match unsafe { priv_compress_from_ptr(c.master) } {
+            Some(priv_state) => {
+                priv_state.lossless_point_transform = 0;
+                std::mem::take(&mut priv_state.lossless_predictor) != 0
+            }
+            None => false,
+        };
+        if was_lossless {
+            // SAFETY: the caller's `cinfo`; `c` is not used after this.
+            unsafe { jpeg_default_colorspace(cinfo) };
+        }
     })
 }
 
@@ -10992,7 +11720,7 @@ pub unsafe extern "C" fn jpeg_enable_lossless(
     predictor_selection_value: c_int,
     point_transform: c_int,
 ) {
-    crate::unwind_guard!((), {
+    crate::unwind_guard!(raise cinfo, (), {
         let c: &mut JpegCompressPublic = match unsafe { cinfo_compress_mut(cinfo) } {
             Some(c) => c,
             None => return,
@@ -11024,7 +11752,7 @@ pub unsafe extern "C" fn jpeg_enable_lossless(
 /// error value rather than dereferenced.
 #[no_mangle]
 pub unsafe extern "C" fn jpeg_suppress_tables(cinfo: *mut c_void, suppress: CBoolean) {
-    crate::unwind_guard!((), {
+    crate::unwind_guard!(raise cinfo, (), {
         let c: &mut JpegCompressPublic = match unsafe { cinfo_compress_mut(cinfo) } {
             Some(c) => c,
             None => return,
@@ -11063,7 +11791,7 @@ pub unsafe extern "C" fn jpeg_write_marker(
     dataptr: *const u8,
     datalen: std::os::raw::c_uint,
 ) {
-    crate::unwind_guard!((), {
+    crate::unwind_guard!(raise cinfo, (), {
         let c: &mut JpegCompressPublic = match unsafe { cinfo_compress_mut(cinfo) } {
             Some(c) => c,
             None => return,
@@ -11103,7 +11831,7 @@ pub unsafe extern "C" fn jpeg_write_m_header(
     marker: c_int,
     datalen: std::os::raw::c_uint,
 ) {
-    crate::unwind_guard!((), {
+    crate::unwind_guard!(raise cinfo, (), {
         let c: &mut JpegCompressPublic = match unsafe { cinfo_compress_mut(cinfo) } {
             Some(c) => c,
             None => return,
@@ -11133,7 +11861,7 @@ pub unsafe extern "C" fn jpeg_write_m_header(
 /// error value rather than dereferenced.
 #[no_mangle]
 pub unsafe extern "C" fn jpeg_write_m_byte(cinfo: *mut c_void, val: c_int) {
-    crate::unwind_guard!((), {
+    crate::unwind_guard!(raise cinfo, (), {
         let c: &mut JpegCompressPublic = match unsafe { cinfo_compress_mut(cinfo) } {
             Some(c) => c,
             None => return,
@@ -11167,7 +11895,7 @@ pub unsafe extern "C" fn jpeg_write_icc_profile(
     icc_data_ptr: *const u8,
     icc_data_len: std::os::raw::c_uint,
 ) {
-    crate::unwind_guard!((), {
+    crate::unwind_guard!(raise cinfo, (), {
         let c: &mut JpegCompressPublic = match unsafe { cinfo_compress_mut(cinfo) } {
             Some(c) => c,
             None => return,
@@ -11205,7 +11933,7 @@ pub unsafe extern "C" fn jpeg_write_icc_profile(
 /// error value rather than dereferenced.
 #[no_mangle]
 pub unsafe extern "C" fn jpeg_write_tables(cinfo: *mut c_void) {
-    crate::unwind_guard!((), {
+    crate::unwind_guard!(raise cinfo, (), {
         let c: &mut JpegCompressPublic = match unsafe { cinfo_compress_mut(cinfo) } {
             Some(c) => c,
             None => return,
@@ -11229,7 +11957,6 @@ pub unsafe extern "C" fn jpeg_write_tables(cinfo: *mut c_void) {
         // (quant tables depend only on quality), so we just filter out DHT
         // when arithmetic is requested.
         let arith: bool = c.arith_code != 0;
-        let tables_bytes: Vec<u8> = build_tables_only_datastream(priv_state.quality, arith);
         // Push through the destination manager exactly like a full encode.
         if c.dest.is_null() {
             return;
@@ -11237,9 +11964,8 @@ pub unsafe extern "C" fn jpeg_write_tables(cinfo: *mut c_void) {
         if let Some(init) = unsafe { (*c.dest).init_destination } {
             unsafe { init(cinfo) };
         }
-        let completed: bool = push_bytes_through_dest_mgr(c, priv_state, &tables_bytes);
-        drop(tables_bytes);
-        if let Err(failure) = finish_dest_flush(priv_state, completed) {
+        let tables: Vec<u8> = build_tables_only_datastream(priv_state.quality, arith);
+        if let Err(failure) = flush_file(c, priv_state, tables) {
             failure.raise(cinfo);
         }
     })
@@ -11379,7 +12105,7 @@ pub unsafe extern "C" fn jpeg12_write_scanlines(
     scanlines: *mut *mut u16,
     num_lines: JDimension,
 ) -> JDimension {
-    crate::unwind_guard!(0, {
+    crate::unwind_guard!(raise cinfo, 0, {
         write_scanlines_highprec(cinfo, scanlines, num_lines, /*precision=*/ 12)
     })
 }
@@ -11400,7 +12126,7 @@ pub unsafe extern "C" fn jpeg16_write_scanlines(
     scanlines: *mut *mut u16,
     num_lines: JDimension,
 ) -> JDimension {
-    crate::unwind_guard!(0, {
+    crate::unwind_guard!(raise cinfo, 0, {
         write_scanlines_highprec(cinfo, scanlines, num_lines, /*precision=*/ 16)
     })
 }
@@ -11450,7 +12176,7 @@ pub unsafe extern "C" fn jpeg_write_raw_data(
     data: *mut *mut *mut u8,
     num_lines: JDimension,
 ) -> JDimension {
-    crate::unwind_guard!(0, {
+    crate::unwind_guard!(raise cinfo, 0, {
         let c: &mut JpegCompressPublic = match unsafe { cinfo_compress_mut(cinfo) } {
             Some(c) => c,
             None => return 0,
@@ -11470,6 +12196,11 @@ pub unsafe extern "C" fn jpeg_write_raw_data(
             // P4-100: the message already named this code; it never reached
             // `error_exit`, so a C consumer saw only a FALSE/0 return.
             invoke_error_exit(cinfo, JERR_BAD_PRECISION);
+            return 0;
+        }
+        if priv_state.lossless_predictor != 0 {
+            // jcapistd.c:162. Lossless mode has no subsampled data.
+            invoke_error_exit(cinfo, JERR_NOTIMPL);
             return 0;
         }
 
@@ -11517,16 +12248,9 @@ pub unsafe extern "C" fn jpeg_write_raw_data(
             priv_state.raw_plane_heights = Vec::with_capacity(num_components);
 
             for comp_idx in 0..num_components {
-                // Per-component sampling factors from comp_info.
-                let (h_samp, v_samp): (usize, usize) = if comp_idx < priv_state.comp_info.len() {
-                    let ci: &JpegComponentInfoCompress = &priv_state.comp_info[comp_idx];
-                    (
-                        ci.h_samp_factor.max(1) as usize,
-                        ci.v_samp_factor.max(1) as usize,
-                    )
-                } else {
-                    (1, 1)
-                };
+                let (h_samp, v_samp): (c_int, c_int) = component_sampling(c, comp_idx);
+                let (h_samp, v_samp): (usize, usize) =
+                    (h_samp.max(1) as usize, v_samp.max(1) as usize);
 
                 // MCU-aligned plane width: ceil(image_width * h_samp / max_hsf),
                 // rounded up to the next multiple of dct_size.
@@ -11547,15 +12271,8 @@ pub unsafe extern "C" fn jpeg_write_raw_data(
         // For each component copy comp_v_samp_factor * dct_size rows from the
         // caller's JSAMPIMAGE data[comp][row_idx] into the plane buffer.
         for comp_idx in 0..num_components {
-            let (v_samp, h_samp): (usize, usize) = if comp_idx < priv_state.comp_info.len() {
-                let ci: &JpegComponentInfoCompress = &priv_state.comp_info[comp_idx];
-                (
-                    ci.v_samp_factor.max(1) as usize,
-                    ci.h_samp_factor.max(1) as usize,
-                )
-            } else {
-                (1, 1)
-            };
+            let (h_samp, v_samp): (c_int, c_int) = component_sampling(c, comp_idx);
+            let (h_samp, v_samp): (usize, usize) = (h_samp.max(1) as usize, v_samp.max(1) as usize);
             let max_hsf: usize = c.max_h_samp_factor.max(1) as usize;
             let rows_this_imcu: usize = v_samp * dct_size;
             let plane_width: usize = priv_state.raw_plane_widths[comp_idx];
@@ -11629,8 +12346,7 @@ fn run_raw_encoder_and_flush(
     }
 
     let num_components: usize = priv_state.raw_plane_buffers.len();
-    let subsampling: libjpeg_turbo_rs::Subsampling =
-        subsampling_from_comp_info(priv_state, num_components as c_int);
+    let subsampling: libjpeg_turbo_rs::Subsampling = priv_state.subsampling;
 
     // `compress_raw` requires exact logical plane dimensions, not the
     // MCU-aligned buffer dimensions stored in `raw_plane_widths/heights`.
@@ -11702,51 +12418,31 @@ fn run_raw_encoder_and_flush(
 
     let planes: Vec<&[u8]> = compact_planes.iter().map(|v| v.as_slice()).collect();
 
-    // Encode + push live in this scope so all heap-owning locals
-    // (`compact_planes`, `planes`, `encoded`, `with_markers`) are
-    // dropped before the flush is judged; `jpeg_finish_compress` raises
-    // any failure after this helper returns, and that may `longjmp`.
-    let push_status: Option<bool> = (|| -> Option<bool> {
-        let result: Result<Vec<u8>, _> = libjpeg_turbo_rs::compress_raw(
-            &planes,
-            &logical_plane_widths,
-            &logical_plane_heights,
-            image_width,
-            image_height,
-            priv_state.quality,
-            subsampling,
-        );
-
-        let encoded: Vec<u8> = match result {
-            Ok(b) => b,
-            Err(e) => {
-                priv_state.last_error =
-                    CString::new(format!("jpeg_finish_compress (raw): {e}")).unwrap_or_default();
-                return None;
-            }
-        };
-
-        let with_markers: Vec<u8> =
-            if priv_state.pending_markers.is_empty() && priv_state.icc_profile.is_none() {
-                encoded
-            } else {
-                let injected = inject_markers_after_soi(&encoded, priv_state);
-                drop(encoded);
-                injected
-            };
-
-        let ok = push_bytes_through_dest_mgr(c, priv_state, &with_markers);
-        drop(with_markers);
-        Some(ok)
-    })();
+    let result: Result<Vec<u8>, _> = libjpeg_turbo_rs::compress_raw(
+        &planes,
+        &logical_plane_widths,
+        &logical_plane_heights,
+        image_width,
+        image_height,
+        priv_state.quality,
+        subsampling,
+    );
+    // Nothing of this function may be left when the file is handed over.
     drop(planes);
     drop(compact_planes);
     drop(logical_plane_heights);
     drop(logical_plane_widths);
 
-    match push_status {
-        None => Err(ENCODE_FAILED),
-        Some(completed) => finish_dest_flush(priv_state, completed),
+    match result {
+        Ok(encoded) => {
+            let file: Vec<u8> = with_queued_markers(encoded, priv_state);
+            flush_file(c, priv_state, file)
+        }
+        Err(e) => {
+            priv_state.last_error =
+                CString::new(format!("jpeg_finish_compress (raw): {e}")).unwrap_or_default();
+            Err(ENCODE_FAILED)
+        }
     }
 }
 
@@ -11773,8 +12469,7 @@ fn run_raw_encoder_12_and_flush(
     }
 
     let num_components: usize = priv_state.raw_plane_buffers_12.len();
-    let subsampling: libjpeg_turbo_rs::Subsampling =
-        subsampling_from_comp_info(priv_state, num_components as c_int);
+    let subsampling: libjpeg_turbo_rs::Subsampling = priv_state.subsampling;
 
     // Logical (image-content) plane dimensions per the same rules
     // `compress_raw_12` validates: luma at full image size, chroma
@@ -11834,51 +12529,31 @@ fn run_raw_encoder_12_and_flush(
 
     let planes: Vec<&[i16]> = compact_planes.iter().map(|v| v.as_slice()).collect();
 
-    // Encode + push live in this scope so all heap-owning locals are
-    // dropped before the flush is judged; `jpeg_finish_compress` raises
-    // any failure after this helper returns, and that may longjmp.
-    let push_status: Option<bool> = (|| -> Option<bool> {
-        let result: Result<Vec<u8>, _> = libjpeg_turbo_rs::raw_data_12::compress_raw_12(
-            &planes,
-            &logical_plane_widths,
-            &logical_plane_heights,
-            image_width,
-            image_height,
-            priv_state.quality,
-            subsampling,
-        );
-
-        let encoded: Vec<u8> = match result {
-            Ok(b) => b,
-            Err(e) => {
-                priv_state.last_error =
-                    CString::new(format!("jpeg_finish_compress (raw 12-bit): {e}"))
-                        .unwrap_or_default();
-                return None;
-            }
-        };
-
-        let with_markers: Vec<u8> =
-            if priv_state.pending_markers.is_empty() && priv_state.icc_profile.is_none() {
-                encoded
-            } else {
-                let injected = inject_markers_after_soi(&encoded, priv_state);
-                drop(encoded);
-                injected
-            };
-
-        let ok = push_bytes_through_dest_mgr(c, priv_state, &with_markers);
-        drop(with_markers);
-        Some(ok)
-    })();
+    let result: Result<Vec<u8>, _> = libjpeg_turbo_rs::raw_data_12::compress_raw_12(
+        &planes,
+        &logical_plane_widths,
+        &logical_plane_heights,
+        image_width,
+        image_height,
+        priv_state.quality,
+        subsampling,
+    );
+    // Nothing of this function may be left when the file is handed over.
     drop(planes);
     drop(compact_planes);
     drop(logical_plane_heights);
     drop(logical_plane_widths);
 
-    match push_status {
-        None => Err(ENCODE_FAILED),
-        Some(completed) => finish_dest_flush(priv_state, completed),
+    match result {
+        Ok(encoded) => {
+            let file: Vec<u8> = with_queued_markers(encoded, priv_state);
+            flush_file(c, priv_state, file)
+        }
+        Err(e) => {
+            priv_state.last_error =
+                CString::new(format!("jpeg_finish_compress (raw 12-bit): {e}")).unwrap_or_default();
+            Err(ENCODE_FAILED)
+        }
     }
 }
 
@@ -11914,7 +12589,7 @@ pub unsafe extern "C" fn jpeg12_write_raw_data(
     data: *mut *mut *mut i16,
     num_lines: JDimension,
 ) -> JDimension {
-    crate::unwind_guard!(0, {
+    crate::unwind_guard!(raise cinfo, 0, {
         let c: &mut JpegCompressPublic = match unsafe { cinfo_compress_mut(cinfo) } {
             Some(c) => c,
             None => return 0,
@@ -11937,6 +12612,11 @@ pub unsafe extern "C" fn jpeg12_write_raw_data(
             // P4-100: the message already named this code; it never reached
             // `error_exit`, so a C consumer saw only a FALSE/0 return.
             invoke_error_exit(cinfo, JERR_BAD_PRECISION);
+            return 0;
+        }
+        if priv_state.lossless_predictor != 0 {
+            // jcapistd.c:162. Lossless mode has no subsampled data.
+            invoke_error_exit(cinfo, JERR_NOTIMPL);
             return 0;
         }
 
@@ -11986,15 +12666,9 @@ pub unsafe extern "C" fn jpeg12_write_raw_data(
             priv_state.raw_plane_heights = Vec::with_capacity(num_components);
 
             for comp_idx in 0..num_components {
-                let (h_samp, v_samp): (usize, usize) = if comp_idx < priv_state.comp_info.len() {
-                    let ci: &JpegComponentInfoCompress = &priv_state.comp_info[comp_idx];
-                    (
-                        ci.h_samp_factor.max(1) as usize,
-                        ci.v_samp_factor.max(1) as usize,
-                    )
-                } else {
-                    (1, 1)
-                };
+                let (h_samp, v_samp): (c_int, c_int) = component_sampling(c, comp_idx);
+                let (h_samp, v_samp): (usize, usize) =
+                    (h_samp.max(1) as usize, v_samp.max(1) as usize);
 
                 let dct_h: usize = c.min_DCT_h_scaled_size.max(8) as usize;
                 let raw_w: usize = (image_width * h_samp).div_ceil(max_hsf).div_ceil(dct_h) * dct_h;
@@ -12013,15 +12687,8 @@ pub unsafe extern "C" fn jpeg12_write_raw_data(
         // Copy `v_samp * dct_size` rows per component from caller's
         // `*mut *mut *mut i16` into the i16 plane buffer.
         for comp_idx in 0..num_components {
-            let (v_samp, h_samp): (usize, usize) = if comp_idx < priv_state.comp_info.len() {
-                let ci: &JpegComponentInfoCompress = &priv_state.comp_info[comp_idx];
-                (
-                    ci.v_samp_factor.max(1) as usize,
-                    ci.h_samp_factor.max(1) as usize,
-                )
-            } else {
-                (1, 1)
-            };
+            let (h_samp, v_samp): (c_int, c_int) = component_sampling(c, comp_idx);
+            let (h_samp, v_samp): (usize, usize) = (h_samp.max(1) as usize, v_samp.max(1) as usize);
             let max_hsf: usize = c.max_h_samp_factor.max(1) as usize;
             let rows_this_imcu: usize = v_samp * dct_size;
             let plane_width: usize = priv_state.raw_plane_widths[comp_idx];
@@ -12108,7 +12775,7 @@ pub unsafe extern "C" fn jpeg_set_linear_quality(
     scale_factor: c_int,
     force_baseline: CBoolean,
 ) {
-    crate::unwind_guard!((), {
+    crate::unwind_guard!(raise cinfo, (), {
         // Standard luminance and chrominance quant tables, in zig-zag order
         // (matches `references/libjpeg-turbo/src/jcparam.c`'s
         // `std_luminance_quant_tbl[]` and `std_chrominance_quant_tbl[]`,
@@ -12223,7 +12890,7 @@ fn write_scanlines_highprec(
 /// source alive across the matching `jpeg_finish_compress`.
 #[no_mangle]
 pub unsafe extern "C" fn jpeg_write_coefficients(cinfo: *mut c_void, coef_arrays: *mut c_void) {
-    crate::unwind_guard!((), {
+    crate::unwind_guard!(raise cinfo, (), {
         let c: &mut JpegCompressPublic = match unsafe { cinfo_compress_mut(cinfo) } {
             Some(c) => c,
             None => return,
@@ -12237,18 +12904,38 @@ pub unsafe extern "C" fn jpeg_write_coefficients(cinfo: *mut c_void, coef_arrays
                 CString::new("jpeg_write_coefficients: coef_arrays is NULL").unwrap_or_default();
             return;
         }
+        if refuse_component_count(cinfo, c.num_components) {
+            return;
+        }
+        if let Some(refusal) = refused_sampling(c, false) {
+            refusal.raise(cinfo);
+            return;
+        }
         priv_state.pending_coef_arrays = coef_arrays as *const c_void;
         priv_state.have_started = true;
         c.global_state = CSTATE_WRCOEFS;
 
-        // Mirror upstream `transencode_master_selection → jinit_c_master_control →
-        // initial_setup` for the subset of derived fields that transupp's
-        // `jtransform_execute_transformation` reads off the dst comp_info:
-        // `width_in_blocks` and `height_in_blocks`, plus the dst-side
-        // `max_h_samp_factor / max_v_samp_factor` and `total_iMCU_rows`.
-        // Without these, `do_rot_90 / do_transpose / …` see height_in_blocks=0
-        // and skip writing the dst arrays entirely.
-        populate_dst_block_dims_for_transform(c);
+        // Upstream runs `initial_setup` here too (`transencode_master_selection`
+        // and `jinit_c_master_control`). Without the sizes of the components
+        // transupp's `do_rot_90` and its siblings see arrays without rows, and
+        // fill none.
+        //
+        // `jpeg_width` / `jpeg_height` are those of the image after transupp's
+        // transform, if they are set. Otherwise `image_width` / `image_height`
+        // are: its `transpose_critical_parameters` swaps those.
+        let size: (JDimension, JDimension) = (
+            if c.jpeg_width != 0 {
+                c.jpeg_width
+            } else {
+                c.image_width
+            },
+            if c.jpeg_height != 0 {
+                c.jpeg_height
+            } else {
+                c.image_height
+            },
+        );
+        publish_component_sizes(c, size, DCTSIZE as c_int);
 
         // Kick init_destination once so the staging buffer is live by the
         // time finish_compress streams bytes through it. Matches the libjpeg
@@ -12262,71 +12949,6 @@ pub unsafe extern "C" fn jpeg_write_coefficients(cinfo: *mut c_void, coef_arrays
             }
         }
     })
-}
-
-/// Populate the per-component `width_in_blocks / height_in_blocks` and
-/// the cinfo-level `max_h_samp_factor / max_v_samp_factor /
-/// total_iMCU_rows` from `jpeg_width / jpeg_height` and each
-/// component's sampling factor. Matches `jcmaster.c::initial_setup`'s
-/// transcode-only path (the fields transupp's transform helpers
-/// dereference).
-fn populate_dst_block_dims_for_transform(c: &mut JpegCompressPublic) {
-    if c.comp_info.is_null() || c.num_components <= 0 {
-        return;
-    }
-    let n: usize = c.num_components as usize;
-    let comps: &mut [JpegComponentInfoPublic] =
-        unsafe { std::slice::from_raw_parts_mut(c.comp_info, n) };
-    let mut max_h: c_int = 1;
-    let mut max_v: c_int = 1;
-    for comp in comps.iter() {
-        max_h = max_h.max(comp.h_samp_factor);
-        max_v = max_v.max(comp.v_samp_factor);
-    }
-    c.max_h_samp_factor = max_h;
-    c.max_v_samp_factor = max_v;
-    // Prefer `jpeg_width / jpeg_height` when set; fall back to the
-    // 8.x baseline `image_width / image_height`. transupp's
-    // `transpose_critical_parameters` swaps `image_width / image_height`
-    // for ROT_90/TRANSPOSE, so by the time we get here those dims
-    // already reflect the post-transform geometry.
-    let w: u32 = if c.jpeg_width != 0 {
-        c.jpeg_width
-    } else {
-        c.image_width
-    };
-    let h: u32 = if c.jpeg_height != 0 {
-        c.jpeg_height
-    } else {
-        c.image_height
-    };
-    let denom_w: u64 = (max_h as u64) * 8;
-    let denom_h: u64 = (max_v as u64) * 8;
-    if denom_w == 0 || denom_h == 0 {
-        return;
-    }
-    // Logical block count (matches stock libjpeg's
-    // `jcmaster.c::initial_setup`): the public `comp_info` fields
-    // report the number of *real* blocks of coefficient data, NOT
-    // the MCU-padded virtual-array extent. C callers reading
-    // `dstinfo->comp_info` after `jpeg_write_coefficients` rely on
-    // this to know how many real coefficients are present (vs
-    // dummy edge blocks the encoder pads on emit).
-    //
-    // The encoder iterates MCU-aligned bounds internally — the
-    // foreign-array materialise path in
-    // `materialize_foreign_coef_arrays` derives that padded extent
-    // from `iMCU_count * samp_factor` separately so we don't have
-    // to lie in `comp_info`.
-    for comp in comps.iter_mut() {
-        let h_samp: u64 = comp.h_samp_factor.max(1) as u64;
-        let v_samp: u64 = comp.v_samp_factor.max(1) as u64;
-        comp.width_in_blocks = (w as u64 * h_samp).div_ceil(denom_w) as JDimension;
-        comp.height_in_blocks = (h as u64 * v_samp).div_ceil(denom_h) as JDimension;
-        comp.dct_h_scaled_size = 8;
-        comp.dct_v_scaled_size = 8;
-    }
-    c.total_iMCU_rows = (h as u64).div_ceil(denom_h) as JDimension;
 }
 
 /// Read coefficient blocks out of a foreign `jvirt_barray_ptr*` array
@@ -12349,7 +12971,14 @@ fn materialize_foreign_coef_arrays(
              call jpeg_copy_critical_parameters before jpeg_write_coefficients"
             .to_string());
     }
+    // `jpeg_write_coefficients` refused this too, but the count is the
+    // application's to change since.
     let n: usize = c.num_components as usize;
+    if n > MAX_COMPS_IN_SCAN {
+        return Err(format!(
+            "jpeg_finish_compress: {n} components, max {MAX_COMPS_IN_SCAN}"
+        ));
+    }
     if c.comp_info.is_null() {
         return Err("jpeg_finish_compress: dst cinfo has NULL comp_info; \
              call jpeg_copy_critical_parameters before jpeg_write_coefficients"
@@ -12398,7 +13027,7 @@ fn materialize_foreign_coef_arrays(
     // Recover blocks_x / blocks_y per component. The encoder
     // iterates MCU-aligned bounds, NOT the logical
     // `comp_info[ci].width_in_blocks` (which is intentionally
-    // logical — see `populate_dst_block_dims_for_transform`).
+    // logical — see `publish_component_sizes`).
     // Compute MCU-aligned per-component block counts inline:
     //
     //   blocks_x = ceil(image_width  / (max_h * 8)) * h_samp
@@ -12449,7 +13078,7 @@ fn materialize_foreign_coef_arrays(
         // wrote into the workspace. For workspace transforms
         // (`-rotate`, `-transpose`, etc.) this is `comp_info[ci]
         // .{width,height}_in_blocks` as set by
-        // `populate_dst_block_dims_for_transform`. For the
+        // `publish_component_sizes`. For the
         // no-workspace case where dst aliases the source's full
         // barray, the logical extent reflects the cropped/transformed
         // dst geometry, smaller than `full_x / full_y`. We must NOT
@@ -12750,53 +13379,36 @@ fn run_coefficient_writer_and_flush(
     // stream. Mirrors the auto-promote in `jpeg_set_defaults` at the
     // top of this file.
     let force_optimize: bool = c.data_precision > 8;
-    // Encode + push live in this scope so all heap-owning locals
-    // (`adjusted`, `encoded`, `with_markers`) are dropped before the flush
-    // is judged; `jpeg_finish_compress` raises any failure after this helper
-    // returns, and that may `longjmp` past Rust destructors.
-    let push_status: Option<bool> = (|| -> Option<bool> {
-        let bytes_result: libjpeg_turbo_rs::Result<Vec<u8>> =
-            if c.progressive_mode != 0 && c.arith_code != 0 {
-                libjpeg_turbo_rs::write_coefficients_progressive_arithmetic(&adjusted, restart_rows)
-            } else if c.progressive_mode != 0 {
-                libjpeg_turbo_rs::write_coefficients_progressive(&adjusted, restart_rows)
-            } else if c.arith_code != 0 {
-                libjpeg_turbo_rs::write_coefficients_arithmetic(&adjusted)
-            } else if c.optimize_coding != 0 || force_optimize {
-                libjpeg_turbo_rs::write_coefficients_optimized(&adjusted)
-            } else {
-                libjpeg_turbo_rs::write_coefficients(&adjusted)
-            };
-        let raw_encoded: Vec<u8> = match bytes_result {
-            Ok(b) => b,
-            Err(e) => {
-                priv_state.last_error =
-                    CString::new(format!("jpeg_finish_compress: {e}")).unwrap_or_default();
-                return None;
-            }
+    let bytes_result: libjpeg_turbo_rs::Result<Vec<u8>> =
+        if c.progressive_mode != 0 && c.arith_code != 0 {
+            libjpeg_turbo_rs::write_coefficients_progressive_arithmetic(&adjusted, restart_rows)
+        } else if c.progressive_mode != 0 {
+            libjpeg_turbo_rs::write_coefficients_progressive(&adjusted, restart_rows)
+        } else if c.arith_code != 0 {
+            libjpeg_turbo_rs::write_coefficients_arithmetic(&adjusted)
+        } else if c.optimize_coding != 0 || force_optimize {
+            libjpeg_turbo_rs::write_coefficients_optimized(&adjusted)
+        } else {
+            libjpeg_turbo_rs::write_coefficients(&adjusted)
         };
+    // Nothing of this function may be left when the file is handed over.
+    drop(adjusted);
+    priv_state.pending_coef_arrays = std::ptr::null();
+
+    match bytes_result {
         // The core writer already emitted the JFIF/Adobe header that
         // `write_file_header` would (see `materialize_foreign_coef_arrays`
         // for how the classification inputs are chosen), so the stream
         // only needs the caller's queued markers spliced in after it.
-        let with_markers: Vec<u8> =
-            if priv_state.pending_markers.is_empty() && priv_state.icc_profile.is_none() {
-                raw_encoded
-            } else {
-                let r = inject_markers_after_soi(&raw_encoded, priv_state);
-                drop(raw_encoded);
-                r
-            };
-        let ok = push_bytes_through_dest_mgr(c, priv_state, &with_markers);
-        drop(with_markers);
-        Some(ok)
-    })();
-    drop(adjusted);
-    priv_state.pending_coef_arrays = std::ptr::null();
-
-    match push_status {
-        None => Err(ENCODE_FAILED),
-        Some(completed) => finish_dest_flush(priv_state, completed),
+        Ok(encoded) => {
+            let file: Vec<u8> = with_queued_markers(encoded, priv_state);
+            flush_file(c, priv_state, file)
+        }
+        Err(e) => {
+            priv_state.last_error =
+                CString::new(format!("jpeg_finish_compress: {e}")).unwrap_or_default();
+            Err(ENCODE_FAILED)
+        }
     }
 }
 
@@ -13200,7 +13812,7 @@ unsafe fn resync_to_restart_impl(cinfo: *mut c_void, desired: c_int) -> CBoolean
 /// `cinfo->err`, so all three must be valid for the duration of the call.
 #[no_mangle]
 pub unsafe extern "C" fn jpeg_resync_to_restart(cinfo: *mut c_void, desired: c_int) -> CBoolean {
-    crate::unwind_guard!(0, {
+    crate::unwind_guard!(raise cinfo, 0, {
         // SAFETY: the caller's obligation, restated above.
         unsafe { resync_to_restart_impl(cinfo, desired) }
     })

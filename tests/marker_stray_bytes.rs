@@ -108,6 +108,10 @@ fn recovered_marker_bytes_report_warnings_like_c() {
         (&[0x00, 0xFF, 0x00][..], 3),
         (&[0xFF, 0xFF, 0x00][..], 2),
         (&[0xFF, 0xFF][..], 0),
+        // RSTn and TEM have no length. The two bytes behind them were taken for one.
+        (&[0xFF, 0xD0][..], 0),
+        (&[0xFF, 0x01][..], 0),
+        (&[0x12, 0xFF, 0xD7, 0xFF, 0x01][..], 1),
     ] {
         let damaged = with_stray_bytes_after_first_segment(&jpeg, stray);
         let input = helpers::TempFile::new("marker_warning.jpg");

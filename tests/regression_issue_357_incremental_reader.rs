@@ -258,3 +258,75 @@ fn incremental_error_variants_match_slice_path() {
         );
     }
 }
+
+/// `jpeg` with `stray` in front of each segment up to and including the first SOS.
+fn with_stray_bytes_in_the_header(jpeg: &[u8], stray: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = jpeg[..2].to_vec();
+    let mut at: usize = 2;
+    loop {
+        out.extend_from_slice(stray);
+        if jpeg[at + 1] == 0xDA {
+            break;
+        }
+        let next: usize = at + 2 + usize::from(u16::from_be_bytes([jpeg[at + 2], jpeg[at + 3]]));
+        out.extend_from_slice(&jpeg[at..next]);
+        at = next;
+    }
+    out.extend_from_slice(&jpeg[at..]);
+    out
+}
+
+/// Bytes between two segments hid the SOS from the reader, which then took the
+/// whole stream before it decoded (P4-386).
+#[test]
+fn incremental_window_stays_bounded_with_stray_bytes_in_the_header() {
+    let jpeg: Vec<u8> =
+        with_stray_bytes_in_the_header(BASELINE_420, &[0x12, 0xFF, 0x00, 0xFF, 0xD0, 0xFF, 0x01]);
+    let expected: Image = decompress(&jpeg).expect("the slice path skips them");
+    assert_eq!(expected.data, decompress(BASELINE_420).unwrap().data);
+    let peak_of = |jpeg: &[u8], chunk: usize| -> (Image, usize) {
+        libjpeg_turbo_rs::decompress_from_reader_incremental_instrumented(ChunkedReader::new(
+            jpeg, chunk,
+        ))
+        .unwrap_or_else(|error| panic!("pieces of {chunk} bytes: {error}"))
+    };
+    for chunk in [100, 1000, 4096] {
+        let (image, peak) = peak_of(&jpeg, chunk);
+        assert_identical(&image, &expected, &format!("pieces of {chunk} bytes"));
+        assert_eq!(image.warnings, expected.warnings);
+        let (_, clean_peak) = peak_of(BASELINE_420, chunk);
+        assert!(
+            peak <= clean_peak + 4096,
+            "pieces of {chunk} bytes: {peak} bytes of input held, {clean_peak} without them"
+        );
+    }
+}
+
+/// The least time of five that the reader takes for a header of `bytes` bytes
+/// that arrives in pieces of 256 bytes and never reaches an SOS.
+fn endless_header_ms(bytes: usize) -> f64 {
+    let mut stream: Vec<u8> = vec![0xFF, 0xD8];
+    stream.extend([0xFF, 0xFE, 0x00, 0x02].repeat(bytes / 4));
+    (0..5)
+        .map(|_| {
+            let started = std::time::Instant::now();
+            decompress_from_reader_incremental(ChunkedReader::new(&stream, 256))
+                .expect_err("a header without an SOS");
+            started.elapsed().as_secs_f64() * 1e3
+        })
+        .fold(f64::INFINITY, f64::min)
+}
+
+/// Each piece was read again from the SOI on, so four times the header took
+/// sixteen times the time (P4-386).
+#[ignore = "timing ratio — runs serially in CI's --test-threads=1 step (P4-152)"]
+#[test]
+fn header_walk_cost_scales_linearly_with_header_size() {
+    let (small, large): (f64, f64) = (endless_header_ms(1 << 19), endless_header_ms(1 << 21));
+    let ratio: f64 = large / small;
+    eprintln!("512 KiB {small:.2} ms, 2 MiB {large:.2} ms, ratio {ratio:.1}");
+    assert!(
+        ratio < 8.0,
+        "four times the header took {ratio:.1} times the time"
+    );
+}

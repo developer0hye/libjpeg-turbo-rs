@@ -177,6 +177,9 @@ pub struct JpegInfo {
 pub struct Decoder<'a> {
     metadata: JpegMetadata,
     raw_data: &'a [u8],
+    /// The markers up to the first SOS are all that was read
+    /// (`Decoder::new_header_only`), and all that a second walk may read.
+    header_only: bool,
     routines: SimdRoutines,
     force_scalar: bool,
     output_format: Option<PixelFormat>,

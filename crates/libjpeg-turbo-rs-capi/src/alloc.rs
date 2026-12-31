@@ -116,6 +116,43 @@ pub(crate) enum OutputDelivery {
     OutOfMemory,
 }
 
+/// The buffer a handle last delivered an output into: `buffer` and `bufsize`
+/// of upstream's destination manager, which `jpeg_mem_dest_tj` compares with
+/// the buffer of the next call (`jdatadst-tj.c:191-210`).
+#[derive(Default)]
+pub(crate) struct LastOutput {
+    /// Compared, never dereferenced: the caller may have freed the buffer.
+    address: usize,
+    capacity: usize,
+    length: usize,
+}
+
+impl LastOutput {
+    /// How much of `buffer` may be written when its size slot holds `size`.
+    ///
+    /// The slot holds the length of the last output if the caller left it
+    /// alone, so for the buffer of that call the handle's own record counts. A
+    /// caller may also have freed that buffer and got a smaller one at the same
+    /// address, and then the slot says so. A slot that says less counts for this
+    /// reason, except 0, which is no size.
+    fn capacity_of(&self, buffer: *mut u8, size: usize) -> usize {
+        if buffer as usize != self.address {
+            size
+        } else if size == self.length || size == 0 {
+            self.capacity
+        } else {
+            size.min(self.capacity)
+        }
+    }
+
+    /// Whether `buffer` is freed when an output does not fit into it. A size
+    /// of 0 says nothing about a buffer, and upstream forgets it without
+    /// freeing it, unless it is the one it remembers.
+    fn is_freed(&self, buffer: *mut u8, size: usize) -> bool {
+        size != 0 || buffer as usize == self.address
+    }
+}
+
 /// Hand `jpeg` to a TurboJPEG `(jpeg_buf, jpeg_size)` out-pair, honouring
 /// `TJPARAM_NOREALLOC`.
 ///
@@ -134,8 +171,14 @@ pub(crate) enum OutputDelivery {
 ///   (`jdatadst-tj.c:95`). The caller keeps its pointer, so the slot is
 ///   neither swapped nor freed. A **NULL** slot is the same refusal, not a
 ///   licence to allocate (`jdatadst-tj.c:198-206`).
-/// - **Otherwise** — allocate, store, and free the previous pointee. Upstream
-///   reaches the same state by `realloc`, which also consumes it.
+/// - **Otherwise** — still write in place if the output fits, so a buffer of
+///   `tj3JPEGBufSize` bytes stays the caller's, as `turbojpeg.h` says it does
+///   (P4-366: it was freed). If it does not fit, allocate, store, and free the
+///   previous pointee, as `empty_mem_output_buffer` does. A buffer whose size
+///   slot is 0 is left alone, neither written nor freed (`:198-201`), unless it
+///   is the one of the last output.
+///
+/// `last` is what the handle remembers of its previous delivery.
 ///
 /// Six call sites share this rather than six copies; the `compress_*` family
 /// that P4-40 was filed for is what that duplication turns into.
@@ -145,51 +188,75 @@ pub(crate) enum OutputDelivery {
 /// `jpeg_buf` and `jpeg_size` must be non-NULL and valid for read and write.
 /// When `norealloc` is set and `*jpeg_buf` is non-NULL, it must be valid for
 /// writes of `*jpeg_size` bytes and must not alias `jpeg`. On the other path a
-/// non-NULL `*jpeg_buf` must have come from `malloc` / `tj3Alloc`.
+/// non-NULL `*jpeg_buf` must have as many bytes too, unless it is the buffer of
+/// the handle's last output, and must have come from `malloc` / `tj3Alloc` if
+/// the output may not fit.
 pub(crate) unsafe fn deliver_compressed_output(
     jpeg: &[u8],
     jpeg_buf: *mut *mut u8,
     jpeg_size: *mut usize,
     norealloc: bool,
+    last: &mut LastOutput,
 ) -> OutputDelivery {
     // SAFETY: the caller guarantees both out-pointers are valid for access.
     let prior: *mut u8 = unsafe { *jpeg_buf };
-
-    if norealloc {
-        if prior.is_null() {
-            return OutputDelivery::NoBufferSupplied;
-        }
-        // SAFETY: as above; under NOREALLOC this slot is an input.
-        let capacity: usize = unsafe { *jpeg_size };
-        if jpeg.len() > capacity {
-            return OutputDelivery::BufferTooSmall {
-                needed: jpeg.len(),
-                capacity,
-            };
-        }
+    if norealloc && prior.is_null() {
+        return OutputDelivery::NoBufferSupplied;
+    }
+    // The size slot of a NULL buffer means nothing and may never have been
+    // written.
+    let size: usize = if prior.is_null() {
+        0
+    } else {
+        // SAFETY: as above.
+        unsafe { *jpeg_size }
+    };
+    let capacity: usize = if norealloc {
+        size
+    } else {
+        last.capacity_of(prior, size)
+    };
+    if !prior.is_null() && jpeg.len() <= capacity {
         // SAFETY: `capacity >= jpeg.len()` was just checked rather than
         // assumed, and the caller guarantees the buffer does not alias `jpeg`.
         unsafe {
             std::ptr::copy_nonoverlapping(jpeg.as_ptr(), prior, jpeg.len());
             *jpeg_size = jpeg.len();
         }
+        *last = LastOutput {
+            address: prior as usize,
+            capacity,
+            length: jpeg.len(),
+        };
         return OutputDelivery::Delivered;
+    }
+    if norealloc {
+        return OutputDelivery::BufferTooSmall {
+            needed: jpeg.len(),
+            capacity,
+        };
     }
 
     let fresh: *mut u8 = libc_from_slice(jpeg);
     if fresh.is_null() && !jpeg.is_empty() {
         return OutputDelivery::OutOfMemory;
     }
-    // SAFETY: `prior` came from this same allocator per the documented
-    // ownership contract, and is released only now that its replacement
-    // exists — an early free would strand the caller's slot on the OOM path
-    // above.
-    libc_free(prior);
+    if last.is_freed(prior, size) {
+        // `prior` came from this same allocator per the documented ownership
+        // contract, and is released only now that its replacement exists — an
+        // early free would strand the caller's slot on the OOM path above.
+        libc_free(prior);
+    }
     // SAFETY: caller guarantees both out-pointers are writable.
     unsafe {
         *jpeg_buf = fresh;
         *jpeg_size = jpeg.len();
     }
+    *last = LastOutput {
+        address: fresh as usize,
+        capacity: jpeg.len(),
+        length: jpeg.len(),
+    };
     OutputDelivery::Delivered
 }
 
@@ -232,3 +299,67 @@ pub unsafe extern "C" fn tj3Free(ptr: *mut c_void) {
 /// Silence "unused" warnings on `c_int` without forcing a re-export.
 #[allow(dead_code)]
 const _ALLOC_INT_MARKER: c_int = 0;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ROOM: usize = 100;
+
+    /// Deliver `length` bytes into a block of `ROOM` bytes whose slot says
+    /// `size`, on a handle that last delivered 10 bytes into a buffer of `ROOM`
+    /// at the same address. Returns whether they went into the block.
+    fn goes_into_the_same_buffer(length: usize, size: usize) -> bool {
+        let block: *mut u8 = libc_malloc(ROOM);
+        let mut last: LastOutput = LastOutput {
+            address: block as usize,
+            capacity: ROOM,
+            length: 10,
+        };
+        let (mut buffer, mut slot): (*mut u8, usize) = (block, size);
+        // SAFETY: the block has as many bytes as `last` says, so even a wrong
+        // choice stays inside it.
+        let delivery: OutputDelivery = unsafe {
+            deliver_compressed_output(&vec![7; length], &mut buffer, &mut slot, false, &mut last)
+        };
+        assert_eq!(delivery, OutputDelivery::Delivered);
+        assert_eq!(slot, length);
+        assert_eq!(last.address, buffer as usize);
+        let kept: bool = buffer == block;
+        // `block` was freed if it was replaced.
+        libc_free(buffer);
+        kept
+    }
+
+    /// The caller freed the last output and got a smaller block at its address,
+    /// as `malloc` likes to do. The number in the slot counts then.
+    #[test]
+    fn a_smaller_buffer_at_the_last_address_is_not_taken_for_the_old_one() {
+        assert!(!goes_into_the_same_buffer(50, 20));
+        assert!(goes_into_the_same_buffer(20, 20));
+    }
+
+    /// The loop that never writes the slot, and the one that spoils it.
+    #[test]
+    fn the_last_buffer_is_known_by_its_own_size() {
+        assert!(goes_into_the_same_buffer(ROOM, 10), "the last length");
+        assert!(goes_into_the_same_buffer(ROOM, 0), "no size");
+        assert!(goes_into_the_same_buffer(ROOM, usize::MAX), "a wrong size");
+        assert!(!goes_into_the_same_buffer(ROOM + 1, usize::MAX));
+    }
+
+    /// A buffer that is too small is freed, but not one whose size is unknown.
+    #[test]
+    fn the_last_buffer_is_freed_without_a_size() {
+        let last: LastOutput = LastOutput {
+            address: 4096,
+            capacity: ROOM,
+            length: 10,
+        };
+        let (known, other): (*mut u8, *mut u8) = (4096 as *mut u8, 8192 as *mut u8);
+        assert!(last.is_freed(known, 0), "the handle knows its size");
+        assert!(last.is_freed(known, 10));
+        assert!(last.is_freed(other, 10));
+        assert!(!last.is_freed(other, 0));
+    }
+}

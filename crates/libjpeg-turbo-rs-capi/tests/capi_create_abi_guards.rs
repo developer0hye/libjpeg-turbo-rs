@@ -477,12 +477,12 @@ fn rejection_path_touches_only_the_declared_object() {
     }
 }
 
-/// The *default* error handler is on this path too, and it aborts.
+/// The *default* error handler is on this path too, and it ends the process.
 ///
 /// Every test above installs its own `error_exit`, so none of them reach
 /// `jpeg_std_error`'s default — which is what a caller that never sets one
-/// gets, and which `jpeg_CreateDecompress`'s guards therefore invoke. It
-/// aborts the process by design, so it can only be observed from a child.
+/// gets, and which `jpeg_CreateDecompress`'s guards therefore invoke. It calls
+/// `exit`, as upstream's does (P4-160), so it can only be observed from a child.
 ///
 /// What this pins: the rejection reaches the default handler, and the handler
 /// reports **both** `ERREXIT2` parameters. Reporting only the first turns
@@ -490,14 +490,14 @@ fn rejection_path_touches_only_the_declared_object() {
 /// reader already knew.
 ///
 /// It does not prove the handler stays inside the caller's object — Miri
-/// cannot follow a process abort. That half rests on the handler reading only
+/// cannot follow the end of a process. That half rests on the handler reading only
 /// `err`, at offset 0 of the common prefix, through a raw pointer.
 #[test]
 #[cfg_attr(
     miri,
     ignore = "re-execs this test binary; Miri cannot spawn a process"
 )]
-fn default_error_handler_reports_both_parameters_and_aborts() {
+fn default_error_handler_prints_both_parameters_and_exits() {
     const CHILD_ENV: &str = "P4110_DEFAULT_HANDLER_CHILD";
 
     if std::env::var_os(CHILD_ENV).is_some() {
@@ -519,38 +519,25 @@ fn default_error_handler_reports_both_parameters_and_aborts() {
             (block as *mut *mut JpegErrorMgr).write(errp);
             jpeg_CreateDecompress(block as *mut c_void, JPEG_LIB_VERSION, declared);
         }
-        unreachable!("the default error handler must abort before returning");
+        unreachable!("the default error handler does not return");
     }
 
     let exe: std::path::PathBuf = std::env::current_exe().expect("locate test binary");
     let output = std::process::Command::new(exe)
         .arg("--exact")
-        .arg("default_error_handler_reports_both_parameters_and_aborts")
+        .arg("default_error_handler_prints_both_parameters_and_exits")
         .arg("--nocapture")
         .env(CHILD_ENV, "1")
         .output()
         .expect("spawn child");
 
-    assert!(
-        !output.status.success(),
-        "child must abort, exited {:?}",
-        output.status
+    let real: usize = std::mem::size_of::<JpegDecompressPublic>();
+    let declared: usize = real - 8;
+    let message: String = format!(
+        "JPEG parameter struct mismatch: library thinks size is {real}, caller expects {declared}\n"
     );
-    let stderr: String = String::from_utf8_lossy(&output.stderr).into_owned();
-    assert!(
-        stderr.contains("msg_code=22"),
-        "child must report JERR_BAD_STRUCT_SIZE (22): {stderr}"
-    );
-    let expected_real: usize = std::mem::size_of::<JpegDecompressPublic>();
-    assert!(
-        stderr.contains(&format!("parm0={expected_real}")),
-        "parm0 must be the library's own sizeof: {stderr}"
-    );
-    assert!(
-        stderr.contains(&format!("parm1={}", expected_real - 8)),
-        "parm1 must be what the caller declared — reporting only parm0 tells \
-         the reader a number they already knew: {stderr}"
-    );
+    assert_eq!(String::from_utf8_lossy(&output.stderr), message);
+    assert_eq!(output.status.code(), Some(1), "{}", output.status);
 }
 
 /// The standard idiom: allocate the struct, set `err`, call create — and leave

@@ -281,10 +281,21 @@ pub fn copy_critical_parameters(coeffs: &JpegCoefficients) -> EncoderConfig {
 /// Read DCT coefficients from a JPEG byte stream.
 ///
 /// Decodes entropy data to recover quantized DCT coefficients
-/// without performing IDCT or color conversion.
+/// without performing IDCT or color conversion. A lossless frame has none and
+/// is refused.
 pub fn read_coefficients(data: &[u8]) -> Result<JpegCoefficients> {
     let mut reader = MarkerReader::new(data);
-    let metadata = reader.read_markers()?;
+    let mut metadata = reader.read_markers()?;
+    // `transdecode_master_selection` starts the same entropy decoder as a
+    // decode to pixels, so the standard tables stand in here too (P4-360).
+    crate::decode::pipeline::Decoder::fill_default_huffman_tables(&mut metadata);
+    // As in `jpeg_read_coefficients` (jdtrans.c:51-52). With the tables of a
+    // DCT file in front of it, the scan would decode as blocks (P4-353).
+    if metadata.frame.is_lossless {
+        return Err(JpegError::Unsupported(
+            "a lossless JPEG has no DCT coefficients".into(),
+        ));
+    }
     // Default frame-dimension guard (issue #355 review HIGH-1): this
     // entry point has no limits API, so the permissive defaults bound
     // the header bomb before block buffers are sized from the SOF.
@@ -294,12 +305,6 @@ pub fn read_coefficients(data: &[u8]) -> Result<JpegCoefficients> {
     )?;
 
     let frame = &metadata.frame;
-    // As in `jpeg_read_coefficients` (jdtrans.c:51-52).
-    if frame.is_lossless {
-        return Err(JpegError::Unsupported(
-            "a lossless JPEG has no DCT coefficients".into(),
-        ));
-    }
 
     let max_h = frame
         .components
@@ -966,10 +971,13 @@ pub fn transform_jpeg_with_options(data: &[u8], options: &TransformOptions) -> R
         coeffs.width = trimmed_w as u16;
         coeffs.height = trimmed_h as u16;
 
-        // Trim coefficient arrays for each component.
+        // Trim coefficient arrays for each component. A partial iMCU that stays
+        // keeps all its blocks, those behind the edge too (P4-256).
+        let mcus_x: usize = trimmed_w.div_ceil(max_h * 8);
+        let mcus_y: usize = trimmed_h.div_ceil(max_v * 8);
         for comp in &mut coeffs.components {
-            let new_bx: usize = trimmed_w.div_ceil(8) * comp.h_sampling as usize / max_h;
-            let new_by: usize = trimmed_h.div_ceil(8) * comp.v_sampling as usize / max_v;
+            let new_bx: usize = mcus_x * comp.h_sampling as usize;
+            let new_by: usize = mcus_y * comp.v_sampling as usize;
 
             // Only need to rebuild if we actually trimmed columns or rows.
             if new_bx < comp.blocks_x || new_by < comp.blocks_y {
@@ -1381,8 +1389,7 @@ pub fn transform_jpeg_with_options(data: &[u8], options: &TransformOptions) -> R
     // `tests/regression_progressive_4pixel_chroma_transform.rs` (P3-4 closure)
     // and the full `c_tjtrantest_full` matrix. Non-standard 3x sampling
     // (max_h or max_v = 3) is unverified against `jpegtran -progressive` and
-    // is tracked under P3-6; it falls back to optimized baseline until that
-    // entry closes.
+    // falls back to optimized baseline (P4-391).
     //
     // The `data_blocks_{x,y} ≤ comp.blocks_{x,y}` check guards malformed
     // coefficient buffers where the stored block grid is smaller than the

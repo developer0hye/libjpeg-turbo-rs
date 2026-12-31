@@ -243,16 +243,16 @@
 - [ ] Full classic `jpeg_input_complete()` state/streaming contract — answers upstream's `eoi_reached` (P4-104 closed 2026-08-14); deeper streaming fidelity is P4-26
 
 ### Scanline-Level Decode API
-- [ ] Full classic `jpeg_read_header()` public state/tables contract — entry guard and post-parse state match stock (P4-104 closed 2026-08-14); metadata/tables are P4-99/P4-101; frame geometry matches stock since P4-303 (2026-12-04) except `natural_order`, which stays NULL (P4-310); resetting the decompression parameters on a reused handle is P4-299
-- [ ] Full classic `jpeg_start_decompress()` option/state contract — native decoder works; P4-96/P4-99 (published state closed with P4-104 2026-08-14, except `DSTATE_BUFIMAGE` → P4-13)
-- [ ] Full classic `jpeg_read_scanlines()` option/error contract — basic rows work; P4-96/P4-99/P4-100
+- [ ] Full classic `jpeg_read_header()` public state/tables contract — entry guard and post-parse state match stock (P4-104 closed 2026-08-14); metadata/tables are P4-99/P4-101; frame geometry matches stock since P4-303 (2026-12-04) except `natural_order`, which stays NULL (P4-310); the decompression parameters are set to their defaults since P4-299 (2026-12-30)
+- [ ] Full classic `jpeg_start_decompress()` option/state contract — scales, output colour spaces and call order since P4-353 (2026-12-30); P4-96/P4-99 for the other options (published state closed with P4-104 2026-08-14, except `DSTATE_BUFIMAGE` → P4-13)
+- [ ] Full classic `jpeg_read_scanlines()` option/error contract — rows are exactly the published ones since P4-353 (2026-12-30); P4-96/P4-99/P4-100
 - [x] `jpeg_skip_scanlines()` — Skip rows during decode (`ScanlineDecoder::skip_scanlines()`)
-- [ ] Full classic `jpeg_crop_scanline()` iMCU-aligned/state semantics — native exact crop exists; P4-103
+- [ ] Full classic `jpeg_crop_scanline()` iMCU-aligned semantics — native exact crop exists, with upstream's guards since P4-353 (2026-12-30); P4-103
 - [ ] Full classic `jpeg_finish_decompress()` lifecycle/suspension contract — lifecycle and suspension match stock (P4-104 closed 2026-08-14, oracle-compared); error reporting is P4-100
 - [ ] Full classic `jpeg_read_raw_data()` option/state/error contract — native raw decode works; P4-102
 - [ ] Full classic `jpeg12_read/skip/crop_scanline` lifecycle/options — native precision decode exists; P4-98
 - [ ] Full classic `jpeg16_read_scanlines` lifecycle/options — native precision decode exists; P4-98
-- [ ] Classic calculated dimensions matching actual scaled decode — helpers exist; P4-99
+- [x] Classic calculated dimensions matching actual scaled decode — since P4-353 (2026-12-30); a scaled 12-bit start is refused (P4-98)
 - [ ] Classic public component/core dimensions for odd-size sampling — unscaled sizes match stock since P4-303; scaled DCT and downsampled sizes are P4-307 (P4-99)
 - [x] `output_scanline` tracking (`ScanlineDecoder::output_scanline()`)
 - [x] Bounded-heap packed RGB row callback (`for_each_rgb_row` / `for_each_rgb_row_with_limits`) — 8-bit single-scan Huffman YCbCr 4:2:0 and 4:4:4 without allocating a full decoded pixel buffer; other formats are refused with `Unsupported` before any row is emitted
@@ -297,7 +297,7 @@
 
 ### Options (TJXOPT flags)
 - [x] TJXOPT_PERFECT (1) — Fail if transform is not perfect (partial iMCU) (`TransformOptions.perfect`)
-- [x] TJXOPT_TRIM (2) — Discard partial iMCU edges (`TransformOptions.trim`); an axis holding less than one whole iMCU is left untrimmed rather than rejected, matching `trim_right_edge`/`trim_bottom_edge` (P4-117); a trimmed `VFlip`/`Rot90` of a subsampled source with a partial edge MCU writes too few MCUs (P4-256)
+- [x] TJXOPT_TRIM (2) — Discard partial iMCU edges (`TransformOptions.trim`); an axis holding less than one whole iMCU is left untrimmed rather than rejected, matching `trim_right_edge`/`trim_bottom_edge` (P4-117). Files equal `jpegtran -trim`'s (P4-256), but for progressive output with a sampling factor of 3 (P4-391)
 - [x] TJXOPT_CROP (4) — Enable lossless cropping region (`TransformOptions.crop`)
 - [x] TJXOPT_GRAY (8) — Convert to grayscale during transform (`TransformOptions.grayscale`)
 - [x] TJXOPT_NOOUTPUT (16) — Dry run (no output image) (`TransformOptions.no_output`)
@@ -543,7 +543,7 @@ closed 2026-08-08.
 - **DoS bounds**: cross-platform peak-RSS + wall-clock measure helper, Huffman bomb (max 16-bit codes), progressive 5000-scan bomb with `SCANLIMIT` mitigation, restart-interval=1 4096×4096 bomb. Bounds documented from measured reality per CLAUDE.md tolerance rule.
 - **Concurrency stress**: rayon-substituted `std::thread` stress (1000 concurrent decodes, interleaved Encoder/Decoder handoff via mpsc, shared custom quant table), plus loom permutation skeleton gated on `#[cfg(loom)]`.
 - **CI C-tool enforcement**: `require_c_tool!` panics in CI when a required stock tool is missing, `helpers::optional_c_tool` does the same for a cross-check that is one part of a larger test, and `helpers::skip_missing_c_capability` does it for a probed switch the installed toolchain lacks. The earlier 90-file root-suite migration did not cover every workspace-private helper or exact matrix accounting; that residual audit closed as P4-116 on 2026-08-08.
-- **libtiff end-to-end test wired** (`examples/libtiff_integration/` + `crates/libjpeg-turbo-rs-capi/tests/libtiff_integration.rs`): a C program opens a TIFF with `COMPRESSION_JPEG`, writes/reads strips via `TIFFWriteEncodedStrip` / `TIFFReadEncodedStrip`, with our cdylib staged as the JPEG provider via `DYLD_LIBRARY_PATH` / `LD_LIBRARY_PATH`. It writes `PHOTOMETRIC_RGB`, so libtiff uses 1x1 sampling and the scanline calls; libtiff reaches `jpeg_write_raw_data` / `jpeg_read_raw_data` only for subsampled `PHOTOMETRIC_YCBCR` (`tif_jpeg.c`, by reading), which this harness does not cover (corrected 2026-12-04 by the P4-195 docs audit). That read's allocation and call shape is replayed without libtiff, against stock, by `libtiff_shaped_raw_read_matches_stock` (`capi_p4_303_header_block_geometry.rs`; P4-303 criterion 4, closed 2026-12-04) (PR #240/#241). The test is active now; it soft-skips only when `cc`/libtiff are absent or on Windows. The former `JPEG_HEADER_TABLES_ONLY` gap is closed by the tables-only prefix splice path recorded in `docs/LAST_MILE.md`.
+- **libtiff end-to-end test wired** (`examples/libtiff_integration/` + `crates/libjpeg-turbo-rs-capi/tests/libtiff_integration.rs`): a C program opens a TIFF with `COMPRESSION_JPEG`, writes/reads strips via `TIFFWriteEncodedStrip` / `TIFFReadEncodedStrip`, with our cdylib staged as the JPEG provider via `DYLD_LIBRARY_PATH` / `LD_LIBRARY_PATH`. It writes grayscale, RGB and CMYK strips (`PHOTOMETRIC_MINISBLACK`, `_RGB` and `_SEPARATED`) and reads each into a buffer of exactly the strip's size with guard bytes behind it (the grayscale and CMYK strips and the guard since 2026-12-30, P4-353). libtiff then uses 1x1 sampling and the scanline calls; libtiff reaches `jpeg_write_raw_data` / `jpeg_read_raw_data` only for subsampled `PHOTOMETRIC_YCBCR` (`tif_jpeg.c`, by reading), which this harness does not cover (corrected 2026-12-04 by the P4-195 docs audit). That read's allocation and call shape is replayed without libtiff, against stock, by `libtiff_shaped_raw_read_matches_stock` (`capi_p4_303_header_block_geometry.rs`; P4-303 criterion 4, closed 2026-12-04) (PR #240/#241). The test is active now; it soft-skips only when `cc`/libtiff are absent or on Windows. The former `JPEG_HEADER_TABLES_ONLY` gap is closed by the tables-only prefix splice path recorded in `docs/LAST_MILE.md`.
 
 ## Documentation Policy
 

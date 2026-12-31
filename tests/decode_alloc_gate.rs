@@ -1,5 +1,6 @@
-//! P4-209 (#632) and P4-216 (#642) guard input-sized allocations in the
-//! decoder, the high-precision API modules and their 12-bit block adapters.
+//! P4-209 (#632), P4-216 (#642) and P4-355 guard input-sized allocations in
+//! the decoder, the high-precision API modules with their 12-bit block
+//! adapters, and the BMP, PPM and PNG loaders.
 //!
 //! `vec![…]`, `Vec::with_capacity(…)` and `.to_vec()` abort the process when
 //! the allocator refuses. `src/common/try_alloc.rs` states the rule this gate
@@ -19,8 +20,8 @@
 //! removed one fails until the row is deleted, so the inventory cannot drift.
 //!
 //! **What is scanned, and where this departs from the model gate.** Lines of
-//! `.rs` files under `src/decode/` and [`PRECISION_SOURCES`] containing one
-//! of [`SCANNED_PATTERNS`],
+//! `.rs` files under `src/decode/`, [`PRECISION_SOURCES`] and
+//! [`IMAGE_FILE_SOURCES`] containing one of [`SCANNED_PATTERNS`],
 //! keyed by (file, trimmed line) with a count per key. Skipped: `//` comment
 //! lines, `*_tests.rs` files, and — unlike `sizing_arithmetic_gate.rs` —
 //! inline `#[cfg(test)] mod … { … }` blocks. The decoder keeps its unit tests
@@ -84,10 +85,15 @@ const PRECISION_SOURCES: [&str; 3] = [
     "src/encode/precision12.rs",
 ];
 
+/// The loaders of image files. Their sizes come from a BMP, PPM or PNG header
+/// instead of a JPEG stream, and the rule is the same (P4-355).
+const IMAGE_FILE_SOURCES: [&str; 1] = ["src/api/image_io.rs"];
+
 fn scanned_sources() -> Vec<PathBuf> {
     let mut files = Vec::new();
     walk(&scanned_root(), &mut files);
     files.extend(PRECISION_SOURCES.map(|path| repo_root().join(path)));
+    files.extend(IMAGE_FILE_SOURCES.map(|path| repo_root().join(path)));
     files
 }
 
@@ -410,6 +416,7 @@ fn the_gate_actually_scans_the_library_sources() {
 
     for path in PRECISION_SOURCES
         .into_iter()
+        .chain(IMAGE_FILE_SOURCES)
         .chain(["src/decode/precision12.rs"])
     {
         let source = repo_root().join(path);

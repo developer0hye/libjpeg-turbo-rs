@@ -26,7 +26,7 @@ version = "0.0.0"
 dependencies = [
  "image",
  "libjpeg-turbo-rs 0.8.0",
- "libjpeg-turbo-rs 0.10.2",
+ "libjpeg-turbo-rs 0.10.3",
  "libjpeg-turbo-rs-image",
  "zune-jpeg",
 ]
@@ -56,17 +56,17 @@ dependencies = [
 
 [[package]]
 name = "libjpeg-turbo-rs"
-version = "0.10.2"
+version = "0.10.3"
 dependencies = [
  "thiserror",
 ]
 
 [[package]]
 name = "libjpeg-turbo-rs-image"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "image",
- "libjpeg-turbo-rs 0.10.2",
+ "libjpeg-turbo-rs 0.10.3",
 ]
 
 [[package]]

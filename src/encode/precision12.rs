@@ -226,6 +226,13 @@ impl Encoder {
         self.blocks.push(block);
     }
 
+    /// Codes a block that lies outside the picture. It repeats the previous DC.
+    fn pad(&mut self, component: usize) {
+        let mut block = [0; 64];
+        block[0] = self.previous[component];
+        self.store(component, block);
+    }
+
     #[inline]
     fn transform(&mut self, component: usize, input: &[i16; 64]) {
         let mut transformed = [0i32; 64];
@@ -384,10 +391,7 @@ impl Encoder {
                     for hx in 0..h {
                         let x = (bx * h + hx) * 8;
                         if x >= self.width || vy * 8 >= active {
-                            // A complete padding block repeats the previous DC.
-                            let mut dummy = [0; 64];
-                            dummy[0] = self.previous[0];
-                            self.store(0, dummy);
+                            self.pad(0);
                         } else {
                             self.transform(0, &padded_block(y, stride, x, vy * 8));
                         }
@@ -510,14 +514,14 @@ pub(crate) fn raw(
                 let row = |r: usize| &plane[r * stride..(r + 1) * stride];
                 for vy in 0..v {
                     for hx in 0..h {
-                        let block = edge_block(
-                            &row,
-                            stride,
-                            heights[c],
-                            (bx * h + hx) * 8,
-                            (by * v + vy) * 8,
-                        );
-                        encoder.transform(c, &block);
+                        let (x, y) = ((bx * h + hx) * 8, (by * v + vy) * 8);
+                        // The first component has the size of the picture.
+                        if c == 0 && (x >= width || y >= height) {
+                            encoder.pad(c);
+                        } else {
+                            let block = edge_block(&row, stride, heights[c], x, y);
+                            encoder.transform(c, &block);
+                        }
                     }
                 }
             }

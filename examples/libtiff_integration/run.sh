@@ -10,8 +10,10 @@
 #
 # Exit codes:
 #   0  PASS
-#   1  FAIL  (pixel mismatch or API failure — real bug in our shim)
+#   1  FAIL  (pixel mismatch — real bug in our shim)
 #   2  SKIP  (binary or shim not found — environment not set up)
+#   3  FAIL  (libtiff API failure — real bug in our shim)
+#   4  FAIL  (a strip was written past its end — real bug in our shim)
 
 set -euo pipefail
 
@@ -99,8 +101,14 @@ case $BIN_RC in
         echo "FAIL: libtiff_integration pixel mismatch (exit 1)" >&2
         exit 1
         ;;
+    4)
+        # The guard behind a strip buffer changed — memory corruption in any
+        # libtiff application.
+        echo "FAIL: libtiff_integration strip overrun (exit 4)" >&2
+        exit 4
+        ;;
     *)
-        # exit 2+ from main.c means API failure (TIFFOpen / TIFFWriteEncodedStrip /
+        # exit 2 from main.c means API failure (TIFFOpen / TIFFWriteEncodedStrip /
         # TIFFReadEncodedStrip returned an error).  Map to exit 3 so the Rust test
         # can distinguish this real failure from its own "tool not found" skip (exit 2).
         echo "FAIL: libtiff_integration API error (binary exited $BIN_RC, reporting as 3)" >&2

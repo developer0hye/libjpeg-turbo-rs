@@ -426,8 +426,8 @@ jobs:
       # bytes either way, so only Miri sees it. Under Miri, which cannot call
       # `fopen`, the stdio tests pass a placeholder `FILE *` that neither
       # install nor destroy touches.
-      # Lossless throughout, so its six Miri tests interpret here (x86_64)
-      # and on aarch64; the seventh, the `djpeg` cross-check, spawns a process
+      # Lossless throughout, so its seven Miri tests interpret here (x86_64)
+      # and on aarch64; the eighth, the `djpeg` cross-check, spawns a process
       # and is ignored under Miri.
       #
       # Its own `env`/`timeout-minutes`: a step's settings belong to the step
@@ -719,6 +719,7 @@ jobs:
           cargo test --locked --release
           --test worker_b8_restart_bomb
           --test worker_b8_progressive_bomb
+          --test regression_issue_357_incremental_reader
           --test hard_case_x_byte_and_restart --
           --include-ignored --test-threads=1
         # Every timing assertion in the suite runs here and nowhere else, so a
@@ -729,6 +730,7 @@ jobs:
         # P4-152: the progressive bomb's scan-loop scaling and scan-limit
         # fail-fast ratios, plus `restart_bomb_4096_terminates_within_budget`,
         # a 60 s liveness bound moved out of the parallel run.
+        # P4-386: the header walk of the incremental reader.
         #
         # Sub-second once built, except the 4096² restart bomb. A generous cap
         # that still fails promptly: the regression P4-147 guards is an
@@ -1132,6 +1134,10 @@ jobs:
         timeout-minutes: 10
       - name: Allocation budgets (P4-62 sibling re-measure)
         run: cargo test --locked -p libjpeg-turbo-rs --test alloc_budget_small_decode -- --nocapture
+        timeout-minutes: 10
+      # Only here does C's `unsigned long` have fewer bits than a pointer.
+      - name: Sizes of the old TurboJPEG functions (P4-368)
+        run: cargo test --locked -p libjpeg-turbo-rs-capi --test capi_p4_368_unsigned_long
         timeout-minutes: 10
 
   capi-abi-checks:

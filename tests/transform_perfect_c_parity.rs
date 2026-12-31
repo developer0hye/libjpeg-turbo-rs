@@ -260,3 +260,78 @@ fn trim_uses_the_grayscale_imcu() {
     }
     assert!(accepted > 0);
 }
+
+/// P4-256: a trim at one edge leaves the other as it is, padding blocks of its
+/// partial iMCU included. Without them the file ended too early for its header.
+/// Every operation, sampling, and kind of ragged edge, in the three Huffman
+/// forms that `jpegtran` writes, must give jpegtran's bytes.
+#[test]
+fn trim_matches_jpegtran_for_every_operation() {
+    let jpegtran = require_c_tool!("jpegtran");
+    let ops: [(TransformOp, &[&str]); 7] = [
+        (TransformOp::HFlip, &["-flip", "horizontal"]),
+        (TransformOp::VFlip, &["-flip", "vertical"]),
+        (TransformOp::Rot90, &["-rotate", "90"]),
+        (TransformOp::Rot180, &["-rotate", "180"]),
+        (TransformOp::Rot270, &["-rotate", "270"]),
+        (TransformOp::Transpose, &["-transpose"]),
+        (TransformOp::Transverse, &["-transverse"]),
+    ];
+    let mut compared: usize = 0;
+    // Ragged at both edges, at one of them, and with less than one iMCU.
+    for (width, height) in [(75, 67), (75, 64), (64, 75), (13, 50), (50, 13)] {
+        for subsampling in [
+            Subsampling::S444,
+            Subsampling::S422,
+            Subsampling::S420,
+            Subsampling::S440,
+            Subsampling::S411,
+            Subsampling::S441,
+            Subsampling::S410,
+            Subsampling::S24,
+        ] {
+            let jpeg: Vec<u8> = source(width, height, subsampling);
+            let input = helpers::TempFile::new("p4256_trim_in.jpg");
+            input.write_bytes(&jpeg);
+            for (op, op_args) in ops {
+                for (form, optimize, progressive) in [
+                    (&[][..], false, false),
+                    (&["-optimize"][..], true, false),
+                    (&["-progressive"][..], false, true),
+                ] {
+                    let case: String = format!("{width}x{height} {subsampling:?} {op:?} {form:?}");
+                    let ours: Vec<u8> = transform_jpeg_with_options(
+                        &jpeg,
+                        &TransformOptions {
+                            op,
+                            trim: true,
+                            optimize,
+                            progressive,
+                            ..TransformOptions::default()
+                        },
+                    )
+                    .unwrap_or_else(|e| panic!("{case}: {e}"));
+                    let output = helpers::TempFile::new("p4256_trim_out.jpg");
+                    let status = std::process::Command::new(&jpegtran)
+                        .args(["-copy", "all", "-trim"])
+                        .args(form)
+                        .args(op_args)
+                        .arg("-outfile")
+                        .arg(output.path())
+                        .arg(input.path())
+                        .output()
+                        .expect("run jpegtran");
+                    assert!(
+                        status.status.success(),
+                        "{case}: {}",
+                        String::from_utf8_lossy(&status.stderr)
+                    );
+                    let c_bytes: Vec<u8> = std::fs::read(output.path()).expect("jpegtran output");
+                    assert!(ours == c_bytes, "{case}: bytes differ from jpegtran");
+                    compared += 1;
+                }
+            }
+        }
+    }
+    assert_eq!(compared, 5 * 8 * 7 * 3);
+}

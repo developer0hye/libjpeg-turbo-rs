@@ -2,12 +2,19 @@
 //!
 //! Provides `load_image` / `save_bmp` / `save_ppm` matching libjpeg-turbo's
 //! `tj3LoadImage8()` / `tj3SaveImage8()` functionality.
+//!
+//! The size in a file's header is a claim. A loader multiplies it with checked
+//! arithmetic, compares the product with the bytes the file has, and only then
+//! allocates, fallibly (P4-355). `tests/decode_alloc_gate.rs` keeps infallible
+//! allocations out of this file.
 
 // libjpeg-turbo-rs: alloc prelude (no_std support, issue #356)
 use crate::common::error::{JpegError, Result};
+use crate::common::layout::checked_span;
+use crate::common::try_alloc::{try_copy_of, try_reserved_vec, try_with_capacity};
 use crate::common::types::PixelFormat;
 #[allow(unused_imports)]
-use alloc::{format, vec};
+use alloc::format;
 #[allow(unused_imports)]
 use alloc::{string::String, vec::Vec};
 #[cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))]
@@ -91,17 +98,28 @@ pub fn save_bmp<P: AsRef<Path>>(
 ) -> Result<()> {
     validate_pixel_buffer(pixels, width, height, pixel_format)?;
 
-    let file = fs::File::create(path.as_ref())?;
-    let mut writer = BufWriter::new(file);
-
     let is_32bit: bool = matches!(pixel_format, PixelFormat::Rgba | PixelFormat::Bgra);
     let bits_per_pixel: u32 = if is_32bit { 32 } else { 24 };
     let bmp_bpp: usize = (bits_per_pixel / 8) as usize;
-    let row_size_unpadded: usize = width * bmp_bpp;
-    let row_stride: usize = (row_size_unpadded + 3) & !3; // pad to 4-byte boundary
+    // The header holds both dimensions as signed 32-bit values, and a negative
+    // height means another row order.
+    let (Ok(bmp_width), Ok(bmp_height)) = (i32::try_from(width), i32::try_from(height)) else {
+        return Err(JpegError::Unsupported(format!(
+            "BMP cannot hold a {width}x{height} image"
+        )));
+    };
+    // Checked again, because a grayscale row grows threefold in the file.
+    let row_size_unpadded: usize = checked_span(&[width, bmp_bpp], "BMP row")?;
+    let row_stride: usize = bmp_row_stride(row_size_unpadded);
     let padding: usize = row_stride - row_size_unpadded;
-    let pixel_data_size: u32 = (row_stride * height) as u32;
-    let file_size: u32 = 14 + 40 + pixel_data_size;
+    // From 4 GiB on, both size fields keep the low 32 bits, as upstream's
+    // `bfSize` does (`wrbmp.c:256-265`, `PUT_4B`). Readers take the size from
+    // the dimensions.
+    let pixel_data_size: u32 = checked_span(&[row_stride, height], "BMP image")? as u32;
+    let file_size: u32 = pixel_data_size.wrapping_add(14 + 40);
+
+    let file = fs::File::create(path.as_ref())?;
+    let mut writer = BufWriter::new(file);
 
     // BMP file header (14 bytes)
     writer.write_all(b"BM")?;
@@ -111,8 +129,8 @@ pub fn save_bmp<P: AsRef<Path>>(
 
     // DIB header — BITMAPINFOHEADER (40 bytes)
     writer.write_all(&40u32.to_le_bytes())?; // header size
-    writer.write_all(&(width as i32).to_le_bytes())?;
-    writer.write_all(&(height as i32).to_le_bytes())?;
+    writer.write_all(&bmp_width.to_le_bytes())?;
+    writer.write_all(&bmp_height.to_le_bytes())?;
     writer.write_all(&1u16.to_le_bytes())?; // planes
     writer.write_all(&(bits_per_pixel as u16).to_le_bytes())?;
     writer.write_all(&0u32.to_le_bytes())?; // compression (BI_RGB)
@@ -237,7 +255,11 @@ fn validate_pixel_buffer(
     height: usize,
     pixel_format: PixelFormat,
 ) -> Result<()> {
-    let expected: usize = width * height * pixel_format.bytes_per_pixel();
+    // A product that wraps would let an empty buffer pass for a huge image.
+    let expected: usize = checked_span(
+        &[width, height, pixel_format.bytes_per_pixel()],
+        "pixel buffer",
+    )?;
     if pixels.len() != expected {
         return Err(JpegError::BufferTooSmall {
             need: expected,
@@ -291,70 +313,58 @@ fn load_bmp_from_bytes(data: &[u8]) -> Result<LoadedImage> {
         )));
     }
 
-    let bmp_bpp: usize = (bits_per_pixel / 8) as usize;
-    let row_size_unpadded: usize = width * bmp_bpp;
-    let row_stride: usize = (row_size_unpadded + 3) & !3;
+    let (bytes_per_pixel, pixel_format): (usize, PixelFormat) = match bits_per_pixel {
+        24 => (3, PixelFormat::Rgb),
+        32 => (4, PixelFormat::Rgba),
+        _ => {
+            return Err(JpegError::Unsupported(format!(
+                "unsupported BMP bit depth: {}",
+                bits_per_pixel
+            )))
+        }
+    };
 
-    match bits_per_pixel {
-        24 => {
-            // 24-bit BGR → output as RGB
-            let mut pixels: Vec<u8> = Vec::with_capacity(width * height * 3);
-            for y in 0..height {
-                let src_y: usize = if top_down { y } else { height - 1 - y };
-                let row_offset: usize = pixel_offset + src_y * row_stride;
-                if row_offset + row_size_unpadded > data.len() {
-                    return Err(JpegError::UnexpectedEof);
-                }
-                for x in 0..width {
-                    let px: usize = row_offset + x * 3;
-                    let b: u8 = data[px];
-                    let g: u8 = data[px + 1];
-                    let r: u8 = data[px + 2];
-                    pixels.push(r);
-                    pixels.push(g);
-                    pixels.push(b);
-                }
-            }
-            Ok(LoadedImage {
-                pixels,
-                width,
-                height,
-                pixel_format: PixelFormat::Rgb,
-            })
+    // Up to here the dimensions are only what the header says. The file has to
+    // hold every pixel of them before anything is allocated for them: 54 bytes
+    // that claimed 10^9 x 10^9 pixels used to end the process in the allocator
+    // (P4-355). The padding after the last stored row is not required, which
+    // keeps the files readable that were readable before.
+    let row_size_unpadded: usize = checked_span(&[width, bytes_per_pixel], "BMP row")?;
+    let row_stride: usize = bmp_row_stride(row_size_unpadded);
+    // No wrap: `checked_span` keeps both terms within `isize::MAX`.
+    let stored_size: usize =
+        checked_span(&[row_stride, height - 1], "BMP image")? + row_size_unpadded;
+    let stored: &[u8] = data
+        .get(pixel_offset..)
+        .and_then(|rows: &[u8]| rows.get(..stored_size))
+        .ok_or(JpegError::UnexpectedEof)?;
+
+    // Not more than `stored_size`, so it fits, and the file was at least as
+    // large.
+    let mut pixels: Vec<u8> = try_reserved_vec(row_size_unpadded * height, "BMP image")?;
+    for y in 0..height {
+        let stored_y: usize = if top_down { y } else { height - 1 - y };
+        let row: &[u8] = &stored[stored_y * row_stride..][..row_size_unpadded];
+        for pixel in row.chunks_exact(bytes_per_pixel) {
+            // Stored as B, G, R and, at 32 bits, A.
+            pixels.extend_from_slice(&[pixel[2], pixel[1], pixel[0]]);
+            pixels.extend_from_slice(&pixel[3..]);
         }
-        32 => {
-            // 32-bit BGRA → output as RGBA
-            let mut pixels: Vec<u8> = Vec::with_capacity(width * height * 4);
-            for y in 0..height {
-                let src_y: usize = if top_down { y } else { height - 1 - y };
-                let row_offset: usize = pixel_offset + src_y * row_stride;
-                if row_offset + row_size_unpadded > data.len() {
-                    return Err(JpegError::UnexpectedEof);
-                }
-                for x in 0..width {
-                    let px: usize = row_offset + x * 4;
-                    let b: u8 = data[px];
-                    let g: u8 = data[px + 1];
-                    let r: u8 = data[px + 2];
-                    let a: u8 = data[px + 3];
-                    pixels.push(r);
-                    pixels.push(g);
-                    pixels.push(b);
-                    pixels.push(a);
-                }
-            }
-            Ok(LoadedImage {
-                pixels,
-                width,
-                height,
-                pixel_format: PixelFormat::Rgba,
-            })
-        }
-        _ => Err(JpegError::Unsupported(format!(
-            "unsupported BMP bit depth: {}",
-            bits_per_pixel
-        ))),
     }
+    Ok(LoadedImage {
+        pixels,
+        width,
+        height,
+        pixel_format,
+    })
+}
+
+/// The bytes one BMP row takes in the file: rows start on 4-byte boundaries.
+///
+/// `row_size_unpadded` is at most `isize::MAX` (`checked_span`), so the
+/// rounding cannot wrap.
+fn bmp_row_stride(row_size_unpadded: usize) -> usize {
+    (row_size_unpadded + 3) & !3
 }
 
 /// Load a PPM (P6) or PGM (P5) image from in-memory bytes.
@@ -409,14 +419,15 @@ fn load_ppm_from_bytes(data: &[u8]) -> Result<LoadedImage> {
     }
 
     let bpp: usize = if is_grayscale { 1 } else { 3 };
-    let expected_data_len: usize = width * height * bpp;
+    // Checked: 2^32 x 2^32 wraps to 0 bytes, which every file has (P4-355).
+    let expected_data_len: usize = checked_span(&[width, height, bpp], "PPM/PGM image")?;
     let pixel_data: &[u8] = &data[header_len..];
 
     if pixel_data.len() < expected_data_len {
         return Err(JpegError::UnexpectedEof);
     }
 
-    let pixels: Vec<u8> = pixel_data[..expected_data_len].to_vec();
+    let pixels: Vec<u8> = try_copy_of(&pixel_data[..expected_data_len], "PPM/PGM image")?;
 
     let pixel_format: PixelFormat = if is_grayscale {
         PixelFormat::Grayscale
@@ -499,6 +510,13 @@ fn parse_ppm_header(header: &str) -> Result<(usize, usize, usize, usize)> {
     let height: usize = tokens[1]
         .parse()
         .map_err(|_| JpegError::CorruptData(format!("invalid PPM height: {}", tokens[1])))?;
+    // As upstream (`rdppm.c:731`). With one dimension 0, the file would say
+    // nothing about the other: `P5 0 4294967297` was an image of that height.
+    if width == 0 || height == 0 {
+        return Err(JpegError::CorruptData(
+            "PPM width and height must be positive".into(),
+        ));
+    }
     let maxval: usize = tokens[2]
         .parse()
         .map_err(|_| JpegError::CorruptData(format!("invalid PPM maxval: {}", tokens[2])))?;
@@ -587,7 +605,7 @@ pub fn save_ppm_12bit<P: AsRef<Path>>(
             "PPM 12-bit save supports 1 or 3 components, got {num_components}"
         )));
     }
-    let expected: usize = width * height * num_components;
+    let expected: usize = checked_span(&[width, height, num_components], "PPM/PGM samples")?;
     if pixels.len() < expected {
         return Err(JpegError::BufferTooSmall {
             need: expected,
@@ -597,7 +615,7 @@ pub fn save_ppm_12bit<P: AsRef<Path>>(
     // Re-use the 16-bit writer by upcasting; clamp to valid 12-bit range
     // (negative values -> 0, > 4095 -> 4095). This matches the C
     // implementation, which zero-extends J12SAMPLE via `(unsigned)v`.
-    let mut buf: Vec<u16> = Vec::with_capacity(expected);
+    let mut buf: Vec<u16> = try_with_capacity(expected, "12-bit PPM/PGM samples")?;
     for &s in &pixels[..expected] {
         let clamped: i32 = (s as i32).clamp(0, 4095);
         buf.push(clamped as u16);
@@ -704,7 +722,7 @@ fn parse_ppm_highbit(data: &[u8]) -> Result<(usize, usize, usize, usize, Vec<u16
     }
 
     let maxval_u16: u16 = maxval as u16;
-    let mut pixels: Vec<u16> = Vec::with_capacity(num_samples);
+    let mut pixels: Vec<u16> = try_with_capacity(num_samples, "PPM/PGM samples")?;
     for chunk in pixel_data[..expected_data_len].chunks_exact(2) {
         let v: u16 = u16::from_be_bytes([chunk[0], chunk[1]]);
         if v > maxval_u16 {
@@ -737,7 +755,7 @@ pub fn save_ppm_16bit<P: AsRef<Path>>(
         )));
     }
 
-    let expected: usize = width * height * num_components;
+    let expected: usize = checked_span(&[width, height, num_components], "PPM/PGM samples")?;
     if pixels.len() < expected {
         return Err(JpegError::CorruptData(format!(
             "pixel buffer too small: need {}, got {}",
@@ -778,6 +796,7 @@ pub fn save_ppm_16bit<P: AsRef<Path>>(
 /// 16-bit PNG returns `Unsupported` (out of scope for this PR).
 #[cfg(feature = "png")]
 pub fn load_png_from_bytes(data: &[u8]) -> Result<LoadedImage> {
+    use crate::common::try_alloc::try_zeroed_bytes;
     use std::io::Cursor;
 
     let decoder: png::Decoder<Cursor<&[u8]>> = png::Decoder::new(Cursor::new(data));
@@ -825,23 +844,44 @@ pub fn load_png_from_bytes(data: &[u8]) -> Result<LoadedImage> {
     let buffer_size: usize = reader
         .output_buffer_size()
         .ok_or_else(|| JpegError::CorruptData("PNG output buffer size overflows usize".into()))?;
-    let mut frame_buf: Vec<u8> = vec![0u8; buffer_size];
+    // The pixels are compressed, so a file much shorter than its image can be
+    // complete, but not by any factor: a deflate match copies 258 bytes at most
+    // and takes two bits at least, one for each code (RFC 1951, 3.2.5 and
+    // 3.2.7), which is 1032 bytes for one. A frame that needs more is not in
+    // this file, and its buffer is not asked for: 68 bytes that claimed 2^31
+    // rows used to end the process in the allocator (P4-355).
+    const MAX_DEFLATE_EXPANSION: usize = 1032;
+    if buffer_size / MAX_DEFLATE_EXPANSION > data.len() {
+        return Err(JpegError::UnexpectedEof);
+    }
+    let mut frame_buf: Vec<u8> = try_zeroed_bytes(buffer_size, "PNG image")?;
     let frame_info: png::OutputInfo = reader
         .next_frame(&mut frame_buf)
         .map_err(|e| JpegError::CorruptData(format!("PNG frame decode error: {e}")))?;
+    // The caller is told the size of the image, so the frame has to have it. An
+    // animated PNG can declare a smaller first frame. `png` refuses that file
+    // since 0.18; with 0.17, `tj3LoadImage8` returned a 1000 x 1000 image in a
+    // block of 16 bytes (P4-355).
+    if (frame_info.width as usize, frame_info.height as usize) != (width, height) {
+        return Err(JpegError::CorruptData(
+            "PNG frame does not have the size of the image".into(),
+        ));
+    }
     // Trim to the number of bytes actually written.
     frame_buf.truncate(frame_info.buffer_size());
 
     // When the PNG is GrayscaleAlpha, drop every second byte (the alpha
     // channel) so we return a dense 1-bpp Grayscale buffer.
-    let pixels: Vec<u8> = if pixel_format == PixelFormat::Grayscale && bytes_per_pixel == 2 {
-        frame_buf.chunks_exact(2).map(|px| px[0]).collect()
-    } else {
-        frame_buf
-    };
+    if pixel_format == PixelFormat::Grayscale && bytes_per_pixel == 2 {
+        let gray_len: usize = frame_buf.len() / 2;
+        for i in 0..gray_len {
+            frame_buf[i] = frame_buf[2 * i];
+        }
+        frame_buf.truncate(gray_len);
+    }
 
     Ok(LoadedImage {
-        pixels,
+        pixels: frame_buf,
         width,
         height,
         pixel_format,
@@ -867,10 +907,10 @@ pub fn save_png<P: AsRef<Path>>(
 ) -> Result<()> {
     validate_pixel_buffer(pixels, width, height, pixel_format)?;
 
-    let (color_type, bytes_per_pixel): (png::ColorType, usize) = match pixel_format {
-        PixelFormat::Grayscale => (png::ColorType::Grayscale, 1),
-        PixelFormat::Rgb => (png::ColorType::Rgb, 3),
-        PixelFormat::Rgba => (png::ColorType::Rgba, 4),
+    let color_type: png::ColorType = match pixel_format {
+        PixelFormat::Grayscale => png::ColorType::Grayscale,
+        PixelFormat::Rgb => png::ColorType::Rgb,
+        PixelFormat::Rgba => png::ColorType::Rgba,
         other => {
             return Err(JpegError::Unsupported(format!(
                 "PNG save does not support pixel format {other:?}"
@@ -878,10 +918,16 @@ pub fn save_png<P: AsRef<Path>>(
         }
     };
 
+    let (Ok(png_width), Ok(png_height)) = (u32::try_from(width), u32::try_from(height)) else {
+        return Err(JpegError::Unsupported(format!(
+            "PNG cannot hold a {width}x{height} image"
+        )));
+    };
+
     let file: fs::File = fs::File::create(path.as_ref())?;
     let buf_writer: std::io::BufWriter<fs::File> = std::io::BufWriter::new(file);
     let mut encoder: png::Encoder<std::io::BufWriter<fs::File>> =
-        png::Encoder::new(buf_writer, width as u32, height as u32);
+        png::Encoder::new(buf_writer, png_width, png_height);
     encoder.set_color(color_type);
     encoder.set_depth(png::BitDepth::Eight);
 
@@ -889,10 +935,10 @@ pub fn save_png<P: AsRef<Path>>(
         .write_header()
         .map_err(|e| JpegError::Unsupported(format!("PNG header write error: {e}")))?;
 
-    // `write_image_data` expects the full interleaved pixel buffer at once.
-    let expected_len: usize = width * height * bytes_per_pixel;
+    // `write_image_data` expects the full interleaved pixel buffer at once,
+    // which is what `validate_pixel_buffer` made sure of.
     png_writer
-        .write_image_data(&pixels[..expected_len])
+        .write_image_data(pixels)
         .map_err(|e| JpegError::Unsupported(format!("PNG data write error: {e}")))?;
 
     png_writer

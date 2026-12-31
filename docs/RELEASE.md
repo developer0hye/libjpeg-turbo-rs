@@ -45,9 +45,9 @@ Push `vX.Y.Z` from a commit on `main` whose CI is green. The tag first runs
 `changelog-check`, `semver-check` and the native bundle builds; then it
 publishes the root crate, then the C-ABI crate followed by the `image`
 adapter, with the npm package publishing alongside them once the root crate
-is up; the GitHub Release with the native bundles comes last, after all
-four. `capi-vX.Y.Z` ships only the C-ABI crate, `wasm-vX.Y.Z` only the npm
-package.
+is up; the GitHub Release with the native bundles comes last, after the
+three crates are up and the npm job has ended, also if that one failed.
+`capi-vX.Y.Z` ships only the C-ABI crate, `wasm-vX.Y.Z` only the npm package.
 
 ## 5. Verify what was published
 

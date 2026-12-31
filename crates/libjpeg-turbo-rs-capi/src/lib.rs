@@ -82,20 +82,22 @@
 //!   `*jpeg_buf`; on `tj3Transform` it is each `*dst_bufs[i]` (its `jpeg_buf`
 //!   is the const *source* and is never freed).
 //!
-//!   **`TJPARAM_NOREALLOC` decides which happens**, on all six, as upstream
-//!   TurboJPEG does (P4-145, closed 2026-08-12):
+//!   **`TJPARAM_NOREALLOC` and the size of the buffer decide which happens**, on
+//!   all six, as upstream TurboJPEG does (P4-145, P4-366):
 //!
 //!   - **Set, with a non-null slot** — the library writes *in place* and
 //!     returns your pointer unchanged. `*jpeg_size` is an **input** carrying
 //!     the buffer's capacity; output that does not fit is an error, not a
 //!     resize. Nothing is freed, so the buffer may be a stack array, a `Vec`,
 //!     or anything else you own.
-//!   - **Not set** — the library allocates a replacement, stores it, and
-//!     `free()`s the previous pointee. A non-null slot must therefore have come
-//!     from `tj3Alloc` (or plain `malloc`); a stack array or a `Vec`'s buffer
-//!     satisfies every validity, size and alignment rule above and is *still*
-//!     undefined behaviour to hand over, because it is freed with the wrong
-//!     allocator.
+//!   - **Not set** — the library writes *in place* as well if the output fits
+//!     into the `*jpeg_size` bytes that the slot has. If it does not fit, it
+//!     allocates a replacement, stores it, and `free()`s the previous pointee.
+//!     Unless a non-null slot has the worst-case size (`tj3JPEGBufSize`), it
+//!     must therefore have come from `tj3Alloc` (or plain `malloc`); a stack
+//!     array or a `Vec`'s buffer satisfies every validity, size and alignment
+//!     rule above and is *still* undefined behaviour to hand over, because it
+//!     would be freed with the wrong allocator.
 //! - **Aliasing.** For the duration of a call, no other live reference may
 //!   alias the pointed-to memory. Source and destination buffers must not
 //!   overlap unless a function documents otherwise.
@@ -161,6 +163,16 @@ pub use libjpeg_turbo_rs as inner;
 //         crate::unwind_guard!((), { ... })
 //     }
 //
+// The functions of the classic interface report a failure through
+// `cinfo->err->error_exit` and in no other way: one without a return value
+// would look successful, and 0 or FALSE says that the source is suspended.
+// They raise after the panic (P4-374). Those that create, abort or destroy the
+// object do not, because `error_exit` may call them.
+//
+//     pub unsafe extern "C" fn jpeg_baz(cinfo: *mut c_void) {
+//         crate::unwind_guard!(raise cinfo, (), { ... })
+//     }
+//
 // We do NOT set `[profile.release] panic = "abort"`: profile-`panic`
 // can only be customised at workspace root in stable Cargo, and the
 // main Rust crate (`libjpeg_turbo_rs`) keeps the default unwind
@@ -174,27 +186,47 @@ pub use libjpeg_turbo_rs as inner;
 #[macro_export]
 #[doc(hidden)]
 macro_rules! unwind_guard {
-    ($sentinel:expr, $body:block) => {{
+    (raise $cinfo:expr, $sentinel:expr, $body:block) => {{
         match ::std::panic::catch_unwind(::std::panic::AssertUnwindSafe(|| $body)) {
             Ok(__value) => __value,
             Err(__payload) => {
-                let __msg: ::std::string::String =
-                    if let Some(s) = __payload.downcast_ref::<&'static str>() {
-                        (*s).to_string()
-                    } else if let Some(s) = __payload.downcast_ref::<::std::string::String>() {
-                        s.clone()
-                    } else {
-                        ::std::string::String::from("<non-string panic payload>")
-                    };
-                eprintln!(
-                    "libjpeg-turbo-rs-capi: panic caught at FFI boundary in `{}`: {}",
-                    ::std::module_path!(),
-                    __msg
-                );
+                $crate::report_caught_panic(::std::module_path!(), __payload);
+                // SAFETY: `cinfo` is the object of a classic entry point, which
+                // its pointer contract covers for the whole call.
+                unsafe { $crate::jpeglib::raise_caught_panic($cinfo) };
                 $sentinel
             }
         }
     }};
+    ($sentinel:expr, $body:block) => {{
+        match ::std::panic::catch_unwind(::std::panic::AssertUnwindSafe(|| $body)) {
+            Ok(__value) => __value,
+            Err(__payload) => {
+                $crate::report_caught_panic(::std::module_path!(), __payload);
+                $sentinel
+            }
+        }
+    }};
+}
+
+/// Prints what a panic said that [`unwind_guard!`] caught, and drops it. A
+/// program may have closed its error stream, and `eprintln!` would panic then,
+/// outside the guard.
+#[doc(hidden)]
+#[cold]
+pub fn report_caught_panic(module: &str, payload: Box<dyn std::any::Any + Send>) {
+    use std::io::Write as _;
+    let message: &str = if let Some(text) = payload.downcast_ref::<&'static str>() {
+        text
+    } else if let Some(text) = payload.downcast_ref::<String>() {
+        text
+    } else {
+        "<non-string panic payload>"
+    };
+    let _ = writeln!(
+        std::io::stderr(),
+        "libjpeg-turbo-rs-capi: panic caught at FFI boundary in `{module}`: {message}"
+    );
 }
 
 pub mod alloc;
@@ -216,6 +248,7 @@ pub mod mozjpeg_compat;
 pub mod precision;
 pub mod tj3;
 pub mod transform;
+mod unsigned_long;
 pub mod yuv;
 
 // Re-export the `extern "C"` symbols at the crate root for discoverability.
